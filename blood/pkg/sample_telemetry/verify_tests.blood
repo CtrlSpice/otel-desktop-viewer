@@ -1,0 +1,29 @@
+namespace sample_telemetry
+
+priv fn check_sample_seed_valid(base_ns: u64, seed: u64) -> bool {
+    let .Ok(policy) = try redaction.Policy.default() else {
+        return false
+    }
+    let cfg = SampleConfig.at(ids.TimestampNs.from_u64(base_ns), seed)
+    let bundle = generate_bundle(cfg)
+    let (t, l, m) = bundle.item_counts()
+    let (traces, logs, metrics) = SampleBundle.into_parts(move bundle)
+    let _rt = policy.redact_traces(move traces)
+    let _rl = policy.redact_logs(move logs)
+    let _rm = policy.redact_metrics(move metrics)
+    t == 10u64 && l == 8u64 && m == 10u64
+}
+
+test "property: arbitrary base timestamps and seeds generate valid sample bundles" {
+    verify.property(.{ name: "sample_telemetry_valid_bundle", seed: 601u64, trials: 64u64 }) { mut t =>
+        let base_ns = std.Draw.draw<u64>(mut t)
+        let seed = std.Draw.draw<u64>(mut t)
+        check_sample_seed_valid(base_ns, seed)
+    }
+}
+
+test "fuzz: sample telemetry generator across arbitrary timestamps and seeds" (_seed: u64, mut t: std.Tape) {
+    let base_ns = std.Draw.draw<u64>(mut t)
+    let seed = std.Draw.draw<u64>(mut t)
+    assert check_sample_seed_valid(base_ns, seed)
+}

@@ -30,6 +30,7 @@ priv struct CliOptions {
     admit_timeout_ms: u64
     workers: u64
     profile: bool
+    sample: bool
     db_max_size: u64
     self_telemetry_endpoint: Option<self_telemetry.ValidatedEndpoint>
     help: bool
@@ -40,7 +41,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--sample] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]\n  otel-blood-ingest <settings|sample|import|export> [options]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -130,6 +131,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     let admit_timeout_ms: u64 = coalescer.DEFAULT_ADMIT_TIMEOUT_MS
     let workers: u64 = DEFAULT_WORKERS
     let profile: bool = false
+    let sample: bool = false
     let db_max_size: u64 = 0u64
     let self_telemetry_endpoint: Option<self_telemetry.ValidatedEndpoint> = .None
     let help: bool = false
@@ -188,6 +190,8 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
             }
         } else if arg == "--profile" {
             profile = true
+        } else if arg == "--sample" {
+            sample = true
         } else {
             fail cli_err("unknown argument: ${arg}")
         }
@@ -213,6 +217,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         admit_timeout_ms: admit_timeout_ms
         workers: workers
         profile: profile
+        sample: sample
         db_max_size: db_max_size
         self_telemetry_endpoint: move self_telemetry_endpoint
         help: help
@@ -618,6 +623,21 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     }
     let active_db = coord.active_path()
 
+    if opts.sample {
+        let wall = std.sys.Clock.wall()
+        let base_ns = if wall.ns > 0i64 { wall.ns.to_u64() } else { sample_telemetry.DEFAULT_BASE_TIME_NS }
+        let sample_rep = seed_sample_into_coordinator(coord, policy, ids.TimestampNs.from_u64(base_ns), 1u64) catch {
+            e => {
+                session.Coordinator.close(move coord)
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 1u8
+            }
+        }
+        std.sys.Stdio.eprintln(
+            "otel-blood-ingest seeded sample telemetry (traces=${sample_rep.traces_accepted}, logs=${sample_rep.logs_accepted}, metrics=${sample_rep.metrics_accepted})"
+        )
+    }
+
     let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
         e => {
             session.Coordinator.close(move coord)
@@ -743,9 +763,11 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
     std.sys.Dns
+    std.sys.Env
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
+    std.sys.Process
     std.sys.Clock
     std.sys.Stdio
     std.sys.Random
@@ -759,6 +781,9 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     }
     if first == "hostguard-eval" {
         return run_hostguard_eval_subcommand()
+    }
+    if is_ops_subcommand(first) {
+        return run_ops_subcommand(first, rest.view_of())
     }
     let (code, out, err) = run_subcommand_capture(first, rest.view_of())
     if !out.is_empty() {
@@ -787,6 +812,7 @@ pub fn main() -> u8 {
             || args[0u64] == "serve"
             || (args[0u64] != "mcp"
                 && args[0u64] != "hostguard-eval"
+                && !is_ops_subcommand(args[0u64])
                 && !is_read_or_session_subcommand(args[0u64]))
         if is_serve {
             // Open the signal watcher on the sole main thread BEFORE PoolTasks or DuckDB

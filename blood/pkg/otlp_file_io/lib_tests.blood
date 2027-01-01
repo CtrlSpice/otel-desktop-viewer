@@ -1,0 +1,235 @@
+namespace otlp_file_io
+
+priv fn find_test_ddl_dir() -> str needs { std.sys.Fs } {
+    let candidates: [str; 3] = [
+        "../desktopexporter/internal/store/queries/ddl"
+        "../../desktopexporter/internal/store/queries/ddl"
+        "desktopexporter/internal/store/queries/ddl"
+    ]
+    for i in 0u64..3u64 {
+        let p = candidates[i]
+        let ok = std.sys.Fs.exists("${p}/tables/_order") catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return p.clone()
+        }
+    }
+    candidates[0u64].clone()
+}
+
+priv layer DirectCoordSink(
+    policy: redaction.Policy
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let red = policy.redact_traces(move batch)
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        let res = try {
+            let wl = c.acquire_write_lease() catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            let (rep, _gen) = wl.commit_traces(red) catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        }
+        session.Coordinator.release(move c)
+        res?
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let red = policy.redact_logs(move batch)
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        let res = try {
+            let wl = c.acquire_write_lease() catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            let (rep, _gen) = wl.commit_logs(red) catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        }
+        session.Coordinator.release(move c)
+        res?
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let red = policy.redact_metrics(move batch)
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        let res = try {
+            let wl = c.acquire_write_lease() catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            let (rep, _gen) = wl.commit_metrics(red) catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        }
+        session.Coordinator.release(move c)
+        res?
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejections(sample, count) }
+    }
+}
+
+test "pure OTLP JSON and JSONL framing preserves bytes, splits cleanly, and catches syntax errors" {
+    let resource = "{\"resource\":{\"attributes\":[{\"key\":\"precise\",\"value\":{\"intValue\":18446744073709551615}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"x\"},\"spans\":[{\"startTimeUnixNano\":18446744073709551615,\"attributes\":[{\"key\":\"n\",\"value\":{\"doubleValue\":-0}},{\"key\":\"text\",\"value\":{\"stringValue\":\"\\\\u1234\"}}]}]}]}"
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0xefu8)
+    buf.push_byte(0xbbu8)
+    buf.push_byte(0xbfu8)
+    buf.push_str("{\"resourceSpans\":[${resource}],\"resourceLogs\":[{}],\"resourceMetrics\":[{}]}\n{\"resourceSpans\":[{}]}")
+
+    let plan = plan_otlp_json_import(buf.view_of(), DEFAULT_MAX_REQUEST_BYTES)?
+    assert plan.issues.is_empty()
+    assert plan.batches.len() == 3u64
+    assert plan.batches[0u64].signal == .Traces
+    assert std.text.from_utf8_slice(plan.batches[0u64].payload.view_of())? == "{\"resourceSpans\":[${resource},{}]}"
+    assert plan.batches[1u64].signal == .Logs
+    assert std.text.from_utf8_slice(plan.batches[1u64].payload.view_of())? == "{\"resourceLogs\":[{}]}"
+    assert plan.batches[2u64].signal == .Metrics
+    assert std.text.from_utf8_slice(plan.batches[2u64].payload.view_of())? == "{\"resourceMetrics\":[{}]}"
+
+    // Splitting metric dataPoints preserves resource, scope, and metric metadata.
+    let pt = "{\"asInt\":\"9223372036854775807\",\"timeUnixNano\":\"18446744073709551615\"}"
+    let m_in = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[]},\"scopeMetrics\":[{\"scope\":{\"name\":\"s\"},\"metrics\":[{\"name\":\"m\",\"unit\":\"s\",\"gauge\":{\"dataPoints\":[${pt},${pt},${pt}]}}]}]}]}"
+    let m_bytes: [u8] = m_in
+    let split_plan = plan_otlp_json_import(m_bytes, m_bytes.len - pt.len() - 1u64)?
+    assert split_plan.issues.is_empty()
+    assert split_plan.batches.len() == 2u64
+    for i in 0u64..split_plan.batches.len() {
+        let s = std.text.from_utf8_slice(split_plan.batches[i].payload.view_of())?
+        assert s.contains("\"name\":\"m\",\"unit\":\"s\"")
+        assert s.contains("\"name\":\"s\"")
+    }
+
+    // Missing newline between JSONL objects must fail cleanly.
+    let no_nl: [u8] = "{\"resourceSpans\":[{}]}{\"resourceSpans\":[{}]}"
+    assert (try plan_otlp_json_import(no_nl, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.MissingNewlineSeparator { .. })
+
+    // Top-level array and truncated JSON must fail cleanly.
+    let arr_in: [u8] = "[]"
+    assert (try plan_otlp_json_import(arr_in, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.InvalidJson { .. })
+    let trunc_in: [u8] = "{\"resourceLogs\":["
+    assert (try plan_otlp_json_import(trunc_in, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.InvalidJson { .. })
+
+    // Wrapper issues and empty input are recorded without dropping valid sibling wrappers.
+    let mixed_issues: [u8] = "{\"resourceProfiles\":[],\"wrong\":[],\"resourceSpans\":null,\"resourceLogs\":[true,{}]}"
+    let ip = plan_otlp_json_import(mixed_issues, DEFAULT_MAX_REQUEST_BYTES)?
+    assert ip.issues.len() == 4u64
+    assert ip.batches.len() == 1u64
+    assert ip.batches[0u64].signal == .Logs
+
+    let empty_in: [u8] = ""
+    let ep = plan_otlp_json_import(empty_in, DEFAULT_MAX_REQUEST_BYTES)?
+    assert ep.batches.is_empty()
+    assert ep.issues.len() == 1u64
+}
+
+test "export destination path validator rejects traversal, URI chars, and non-duckdb names" {
+    assert validate_export_dest_path("/tmp/snap.duckdb")? == "/tmp/snap.duckdb"
+    assert (try validate_export_dest_path("")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("../escape.duckdb")) is .Err(.UnsafePath { .. })
+    assert (try validate_export_dest_path("/tmp/a/../b.duckdb")) is .Err(.UnsafePath { .. })
+    assert (try validate_export_dest_path("/tmp/snap.duckdb?mode=rw")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/snap%20.duckdb")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/not-a-db.txt")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/.hidden.duckdb")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/dir/")) is .Err(.InvalidPath { .. })
+}
+
+test "end-to-end OTLP JSONL file import with redaction and epoch-fenced .duckdb snapshot export" {
+    provide {
+        std.sys.Host
+        duckdb_sys.DuckDbLive
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-otlp-io-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ddl_dir = find_test_ddl_dir()
+        let db_path = std.path.join(tmp.path(), "live.duckdb")
+        let coord = session.Coordinator.open_pinned(db_path, ddl_dir)?
+        defer session.Coordinator.close(move coord)
+
+        let policy = redaction.Policy.default()?
+        let jsonl_path = std.path.join(tmp.path(), "mixed.jsonl")
+        let jsonl_body = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"import-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"op-1\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\",\"attributes\":[{\"key\":\"api_key\",\"value\":{\"stringValue\":\"secret-key-999\"}}]}]}]}]}\n{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"import-svc\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"io\"},\"logRecords\":[{\"timeUnixNano\":\"1791360000200000000\",\"observedTimeUnixNano\":\"1791360000200000000\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"Bearer tok_secret_123456\"}}]}]}]}\n{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"import-svc\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"io\"},\"metrics\":[{\"name\":\"import.gauge\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791360000300000000\",\"asDouble\":42.5}]}}]}]}]}\n"
+        std.sys.write_text(jsonl_path, jsonl_body)?
+
+        {
+            let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+            defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+            let sink_ref1 = std.sync.Shared.share(shared_coord)
+            defer std.sync.Shared.release_mutex_with(move sink_ref1) { move c => session.Coordinator.release(move c) }
+            let sink_ref2 = std.sync.Shared.share(shared_coord)
+            defer std.sync.Shared.release_mutex_with(move sink_ref2) { move c => session.Coordinator.release(move c) }
+
+            // Symlinked input file must be rejected via O_NOFOLLOW.
+            let sym_in = std.path.join(tmp.path(), "link.jsonl")
+            std.sys.Fs.symlink(jsonl_path, sym_in)?
+            let sym_err = provide { DirectCoordSink(policy, sink_ref1) } {
+                try import_otlp_file(sym_in, ImportConfig.default())
+            }
+            assert sym_err is .Err(.UnsafePath { .. })
+
+            // Valid JSONL import ingests all 3 signals cleanly through TelemetrySink.
+            let imp = provide { DirectCoordSink(policy, sink_ref2) } {
+                import_otlp_file(jsonl_path, ImportConfig.default())?
+            }
+            assert imp.issues.is_empty()
+            assert imp.accepted_requests == 3u64
+            assert imp.traces_accepted == 1u64
+            assert imp.logs_accepted == 1u64
+            assert imp.metrics_accepted == 1u64
+            assert imp.rejected_records == 0u64
+        }
+
+        // Exporting onto active DB path must fail.
+        assert (try export_snapshot(coord, db_path, true)) is .Err(.SameAsActiveDb { .. })
+
+        // Export clean standalone snapshot.
+        let snap_path = std.path.join(tmp.path(), "snapshot.duckdb")
+        let exp = export_snapshot(coord, snap_path, false)?
+        assert exp.bytes_written > 0u64
+
+        if !std.os.windows() {
+            let st = std.sys.Fs.lstat(snap_path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+
+        // Overwriting existing snapshot without --force fails; with --force succeeds.
+        assert (try export_snapshot(coord, snap_path, false)) is .Err(.AlreadyExists { .. })
+        let exp2 = export_snapshot(coord, snap_path, true)?
+        assert exp2.bytes_written > 0u64
+
+        // Symlinked destination is rejected even with --force.
+        let sym_out = std.path.join(tmp.path(), "sym-out.duckdb")
+        std.sys.Fs.symlink(snap_path, sym_out)?
+        assert (try export_snapshot(coord, sym_out, true)) is .Err(.UnsafePath { .. })
+
+        // Open standalone snapshot independently and verify exact table counts match live DB.
+        let live_counts = {
+            let live_lease = coord.acquire_read_lease()?
+            defer session.ReadLease.release(move live_lease)
+            live_lease.table_counts()?
+        }
+
+        let snap_counts = {
+            let snap_v30 = store.open_verified_v30(snap_path, ddl_dir)?
+            let snap_store = store.VerifiedV30Db.into_store(move snap_v30)
+            defer store.Store.close(move snap_store)
+            snap_store.table_counts()?
+        }
+
+        assert snap_counts.spans == 1u64
+        assert snap_counts.logs == 1u64
+        assert snap_counts.metric_points == 1u64
+        assert snap_counts == live_counts
+    }
+}

@@ -1,0 +1,87 @@
+namespace otlp_file_io
+
+priv fn check_framer_crash_free(raw: str, max_req: u64) -> bool {
+    let budget = 64u64 + (max_req % 4096u64)
+    let b: [u8] = raw
+    match try plan_otlp_json_import(b, budget) {
+        .Err(_) => true
+        .Ok(plan) => {
+            for i in 0u64..plan.batches.len() {
+                let p = plan.batches[i].payload.view_of()
+                if p.len > budget {
+                    return false
+                }
+                let cur = std.json.Cursor.new(p)
+                let k = cur.kind() catch {
+                    std.json.Bad { .. } => return false
+                }
+                if k != std.json.Kind.Object {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn check_jsonl_roundtrip(n_lines: u64, budget_extra: u64) -> bool {
+    let count = 1u64 + (n_lines % 6u64)
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..count {
+        if i > 0u64 {
+            buf.push_byte('\n')
+        }
+        match i % 3u64 {
+            0u64 => buf.push_str("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"s${i}\"}]}]}]}")
+            1u64 => buf.push_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"l${i}\"}}]}]}]}")
+            _ => buf.push_str("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m${i}\",\"gauge\":{\"dataPoints\":[{\"asInt\":\"1\"}]}}]}]}]}")
+        }
+    }
+    let budget = 160u64 + (budget_extra % 512u64)
+    let .Ok(plan) = try plan_otlp_json_import(buf.view_of(), budget) else {
+        return false
+    }
+    if !plan.issues.is_empty() || plan.batches.is_empty() {
+        return false
+    }
+    for i in 0u64..plan.batches.len() {
+        if plan.batches[i].payload.len() > budget {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_export_path_safety(raw: str) -> bool {
+    match try validate_export_dest_path(raw) {
+        .Err(_) => true
+        .Ok(clean) => {
+            !clean.contains("..") && !clean.contains("?") && !clean.contains("%")
+        }
+    }
+}
+
+test "property: OTLP JSONL framer never crashes and respects request size budgets" {
+    verify.property(.{ name: "otlp_framer_crash_free", seed: 701u64, trials: 256u64 }) { mut t =>
+        let s = if t.bool() { t.utf8(128u64) } else { t.ascii(128u64) }
+        let b = std.Draw.draw<u64>(mut t)
+        check_framer_crash_free(s, b) && check_export_path_safety(s)
+    }
+}
+
+test "property: multi-line OTLP JSONL streams always frame into valid bounded batches" {
+    verify.property(.{ name: "otlp_jsonl_roundtrip", seed: 702u64, trials: 256u64 }) { mut t =>
+        let n = std.Draw.draw<u64>(mut t)
+        let b = std.Draw.draw<u64>(mut t)
+        check_jsonl_roundtrip(n, b)
+    }
+}
+
+test "fuzz: OTLP JSON/JSONL framer and export path validator" (_seed: u64, mut t: std.Tape) {
+    let s = if t.bool() { t.utf8(128u64) } else { t.ascii(128u64) }
+    let b = std.Draw.draw<u64>(mut t)
+    assert check_framer_crash_free(s, b)
+    assert check_export_path_safety(s)
+    let n = std.Draw.draw<u64>(mut t)
+    assert check_jsonl_roundtrip(n, b)
+}

@@ -1,0 +1,257 @@
+namespace settings
+
+/// Default telemetry store size cap as a human-readable string.
+pub const DEFAULT_DB_MAX_SIZE: str = "2GB"
+
+/// Fallback DuckDB memory limit used when host RAM cannot be queried.
+pub const FALLBACK_DB_MAX_MEMORY: str = "2GB"
+
+/// Fallback DuckDB memory limit in bytes (2 GiB).
+pub const FALLBACK_DB_MAX_MEMORY_BYTES: i64 = 2_147_483_648i64
+
+/// Minimum auto-sized default DuckDB memory limit (1 GiB).
+pub const MIN_DEFAULT_DB_MAX_MEMORY_BYTES: i64 = 1_073_741_824i64
+
+/// Maximum auto-sized default DuckDB memory limit (8 GiB).
+pub const MAX_DEFAULT_DB_MAX_MEMORY_BYTES: i64 = 8_589_934_592i64
+
+/// Minimum configurable DuckDB memory limit (128 MiB).
+pub const MIN_DB_MAX_MEMORY_BYTES: i64 = 134_217_728i64
+
+priv const KIB: i64 = 1_024i64
+priv const MIB: i64 = 1_048_576i64
+priv const GIB: i64 = 1_073_741_824i64
+priv const TIB: i64 = 1_099_511_627_776i64
+priv const MAX_I64: i64 = 9_223_372_036_854_775_807i64
+priv const MAX_I64_U64: u64 = 9_223_372_036_854_775_807u64
+
+/// Typed byte-size parsing failure matching Go `internal/settings/size.go`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SizeError {
+    PlusSign
+    Negative
+    InvalidSyntax
+    Overflow
+    BelowMinimumMemory
+}
+
+pub fn SizeError.message(e: SizeError) -> str {
+    match e {
+        .PlusSign => "size must not include a '+' sign"
+        .Negative => "size must not be negative"
+        .InvalidSyntax => "expected a size like 512MB or 2GB"
+        .Overflow => "size overflows 64-bit byte count"
+        .BelowMinimumMemory => "minimum memory limit is 128MB"
+    }
+}
+
+priv fn is_unicode_space_scalar(c: u32) -> bool {
+    c == 0x09u32
+        || c == 0x0au32
+        || c == 0x0bu32
+        || c == 0x0cu32
+        || c == 0x0du32
+        || c == 0x20u32
+        || c == 0x85u32
+        || c == 0xa0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202fu32
+        || c == 0x205fu32
+        || c == 0x3000u32
+}
+
+/// Trims leading and trailing Unicode whitespace matching Go `strings.TrimSpace`
+/// without heap allocation.
+priv fn trim_unicode_space_view(s: view str) -> view str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    while start < b.len {
+        let d = std.text.decode_char(s, start)
+        if !is_unicode_space_scalar(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let end: u64 = b.len
+    while end > start {
+        let prev = end - 1u64
+        while prev > start && (b[prev] & 0xc0u8) == 0x80u8 {
+            prev -= 1u64
+        }
+        let d = std.text.decode_char(s, prev)
+        if !is_unicode_space_scalar(d.c) {
+            break
+        }
+        end = prev
+    }
+    s[start..end]
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+/// Zero-allocation byte-size parser matching Go `settings.ParseByteSize`.
+///
+/// Empty or whitespace-only input returns `-1` (meaning unset).
+/// Units are binary (`KB = 1024`, `MB = 1024^2`, `GB = 1024^3`, `TB = 1024^4`, `B = 1`)
+/// and case-insensitive. Bare integers are interpreted as bytes.
+pub fn parse_byte_size_view(raw: view str) -> i64 fails { SizeError } {
+    let trimmed = trim_unicode_space_view(raw)
+    let b: [u8] = trimmed
+    if b.len == 0u64 {
+        return -1i64
+    }
+
+    let multiplier: i64 = 1i64
+    let digits_end: u64 = b.len
+    if b.len >= 2u64 {
+        let u1 = ascii_upper_byte(b[b.len - 2u64])
+        let u2 = ascii_upper_byte(b[b.len - 1u64])
+        if u2 == 'B' {
+            if u1 == 'T' {
+                multiplier = TIB
+                digits_end = b.len - 2u64
+            } else if u1 == 'G' {
+                multiplier = GIB
+                digits_end = b.len - 2u64
+            } else if u1 == 'M' {
+                multiplier = MIB
+                digits_end = b.len - 2u64
+            } else if u1 == 'K' {
+                multiplier = KIB
+                digits_end = b.len - 2u64
+            } else {
+                multiplier = 1i64
+                digits_end = b.len - 1u64
+            }
+        }
+    } else if ascii_upper_byte(b[0u64]) == 'B' {
+        multiplier = 1i64
+        digits_end = 0u64
+    }
+
+    let digits_view = trim_unicode_space_view(trimmed[0u64..digits_end])
+    let db: [u8] = digits_view
+    if db.len == 0u64 {
+        fail SizeError.InvalidSyntax
+    }
+    if db[0u64] == '+' {
+        fail SizeError.PlusSign
+    }
+    let negative = db[0u64] == '-'
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    if start >= db.len {
+        fail SizeError.InvalidSyntax
+    }
+
+    // Parse signed decimal integer matching Go strconv.ParseInt(digits, 10, 64),
+    // allowing arbitrary leading zeros before rejecting negative or overflow.
+    let acc: u64 = 0u64
+    let overflowed = false
+    let limit: u64 = if negative { MAX_I64_U64 + 1u64 } else { MAX_I64_U64 }
+    for i in start..db.len {
+        let c = db[i]
+        if c < '0' || c > '9' {
+            fail SizeError.InvalidSyntax
+        }
+        let d = (c - '0').to_u64()
+        if !overflowed {
+            if acc > (limit - d) / 10u64 {
+                overflowed = true
+            } else {
+                acc = acc * 10u64 + d
+            }
+        }
+    }
+    if overflowed {
+        fail SizeError.Overflow
+    }
+    if negative && acc > 0u64 {
+        fail SizeError.Negative
+    }
+    let value: i64 = acc.to_i64()
+    if multiplier > 1i64 && value > MAX_I64 / multiplier {
+        fail SizeError.Overflow
+    }
+    value * multiplier
+}
+
+/// Converts a human-readable byte size string (`"512MB"`, `"2GB"`, `"0"`) into bytes.
+/// Returns `-1` for an empty or whitespace-only string.
+pub fn parse_byte_size(s: str) -> i64 fails { SizeError } {
+    parse_byte_size_view(s)?
+}
+
+/// Parses a DuckDB memory limit string (`"2GB"`, `"512MB"`).
+/// Rejects values below `128MB` (including `"0"`); empty string returns `-1` (unset).
+pub fn parse_db_max_memory(s: str) -> i64 fails { SizeError } {
+    let bytes = parse_byte_size_view(s)?
+    if bytes >= 0i64 && bytes < MIN_DB_MAX_MEMORY_BYTES {
+        fail SizeError.BelowMinimumMemory
+    }
+    bytes
+}
+
+/// Returns 25% of `total_ram_bytes` rounded to the nearest MiB and clamped between
+/// 1 GiB and 8 GiB, or 2 GiB when `total_ram_bytes == 0`.
+pub fn default_db_max_memory_bytes_for_ram(total_ram_bytes: u64) -> i64 {
+    let mib: u64 = 1_048_576u64
+    let min_default_ram: u64 = 4u64 * MIN_DEFAULT_DB_MAX_MEMORY_BYTES.to_u64()
+    let max_default_ram: u64 = 4u64 * MAX_DEFAULT_DB_MAX_MEMORY_BYTES.to_u64()
+    if total_ram_bytes == 0u64 {
+        return FALLBACK_DB_MAX_MEMORY_BYTES
+    }
+    if total_ram_bytes <= min_default_ram {
+        return MIN_DEFAULT_DB_MAX_MEMORY_BYTES
+    }
+    if total_ram_bytes >= max_default_ram {
+        return MAX_DEFAULT_DB_MAX_MEMORY_BYTES
+    }
+    let quarter_mib = (total_ram_bytes + 2u64 * mib) / (4u64 * mib)
+    (quarter_mib * mib).to_i64()
+}
+
+/// Formats a byte count using whole `GB` or `MB` units accepted by `parse_byte_size`.
+pub fn format_byte_limit(bytes: i64) -> str {
+    if bytes <= 0i64 {
+        return "0"
+    }
+    if bytes % GIB == 0i64 {
+        let gb = bytes / GIB
+        return "${gb}GB"
+    }
+    let mib: u64 = 1_048_576u64
+    let mb = (bytes.to_u64() + (mib / 2u64)) / mib
+    let clamped = if mb < 1u64 {
+        1u64
+    } else {
+        let max_mb = MAX_I64_U64 / mib
+        if mb > max_mb { max_mb } else { mb }
+    }
+    "${clamped}MB"
+}
+
+/// Formats `default_db_max_memory_bytes_for_ram(total_ram_bytes)` as a human-readable string.
+pub fn default_db_max_memory_for_ram(total_ram_bytes: u64) -> str {
+    format_byte_limit(default_db_max_memory_bytes_for_ram(total_ram_bytes))
+}
+
+/// Compares two byte-size strings semantically when both parse cleanly, else by trimmed text.
+pub fn equal_byte_size(a: str, b: str) -> bool {
+    let ra = try parse_byte_size_view(a)
+    let rb = try parse_byte_size_view(b)
+    match (ra, rb) {
+        (.Ok(va), .Ok(vb)) => {
+            if va >= 0i64 && vb >= 0i64 {
+                va == vb
+            } else {
+                trim_unicode_space_view(a) == trim_unicode_space_view(b)
+            }
+        }
+        _ => trim_unicode_space_view(a) == trim_unicode_space_view(b)
+    }
+}

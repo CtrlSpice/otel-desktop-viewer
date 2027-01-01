@@ -2943,7 +2943,7 @@ priv fn compile_pattern_list(field: str, patterns: Vec<str>) -> Vec<regex.Matche
     out
 }
 
-priv fn validate_custom_pattern(field: str, index: u64, expr: str) -> str fails { PolicyError } {
+pub fn validate_custom_pattern(field: str, index: u64, expr: str) -> str fails { PolicyError } {
     let bytes: [u8] = expr
     if !std.bytes.is_valid_utf8(bytes) {
         fail PolicyError.InvalidPattern {
@@ -3012,7 +3012,7 @@ priv fn validate_custom_pattern(field: str, index: u64, expr: str) -> str fails 
     trimmed
 }
 
-priv fn validate_custom_patterns(field: str, patterns: Vec<str>) -> Vec<str> fails { PolicyError } {
+pub fn validate_custom_patterns(field: str, patterns: Vec<str>) -> Vec<str> fails { PolicyError } {
     if patterns.len() > MAX_CUSTOM_PATTERNS {
         fail PolicyError.TooManyPatterns { field: field.clone(), max: MAX_CUSTOM_PATTERNS }
     }

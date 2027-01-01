@@ -1,0 +1,650 @@
+namespace settings
+
+/// Environment variable overriding the default per-user application data directory
+/// (exact match with Go `internal/settings/paths.go`).
+pub const APP_DATA_DIR_ENV: str = "OTEL_DESKTOP_APP_DATA_DIR"
+
+/// Optional config-directory override environment variable.
+pub const CONFIG_DIR_ENV: str = "OTEL_DESKTOP_CONFIG_DIR"
+
+/// Subdirectory inside the app-data folder storing `active-database` and `settings.json`.
+pub const SETTINGS_DIR_NAME: str = "settings"
+
+/// Filename for persistent viewer startup settings.
+pub const SETTINGS_FILE_NAME: str = "settings.json"
+
+/// Hard cap on `settings.json` size on disk (64 KiB).
+pub const MAX_SETTINGS_FILE_BYTES: u64 = 65_536u64
+
+/// Service seam providing the POSIX owner UID of a directory so directory ownership
+/// enforcement (`directory_owner_unix.go`) is testable without root/sudo and live on Unix.
+pub shareable service DirOwner {
+    fn dir_uid(dir: str) -> Option<u32> fails { Error }
+}
+
+/// Deterministic test layer returning a fixed owner UID.
+pub layer DirOwner.Fixed(uid: Option<u32>): DirOwner {
+    fn dir_uid(_dir: str) -> Option<u32> fails { Error } {
+        uid
+    }
+}
+
+/// Live Unix directory owner probe matching Go `internal/settings/directory_owner_unix.go`.
+/// Uses `stat` without following symlinks (`-f %u` on macOS, `-c %u` on Linux) so it
+/// requires zero C FFI and verifies the directory entry itself rather than a symlink target.
+pub layer DirOwner.Live: DirOwner needs { std.sys.Process } {
+    fn dir_uid(dir: str) -> Option<u32> fails { Error } {
+        if std.os.windows() {
+            return .None
+        }
+        let cmd = if std.os.macos() {
+            let c = std.sys.command("/usr/bin/stat")
+            std.sys.arg(mut c, "-f")
+            std.sys.arg(mut c, "%u")
+            std.sys.arg(mut c, "--")
+            std.sys.arg(mut c, dir)
+            c
+        } else if std.os.linux() {
+            let c = std.sys.command("/usr/bin/stat")
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, "%u")
+            std.sys.arg(mut c, "--")
+            std.sys.arg(mut c, dir)
+            c
+        } else {
+            return .None
+        }
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { kind, path } => fail Error.SettingsFile { message: "cannot verify owner of ${dir}: ${kind} (${path})" }
+            std.sys.Nonzero { .. } => fail Error.SettingsFile { message: "cannot verify owner of ${dir}: stat failed" }
+        }
+        let trimmed = trim_unicode_space_view(out.stdout)
+        let uid_u64 = std.text.parse_u64(trimmed.to_owned()) catch {
+            std.Malformed { .. } => fail Error.SettingsFile { message: "cannot parse owner UID '${trimmed}' of ${dir}" }
+            std.Overflow { .. } => fail Error.SettingsFile { message: "owner UID overflow for ${dir}" }
+        }
+        if uid_u64 > std.u32.MAX.to_u64() {
+            fail Error.SettingsFile { message: "owner UID out of range for ${dir}" }
+        }
+        .Some(uid_u64.to_u32())
+    }
+}
+
+/// Parses Linux `/proc/meminfo` text and returns `MemTotal` in bytes.
+pub fn parse_proc_meminfo_bytes(meminfo: view str) -> Option<u64> {
+    let lines = meminfo.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.starts_with("MemTotal:") {
+            let rest = trim_unicode_space_view(line[9u64..line.len()])
+            let rb: [u8] = rest
+            let end: u64 = 0u64
+            while end < rb.len && rb[end] >= '0' && rb[end] <= '9' {
+                end += 1u64
+            }
+            if end == 0u64 {
+                return .None
+            }
+            let kb = std.text.parse_u64(rest[0u64..end]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            if kb == 0u64 || kb > std.u64.MAX / 1024u64 {
+                return .None
+            }
+            return .Some(kb * 1024u64)
+        }
+    }
+    .None
+}
+
+/// Live host-RAM probe matching Go `host_memory_darwin.go` (`hw.memsize`) and
+/// `host_memory_linux.go` (`MemTotal` / `Sysinfo`).
+pub layer HostMemory.Live: HostMemory needs { std.sys.Fs, std.sys.Process } {
+    fn total_ram_bytes() -> Option<u64> {
+        if std.os.macos() {
+            let cmd = std.sys.command("/usr/sbin/sysctl")
+            std.sys.arg(mut cmd, "-n")
+            std.sys.arg(mut cmd, "hw.memsize")
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+            }
+            let trimmed = trim_unicode_space_view(out.stdout)
+            let bytes = std.text.parse_u64(trimmed.to_owned()) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            if bytes == 0u64 { .None } else { .Some(bytes) }
+        } else if std.os.linux() {
+            let text = std.sys.Fs.read_text("/proc/meminfo") catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => return .None
+            }
+            parse_proc_meminfo_bytes(text)
+        } else {
+            .None
+        }
+    }
+}
+
+// ============================================================================
+// Pure + Live Platform App-Data and Settings Paths (matching paths.go)
+// ============================================================================
+
+priv fn contains_query_or_percent(s: view str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if b[i] == '?' || b[i] == '%' {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure platform path resolver matching Go `internal/settings/paths.go`
+/// (plus optional `OTEL_DESKTOP_CONFIG_DIR` fallback when `OTEL_DESKTOP_APP_DATA_DIR` is unset).
+pub fn resolve_app_data_dir_pure(
+    target_os: std.os.Os
+    app_data_override: Option<str>
+    config_dir_override: Option<str>
+    xdg_data_home: Option<str>
+    home_dir: Option<str>
+) -> str fails { Error } {
+    let flavor = match target_os {
+        .Windows => std.path.PathFlavor.Windows
+        _ => std.path.PathFlavor.Posix
+    }
+
+    if app_data_override is .Some(raw) {
+        let trimmed = trim_space_owned(raw)
+        if !trimmed.is_empty() {
+            if !std.path.is_abs_in(flavor, trimmed) || contains_query_or_percent(trimmed) {
+                fail Error.SettingsFile { message: "invalid application data directory '${trimmed}'" }
+            }
+            return std.path.normalize_in(flavor, trimmed)
+        }
+    }
+
+    if config_dir_override is .Some(raw) {
+        let trimmed = trim_space_owned(raw)
+        if !trimmed.is_empty() {
+            if !std.path.is_abs_in(flavor, trimmed) || contains_query_or_percent(trimmed) {
+                fail Error.SettingsFile { message: "invalid configuration directory '${trimmed}'" }
+            }
+            return std.path.normalize_in(flavor, trimmed)
+        }
+    }
+
+    let dir: str = match target_os {
+        .MacOs => {
+            let .Some(home) = home_dir else {
+                fail Error.SettingsFile { message: "HOME environment variable is not set" }
+            }
+            if home.is_empty() {
+                fail Error.SettingsFile { message: "HOME environment variable is empty" }
+            }
+            let root = std.path.join_in(flavor, home, "Library/Application Support")
+            std.path.join_in(flavor, root, "com.ctrlspice.otel-desktop-viewer")
+        }
+        .Windows => {
+            let .Some(home) = home_dir else {
+                fail Error.SettingsFile { message: "LOCALAPPDATA / HOME environment variable is not set" }
+            }
+            std.path.join_in(flavor, home, "OTel Desktop Viewer")
+        }
+        _ => {
+            let xdg_root: Option<str> = match xdg_data_home {
+                .Some(r) => if std.path.is_abs_in(flavor, r) { .Some(r.clone()) } else { .None }
+                .None => .None
+            }
+            let root = match xdg_root {
+                .Some(r) => move r
+                .None => {
+                    let .Some(home) = home_dir else {
+                        fail Error.SettingsFile { message: "HOME environment variable is not set" }
+                    }
+                    if home.is_empty() {
+                        fail Error.SettingsFile { message: "HOME environment variable is empty" }
+                    }
+                    std.path.join_in(flavor, home, ".local/share")
+                }
+            }
+            std.path.join_in(flavor, root, "otel-desktop-viewer")
+        }
+    }
+
+    if !std.path.is_abs_in(flavor, dir) || contains_query_or_percent(dir) {
+        fail Error.SettingsFile { message: "invalid application data directory '${dir}'" }
+    }
+    std.path.normalize_in(flavor, dir)
+}
+
+/// Returns the OS-specific private application data directory from environment variables.
+pub fn default_app_data_dir() -> str needs { std.sys.Env } fails { Error } {
+    let env_app_data = std.sys.Env.var(APP_DATA_DIR_ENV)
+    let env_config = std.sys.Env.var(CONFIG_DIR_ENV)
+    let env_xdg_data = std.sys.Env.var("XDG_DATA_HOME")
+    let env_home = if std.os.windows() {
+        std.sys.Env.var("LOCALAPPDATA")
+    } else {
+        std.sys.Env.var("HOME")
+    }
+    resolve_app_data_dir_pure(std.os.target(), env_app_data, env_config, env_xdg_data, env_home)?
+}
+
+/// Returns the `settings.json` path inside `app_data_dir`.
+pub fn file_path(app_data_dir: str) -> str {
+    let settings_dir = std.path.join(app_data_dir, SETTINGS_DIR_NAME)
+    std.path.join(settings_dir, SETTINGS_FILE_NAME)
+}
+
+/// Returns the default per-user `settings.json` path.
+pub fn default_file_path() -> str needs { std.sys.Env } fails { Error } {
+    file_path(default_app_data_dir()?)
+}
+
+/// Computes the canonical `StorageId` for either managed directory mode or a pinned `--db` path,
+/// resolving symlinks through existing ancestors identically to Go `internal/settings/storage_id.go`.
+pub fn compute_storage_id(
+    managed_dir: str
+    db_path: str
+) -> StorageId needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let trimmed_db = trim_space_owned(db_path)
+    let (scope, target): (StorageScope, str) = if !trimmed_db.is_empty() {
+        (StorageScope.Db, move trimmed_db)
+    } else {
+        let trimmed_dir = trim_space_owned(managed_dir)
+        let resolved_dir = if trimmed_dir.is_empty() {
+            default_app_data_dir()?
+        } else {
+            move trimmed_dir
+        }
+        (StorageScope.Managed, move resolved_dir)
+    }
+    let canon = std.sys.Fs.resolve(target) catch {
+        e => fail Error.SettingsFile { message: "resolve ${scope.as_str()} storage path '${target}': ${e}" }
+    }
+    let normalized = std.path.normalize_in(std.path.host_flavor(), canon)
+    storage_id_from_canonical(scope, normalized)
+}
+
+// ============================================================================
+// Private Directory Verification (0700 + Owner UID Check + Non-Symlink)
+// ============================================================================
+
+/// Verifies `dir` is a real directory with `0700`-private permissions and owned by
+/// the current effective user ID on Unix.
+pub fn check_private_dir(dir: str) needs { std.sys.Fs, DirOwner } fails { Error } {
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch {
+        e => fail Error.SettingsFile { message: "stat settings directory ${dir}: ${e}" }
+    }
+    if !(st.kind is .Dir) {
+        fail Error.SettingsFile { message: "expected a private app data directory at ${dir}" }
+    }
+    if !std.os.windows() && (st.mode & 0o077u16) != 0u16 {
+        fail Error.SettingsFile { message: "expected a private app data directory at ${dir}" }
+    }
+    if !std.os.windows() {
+        let .Some(euid) = std.os.current_euid() else {
+            return
+        }
+        let owner_uid = DirOwner.dir_uid(dir)?
+        match owner_uid {
+            .Some(uid) => {
+                if uid != euid {
+                    fail Error.SettingsFile { message: "expected app data directory ${dir} to be owned by current user" }
+                }
+            }
+            .None => fail Error.SettingsFile { message: "cannot verify owner of ${dir}" }
+        }
+    }
+}
+
+/// Creates `dir` (and missing parents) with `0700` permissions if absent, then verifies
+/// private permissions and directory owner UID.
+pub fn ensure_private_dir(dir: str) needs { std.sys.Fs, DirOwner } fails { Error } {
+    let os_path = std.path.OsPath.from_str(dir)
+    let st_res = try { std.sys.Fs.stat_os(os_path)? }
+    match st_res {
+        .Ok(_) => {}
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let flavor = std.path.host_flavor()
+            if std.path.parent_view_in(flavor, dir) is .Some(parent) {
+                let parent_str = parent.to_owned()
+                if !parent_str.is_empty() && parent_str != dir {
+                    let parent_exists = std.sys.Fs.exists(parent_str) catch {
+                        e => fail Error.SettingsFile { message: "check parent directory ${parent_str}: ${e}" }
+                    }
+                    if !parent_exists {
+                        std.sys.Fs.make_dir_all(parent_str) catch {
+                            e => fail Error.SettingsFile { message: "create parent directory ${parent_str}: ${e}" }
+                        }
+                    }
+                }
+            }
+            let _created = try {
+                std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+                true
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => false
+                e => fail Error.SettingsFile { message: "create private directory ${dir}: ${e}" }
+            }
+        }
+        .Err(e) => fail Error.SettingsFile { message: "stat settings directory ${dir}: ${e}" }
+    }
+    check_private_dir(dir)?
+}
+
+// ============================================================================
+// Hardened LoadFile (O_NOFOLLOW + lstat/fstat FileId + 64 KiB cap) & SaveFile
+// ============================================================================
+
+priv fn same_file_id(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match (a.file_id(), b.file_id()) {
+        (.Some(fa), .Some(fb)) => fa.dev == fb.dev && fa.low == fb.low && fa.high == fb.high
+        _ => false
+    }
+}
+
+priv fn remove_best_effort(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_os(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn sync_dir_best_effort(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn random_hex_suffix() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(8u64) catch {
+        e => fail Error.SettingsFile { message: "random temp suffix: ${e}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..raw.len() {
+        let byte = raw.items.get(i)
+        out.push_byte(hex_nibble_lower(byte >> 4u8))
+        out.push_byte(hex_nibble_lower(byte & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+/// Reads and validates persisted `settings.json` from `path`.
+/// Returns empty `FileValues` when the directory or file does not exist yet.
+/// Rejects symlinks (`O_NOFOLLOW` + `lstat`/`fstat` identity verification),
+/// non-private or foreign-owned directories, oversized files (> 64 KiB),
+/// unknown/duplicate JSON keys, and invalid setting values.
+pub fn load_file(path: str) -> FileValues needs { std.sys.Fs, DirOwner, HostMemory } fails { Error } {
+    let trimmed_path = trim_space_owned(path)
+    if trimmed_path.is_empty() {
+        fail Error.SettingsFile { message: "settings file path cannot be empty" }
+    }
+    let dir = std.path.parent_in(std.path.host_flavor(), trimmed_path) catch {
+        std.NotFound { .. } => "."
+    }
+    let dir_stat_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(dir))? }
+    match dir_stat_res {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return FileValues.empty()
+        .Err(e) => fail Error.SettingsFile { message: "stat settings directory ${dir}: ${e}" }
+        .Ok(_) => {}
+    }
+    check_private_dir(dir)?
+
+    let lstat_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(trimmed_path))? }
+    let lstat_info = match lstat_res {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return FileValues.empty()
+        .Err(e) => fail Error.SettingsFile { message: "stat settings file ${trimmed_path}: ${e}" }
+        .Ok(st) => st
+    }
+    if !(lstat_info.kind is .File) || lstat_info.len > MAX_SETTINGS_FILE_BYTES {
+        fail Error.SettingsFile {
+            message: "settings file ${trimmed_path} must be a regular file under ${MAX_SETTINGS_FILE_BYTES} bytes"
+        }
+    }
+
+    let fd_res = try { std.sys.Fs.open(trimmed_path, .ReadNonBlockNoFollow)? }
+    let fd = match move fd_res {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return FileValues.empty()
+        .Err(e) => fail Error.SettingsFile { message: "open settings file ${trimmed_path}: ${e}" }
+        .Ok(f) => move f
+    }
+
+    let buf: Vec<u8> = []
+    let read_res = try {
+        let fstat_info = std.sys.Fs.stat_fd(fd) catch {
+            e => fail Error.SettingsFile { message: "inspect settings file ${trimmed_path}: ${e}" }
+        }
+        if !same_file_id(lstat_info, fstat_info)
+            || !(fstat_info.kind is .File)
+            || fstat_info.len > MAX_SETTINGS_FILE_BYTES
+        {
+            fail Error.SettingsFile {
+                message: "settings file ${trimmed_path} must be a regular file under ${MAX_SETTINGS_FILE_BYTES} bytes"
+            }
+        }
+        let total: u64 = 0u64
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+                e => fail Error.SettingsFile { message: "read settings file ${trimmed_path}: ${e}" }
+            }
+            if n == 0u64 {
+                break
+            }
+            total += n
+            if total > MAX_SETTINGS_FILE_BYTES {
+                fail Error.SettingsFile {
+                    message: "settings file ${trimmed_path} exceeds ${MAX_SETTINGS_FILE_BYTES} bytes"
+                }
+            }
+            buf.push_bytes(chunk.view_of())
+        }
+    }
+    let _closed = try { std.sys.Fs.close(move fd)? }
+    match read_res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+
+    let raw_values = decode_file_values_strict(buf.view_of())?
+    let resolved = resolve(raw_values, Overrides.empty()) catch {
+        e => fail Error.SettingsFile { message: e.message() }
+    }
+    resolved.saved()
+}
+
+/// Validates and atomically writes `values` to `path` (`0600` temp file + `fsync` + rename + dir sync).
+/// Enforces `MAX_SETTINGS_FILE_BYTES` before creating parent directories or modifying disk.
+pub fn save_file(
+    path: str
+    values: FileValues
+) needs { std.sys.Fs, std.sys.Random, DirOwner, HostMemory } fails { Error } {
+    let trimmed_path = trim_space_owned(path)
+    if trimmed_path.is_empty() {
+        fail Error.SettingsFile { message: "settings file path cannot be empty" }
+    }
+    let resolved = resolve(values, Overrides.empty())?
+    let encoded = encode_file_values_pretty(resolved.saved())
+    let enc_bytes: [u8] = encoded
+    if enc_bytes.len > MAX_SETTINGS_FILE_BYTES {
+        fail Error.OversizedSettingsFile { max_bytes: MAX_SETTINGS_FILE_BYTES }
+    }
+
+    let dir = std.path.parent_in(std.path.host_flavor(), trimmed_path) catch {
+        std.NotFound { .. } => "."
+    }
+    ensure_private_dir(dir)?
+
+    // Refuse overwriting a symlink or directory at destination.
+    let dst_os = std.path.OsPath.from_str(trimmed_path)
+    let dst_st = try { std.sys.Fs.stat_os(dst_os)? }
+    if dst_st is .Ok(st) && !(st.kind is .File) {
+        fail Error.SettingsFile { message: "settings destination ${trimmed_path} is not a regular file" }
+    }
+
+    let suffix = random_hex_suffix()?
+    let tmp_path = std.path.join(dir, ".settings-${suffix}.tmp")
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 0o600u32) catch {
+        e => fail Error.SettingsFile { message: "create temp settings file ${tmp_path}: ${e}" }
+    }
+
+    let write_res = try {
+        if !std.os.windows() {
+            std.sys.set_file_mode(fd, 0o600u32) catch {
+                e => fail Error.SettingsFile { message: "chmod temp settings file: ${e}" }
+            }
+        }
+        std.sys.Fs.write_all(fd, enc_bytes) catch {
+            e => fail Error.SettingsFile { message: "write temp settings file: ${e}" }
+        }
+        std.sys.Fs.sync(fd, .Stable) catch {
+            e => fail Error.SettingsFile { message: "sync temp settings file: ${e}" }
+        }
+    }
+    let close_res = try { std.sys.Fs.close(move fd)? }
+    match write_res {
+        .Err(e) => {
+            let _rm = remove_best_effort(tmp_os)
+            fail e
+        }
+        .Ok(_) => {}
+    }
+    if close_res is .Err(e) {
+        let _rm = remove_best_effort(tmp_os)
+        fail Error.SettingsFile { message: "close temp settings file: ${e}" }
+    }
+
+    let rename_res = try { std.sys.Fs.rename_os(tmp_os, dst_os)? }
+    if rename_res is .Err(e) {
+        let _rm = remove_best_effort(tmp_os)
+        fail Error.SettingsFile { message: "rename temp settings file into place: ${e}" }
+    }
+    let _synced = sync_dir_best_effort(dir)
+}
+
+// ============================================================================
+// Settings Manager (matching internal/settings/manager.go)
+// ============================================================================
+
+/// Stateful settings manager tracking running process values against persisted `settings.json`.
+pub struct Manager {
+    priv path: str
+    priv running: Values
+    priv sources: Sources
+    priv startup_saved: FileValues
+    priv flag_key_patterns: Vec<str>
+    priv flag_values: Vec<str>
+}
+
+pub fn Manager.new(
+    path: str
+    running: Values
+    sources: Sources
+    startup_saved: FileValues
+) -> Manager {
+    let norm_running = running.clone()
+    norm_running.blocked_key_patterns = normalize_pattern_slice(norm_running.blocked_key_patterns)
+    norm_running.blocked_values = normalize_pattern_slice(norm_running.blocked_values)
+    let norm_startup = normalize_file_values(startup_saved)
+    let flag_keys: Vec<str> = if sources.blocked_key_patterns == .Flag {
+        subtract_patterns(norm_running.blocked_key_patterns, deref_patterns(norm_startup.blocked_key_patterns))
+    } else {
+        []
+    }
+    let flag_vals: Vec<str> = if sources.blocked_values == .Flag {
+        subtract_patterns(norm_running.blocked_values, deref_patterns(norm_startup.blocked_values))
+    } else {
+        []
+    }
+    Manager {
+        path: path.clone()
+        running: move norm_running
+        sources: sources
+        startup_saved: move norm_startup
+        flag_key_patterns: move flag_keys
+        flag_values: move flag_vals
+    }
+}
+
+pub fn Manager.with_flag_redaction_patterns(
+    move m: Manager
+    blocked_key_patterns: Vec<str>
+    blocked_values: Vec<str>
+) -> Manager {
+    Manager {
+        path: m.path
+        running: m.running
+        sources: m.sources
+        startup_saved: m.startup_saved
+        flag_key_patterns: normalize_pattern_slice(blocked_key_patterns)
+        flag_values: normalize_pattern_slice(blocked_values)
+    }
+}
+
+priv fn Manager.redaction_flag_overrides(m: Manager) -> Overrides {
+    let ov = Overrides.empty()
+    if !m.flag_key_patterns.is_empty() {
+        ov.blocked_key_patterns = .Some(m.flag_key_patterns.clone())
+    }
+    if !m.flag_values.is_empty() {
+        ov.blocked_values = .Some(m.flag_values.clone())
+    }
+    ov
+}
+
+priv fn Manager.snapshot_for(m: Manager, saved: FileValues) -> Snapshot needs { HostMemory } {
+    let ram = HostMemory.total_ram_bytes() ?? 0u64
+    let fields = restart_required_fields_with_flags_for_ram(
+        m.running
+        m.sources
+        m.startup_saved
+        saved
+        m.flag_key_patterns
+        m.flag_values
+        ram
+    )
+    let running_copy = m.running.clone()
+    running_copy.blocked_key_patterns = normalize_pattern_slice(running_copy.blocked_key_patterns)
+    running_copy.blocked_values = normalize_pattern_slice(running_copy.blocked_values)
+    Snapshot {
+        effective: move running_copy
+        saved: saved.clone()
+        defaults: defaults_for_ram(ram)
+        sources: m.sources
+        restart_required: !fields.is_empty()
+        restart_required_fields: move fields
+    }
+}
+
+/// Reads current saved settings from disk and computes restart state against the running process.
+pub fn Manager.get(m: Manager) -> Snapshot needs { std.sys.Fs, DirOwner, HostMemory } fails { Error } {
+    let saved = load_file(m.path)?
+    m.snapshot_for(saved)
+}
+
+/// Validates and atomically persists `next`, optionally hot-applying live redaction patterns.
+pub fn Manager.update(
+    mut m: Manager
+    next: FileValues
+    apply_live_redaction: bool
+) -> Snapshot needs { std.sys.Fs, std.sys.Random, DirOwner, HostMemory } fails { Error } {
+    let _check = resolve(next, Overrides.empty())?
+    let resolved = resolve(next, m.redaction_flag_overrides())?
+    let saved = resolved.saved()
+    save_file(m.path, saved)?
+    if apply_live_redaction {
+        let eff = resolved.effective()
+        let src = resolved.sources()
+        m.running.blocked_key_patterns = normalize_pattern_slice(eff.blocked_key_patterns)
+        m.sources.blocked_key_patterns = src.blocked_key_patterns
+        m.running.blocked_values = normalize_pattern_slice(eff.blocked_values)
+        m.sources.blocked_values = src.blocked_values
+    }
+    m.snapshot_for(saved)
+}

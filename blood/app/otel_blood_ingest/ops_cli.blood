@@ -1,0 +1,957 @@
+namespace otel_blood_ingest
+
+priv const SETTINGS_EVAL_MAX_INPUT_BYTES: u64 = 16_777_216u64
+
+priv fn is_ops_subcommand(s: str) -> bool {
+    s == "settings"
+        || s == "settings-eval"
+        || s == "sample"
+        || s == "import"
+        || s == "import-otlp"
+        || s == "export"
+}
+
+/// Shareable `ingest.TelemetrySink` backed directly by a `session.Coordinator` + `redaction.Policy`
+/// for offline CLI operations (`sample`, `import`, `--sample` startup seeding).
+/// Every write passes through `Policy.redact_*` before touching `Coordinator`.
+priv layer DirectOpsSink(
+    policy: redaction.Policy
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let red = policy.redact_traces(move batch)
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        let res = try {
+            let wl = c.acquire_write_lease() catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            let (rep, _gen) = wl.commit_traces(red) catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        }
+        session.Coordinator.release(move c)
+        res?
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let red = policy.redact_logs(move batch)
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        let res = try {
+            let wl = c.acquire_write_lease() catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            let (rep, _gen) = wl.commit_logs(red) catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        }
+        session.Coordinator.release(move c)
+        res?
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let red = policy.redact_metrics(move batch)
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        let res = try {
+            let wl = c.acquire_write_lease() catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            let (rep, _gen) = wl.commit_metrics(red) catch {
+                e => fail ingest.SinkError.Storage { message: "${e}" }
+            }
+            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        }
+        session.Coordinator.release(move c)
+        res?
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejections(sample, count) }
+    }
+}
+
+priv fn load_policy_with_custom_rules(
+    policy_path: Option<str>
+    settings_file: Option<str>
+    extra_keys: Vec<str>
+    extra_values: Vec<str>
+) -> redaction.Policy needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let base = load_policy(policy_path)?
+    let merged_keys: Vec<str> = []
+    let merged_values: Vec<str> = []
+
+    if settings_file is .Some(sf) {
+        let saved = provide { settings.HostMemory.Live, settings.DirOwner.Live } {
+            settings.load_file(sf) catch {
+                e => fail cli_err("failed to load settings file '${sf}': ${e.message()}")
+            }
+        }
+        if saved.blocked_key_patterns is .Some(ks) {
+            for i in 0u64..ks.len() { merged_keys.push(ks[i].clone()) }
+        }
+        if saved.blocked_values is .Some(vs) {
+            for i in 0u64..vs.len() { merged_values.push(vs[i].clone()) }
+        }
+    }
+    for i in 0u64..extra_keys.len() { merged_keys.push(extra_keys[i].clone()) }
+    for i in 0u64..extra_values.len() { merged_values.push(extra_values[i].clone()) }
+
+    let with_rules = if !merged_keys.is_empty() || !merged_values.is_empty() {
+        redaction.Policy.with_custom_rules(base, merged_keys, merged_values) catch {
+            e => fail cli_err("invalid custom redaction rules: ${e}")
+        }
+    } else {
+        move base
+    }
+    let key = std.crypto.SipKey.random() catch {
+        e => fail cli_err("failed to initialize SipHash key: ${e}")
+    }
+    with_rules.with_sip_key(key)
+}
+
+/// Feeds synthetic multi-service sample telemetry into `coord` through `DirectOpsSink`
+/// when `--sample` is supplied at server startup.
+priv fn seed_sample_into_coordinator(
+    coord: session.Coordinator
+    policy: redaction.Policy
+    base_time_ns: ids.TimestampNs
+    seed: u64
+) -> sample_telemetry.SampleReport needs { duckdb_sys.DuckDb, std.sys.Random } fails { CliError } {
+    let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+    let sink_ref = std.sync.Shared.share(shared_coord)
+    defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
+
+    provide { DirectOpsSink(policy, sink_ref) } {
+        sample_telemetry.emit_sample(sample_telemetry.SampleConfig.at(base_time_ns, seed)) catch {
+            e => fail cli_err("failed to emit sample telemetry: ${e}")
+        }
+    }
+}
+
+// ============================================================================
+// `sample` Subcommand
+// ============================================================================
+
+priv fn run_sample_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let policy_opt: Option<str> = .None
+    let settings_file_opt: Option<str> = .None
+    let seed: u64 = 1u64
+    let base_time_opt: Option<u64> = .None
+    let i: u64 = 0u64
+
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--policy" {
+                policy_opt = .Some(next_flag_value(args, mut i, "--policy")?)
+            } else if a == "--settings-file" {
+                settings_file_opt = .Some(next_flag_value(args, mut i, "--settings-file")?)
+            } else if a == "--seed" {
+                let raw = next_flag_value(args, mut i, "--seed")?
+                seed = parse_u64_strict(raw, "--seed")?
+            } else if a == "--base-time-ns" {
+                let raw = next_flag_value(args, mut i, "--base-time-ns")?
+                base_time_opt = .Some(parse_u64_strict(raw, "--base-time-ns")?)
+            } else {
+                fail cli_err("unknown flag for sample: ${a}")
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+
+    let target = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let policy = load_policy_with_custom_rules(policy_opt, settings_file_opt, [], []) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    defer session.Coordinator.close(move coord)
+
+    let base_ns = match base_time_opt {
+        .Some(v) => v
+        .None => {
+            let wall = std.sys.Clock.wall()
+            if wall.ns > 0i64 { wall.ns.to_u64() } else { sample_telemetry.DEFAULT_BASE_TIME_NS }
+        }
+    }
+    let report = seed_sample_into_coordinator(coord, policy, ids.TimestampNs.from_u64(base_ns), seed) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let json = "{\"tracesAccepted\":${report.traces_accepted},\"logsAccepted\":${report.logs_accepted},\"metricsAccepted\":${report.metrics_accepted},\"rejected\":${report.total_rejected}}"
+    (0u8, move json, "")
+}
+
+// ============================================================================
+// `import` / `import-otlp` Subcommand
+// ============================================================================
+
+priv fn format_import_reports_json(
+    reports: Vec<otlp_file_io.ImportFileReport>
+    file_errors: Vec<(str, str)>
+) -> str {
+    let b = std.bytes.Bytes.new()
+    let total_reqs: u64 = 0u64
+    let total_traces: u64 = 0u64
+    let total_logs: u64 = 0u64
+    let total_metrics: u64 = 0u64
+    let total_rej: u64 = 0u64
+
+    b.push_str("{\"files\":[")
+    let emitted: u64 = 0u64
+    for i in 0u64..reports.len() {
+        let r = reports[i]
+        if emitted > 0u64 { b.push_byte(',') }
+        emitted += 1u64
+        total_reqs += r.accepted_requests
+        total_traces += r.traces_accepted
+        total_logs += r.logs_accepted
+        total_metrics += r.metrics_accepted
+        total_rej += r.rejected_records
+        b.push_str("{\"file\":")
+        std.json.push_str(mut b, r.path)
+        b.push_str(",\"acceptedRequests\":")
+        b.push_u64(r.accepted_requests)
+        b.push_str(",\"tracesAccepted\":")
+        b.push_u64(r.traces_accepted)
+        b.push_str(",\"logsAccepted\":")
+        b.push_u64(r.logs_accepted)
+        b.push_str(",\"metricsAccepted\":")
+        b.push_u64(r.metrics_accepted)
+        b.push_str(",\"rejectedRecords\":")
+        b.push_u64(r.rejected_records)
+        b.push_str(",\"issues\":[")
+        for j in 0u64..r.issues.len() {
+            if j > 0u64 { b.push_byte(',') }
+            std.json.push_str(mut b, r.issues[j])
+        }
+        b.push_str("]}")
+    }
+    for i in 0u64..file_errors.len() {
+        let (path, msg) = file_errors[i]
+        if emitted > 0u64 { b.push_byte(',') }
+        emitted += 1u64
+        b.push_str("{\"file\":")
+        std.json.push_str(mut b, path)
+        b.push_str(",\"acceptedRequests\":0,\"tracesAccepted\":0,\"logsAccepted\":0,\"metricsAccepted\":0,\"rejectedRecords\":0,\"issues\":[")
+        std.json.push_str(mut b, msg)
+        b.push_str("]}")
+    }
+    b.push_str("],\"totalAcceptedRequests\":")
+    b.push_u64(total_reqs)
+    b.push_str(",\"tracesAccepted\":")
+    b.push_u64(total_traces)
+    b.push_str(",\"logsAccepted\":")
+    b.push_u64(total_logs)
+    b.push_str(",\"metricsAccepted\":")
+    b.push_u64(total_metrics)
+    b.push_str(",\"rejectedRecords\":")
+    b.push_u64(total_rej)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+priv fn run_import_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let policy_opt: Option<str> = .None
+    let settings_file_opt: Option<str> = .None
+    let redact_keys: Vec<str> = []
+    let redact_values: Vec<str> = []
+    let max_req_bytes: u64 = otlp_file_io.DEFAULT_MAX_REQUEST_BYTES
+    let max_file_bytes: u64 = otlp_file_io.DEFAULT_MAX_FILE_BYTES
+    let files: Vec<str> = []
+    let i: u64 = 0u64
+
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--policy" {
+                policy_opt = .Some(next_flag_value(args, mut i, "--policy")?)
+            } else if a == "--settings-file" {
+                settings_file_opt = .Some(next_flag_value(args, mut i, "--settings-file")?)
+            } else if a == "--redact-key-pattern" {
+                redact_keys.push(next_flag_value(args, mut i, "--redact-key-pattern")?)
+            } else if a == "--redact-value-pattern" {
+                redact_values.push(next_flag_value(args, mut i, "--redact-value-pattern")?)
+            } else if a == "--max-request-bytes" {
+                let raw = next_flag_value(args, mut i, "--max-request-bytes")?
+                max_req_bytes = parse_u64_strict(raw, "--max-request-bytes")?
+            } else if a == "--max-file-bytes" {
+                let raw = next_flag_value(args, mut i, "--max-file-bytes")?
+                max_file_bytes = parse_u64_strict(raw, "--max-file-bytes")?
+            } else if a.starts_with("-") {
+                fail cli_err("unknown flag for import: ${a}")
+            } else {
+                files.push(a.clone())
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+    if files.is_empty() {
+        return (1u8, "", "error: import requires at least one OTLP JSON or JSONL file path")
+    }
+
+    let import_cfg = otlp_file_io.ImportConfig.new(max_req_bytes, max_file_bytes, redaction.IngestBudget.default()) catch {
+        e => return (1u8, "", "error: invalid import config: ${e}")
+    }
+    let target = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let policy = load_policy_with_custom_rules(policy_opt, settings_file_opt, redact_keys, redact_values) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    defer session.Coordinator.close(move coord)
+
+    let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+    let sink_ref = std.sync.Shared.share(shared_coord)
+    defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
+
+    let reports: Vec<otlp_file_io.ImportFileReport> = []
+    let file_errors: Vec<(str, str)> = []
+    let had_issues = false
+
+    provide { DirectOpsSink(policy, sink_ref) } {
+        for fi in 0u64..files.len() {
+            let p = files[fi]
+            match try otlp_file_io.import_otlp_file(p, import_cfg) {
+                .Ok(rep) => {
+                    if !rep.issues.is_empty() || rep.rejected_records > 0u64 {
+                        had_issues = true
+                    }
+                    reports.push(move rep)
+                }
+                .Err(e) => {
+                    had_issues = true
+                    file_errors.push((p.clone(), "${e}"))
+                }
+            }
+        }
+    }
+
+    let json = format_import_reports_json(reports, file_errors)
+    if had_issues {
+        (1u8, move json, "error: one or more files had import issues; accepted requests may already have stored telemetry")
+    } else {
+        (0u8, move json, "")
+    }
+}
+
+// ============================================================================
+// `export` Subcommand (Epoch-Fenced Clean Standalone `.duckdb` Snapshot)
+// ============================================================================
+
+priv fn run_export_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let output_path: str = ""
+    let force = false
+    let i: u64 = 0u64
+
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--output" || a == "-o" {
+                output_path = next_flag_value(args, mut i, a)?
+            } else if a == "--force" || a == "-f" {
+                force = true
+            } else if a.starts_with("-") {
+                fail cli_err("unknown flag for export: ${a}")
+            } else if output_path.is_empty() {
+                output_path = a.clone()
+            } else {
+                fail cli_err("unexpected positional argument for export: ${a}")
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+    if output_path.is_empty() {
+        return (1u8, "", "error: export requires destination path (--output <dest.duckdb> or positional <dest.duckdb>)")
+    }
+
+    let target = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    defer session.Coordinator.close(move coord)
+
+    let rep = otlp_file_io.export_snapshot(coord, output_path, force) catch {
+        e => return (1u8, "", "error: export failed: ${e}")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"source\":")
+    std.json.push_str(mut b, rep.source_path)
+    b.push_str(",\"output\":")
+    std.json.push_str(mut b, rep.dest_path)
+    b.push_str(",\"bytesWritten\":")
+    b.push_u64(rep.bytes_written)
+    b.push_str(",\"epochId\":")
+    b.push_u64(rep.epoch_id)
+    b.push_str(",\"commitGen\":")
+    b.push_u64(rep.commit_gen)
+    b.push_byte('}')
+    (0u8, b.into_str_lossy(), "")
+}
+
+// ============================================================================
+// `settings` Subcommand (`get` / `set` / `reset` + Go-compatible flags + `--json`)
+// ============================================================================
+
+priv fn parse_cli_i32_strict(raw: str, flag: str) -> i32 fails { CliError } {
+    let v = parse_u64_strict(raw, flag)?
+    if v > std.i32.MAX.to_u64() {
+        fail cli_err("integer out of range for ${flag}: ${raw}")
+    }
+    v.to_i32()
+}
+
+priv fn parse_cli_bool_val(raw: str, flag: str) -> bool fails { CliError } {
+    if raw == "true" || raw == "1" {
+        true
+    } else if raw == "false" || raw == "0" {
+        false
+    } else {
+        fail cli_err("invalid boolean for ${flag}: '${raw}' (expected true or false)")
+    }
+}
+
+priv fn run_settings_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let action: str = ""
+    let settings_file_opt: Option<str> = .None
+    let app_data_dir_opt: Option<str> = .None
+    let storage_id_mode = false
+    let db_path_for_sid: str = ""
+    let json_output = false
+    let reset_flag = false
+
+    let host_set: Option<str> = .None
+    let http_set: Option<i32> = .None
+    let grpc_set: Option<i32> = .None
+    let browser_port_set: Option<i32> = .None
+    let open_browser_set: Option<bool> = .None
+    let db_max_size_set: Option<str> = .None
+    let db_max_memory_set: Option<str> = .None
+    let self_telem_set: Option<str> = .None
+    let redact_keys: Vec<str> = []
+    let has_redact_keys = false
+    let clear_redact_keys = false
+    let redact_values: Vec<str> = []
+    let has_redact_values = false
+    let clear_redact_values = false
+
+    let i: u64 = 0u64
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "get" || a == "set" || a == "reset" {
+                if !action.is_empty() {
+                    fail cli_err("unexpected settings sub-action '${a}'")
+                }
+                action = a.clone()
+                if a == "reset" {
+                    reset_flag = true
+                }
+            } else if a == "--json" {
+                json_output = true
+            } else if a == "--reset" {
+                reset_flag = true
+            } else if a == "--settings-file" {
+                settings_file_opt = .Some(next_flag_value(args, mut i, "--settings-file")?)
+            } else if a == "--app-data-dir" {
+                app_data_dir_opt = .Some(next_flag_value(args, mut i, "--app-data-dir")?)
+            } else if a == "--storage-id" {
+                storage_id_mode = true
+            } else if a == "--db" {
+                db_path_for_sid = next_flag_value(args, mut i, "--db")?
+            } else if a == "--host" {
+                host_set = .Some(next_flag_value(args, mut i, "--host")?)
+            } else if a == "--http" {
+                let raw = next_flag_value(args, mut i, "--http")?
+                http_set = .Some(parse_cli_i32_strict(raw, "--http")?)
+            } else if a == "--grpc" {
+                let raw = next_flag_value(args, mut i, "--grpc")?
+                grpc_set = .Some(parse_cli_i32_strict(raw, "--grpc")?)
+            } else if a == "--browser-port" {
+                let raw = next_flag_value(args, mut i, "--browser-port")?
+                browser_port_set = .Some(parse_cli_i32_strict(raw, "--browser-port")?)
+            } else if a == "--open-browser" {
+                if i + 1u64 < args.len && !args[i + 1u64].starts_with("-") {
+                    let next_v = args[i + 1u64]
+                    if next_v == "true" || next_v == "false" || next_v == "1" || next_v == "0" {
+                        i += 1u64
+                        open_browser_set = .Some(parse_cli_bool_val(next_v, "--open-browser")?)
+                    } else {
+                        open_browser_set = .Some(true)
+                    }
+                } else {
+                    open_browser_set = .Some(true)
+                }
+            } else if a == "--open-browser=true" {
+                open_browser_set = .Some(true)
+            } else if a == "--open-browser=false" || a == "--no-open-browser" {
+                open_browser_set = .Some(false)
+            } else if a == "--db-max-size" {
+                db_max_size_set = .Some(next_flag_value(args, mut i, "--db-max-size")?)
+            } else if a == "--db-max-memory" {
+                db_max_memory_set = .Some(next_flag_value(args, mut i, "--db-max-memory")?)
+            } else if a == "--self-telemetry-endpoint" {
+                self_telem_set = .Some(next_flag_value(args, mut i, "--self-telemetry-endpoint")?)
+            } else if a == "--redact-key-pattern" {
+                has_redact_keys = true
+                redact_keys.push(next_flag_value(args, mut i, "--redact-key-pattern")?)
+            } else if a == "--clear-redact-key-patterns" {
+                clear_redact_keys = true
+            } else if a == "--redact-value-pattern" {
+                has_redact_values = true
+                redact_values.push(next_flag_value(args, mut i, "--redact-value-pattern")?)
+            } else if a == "--clear-redact-value-patterns" {
+                clear_redact_values = true
+            } else {
+                fail cli_err("unknown argument for settings: ${a}")
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+
+    if storage_id_mode {
+        let managed = app_data_dir_opt ?? ""
+        let sid = settings.compute_storage_id(managed, db_path_for_sid) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        if json_output {
+            return (0u8, "{\"storageId\":\"${sid.as_str()}\"}", "")
+        }
+        return (0u8, sid.to_owned_str(), "")
+    }
+
+    if clear_redact_keys && has_redact_keys {
+        return (1u8, "", "error: cannot combine --redact-key-pattern with --clear-redact-key-patterns")
+    }
+    if clear_redact_values && has_redact_values {
+        return (1u8, "", "error: cannot combine --redact-value-pattern with --clear-redact-value-patterns")
+    }
+
+    let has_field_update = host_set.is_some()
+        || http_set.is_some()
+        || grpc_set.is_some()
+        || browser_port_set.is_some()
+        || open_browser_set.is_some()
+        || db_max_size_set.is_some()
+        || db_max_memory_set.is_some()
+        || self_telem_set.is_some()
+        || has_redact_keys
+        || clear_redact_keys
+        || has_redact_values
+        || clear_redact_values
+
+    if reset_flag && has_field_update {
+        return (1u8, "", "error: cannot combine --reset with field update flags")
+    }
+    if action == "set" && !has_field_update {
+        return (1u8, "", "error: settings set requires at least one field flag")
+    }
+    if action == "get" && (reset_flag || has_field_update) {
+        return (1u8, "", "error: cannot combine settings get with mutation flags")
+    }
+
+    let path = match settings_file_opt {
+        .Some(p) => p
+        .None => match app_data_dir_opt {
+            .Some(d) => settings.file_path(d)
+            .None => settings.default_file_path() catch {
+                e => return (1u8, "", "error: ${e.message()}")
+            }
+        }
+    }
+
+    provide { settings.HostMemory.Live, settings.DirOwner.Live } {
+        let current_saved = settings.load_file(path) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        let defs = settings.defaults()
+
+        let final_saved = if reset_flag {
+            let empty = settings.FileValues.empty()
+            settings.save_file(path, empty) catch {
+                e => return (1u8, "", "error: ${e.message()}")
+            }
+            move empty
+        } else if has_field_update {
+            let next = settings.normalize_file_values(current_saved)
+            if host_set is .Some(raw_h) {
+                let v = raw_h.trim()
+                next.host = if v == defs.host { .None } else { .Some(move v) }
+            }
+            if http_set is .Some(v) {
+                next.http_port = if v == defs.http_port { .None } else { .Some(v) }
+            }
+            if grpc_set is .Some(v) {
+                next.grpc_port = if v == defs.grpc_port { .None } else { .Some(v) }
+            }
+            if browser_port_set is .Some(v) {
+                next.browser_port = if v == defs.browser_port { .None } else { .Some(v) }
+            }
+            if open_browser_set is .Some(v) {
+                next.open_browser = if v == defs.open_browser { .None } else { .Some(v) }
+            }
+            if db_max_size_set is .Some(raw_sz) {
+                let v = raw_sz.trim()
+                next.db_max_size = if v == defs.db_max_size { .None } else { .Some(move v) }
+            }
+            if db_max_memory_set is .Some(raw_mem) {
+                let v = raw_mem.trim()
+                next.db_max_memory = if v == defs.db_max_memory { .None } else { .Some(move v) }
+            }
+            if self_telem_set is .Some(raw_ep) {
+                let v = settings.normalize_endpoint(raw_ep)
+                next.self_telemetry_endpoint = if v == defs.self_telemetry_endpoint { .None } else { .Some(move v) }
+            }
+            if clear_redact_keys {
+                next.blocked_key_patterns = .None
+            } else if has_redact_keys {
+                next.blocked_key_patterns = .Some(move redact_keys)
+            }
+            if clear_redact_values {
+                next.blocked_values = .None
+            } else if has_redact_values {
+                next.blocked_values = .Some(move redact_values)
+            }
+            settings.save_file(path, next) catch {
+                e => return (1u8, "", "error: ${e.message()}")
+            }
+            settings.load_file(path) catch {
+                e => return (1u8, "", "error: ${e.message()}")
+            }
+        } else {
+            move current_saved
+        }
+
+        let resolved = settings.resolve(final_saved, settings.Overrides.empty()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        let snap = settings.Snapshot {
+            effective: resolved.effective()
+            saved: resolved.saved()
+            defaults: resolved.defaults()
+            sources: resolved.sources()
+            restart_required: false
+            restart_required_fields: []
+        }
+        let out = if json_output {
+            settings.encode_snapshot_json(snap)
+        } else {
+            settings.format_snapshot_table(snap)
+        }
+        (0u8, move out, "")
+    }
+}
+
+// ============================================================================
+// `settings-eval` Batch Differential Oracle Subcommand
+// ============================================================================
+
+priv fn opt_doc_str(obj: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(field) = obj.get(key) else { return .None }
+    if field.is_null() { return .None }
+    field.as_str()
+}
+
+priv fn opt_doc_i32(obj: std.json.DocNode, key: str) -> Option<i32> {
+    let .Some(field) = obj.get(key) else { return .None }
+    if field.is_null() { return .None }
+    match field.as_i64() {
+        .Some(v) => .Some(v.to_i32())
+        .None => .None
+    }
+}
+
+priv fn opt_doc_bool(obj: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(field) = obj.get(key) else { return .None }
+    if field.is_null() { return .None }
+    field.as_bool()
+}
+
+priv fn opt_doc_str_list(obj: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let .Some(field) = obj.get(key) else { return .None }
+    if field.is_null() || !field.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0u64..field.len() {
+        if field.at(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn parse_doc_file_values(node: std.json.DocNode) -> settings.FileValues {
+    settings.FileValues {
+        host: opt_doc_str(node, "host")
+        http_port: opt_doc_i32(node, "httpPort")
+        grpc_port: opt_doc_i32(node, "grpcPort")
+        browser_port: opt_doc_i32(node, "browserPort")
+        open_browser: opt_doc_bool(node, "openBrowser")
+        db_max_size: opt_doc_str(node, "dbMaxSize")
+        db_max_memory: opt_doc_str(node, "dbMaxMemory")
+        self_telemetry_endpoint: opt_doc_str(node, "selfTelemetryEndpoint")
+        blocked_key_patterns: opt_doc_str_list(node, "blockedKeyPatterns")
+        blocked_values: opt_doc_str_list(node, "blockedValues")
+    }
+}
+
+priv fn parse_doc_overrides(node: std.json.DocNode) -> settings.Overrides {
+    settings.Overrides {
+        host: opt_doc_str(node, "host")
+        http_port: opt_doc_i32(node, "httpPort")
+        grpc_port: opt_doc_i32(node, "grpcPort")
+        browser_port: opt_doc_i32(node, "browserPort")
+        open_browser: opt_doc_bool(node, "openBrowser")
+        db_max_size: opt_doc_str(node, "dbMaxSize")
+        db_max_memory: opt_doc_str(node, "dbMaxMemory")
+        self_telemetry_endpoint: opt_doc_str(node, "selfTelemetryEndpoint")
+        blocked_key_patterns: opt_doc_str_list(node, "blockedKeyPatterns")
+        blocked_values: opt_doc_str_list(node, "blockedValues")
+    }
+}
+
+priv fn run_settings_eval_subcommand() -> u8 needs { std.sys.Stdio } {
+    let raw = std.sys.Stdio.read_all_bytes(SETTINGS_EVAL_MAX_INPUT_BYTES) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to read stdin: ${e}")
+            return 1u8
+        }
+    }
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: invalid JSON input: ${e}")
+            return 1u8
+        }
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        std.sys.Stdio.eprintln("error: expected top-level JSON array")
+        return 1u8
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for idx in 0u64..root.len() {
+        if idx > 0u64 { out.push_byte(',') }
+        let .Some(item) = root.at(idx) else {
+            out.push_str("{}")
+            continue
+        }
+        let kind = opt_doc_str(item, "kind") ?? ""
+        if kind == "size" {
+            let input = opt_doc_str(item, "input") ?? ""
+            let (sz_ok, sz_val) = match try settings.parse_byte_size(input) {
+                .Ok(v) => (true, v)
+                .Err(_) => (false, 0i64)
+            }
+            let (mem_ok, mem_val) = match try settings.parse_db_max_memory(input) {
+                .Ok(v) => (true, v)
+                .Err(_) => (false, 0i64)
+            }
+            let fmt_in = match item.get("formatBytes") {
+                .Some(n) => n.as_i64() ?? 0i64
+                .None => 0i64
+            }
+            let formatted = settings.format_byte_limit(fmt_in)
+            out.push_str("{\"parseSizeOk\":")
+            out.push_str(if sz_ok { "true" } else { "false" })
+            out.push_str(",\"parseSizeBytes\":")
+            out.push_i64(sz_val)
+            out.push_str(",\"parseMemOk\":")
+            out.push_str(if mem_ok { "true" } else { "false" })
+            out.push_str(",\"parseMemBytes\":")
+            out.push_i64(mem_val)
+            out.push_str(",\"formatted\":")
+            std.json.push_str(mut out, formatted)
+            out.push_byte('}')
+        } else if kind == "ram" {
+            let ram = match item.get("totalRam") {
+                .Some(n) => n.as_u64() ?? 0u64
+                .None => 0u64
+            }
+            let b = settings.default_db_max_memory_bytes_for_ram(ram)
+            let txt = settings.default_db_max_memory_for_ram(ram)
+            out.push_str("{\"memBytes\":")
+            out.push_i64(b)
+            out.push_str(",\"memText\":")
+            std.json.push_str(mut out, txt)
+            out.push_byte('}')
+        } else if kind == "resolve" {
+            let ram = match item.get("totalRam") {
+                .Some(n) => n.as_u64() ?? 0u64
+                .None => 0u64
+            }
+            let saved = match item.get("saved") {
+                .Some(s) => parse_doc_file_values(s)
+                .None => settings.FileValues.empty()
+            }
+            let flags = match item.get("flags") {
+                .Some(fl) => parse_doc_overrides(fl)
+                .None => settings.Overrides.empty()
+            }
+            let next_saved = match item.get("nextSaved") {
+                .Some(ns) => parse_doc_file_values(ns)
+                .None => saved.clone()
+            }
+            match try settings.resolve_for_ram(saved, flags, ram) {
+                .Ok(res) => {
+                    let eff = res.effective()
+                    let src = res.sources()
+                    let sv = res.saved()
+                    let defs = res.defaults()
+                    let restart = settings.restart_required_fields_for_ram(eff, src, sv, next_saved, ram)
+                    let snap = settings.Snapshot {
+                        effective: move eff
+                        saved: move sv
+                        defaults: move defs
+                        sources: src
+                        restart_required: !restart.is_empty()
+                        restart_required_fields: move restart
+                    }
+                    out.push_str("{\"ok\":true,\"snapshot\":")
+                    out.push_str(settings.encode_snapshot_json(snap))
+                    out.push_byte('}')
+                }
+                .Err(e) => {
+                    out.push_str("{\"ok\":false,\"invalidSettings\":")
+                    out.push_str(if e.is_invalid_settings() { "true" } else { "false" })
+                    out.push_str(",\"error\":")
+                    std.json.push_str(mut out, e.message())
+                    out.push_byte('}')
+                }
+            }
+        } else if kind == "storage_id" {
+            let scope_str = opt_doc_str(item, "scope") ?? "managed"
+            let canon = opt_doc_str(item, "canonicalPath") ?? ""
+            let scope = if scope_str == "db" { settings.StorageScope.Db } else { settings.StorageScope.Managed }
+            let sid = settings.storage_id_from_canonical(scope, canon)
+            out.push_str("{\"storageId\":")
+            std.json.push_str(mut out, sid.to_owned_str())
+            out.push_byte('}')
+        } else {
+            out.push_str("{\"error\":\"unknown kind\"}")
+        }
+    }
+    out.push_byte(']')
+    let text = out.into_str_lossy()
+    std.sys.Stdio.write_out("${text}\n") catch {
+        e => {
+            std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+/// Top-level dispatcher for operational CLI subcommands (`settings`, `settings-eval`,
+/// `sample`, `import`, `import-otlp`, `export`).
+priv fn run_ops_subcommand(
+    subcmd: str
+    args: [str]
+) -> u8 needs {
+    duckdb_sys.DuckDb
+    std.sys.Clock
+    std.sys.Env
+    std.sys.Fs
+    std.sys.Process
+    std.sys.Random
+    std.sys.Stdio
+} {
+    if subcmd == "settings-eval" {
+        return run_settings_eval_subcommand()
+    }
+    let (code, out, err) = if subcmd == "settings" {
+        run_settings_subcommand(args)
+    } else if subcmd == "sample" {
+        run_sample_subcommand(args)
+    } else if subcmd == "import" || subcmd == "import-otlp" {
+        run_import_subcommand(args)
+    } else if subcmd == "export" {
+        run_export_subcommand(args)
+    } else {
+        (1u8, "", "error: unknown operational subcommand '${subcmd}'")
+    }
+    if !out.is_empty() {
+        std.sys.Stdio.write_out("${out}\n") catch {
+            e => {
+                std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+                return 1u8
+            }
+        }
+    }
+    if !err.is_empty() {
+        std.sys.Stdio.eprintln(err)
+    }
+    code
+}

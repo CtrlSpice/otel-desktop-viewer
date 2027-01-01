@@ -1,0 +1,59 @@
+namespace sample_telemetry
+
+priv layer RecordingSink(policy: redaction.Policy): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_traces(move batch)
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_logs(move batch)
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_metrics(move batch)
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
+}
+
+test "generate_bundle produces expected multi-service counts and passes through TelemetrySink" {
+    let policy = redaction.Policy.default()?
+    let cfg = SampleConfig.default()
+    let bundle = generate_bundle(cfg)
+    let (traces_n, logs_n, metrics_n) = bundle.item_counts()
+    assert traces_n == 10u64
+    assert logs_n == 8u64
+    assert metrics_n == 10u64
+
+    let report = provide { RecordingSink(policy) } {
+        emit_sample_bundle(move bundle)?
+    }
+    assert report.traces_accepted == 10u64
+    assert report.logs_accepted == 8u64
+    assert report.metrics_accepted == 10u64
+    assert report.total_rejected == 0u64
+}
+
+test "sample traces, logs, and metrics redact cleanly and carry expected services and metric types" {
+    let policy = redaction.Policy.default()?
+    let cfg = SampleConfig.at(ids.TimestampNs.from_u64(1_800_000_000_000_000_000u64), 42u64)
+
+    let rt = policy.redact_traces(generate_traces(cfg))
+    assert rt.resource_spans_len() == 4u64
+    let rl = policy.redact_logs(generate_logs(cfg))
+    assert rl.resource_logs_len() == 4u64
+    let rm = policy.redact_metrics(generate_metrics(cfg))
+    assert rm.resource_metrics_len() == 3u64
+
+    // Distinct seeds yield distinct non-zero trace IDs.
+    let tid_a = sample_trace_id(1u64, 1u64)
+    let tid_b = sample_trace_id(2u64, 1u64)
+    assert tid_a != tid_b
+}

@@ -1,0 +1,212 @@
+namespace otlp_file_io
+
+/// Durable summary returned after importing one OTLP JSON or JSONL file through `TelemetrySink`.
+@derive(Eq, Show)
+pub struct ImportFileReport {
+    pub path: str
+    pub accepted_requests: u64
+    pub traces_accepted: u64
+    pub logs_accepted: u64
+    pub metrics_accepted: u64
+    pub rejected_records: u64
+    pub issues: Vec<str>
+}
+
+priv fn same_file_id_stat(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match (a.file_id(), b.file_id()) {
+        (.Some(fa), .Some(fb)) => fa.dev == fb.dev && fa.low == fb.low && fa.high == fb.high
+        _ => false
+    }
+}
+
+/// Reads a regular file safely with `O_NOFOLLOW`, `lstat`/`fstat` inode verification,
+/// and a strict `max_bytes` streaming cap (rejecting symlinks, directories, FIFOs, and oversized files).
+priv fn read_regular_file_bounded_nofollow(
+    path: str
+    max_bytes: u64
+) -> Vec<u8> needs { std.sys.Fs } fails { ImportError } {
+    if path.trim().is_empty() {
+        fail ImportError.UnsafePath { path: path.clone(), reason: "import file path cannot be empty" }
+    }
+    let os_path = std.path.OsPath.from_str(path)
+    let lstat_info = std.sys.Fs.stat_os(os_path) catch {
+        e => fail ImportError.Io { message: "stat import file '${path}': ${e}" }
+    }
+    if !(lstat_info.kind is .File) {
+        fail ImportError.UnsafePath {
+            path: path.clone()
+            reason: "import requires a regular JSON or JSONL file (symlinks and special files are rejected)"
+        }
+    }
+    if lstat_info.len > max_bytes {
+        fail ImportError.FileTooLarge { path: path.clone(), max_bytes }
+    }
+
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => fail ImportError.UnsafePath {
+            path: path.clone()
+            reason: "refused to open import file with O_NOFOLLOW: ${e}"
+        }
+    }
+
+    let buf: Vec<u8> = Vec.with_capacity<u8>(lstat_info.len)
+    let read_res = try {
+        let fstat_info = std.sys.Fs.stat_fd(fd) catch {
+            e => fail ImportError.Io { message: "fstat import file '${path}': ${e}" }
+        }
+        if !same_file_id_stat(lstat_info, fstat_info) || !(fstat_info.kind is .File) {
+            fail ImportError.UnsafePath {
+                path: path.clone()
+                reason: "import file changed or is not a regular file after open"
+            }
+        }
+        if fstat_info.len > max_bytes {
+            fail ImportError.FileTooLarge { path: path.clone(), max_bytes }
+        }
+        let total: u64 = 0u64
+        loop {
+            let chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+            let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+                e => fail ImportError.Io { message: "read import file '${path}': ${e}" }
+            }
+            if n == 0u64 {
+                break
+            }
+            total += n
+            if total > max_bytes {
+                fail ImportError.FileTooLarge { path: path.clone(), max_bytes }
+            }
+            buf.push_bytes(chunk.view_of())
+        }
+    }
+    let _closed = try { std.sys.Fs.close(move fd)? }
+    match read_res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+    buf
+}
+
+priv fn decode_err_to_rejection(sig: ingest.SignalKind, kind: receiver_otlp_http.DecodeErrorKind) -> ingest.RejectionSample {
+    match kind {
+        .Malformed => .MalformedWire { signal: sig }
+        .BudgetExceeded => .BudgetExceeded { signal: sig }
+        .InvalidUtf8 => .InvalidUtf8 { signal: sig }
+    }
+}
+
+/// Imports an OTLP JSON or JSONL byte buffer through `receiver_otlp_http` decoders
+/// and submits every linear `redaction.Unredacted*` batch into `ingest.TelemetrySink`.
+///
+/// Never accesses `redaction.Policy`, `store`, or `duckdb_sys`, making redaction bypass
+/// compile-time impossible.
+pub fn import_otlp_bytes(
+    label: str
+    raw: [u8]
+    config: ImportConfig
+) -> ImportFileReport needs { ingest.TelemetrySink } fails { ImportError } {
+    let plan = plan_otlp_json_import(raw, config.max_request_bytes())?
+    let issues = plan.issues
+    let accepted_requests: u64 = 0u64
+    let traces_accepted: u64 = 0u64
+    let logs_accepted: u64 = 0u64
+    let metrics_accepted: u64 = 0u64
+    let rejected_records: u64 = 0u64
+    let budget = config.budget()
+
+    for i in 0u64..plan.batches.len() {
+        let sig = plan.batches[i].signal
+        let payload = plan.batches[i].payload.view_of()
+        match sig {
+            .Traces => {
+                let decoded = receiver_otlp_http.decode_traces_json_with_budget(payload, budget) catch {
+                    e => {
+                        ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Traces, e.kind))
+                        fail ImportError.Decode { signal: .Traces, message: e.message }
+                    }
+                }
+                let (batch, dec_rej) = receiver_otlp_http.DecodedTraces.into_parts(move decoded)
+                if dec_rej > 0u64 {
+                    ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Traces }, dec_rej)
+                }
+                let rep = ingest.TelemetrySink.submit_traces(move batch) catch {
+                    e => fail ImportError.Sink { error: e }
+                }
+                let batch_rej = dec_rej + rep.rejected
+                traces_accepted += rep.accepted
+                rejected_records += batch_rej
+                if batch_rej > 0u64 {
+                    issues.push("traces: The receiver rejected ${batch_rej} records")
+                } else {
+                    accepted_requests += 1u64
+                }
+            }
+            .Logs => {
+                let decoded = receiver_otlp_http.decode_logs_json_with_budget(payload, budget) catch {
+                    e => {
+                        ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Logs, e.kind))
+                        fail ImportError.Decode { signal: .Logs, message: e.message }
+                    }
+                }
+                let (batch, dec_rej) = receiver_otlp_http.DecodedLogs.into_parts(move decoded)
+                if dec_rej > 0u64 {
+                    ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Logs }, dec_rej)
+                }
+                let rep = ingest.TelemetrySink.submit_logs(move batch) catch {
+                    e => fail ImportError.Sink { error: e }
+                }
+                let batch_rej = dec_rej + rep.rejected
+                logs_accepted += rep.accepted
+                rejected_records += batch_rej
+                if batch_rej > 0u64 {
+                    issues.push("logs: The receiver rejected ${batch_rej} records")
+                } else {
+                    accepted_requests += 1u64
+                }
+            }
+            .Metrics => {
+                let decoded = receiver_otlp_http.decode_metrics_json_with_budget(payload, budget) catch {
+                    e => {
+                        ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Metrics, e.kind))
+                        fail ImportError.Decode { signal: .Metrics, message: e.message }
+                    }
+                }
+                let (batch, dec_rej) = receiver_otlp_http.DecodedMetrics.into_parts(move decoded)
+                if dec_rej > 0u64 {
+                    ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Metrics }, dec_rej)
+                }
+                let rep = ingest.TelemetrySink.submit_metrics(move batch) catch {
+                    e => fail ImportError.Sink { error: e }
+                }
+                let batch_rej = dec_rej + rep.rejected
+                metrics_accepted += rep.accepted
+                rejected_records += batch_rej
+                if batch_rej > 0u64 {
+                    issues.push("metrics: The receiver rejected ${batch_rej} records")
+                } else {
+                    accepted_requests += 1u64
+                }
+            }
+        }
+    }
+
+    ImportFileReport {
+        path: label.clone()
+        accepted_requests
+        traces_accepted
+        logs_accepted
+        metrics_accepted
+        rejected_records
+        issues: move issues
+    }
+}
+
+/// Hardened streaming OTLP JSON/JSONL file importer (`O_NOFOLLOW`, regular-file check,
+/// size cap, linear `Unredacted*` submission through `ingest.TelemetrySink`).
+pub fn import_otlp_file(
+    path: str
+    config: ImportConfig
+) -> ImportFileReport needs { ingest.TelemetrySink, std.sys.Fs } fails { ImportError } {
+    let raw = read_regular_file_bounded_nofollow(path, config.max_file_bytes())?
+    import_otlp_bytes(path, raw.view_of(), config)?
+}

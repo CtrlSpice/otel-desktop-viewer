@@ -1,0 +1,128 @@
+namespace settings
+
+@budget(max_heap_allocs: 0)
+priv fn parse_byte_size_zero_alloc(raw: view str) -> i64 {
+    parse_byte_size_view(raw) catch {
+        SizeError.PlusSign | SizeError.Negative | SizeError.InvalidSyntax | SizeError.Overflow | SizeError.BelowMinimumMemory => -2i64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn default_ram_bytes_zero_alloc(ram: u64) -> i64 {
+    default_db_max_memory_bytes_for_ram(ram)
+}
+
+test "budget: pure byte-size parser and RAM calculation allocate zero heap" {
+    assert parse_byte_size_zero_alloc("2GB") == 2i64 << 30i64
+    assert parse_byte_size_zero_alloc("512MB") == 512i64 << 20i64
+    assert parse_byte_size_zero_alloc("  1024KB ") == 1_048_576i64
+    assert parse_byte_size_zero_alloc("0") == 0i64
+    assert parse_byte_size_zero_alloc("") == -1i64
+    assert parse_byte_size_zero_alloc("+1GB") == -2i64
+    assert parse_byte_size_zero_alloc("99999999TB") == -2i64
+    assert default_ram_bytes_zero_alloc(16u64 << 30u64) == 4i64 << 30i64
+    assert default_ram_bytes_zero_alloc(0u64) == 2i64 << 30i64
+}
+
+priv fn check_size_format_parse_roundtrip(raw_mb: u64) -> bool {
+    let bytes: i64 = (raw_mb % 1_048_576u64).to_i64() * 1_048_576i64
+    let text = format_byte_limit(bytes)
+    let .Ok(parsed) = try parse_byte_size(text) else {
+        return false
+    }
+    parsed == bytes && equal_byte_size(text, "${bytes}")
+}
+
+priv fn check_ram_default_invariants(total_ram: u64) -> bool {
+    let bytes = default_db_max_memory_bytes_for_ram(total_ram)
+    if bytes < MIN_DEFAULT_DB_MAX_MEMORY_BYTES || bytes > MAX_DEFAULT_DB_MAX_MEMORY_BYTES {
+        return false
+    }
+    let text = default_db_max_memory_for_ram(total_ram)
+    let .Ok(parsed) = try parse_db_max_memory(text) else {
+        return false
+    }
+    parsed == bytes
+}
+
+priv fn check_json_settings_roundtrip(host_choice: u64, port_delta: u64, open_browser: bool, mem_mb: u64) -> bool {
+    let host = match host_choice % 4u64 {
+        0u64 => "localhost"
+        1u64 => "127.0.0.1"
+        2u64 => "::1"
+        _ => "otel.local"
+    }
+    let bport = (8001u64 + (port_delta % 1000u64)).to_i32()
+    let mem_str = "${128u64 + (mem_mb % 4096u64)}MB"
+    let fv = FileValues {
+        host: .Some(host)
+        browser_port: .Some(bport)
+        open_browser: .Some(open_browser)
+        db_max_size: .Some("512MB")
+        db_max_memory: .Some(move mem_str)
+    }
+    let .Ok(res) = try resolve_for_ram(fv, Overrides.empty(), 16u64 << 30u64) else {
+        return false
+    }
+    let pretty = encode_file_values_pretty(res.saved())
+    let raw_bytes: [u8] = pretty
+    let .Ok(decoded) = try decode_file_values_strict(raw_bytes) else {
+        return false
+    }
+    decoded == res.saved()
+}
+
+priv fn check_parsers_crash_free(raw: str) -> bool {
+    let _sz = try parse_byte_size(raw)
+    let _mem = try parse_db_max_memory(raw)
+    let _ep = normalize_endpoint(raw)
+    let _vep = try validate_endpoint(raw)
+    let _vh = try validate_host(raw)
+    let _sp = split_endpoint(raw, "localhost", 8000i32)
+    let _sid = try validate_storage_id(raw)
+    let b: [u8] = raw
+    let _dec = try decode_file_values_strict(b)
+    true
+}
+
+test "property: byte-size formatter/parser round-trip and RAM default bounds" {
+    verify.property(.{ name: "settings_size_roundtrip", seed: 501u64, trials: 256u64 }) { mut t =>
+        let mb = std.Draw.draw<u64>(mut t)
+        let ram = std.Draw.draw<u64>(mut t)
+        check_size_format_parse_roundtrip(mb) && check_ram_default_invariants(ram)
+    }
+}
+
+test "property: settings.json strict encode/decode round-trip" {
+    verify.property(.{ name: "settings_json_roundtrip", seed: 502u64, trials: 256u64 }) { mut t =>
+        let hc = std.Draw.draw<u64>(mut t)
+        let pd = std.Draw.draw<u64>(mut t)
+        let ob = t.bool()
+        let mb = std.Draw.draw<u64>(mut t)
+        check_json_settings_roundtrip(hc, pd, ob, mb)
+    }
+}
+
+test "property: arbitrary inputs never crash size, endpoint, host, or JSON parsers" {
+    verify.property(.{ name: "settings_parsers_crash_free", seed: 503u64, trials: 256u64 }) { mut t =>
+        let s = if t.bool() { t.utf8(128u64) } else { t.ascii(128u64) }
+        check_parsers_crash_free(s)
+    }
+}
+
+test "fuzz: size round-trip and RAM default sizing" (_seed: u64, mut t: std.Tape) {
+    let mb = std.Draw.draw<u64>(mut t)
+    let ram = std.Draw.draw<u64>(mut t)
+    assert check_size_format_parse_roundtrip(mb)
+    assert check_ram_default_invariants(ram)
+}
+
+test "fuzz: settings.json strict decoder and validators" (_seed: u64, mut t: std.Tape) {
+    let s = if t.bool() { t.utf8(128u64) } else { t.ascii(128u64) }
+    assert check_parsers_crash_free(s)
+    let hc = std.Draw.draw<u64>(mut t)
+    let pd = std.Draw.draw<u64>(mut t)
+    let ob = t.bool()
+    let mb = std.Draw.draw<u64>(mut t)
+    assert check_json_settings_roundtrip(hc, pd, ob, mb)
+}

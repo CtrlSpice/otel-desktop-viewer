@@ -1,0 +1,585 @@
+namespace otlp_file_io
+
+/// Default maximum OTLP JSON request payload size per framed batch (20 MiB),
+/// matching Go `internal/cli/import_file.go`'s `importRequestBytes`.
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 20_971_520u64
+
+/// Default hard cap on total OTLP JSON/JSONL file size accepted by streaming import (256 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 268_435_456u64
+
+/// Bounded chunk size for streaming file reads and snapshot copies (64 KiB).
+pub const STREAM_CHUNK_BYTES: u64 = 65_536u64
+
+/// Typed OTLP file import failure.
+@derive(Eq, Show)
+pub enum ImportError {
+    InvalidJson { byte_offset: u64, message: str }
+    MissingNewlineSeparator { byte_offset: u64 }
+    FileTooLarge { path: str, max_bytes: u64 }
+    UnsafePath { path: str, reason: str }
+    InvalidConfig { message: str }
+    Decode { signal: ingest.SignalKind, message: str }
+    Sink { error: ingest.SinkError }
+    Io { message: str }
+}
+
+/// One framed, byte-preserving OTLP JSON request payload targeting a single signal.
+@derive(Eq, Show)
+pub struct FramedBatch {
+    pub signal: ingest.SignalKind
+    pub payload: Vec<u8>
+}
+
+/// Pure result of scanning and batching an OTLP JSON or JSONL byte stream.
+@derive(Eq, Show)
+pub struct ImportPlan {
+    pub batches: Vec<FramedBatch>
+    pub issues: Vec<str>
+}
+
+/// Sealed configuration for OTLP file import enforcing positive bounds.
+@derive(Copy, Eq, Show)
+pub struct ImportConfig {
+    priv max_request_bytes: u64
+    priv max_file_bytes: u64
+    priv budget: redaction.IngestBudget
+}
+
+pub fn ImportConfig.default() -> ImportConfig {
+    ImportConfig {
+        max_request_bytes: DEFAULT_MAX_REQUEST_BYTES
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES
+        budget: redaction.IngestBudget.default()
+    }
+}
+
+pub fn ImportConfig.new(
+    max_request_bytes: u64
+    max_file_bytes: u64
+    budget: redaction.IngestBudget
+) -> ImportConfig fails { ImportError } {
+    if max_request_bytes < 32u64 {
+        fail ImportError.InvalidConfig { message: "max_request_bytes must be at least 32 bytes" }
+    }
+    if max_file_bytes == 0u64 {
+        fail ImportError.InvalidConfig { message: "max_file_bytes must be greater than zero" }
+    }
+    ImportConfig {
+        max_request_bytes
+        max_file_bytes
+        budget
+    }
+}
+
+pub fn ImportConfig.max_request_bytes(c: ImportConfig) -> u64 { c.max_request_bytes }
+pub fn ImportConfig.max_file_bytes(c: ImportConfig) -> u64 { c.max_file_bytes }
+pub fn ImportConfig.budget(c: ImportConfig) -> redaction.IngestBudget { c.budget }
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_ascii_ws(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len && is_ascii_ws(src[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn range_has_newline(src: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to && i < src.len {
+        if src[i] == '\n' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn signal_wrapper_key(sig: ingest.SignalKind) -> str {
+    match sig {
+        .Traces => "resourceSpans"
+        .Logs => "resourceLogs"
+        .Metrics => "resourceMetrics"
+    }
+}
+
+priv fn signal_scope_keys(sig: ingest.SignalKind) -> (str, str) {
+    match sig {
+        .Traces => ("scopeSpans", "scope_spans")
+        .Logs => ("scopeLogs", "scope_logs")
+        .Metrics => ("scopeMetrics", "scope_metrics")
+    }
+}
+
+priv fn signal_record_keys(sig: ingest.SignalKind) -> (str, str) {
+    match sig {
+        .Traces => ("spans", "spans")
+        .Logs => ("logRecords", "log_records")
+        .Metrics => ("metrics", "metrics")
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ByteSpan {
+    start: u64
+    end: u64
+}
+
+/// Finds the exact raw byte span of `target_key` (or `alt_key`) inside an object slice `obj`
+/// when it holds a JSON array, returning `Option.None` if absent or non-array.
+priv fn find_array_field_span(
+    obj: [u8]
+    key_camel: str
+    key_snake: str
+) -> Option<(ByteSpan, bool, Vec<ByteSpan>)> {
+    let cur = std.json.Cursor.new(obj)
+    let matched_count: u64 = 0u64
+    let arr_span = ByteSpan { start: 0u64, end: 0u64 }
+    let splittable = true
+    let items: Vec<ByteSpan> = []
+
+    loop {
+        let field_opt = cur.next_field() catch {
+            std.json.Bad { .. } => return .None
+        }
+        let .Some(f) = field_opt else {
+            break
+        }
+        if f.key_eq(key_camel) || f.key_eq(key_snake) {
+            let k = f.value.kind() catch {
+                std.json.Bad { .. } => return .None
+            }
+            if k != std.json.Kind.Array {
+                continue
+            }
+            matched_count += 1u64
+            if matched_count > 1u64 {
+                return .None
+            }
+            let raw_arr = f.value.raw() catch {
+                std.json.Bad { .. } => return .None
+            }
+            let val_end = cur.offset()
+            let val_start = val_end - raw_arr.len
+            arr_span = ByteSpan { start: val_start, end: val_end }
+            let arr = f.value
+            loop {
+                let elem_opt = arr.next_elem() catch {
+                    std.json.Bad { .. } => return .None
+                }
+                let .Some(elem) = elem_opt else {
+                    break
+                }
+                let ek = elem.kind() catch {
+                    std.json.Bad { .. } => return .None
+                }
+                if ek != std.json.Kind.Object {
+                    splittable = false
+                } else {
+                    let eraw = elem.raw() catch {
+                        std.json.Bad { .. } => return .None
+                    }
+                    let eend = val_start + arr.offset()
+                    let estart = eend - eraw.len
+                    items.push(ByteSpan { start: estart, end: eend })
+                }
+            }
+        }
+    }
+    if matched_count == 1u64 {
+        .Some((arr_span, splittable, move items))
+    } else {
+        .None
+    }
+}
+
+/// Finds `dataPoints` inside a metric object's data field (`gauge`, `sum`, `histogram`,
+/// `exponentialHistogram`, `summary`), returning spans relative to `metric_obj`.
+priv fn find_metric_datapoints_span(metric_obj: [u8]) -> Option<(ByteSpan, bool, Vec<ByteSpan>)> {
+    let cur = std.json.Cursor.new(metric_obj)
+    let matched: u64 = 0u64
+    let data_start: u64 = 0u64
+    let data_end: u64 = 0u64
+
+    loop {
+        let field_opt = cur.next_field() catch {
+            std.json.Bad { .. } => return .None
+        }
+        let .Some(f) = field_opt else {
+            break
+        }
+        if f.key_eq("gauge")
+            || f.key_eq("sum")
+            || f.key_eq("histogram")
+            || f.key_eq("exponentialHistogram")
+            || f.key_eq("exponential_histogram")
+            || f.key_eq("summary")
+        {
+            let k = f.value.kind() catch {
+                std.json.Bad { .. } => return .None
+            }
+            if k == std.json.Kind.Object {
+                matched += 1u64
+                if matched > 1u64 {
+                    return .None
+                }
+                let raw_data = f.value.raw() catch {
+                    std.json.Bad { .. } => return .None
+                }
+                data_end = cur.offset()
+                data_start = data_end - raw_data.len
+            }
+        }
+    }
+    if matched != 1u64 {
+        return .None
+    }
+    let inner = metric_obj[data_start..data_end]
+    let .Some((inner_span, splittable, inner_items)) = find_array_field_span(inner, "dataPoints", "data_points") else {
+        return .None
+    }
+    let shifted_items: Vec<ByteSpan> = Vec.with_capacity<ByteSpan>(inner_items.len())
+    for i in 0u64..inner_items.len() {
+        let s = inner_items[i]
+        shifted_items.push(ByteSpan { start: data_start + s.start, end: data_start + s.end })
+    }
+    .Some((
+        ByteSpan { start: data_start + inner_span.start, end: data_start + inner_span.end },
+        splittable,
+        move shifted_items,
+    ))
+}
+
+/// Splits an oversized OTLP object (`resource` -> `scope` -> `metric` -> `dataPoints`)
+/// preserving every byte outside the replaced collection array verbatim.
+priv fn split_otlp_object_into(
+    obj: [u8]
+    signal: ingest.SignalKind
+    level: u8
+    budget: u64
+    mut out_pieces: Vec<Vec<u8>>
+    mut issues: Vec<str>
+) {
+    if obj.len <= budget {
+        let piece: Vec<u8> = Vec.with_capacity<u8>(obj.len)
+        piece.push_bytes(obj)
+        out_pieces.push(move piece)
+        return
+    }
+
+    let found: Option<(ByteSpan, bool, Vec<ByteSpan>)> = match level {
+        0u8 => {
+            let (k1, k2) = signal_scope_keys(signal)
+            find_array_field_span(obj, k1, k2)
+        }
+        1u8 => {
+            let (k1, k2) = signal_record_keys(signal)
+            find_array_field_span(obj, k1, k2)
+        }
+        2u8 => {
+            if signal == .Metrics {
+                find_metric_datapoints_span(obj)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+
+    let .Some((arr_span, splittable, items)) = found else {
+        issues.push("An individual OTLP record or its metadata exceeds the request limit")
+        return
+    }
+    if !splittable {
+        issues.push("Invalid OTLP collection cannot be split into requests")
+        return
+    }
+    let before_end = arr_span.start + 1u64
+    let after_start = arr_span.end - 1u64
+    let overhead = before_end + (obj.len - after_start)
+    if overhead >= budget || items.is_empty() {
+        issues.push("OTLP resource or scope metadata exceeds the request limit")
+        return
+    }
+    let inner_budget = budget - overhead
+    let before = obj[0u64..before_end]
+    let after = obj[after_start..obj.len]
+
+    let child_pieces: Vec<Vec<u8>> = []
+    for i in 0u64..items.len() {
+        let sp = items[i]
+        split_otlp_object_into(
+            obj[sp.start..sp.end]
+            signal
+            level + 1u8
+            inner_budget
+            mut child_pieces
+            mut issues
+        )
+    }
+
+    // Pack child pieces into minimal wrapped objects <= budget.
+    let pending = std.bytes.Bytes.new()
+    let pending_count: u64 = 0u64
+    for i in 0u64..child_pieces.len() {
+        let piece_slice = child_pieces[i].view_of()
+        let sep: u64 = if pending_count > 0u64 { 1u64 } else { 0u64 }
+        if pending.len() + sep + piece_slice.len > inner_budget && pending_count > 0u64 {
+            let wrapped = std.bytes.Bytes.with_capacity(overhead + pending.len())
+            wrapped.push_bytes(before)
+            wrapped.push_bytes(pending.view_of())
+            wrapped.push_bytes(after)
+            out_pieces.push(std.bytes.Bytes.into_vec(move wrapped))
+            pending.clear()
+            pending_count = 0u64
+        }
+        if pending_count > 0u64 {
+            pending.push_byte(',')
+        }
+        pending.push_bytes(piece_slice)
+        pending_count += 1u64
+    }
+    if pending_count > 0u64 {
+        let wrapped = std.bytes.Bytes.with_capacity(overhead + pending.len())
+        wrapped.push_bytes(before)
+        wrapped.push_bytes(pending.view_of())
+        wrapped.push_bytes(after)
+        out_pieces.push(std.bytes.Bytes.into_vec(move wrapped))
+    }
+}
+
+priv fn pack_signal_batches(
+    signal: ingest.SignalKind
+    resources: Vec<Vec<u8>>
+    max_request_bytes: u64
+    mut out_batches: Vec<FramedBatch>
+    mut issues: Vec<str>
+) {
+    if resources.is_empty() {
+        return
+    }
+    let wrapper = signal_wrapper_key(signal)
+    let opening = "{\"${wrapper}\":["
+    let closing = "]}"
+    let open_bytes: [u8] = opening
+    let close_bytes: [u8] = closing
+    let envelope_len = open_bytes.len + close_bytes.len
+    if max_request_bytes <= envelope_len {
+        issues.push("${wrapper}: request size budget too small for OTLP envelope")
+        return
+    }
+    let budget = max_request_bytes - envelope_len
+
+    let pieces: Vec<Vec<u8>> = []
+    for i in 0u64..resources.len() {
+        split_otlp_object_into(
+            resources[i].view_of()
+            signal
+            0u8
+            budget
+            mut pieces
+            mut issues
+        )
+    }
+
+    let pending = std.bytes.Bytes.new()
+    let pending_count: u64 = 0u64
+    for i in 0u64..pieces.len() {
+        let piece_slice = pieces[i].view_of()
+        let sep: u64 = if pending_count > 0u64 { 1u64 } else { 0u64 }
+        if pending.len() + sep + piece_slice.len > budget && pending_count > 0u64 {
+            let framed = std.bytes.Bytes.with_capacity(envelope_len + pending.len())
+            framed.push_bytes(open_bytes)
+            framed.push_bytes(pending.view_of())
+            framed.push_bytes(close_bytes)
+            out_batches.push(FramedBatch {
+                signal
+                payload: std.bytes.Bytes.into_vec(move framed)
+            })
+            pending.clear()
+            pending_count = 0u64
+        }
+        if pending_count > 0u64 {
+            pending.push_byte(',')
+        }
+        pending.push_bytes(piece_slice)
+        pending_count += 1u64
+    }
+    if pending_count > 0u64 {
+        let framed = std.bytes.Bytes.with_capacity(envelope_len + pending.len())
+        framed.push_bytes(open_bytes)
+        framed.push_bytes(pending.view_of())
+        framed.push_bytes(close_bytes)
+        out_batches.push(FramedBatch {
+            signal
+            payload: std.bytes.Bytes.into_vec(move framed)
+        })
+    }
+}
+
+/// Pure, byte-preserving OTLP JSON and JSONL scanner and batch splitter matching
+/// Go `internal/cli/import_file.go`.
+///
+/// Validates UTF-8 and RFC 8259 JSON syntax once, strips an optional UTF-8 BOM,
+/// enforces newline separation between top-level JSONL objects, collects non-fatal
+/// wrapper issues, and packs valid `resourceSpans`/`resourceLogs`/`resourceMetrics`
+/// objects into request payloads bounded by `max_request_bytes`.
+pub fn plan_otlp_json_import(
+    raw: [u8]
+    max_request_bytes: u64
+) -> ImportPlan fails { ImportError } {
+    if max_request_bytes < 32u64 {
+        fail ImportError.InvalidConfig { message: "max_request_bytes must be at least 32 bytes" }
+    }
+    if !std.bytes.is_valid_utf8(raw) {
+        fail ImportError.InvalidJson { byte_offset: 1u64, message: "input must be valid UTF-8" }
+    }
+
+    let base: u64 = if raw.len >= 3u64 && raw[0u64] == 0xefu8 && raw[1u64] == 0xbbu8 && raw[2u64] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let src = raw[base..raw.len]
+
+    let traces_res: Vec<Vec<u8>> = []
+    let logs_res: Vec<Vec<u8>> = []
+    let metrics_res: Vec<Vec<u8>> = []
+    let issues: Vec<str> = []
+    let wrappers: u64 = 0u64
+    let doc_count: u64 = 0u64
+
+    let stream = std.json.Cursor.new(src)
+    loop {
+        let prev_end = stream.offset()
+        let next_start = skip_ascii_ws(src, prev_end)
+        let doc_opt = stream.next_doc() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: base + stream.offset() + 1u64
+                message: e.format_in(src)
+            }
+        }
+        let .Some(doc) = doc_opt else {
+            break
+        }
+        if doc_count > 0u64 && !range_has_newline(src, prev_end, next_start) {
+            fail ImportError.MissingNewlineSeparator { byte_offset: base + next_start + 1u64 }
+        }
+        doc_count += 1u64
+
+        let doc_kind = doc.kind() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: base + next_start + 1u64
+                message: e.format_in(src)
+            }
+        }
+        if doc_kind != std.json.Kind.Object {
+            fail ImportError.InvalidJson {
+                byte_offset: base + next_start + 1u64
+                message: "OTLP input must contain JSON objects"
+            }
+        }
+
+        let obj_cur = doc
+        loop {
+            let field_opt = obj_cur.next_field() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: base + next_start + obj_cur.offset() + 1u64
+                    message: e.format_in(src)
+                }
+            }
+            let .Some(f) = field_opt else {
+                break
+            }
+            wrappers += 1u64
+            let key = f.key_str() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: base + next_start + obj_cur.offset() + 1u64
+                    message: e.format_in(src)
+                }
+            }
+            let sig_opt: Option<ingest.SignalKind> = if key == "resourceSpans" || key == "resource_spans" {
+                .Some(.Traces)
+            } else if key == "resourceLogs" || key == "resource_logs" {
+                .Some(.Logs)
+            } else if key == "resourceMetrics" || key == "resource_metrics" {
+                .Some(.Metrics)
+            } else {
+                .None
+            }
+
+            if key == "resourceProfiles" || key == "resource_profiles" {
+                issues.push("Profiles support coming soon")
+                continue
+            }
+            let .Some(sig) = sig_opt else {
+                issues.push("Invalid OTLP wrapper: ${key}")
+                continue
+            }
+
+            let val_kind = f.value.kind() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: base + next_start + f.value.offset() + 1u64
+                    message: e.format_in(src)
+                }
+            }
+            if val_kind != std.json.Kind.Array {
+                issues.push("${key} must be an array")
+                continue
+            }
+
+            let arr = f.value
+            loop {
+                let elem_opt = arr.next_elem() catch {
+                    e => fail ImportError.InvalidJson {
+                        byte_offset: base + next_start + arr.offset() + 1u64
+                        message: e.format_in(src)
+                    }
+                }
+                let .Some(elem) = elem_opt else {
+                    break
+                }
+                let ek = elem.kind() catch {
+                    e => fail ImportError.InvalidJson {
+                        byte_offset: base + next_start + elem.offset() + 1u64
+                        message: e.format_in(src)
+                    }
+                }
+                if ek != std.json.Kind.Object {
+                    issues.push("${key} must contain resource objects")
+                    continue
+                }
+                let raw_obj = elem.raw() catch {
+                    e => fail ImportError.InvalidJson {
+                        byte_offset: base + next_start + elem.offset() + 1u64
+                        message: e.format_in(src)
+                    }
+                }
+                let owned: Vec<u8> = Vec.with_capacity<u8>(raw_obj.len)
+                owned.push_bytes(raw_obj)
+                match sig {
+                    .Traces => traces_res.push(move owned)
+                    .Logs => logs_res.push(move owned)
+                    .Metrics => metrics_res.push(move owned)
+                }
+            }
+        }
+    }
+
+    if wrappers == 0u64 {
+        issues.push("No OTLP resource wrappers found (byte 1)")
+    }
+
+    let batches: Vec<FramedBatch> = []
+    pack_signal_batches(.Traces, traces_res, max_request_bytes, mut batches, mut issues)
+    pack_signal_batches(.Logs, logs_res, max_request_bytes, mut batches, mut issues)
+    pack_signal_batches(.Metrics, metrics_res, max_request_bytes, mut batches, mut issues)
+
+    ImportPlan {
+        batches: move batches
+        issues: move issues
+    }
+}

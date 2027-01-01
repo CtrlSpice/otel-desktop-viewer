@@ -1,0 +1,434 @@
+namespace settings
+
+priv fn json_file_err(msg: str) -> Error {
+    Error.SettingsFile { message: msg.clone() }
+}
+
+priv fn push_str_array_json(mut b: std.bytes.Bytes, items: Vec<str>) {
+    b.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        std.json.push_str(mut b, items[i])
+    }
+    b.push_byte(']')
+}
+
+priv fn push_file_values_compact(mut b: std.bytes.Bytes, v: FileValues) {
+    b.push_byte('{')
+    let first = true
+    if v.host is .Some(h) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"host\":")
+        std.json.push_str(mut b, h)
+    }
+    if v.http_port is .Some(p) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"httpPort\":")
+        b.push_i64(p.to_i64())
+    }
+    if v.grpc_port is .Some(p) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"grpcPort\":")
+        b.push_i64(p.to_i64())
+    }
+    if v.browser_port is .Some(p) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"browserPort\":")
+        b.push_i64(p.to_i64())
+    }
+    if v.open_browser is .Some(ob) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"openBrowser\":")
+        b.push_str(if ob { "true" } else { "false" })
+    }
+    if v.db_max_size is .Some(s) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"dbMaxSize\":")
+        std.json.push_str(mut b, s)
+    }
+    if v.db_max_memory is .Some(m) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"dbMaxMemory\":")
+        std.json.push_str(mut b, m)
+    }
+    if v.self_telemetry_endpoint is .Some(ep) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"selfTelemetryEndpoint\":")
+        std.json.push_str(mut b, ep)
+    }
+    if v.blocked_key_patterns is .Some(pats) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"blockedKeyPatterns\":")
+        push_str_array_json(mut b, pats)
+    }
+    if v.blocked_values is .Some(pats) {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("\"blockedValues\":")
+        push_str_array_json(mut b, pats)
+    }
+    b.push_byte('}')
+}
+
+/// Encodes `FileValues` in compact camelCase JSON matching Go `json.Marshal(FileValues)`.
+pub fn encode_file_values_json(v: FileValues) -> str {
+    let b = std.bytes.Bytes.new()
+    push_file_values_compact(mut b, v)
+    b.into_str_lossy()
+}
+
+/// Encodes `FileValues` with 2-space indentation and a trailing newline,
+/// matching Go `json.MarshalIndent(resolved.Saved, "", "  ") + "\n"`.
+pub fn encode_file_values_pretty(v: FileValues) -> str {
+    let compact = encode_file_values_json(v)
+    if compact == "{}" {
+        return "{}\n"
+    }
+    let pretty = std.json.format_pretty(compact) catch {
+        std.json.Bad { .. } => move compact
+    }
+    "${pretty}\n"
+}
+
+priv fn push_values_json(mut b: std.bytes.Bytes, v: Values) {
+    b.push_str("{\"host\":")
+    std.json.push_str(mut b, v.host)
+    b.push_str(",\"httpPort\":")
+    b.push_i64(v.http_port.to_i64())
+    b.push_str(",\"grpcPort\":")
+    b.push_i64(v.grpc_port.to_i64())
+    b.push_str(",\"browserPort\":")
+    b.push_i64(v.browser_port.to_i64())
+    b.push_str(",\"openBrowser\":")
+    b.push_str(if v.open_browser { "true" } else { "false" })
+    b.push_str(",\"dbMaxSize\":")
+    std.json.push_str(mut b, v.db_max_size)
+    b.push_str(",\"dbMaxMemory\":")
+    std.json.push_str(mut b, v.db_max_memory)
+    b.push_str(",\"selfTelemetryEndpoint\":")
+    std.json.push_str(mut b, v.self_telemetry_endpoint)
+    b.push_str(",\"blockedKeyPatterns\":")
+    push_str_array_json(mut b, v.blocked_key_patterns)
+    b.push_str(",\"blockedValues\":")
+    push_str_array_json(mut b, v.blocked_values)
+    b.push_byte('}')
+}
+
+priv fn push_sources_json(mut b: std.bytes.Bytes, s: Sources) {
+    b.push_str("{\"host\":\"")
+    b.push_str(s.host.as_str())
+    b.push_str("\",\"httpPort\":\"")
+    b.push_str(s.http_port.as_str())
+    b.push_str("\",\"grpcPort\":\"")
+    b.push_str(s.grpc_port.as_str())
+    b.push_str("\",\"browserPort\":\"")
+    b.push_str(s.browser_port.as_str())
+    b.push_str("\",\"openBrowser\":\"")
+    b.push_str(s.open_browser.as_str())
+    b.push_str("\",\"dbMaxSize\":\"")
+    b.push_str(s.db_max_size.as_str())
+    b.push_str("\",\"dbMaxMemory\":\"")
+    b.push_str(s.db_max_memory.as_str())
+    b.push_str("\",\"selfTelemetryEndpoint\":\"")
+    b.push_str(s.self_telemetry_endpoint.as_str())
+    b.push_str("\",\"blockedKeyPatterns\":\"")
+    b.push_str(s.blocked_key_patterns.as_str())
+    b.push_str("\",\"blockedValues\":\"")
+    b.push_str(s.blocked_values.as_str())
+    b.push_str("\"}")
+}
+
+/// Encodes `Snapshot` using the exact JSON schema returned by Go `GET /api/settings`
+/// and `otel-desktop-viewer settings --json`.
+pub fn encode_snapshot_json(snap: Snapshot) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"effective\":")
+    push_values_json(mut b, snap.effective)
+    b.push_str(",\"saved\":")
+    push_file_values_compact(mut b, snap.saved)
+    b.push_str(",\"defaults\":")
+    push_values_json(mut b, snap.defaults)
+    b.push_str(",\"sources\":")
+    push_sources_json(mut b, snap.sources)
+    b.push_str(",\"restartRequired\":")
+    b.push_str(if snap.restart_required { "true" } else { "false" })
+    b.push_str(",\"restartRequiredFields\":")
+    push_str_array_json(mut b, snap.restart_required_fields)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+// ============================================================================
+// Strict JSON Decoder for FileValues (exact keys, no duplicates, no trailing)
+// ============================================================================
+
+priv fn decode_opt_str_field(c: std.json.Cursor, src: [u8], field: str) -> Option<str> fails { Error } {
+    let k = c.kind() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    if k == std.json.Kind.Null {
+        return .None
+    }
+    if k != std.json.Kind.Str {
+        fail json_file_err("field '${field}' must be a JSON string")
+    }
+    let s = c.as_str() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    .Some(move s)
+}
+
+priv fn decode_opt_i32_field(c: std.json.Cursor, src: [u8], field: str) -> Option<i32> fails { Error } {
+    let k = c.kind() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    if k == std.json.Kind.Null {
+        return .None
+    }
+    if k != std.json.Kind.Number {
+        fail json_file_err("field '${field}' must be a JSON integer")
+    }
+    let raw = c.raw() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    // Reject fractional or exponent numbers strictly.
+    for i in 0u64..raw.len {
+        let ch = raw[i]
+        if ch == '.' || ch == 'e' || ch == 'E' {
+            fail json_file_err("field '${field}' must be an integer")
+        }
+    }
+    let n = c.as_i64() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
+        fail json_file_err("field '${field}' overflows 32-bit integer")
+    }
+    .Some(n.to_i32())
+}
+
+priv fn decode_opt_bool_field(c: std.json.Cursor, src: [u8], field: str) -> Option<bool> fails { Error } {
+    let k = c.kind() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    if k == std.json.Kind.Null {
+        return .None
+    }
+    if k != std.json.Kind.Bool {
+        fail json_file_err("field '${field}' must be a JSON boolean")
+    }
+    let v = c.as_bool() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    .Some(v)
+}
+
+priv fn decode_opt_str_list_field(c: std.json.Cursor, src: [u8], field: str) -> Option<Vec<str>> fails { Error } {
+    let k = c.kind() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+    if k == std.json.Kind.Null {
+        return .None
+    }
+    if k != std.json.Kind.Array {
+        fail json_file_err("field '${field}' must be a JSON array of strings")
+    }
+    let arr = c
+    let out: Vec<str> = []
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            e => fail json_file_err("decode ${field}: ${e.format_in(src)}")
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let ek = elem.kind() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+        if ek != std.json.Kind.Str {
+            fail json_file_err("field '${field}' elements must be JSON strings")
+        }
+        let s = elem.as_str() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
+        out.push(move s)
+    }
+    .Some(move out)
+}
+
+/// Strictly decodes `settings.json` bytes into `FileValues`.
+/// Rejects invalid UTF-8, non-object JSON, unknown fields, duplicate keys,
+/// wrong types, and trailing JSON values.
+pub fn decode_file_values_strict(raw: [u8]) -> FileValues fails { Error } {
+    if !std.bytes.is_valid_utf8(raw) {
+        fail json_file_err("settings file must be valid UTF-8")
+    }
+    let trimmed = std.bytes.trim_ascii(raw)
+    if trimmed.len == 0u64 || trimmed[0u64] != '{' {
+        fail json_file_err("settings file must contain a JSON object")
+    }
+
+    let root = std.json.Cursor.new(trimmed)
+    let k = root.kind() catch { e => fail json_file_err("decode settings file: ${e.format_in(trimmed)}") }
+    if k != std.json.Kind.Object {
+        fail json_file_err("settings file must contain a JSON object")
+    }
+
+    let out = FileValues.empty()
+    let seen = Set.new<str>()
+
+    loop {
+        let field_opt = root.next_field() catch {
+            e => fail json_file_err("decode settings file: ${e.format_in(trimmed)}")
+        }
+        let .Some(f) = field_opt else {
+            break
+        }
+        let key = f.key_str() catch {
+            e => fail json_file_err("decode settings key: ${e.format_in(trimmed)}")
+        }
+        if seen.contains(key) {
+            fail json_file_err("duplicate field '${key}' in settings file")
+        }
+        let _ = seen.insert(key.clone())
+
+        if key == "host" {
+            out.host = decode_opt_str_field(f.value, trimmed, "host")?
+        } else if key == "httpPort" {
+            out.http_port = decode_opt_i32_field(f.value, trimmed, "httpPort")?
+        } else if key == "grpcPort" {
+            out.grpc_port = decode_opt_i32_field(f.value, trimmed, "grpcPort")?
+        } else if key == "browserPort" {
+            out.browser_port = decode_opt_i32_field(f.value, trimmed, "browserPort")?
+        } else if key == "openBrowser" {
+            out.open_browser = decode_opt_bool_field(f.value, trimmed, "openBrowser")?
+        } else if key == "dbMaxSize" {
+            out.db_max_size = decode_opt_str_field(f.value, trimmed, "dbMaxSize")?
+        } else if key == "dbMaxMemory" {
+            out.db_max_memory = decode_opt_str_field(f.value, trimmed, "dbMaxMemory")?
+        } else if key == "selfTelemetryEndpoint" {
+            out.self_telemetry_endpoint = decode_opt_str_field(f.value, trimmed, "selfTelemetryEndpoint")?
+        } else if key == "blockedKeyPatterns" {
+            out.blocked_key_patterns = decode_opt_str_list_field(f.value, trimmed, "blockedKeyPatterns")?
+        } else if key == "blockedValues" {
+            out.blocked_values = decode_opt_str_list_field(f.value, trimmed, "blockedValues")?
+        } else {
+            fail json_file_err("unknown field '${key}' in settings file")
+        }
+    }
+
+    if !root.at_end() {
+        fail json_file_err("unexpected trailing data in settings file")
+    }
+    out
+}
+
+// ============================================================================
+// Human-Readable Table Formatter (matching internal/cli/settings_command.go)
+// ============================================================================
+
+priv fn format_opt_str(opt: Option<str>) -> str {
+    match opt {
+        .None => "(default)"
+        .Some(s) => if s.is_empty() { "(off)" } else { s.clone() }
+    }
+}
+
+priv fn format_opt_int(opt: Option<i32>) -> str {
+    match opt {
+        .None => "(default)"
+        .Some(v) => "${v}"
+    }
+}
+
+priv fn format_opt_bool(opt: Option<bool>) -> str {
+    match opt {
+        .None => "(default)"
+        .Some(v) => if v { "true" } else { "false" }
+    }
+}
+
+priv fn format_list(v: Vec<str>) -> str {
+    if v.is_empty() {
+        "(none)"
+    } else {
+        std.text.join(v, ", ")
+    }
+}
+
+priv fn format_opt_list(opt: Option<Vec<str>>) -> str {
+    match opt {
+        .None => "(default)"
+        .Some(v) => format_list(v)
+    }
+}
+
+priv fn list_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pad_right(mut b: std.bytes.Bytes, text: str, width: u64) {
+    b.push_str(text)
+    let n = text.len()
+    if width > n {
+        for _ in 0u64..(width - n) {
+            b.push_byte(' ')
+        }
+    }
+}
+
+priv fn field_status(restart_fields: Vec<str>, field: str) -> str {
+    if list_contains_str(restart_fields, field) {
+        "restart required"
+    } else {
+        "active"
+    }
+}
+
+/// Formats `Snapshot` as an aligned plain-text table matching `otel-desktop-viewer settings`.
+pub fn format_snapshot_table(snap: Snapshot) -> str {
+    let eff_ep = if snap.effective.self_telemetry_endpoint.is_empty() {
+        "(off)"
+    } else {
+        snap.effective.self_telemetry_endpoint.clone()
+    }
+    let rf = snap.restart_required_fields
+
+    let rows: Vec<[str; 5]> = [
+        ["SETTING", "EFFECTIVE", "SAVED", "SOURCE", "STATUS"]
+        ["host", snap.effective.host.clone(), format_opt_str(snap.saved.host), snap.sources.host.as_str(), field_status(rf, "host")]
+        ["browserPort", "${snap.effective.browser_port}", format_opt_int(snap.saved.browser_port), snap.sources.browser_port.as_str(), field_status(rf, "browserPort")]
+        ["httpPort", "${snap.effective.http_port}", format_opt_int(snap.saved.http_port), snap.sources.http_port.as_str(), field_status(rf, "httpPort")]
+        ["grpcPort", "${snap.effective.grpc_port}", format_opt_int(snap.saved.grpc_port), snap.sources.grpc_port.as_str(), field_status(rf, "grpcPort")]
+        ["openBrowser", if snap.effective.open_browser { "true" } else { "false" }, format_opt_bool(snap.saved.open_browser), snap.sources.open_browser.as_str(), field_status(rf, "openBrowser")]
+        ["dbMaxSize", snap.effective.db_max_size.clone(), format_opt_str(snap.saved.db_max_size), snap.sources.db_max_size.as_str(), field_status(rf, "dbMaxSize")]
+        ["dbMaxMemory", snap.effective.db_max_memory.clone(), format_opt_str(snap.saved.db_max_memory), snap.sources.db_max_memory.as_str(), field_status(rf, "dbMaxMemory")]
+        ["selfTelemetryEndpoint", move eff_ep, format_opt_str(snap.saved.self_telemetry_endpoint), snap.sources.self_telemetry_endpoint.as_str(), field_status(rf, "selfTelemetryEndpoint")]
+        ["blockedKeyPatterns", format_list(snap.effective.blocked_key_patterns), format_opt_list(snap.saved.blocked_key_patterns), snap.sources.blocked_key_patterns.as_str(), field_status(rf, "blockedKeyPatterns")]
+        ["blockedValues", format_list(snap.effective.blocked_values), format_opt_list(snap.saved.blocked_values), snap.sources.blocked_values.as_str(), field_status(rf, "blockedValues")]
+    ]
+
+    let widths: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    for r in 0u64..rows.len() {
+        for c in 0u64..5u64 {
+            let l = rows[r][c].len()
+            if l > widths[c] {
+                widths[c] = l
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for r in 0u64..rows.len() {
+        if r > 0u64 {
+            out.push_byte('\n')
+        }
+        for c in 0u64..5u64 {
+            if c > 0u64 {
+                out.push_str("  ")
+            }
+            if c < 4u64 {
+                pad_right(mut out, rows[r][c], widths[c])
+            } else {
+                out.push_str(rows[r][c])
+            }
+        }
+    }
+    out.into_str_lossy()
+}
