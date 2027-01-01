@@ -5,8 +5,9 @@ namespace mcp_server
 pub struct ServerConfig {
     pub max_sessions: u64 = 256u64
     pub max_response_bytes: u64 = MAX_RESPONSE_BYTES
-    pub max_cache_items: u64 = 32u64
-    pub max_cache_bytes: u64 = 4_194_304u64
+    pub max_cache_items: u64 = 64u64
+    pub max_cache_bytes: u64 = 16_777_216u64
+    pub max_inline_arrow_bytes: u64 = DEFAULT_MAX_INLINE_ARROW_BYTES
 }
 
 priv struct SessionSlot {
@@ -472,6 +473,47 @@ priv fn tool_error(msg: str, notice: Option<str>) -> ToolCallOutcome {
     }
 }
 
+priv fn merge_notice(late: Option<str>, prior: Option<str>) -> Option<str> {
+    match late {
+        .Some(n) => .Some(n.clone())
+        .None => prior.clone()
+    }
+}
+
+priv fn pack_arrow_frame_fields(
+    mut b: std.bytes.Bytes
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    max_inline: u64
+    frame_key: str
+    handle_key: str
+    arrow_bytes: [u8]
+) -> Result<(), str> {
+    let enc_len = arrow_base64_len(arrow_bytes.len())
+    let encoded = encode_arrow_base64(arrow_bytes)
+    if enc_len > max_inline {
+        match store_cached_frame(shared, session_id_opt, is_http, epoch, commit_gen, encoded) {
+            .Ok(tok) => {
+                b.push_str(",\"encoding\":\"arrow-handle\",")
+                std.json.push_str(mut b, handle_key)
+                b.push_byte(':')
+                std.json.push_str(mut b, tok.wire_id())
+                .Ok(())
+            }
+            .Err(err) => .Err(err)
+        }
+    } else {
+        b.push_str(",\"encoding\":\"arrow-ipc-base64\",")
+        std.json.push_str(mut b, frame_key)
+        b.push_byte(':')
+        std.json.push_str(mut b, encoded)
+        .Ok(())
+    }
+}
+
 priv fn execute_tool_call(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     session_id_opt: Option<str>
@@ -493,23 +535,302 @@ priv fn execute_tool_call(
         e => return tool_error("Query error (${e.code}): ${e.message}", .None)
     }
     let notice = check_and_record_epoch(shared, session_id_opt, is_http, snap.epoch, snap.commit_gen)
+    let max_inline_arrow = std.sync.Shared.with_mutex(shared) { mut st => st.config.max_inline_arrow_bytes }
 
     if tool_name == TOOL_DRAW {
         let spec = decode_and_validate_spec_opt(args) catch {
             e => return tool_error(e.format(), notice)
         }
-        let resolved = resolve_illustration(spec)
-        let after_snap = try { query.Engine.epoch_state()? }
-        let eff_notice: Option<str> = match after_snap {
-            .Ok(s2) => match check_and_record_epoch(shared, session_id_opt, is_http, s2.epoch, s2.commit_gen) {
-                .Some(n) => .Some(n)
-                .None => notice
-            }
-            .Err(_) => notice
+        let (resolved, final_snap) = resolve_illustration_for_session(
+            spec
+            shared
+            session_id_opt
+            is_http
+            max_inline_arrow
+        )
+        let eff_notice: Option<str> = match final_snap {
+            .Some(s2) => merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, s2.epoch, s2.commit_gen), notice)
+            .None => notice
         }
         let fallback = format_fallback_text(resolved)
         let sc = format_resolved_illustration_json(resolved)
         return tool_ok(mcp_tool_result_json(fallback, .Some(sc), false, .None, eff_notice))
+    }
+
+    if tool_name == TOOL_INSPECT_SPAN {
+        let .Some(obj) = args else {
+            return tool_error("invalid inspect_span arguments: expected JSON object", notice)
+        }
+        if (try { check_allowed_object_keys(obj, ["traceId", "spanId"], "inspect_span", "")? }) is .Err(e) {
+            return tool_error("invalid inspect_span arguments: ${e.message}", notice)
+        }
+        let raw_tid = match try { read_opt_str_field(obj, "traceId", "traceId", "")? } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error("invalid inspect_span arguments: ${e.message}", notice)
+        }
+        let raw_sid = match try { read_opt_str_field(obj, "spanId", "spanId", "")? } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error("invalid inspect_span arguments: ${e.message}", notice)
+        }
+        let trace_id = match normalize_hex_id(raw_tid, 32u64) {
+            .Ok(v) => move v
+            .Err(msg) => return tool_error("traceId: ${msg}", notice)
+        }
+        let span_id = match normalize_hex_id(raw_sid, 16u64) {
+            .Ok(v) => move v
+            .Err(msg) => return tool_error("spanId: ${msg}", notice)
+        }
+        let tid = ids.TraceId.from_hex(trace_id) catch {
+            e => return tool_error("traceId: ${e}", notice)
+        }
+        let sid = ids.SpanId.from_hex(span_id) catch {
+            e => return tool_error("spanId: ${e}", notice)
+        }
+        let detail = query.Engine.get_trace(query.GetTraceRequest {
+            trace_id: .Some(tid)
+            span_id: .Some(sid)
+            limit: 1u64
+        }) catch {
+            e => return tool_error("inspect_span failed: ${e.message}", notice)
+        }
+        if detail.spans.is_empty() {
+            return tool_error("inspect_span failed: span ${short_id(span_id)} not found in trace ${short_id(trace_id)}", notice)
+        }
+        let eff_notice = merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, detail.epoch, detail.commit_gen), notice)
+        let arrow_bytes = encode_span_detail_arrow(detail)
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"traceId\":")
+        std.json.push_str(mut b, trace_id)
+        b.push_str(",\"spanId\":")
+        std.json.push_str(mut b, span_id)
+        match pack_arrow_frame_fields(
+            mut b
+            shared
+            session_id_opt
+            is_http
+            detail.epoch
+            detail.commit_gen
+            max_inline_arrow
+            "spanFrame"
+            "spanHandleId"
+            arrow_bytes.view_of()
+        ) {
+            .Ok(()) => {}
+            .Err(err) => return tool_error("inspect_span failed: ${err}", eff_notice)
+        }
+        b.push_byte('}')
+        let sc = b.into_str_lossy()
+        let txt = "Loaded span ${short_id(span_id)} in trace ${short_id(trace_id)}"
+        return tool_ok(mcp_tool_result_json(txt, .Some(sc), false, .None, eff_notice))
+    }
+
+    if tool_name == TOOL_INSPECT_EVAL_CASE {
+        let .Some(obj) = args else {
+            return tool_error("invalid inspect_eval_case arguments: expected JSON object", notice)
+        }
+        if (try { check_allowed_object_keys(obj, ["runIds", "caseId"], "inspect_eval_case", "")? }) is .Err(e) {
+            return tool_error("invalid inspect_eval_case arguments: ${e.message}", notice)
+        }
+        let raw_rids = match try {
+            read_opt_str_array_field(obj, "runIds", "runIds", MAX_EVAL_STEP_CHART_RUN_IDS, "runIds", EVAL_RUN_ID_HINT, "")?
+        } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error(e.format(), notice)
+        }
+        if raw_rids.is_empty() {
+            return tool_error("runIds: at least 1 runId is required", notice)
+        }
+        let run_ids = match try {
+            normalize_uuid_list(raw_rids.view_of(), "runIds", MAX_EVAL_STEP_CHART_RUN_IDS, EVAL_RUN_ID_HINT)?
+        } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error(e.format(), notice)
+        }
+        let raw_cid = match try { read_opt_str_field(obj, "caseId", "caseId", "")? } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error("invalid inspect_eval_case arguments: ${e.message}", notice)
+        }
+        let case_id = raw_cid.trim().clone()
+        if case_id.is_empty() || case_id.len() > MAX_EVAL_CASE_ID_LENGTH {
+            return tool_error("caseId: must be 1 to ${MAX_EVAL_CASE_ID_LENGTH} characters", notice)
+        }
+        let parsed_rids: Vec<ids.EntityUuid> = []
+        for i in 0u64..run_ids.len() {
+            if (try { ids.EntityUuid.from_uuid(run_ids[i])? }) is .Ok(u) {
+                parsed_rids.push(u)
+            }
+        }
+        let case_uuid_opt: Option<ids.EntityUuid> = match try { ids.EntityUuid.from_uuid(case_id)? } {
+            .Ok(u) => .Some(u)
+            .Err(_) => .None
+        }
+        let detail = query.Engine.get_eval(query.GetEvalRequest {
+            run_ids: move parsed_rids
+            case_id: case_uuid_opt
+            case_key: .Some(case_id.clone())
+            include_steps: true
+            limit: 100u64
+        }) catch {
+            e => return tool_error("inspect_eval_case failed: ${e.message}", notice)
+        }
+        if detail.items.is_empty() && detail.steps.is_empty() {
+            return tool_error("inspect_eval_case failed: evaluation case ${case_id} not found", notice)
+        }
+        let eff_notice = merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, detail.epoch, detail.commit_gen), notice)
+        let arrow_bytes = encode_eval_case_detail_arrow(detail, case_id)
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"runIds\":[")
+        for i in 0u64..run_ids.len() {
+            if i > 0u64 { b.push_byte(',') }
+            std.json.push_str(mut b, run_ids[i])
+        }
+        b.push_str("],\"caseId\":")
+        std.json.push_str(mut b, case_id)
+        match pack_arrow_frame_fields(
+            mut b
+            shared
+            session_id_opt
+            is_http
+            detail.epoch
+            detail.commit_gen
+            max_inline_arrow
+            "caseFrame"
+            "caseHandleId"
+            arrow_bytes.view_of()
+        ) {
+            .Ok(()) => {}
+            .Err(err) => return tool_error("inspect_eval_case failed: ${err}", eff_notice)
+        }
+        b.push_byte('}')
+        let sc = b.into_str_lossy()
+        let txt = "Loaded eval case ${case_id} across ${run_ids.len()} run(s)"
+        return tool_ok(mcp_tool_result_json(txt, .Some(sc), false, .None, eff_notice))
+    }
+
+    if tool_name == TOOL_INSPECT_EVAL_STEP {
+        let .Some(obj) = args else {
+            return tool_error("invalid inspect_eval_step arguments: expected JSON object", notice)
+        }
+        if (try { check_allowed_object_keys(obj, ["stepId", "runId"], "inspect_eval_step", "")? }) is .Err(e) {
+            return tool_error("invalid inspect_eval_step arguments: ${e.message}", notice)
+        }
+        let raw_step = match try { read_opt_str_field(obj, "stepId", "stepId", "")? } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error("invalid inspect_eval_step arguments: ${e.message}", notice)
+        }
+        let step_id = raw_step.trim().clone()
+        if step_id.is_empty() || step_id.len() > MAX_EVAL_CASE_ID_LENGTH {
+            return tool_error("stepId: must be 1 to ${MAX_EVAL_CASE_ID_LENGTH} characters", notice)
+        }
+        let raw_run = match try { read_opt_str_field(obj, "runId", "runId", "")? } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error("invalid inspect_eval_step arguments: ${e.message}", notice)
+        }
+        let run_id_norm: str = ""
+        let parsed_rids: Vec<ids.EntityUuid> = []
+        if !raw_run.trim().is_empty() {
+            match normalize_uuid_id(raw_run) {
+                .Ok(norm) => {
+                    if (try { ids.EntityUuid.from_uuid(norm)? }) is .Ok(u) {
+                        parsed_rids.push(u)
+                    }
+                    run_id_norm = move norm
+                }
+                .Err(msg) => return tool_error("runId: ${msg} (${EVAL_RUN_ID_HINT})", notice)
+            }
+        }
+        let step_uuid_opt: Option<ids.EntityUuid> = match try { ids.EntityUuid.from_uuid(step_id)? } {
+            .Ok(u) => .Some(u)
+            .Err(_) => .None
+        }
+        let detail = query.Engine.get_eval(query.GetEvalRequest {
+            run_ids: move parsed_rids
+            step_id: step_uuid_opt
+            step_key: .Some(step_id.clone())
+            include_steps: true
+            limit: 10u64
+        }) catch {
+            e => return tool_error("inspect_eval_step failed: ${e.message}", notice)
+        }
+        if detail.steps.is_empty() {
+            return tool_error("inspect_eval_step failed: evaluation step ${step_id} not found", notice)
+        }
+        let eff_notice = merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, detail.epoch, detail.commit_gen), notice)
+        let arrow_bytes = encode_eval_step_detail_arrow(detail.steps[0u64])
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"stepId\":")
+        std.json.push_str(mut b, step_id)
+        if !run_id_norm.is_empty() {
+            b.push_str(",\"runId\":")
+            std.json.push_str(mut b, run_id_norm)
+        }
+        match pack_arrow_frame_fields(
+            mut b
+            shared
+            session_id_opt
+            is_http
+            detail.epoch
+            detail.commit_gen
+            max_inline_arrow
+            "stepFrame"
+            "stepHandleId"
+            arrow_bytes.view_of()
+        ) {
+            .Ok(()) => {}
+            .Err(err) => return tool_error("inspect_eval_step failed: ${err}", eff_notice)
+        }
+        b.push_byte('}')
+        let sc = b.into_str_lossy()
+        let txt = "Loaded eval step ${step_id}"
+        return tool_ok(mcp_tool_result_json(txt, .Some(sc), false, .None, eff_notice))
+    }
+
+    if tool_name == TOOL_FETCH_ARROW_FRAME {
+        let .Some(obj) = args else {
+            return tool_error("invalid fetch_arrow_frame arguments: expected JSON object", notice)
+        }
+        if (try { check_allowed_object_keys(obj, ["handleId"], "fetch_arrow_frame", "")? }) is .Err(e) {
+            return tool_error("invalid fetch_arrow_frame arguments: ${e.message}", notice)
+        }
+        let raw_hid = match try { read_opt_str_field(obj, "handleId", "handleId", "")? } {
+            .Ok(v) => move v
+            .Err(e) => return tool_error("invalid fetch_arrow_frame arguments: ${e.message}", notice)
+        }
+        let handle_id = raw_hid.trim().clone()
+        if handle_id.is_empty() {
+            return tool_error("invalid fetch_arrow_frame arguments: 'handleId' is required", notice)
+        }
+        return match lookup_cached_frame(shared, session_id_opt, is_http, handle_id, snap.epoch, snap.commit_gen) {
+            .Hit { payload } => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"handleId\":")
+                std.json.push_str(mut b, handle_id)
+                b.push_str(",\"frame\":")
+                std.json.push_str(mut b, payload)
+                b.push_byte('}')
+                let sc = b.into_str_lossy()
+                let txt = "Fetched Arrow frame ${handle_id} (${payload.len()} base64 chars)"
+                tool_ok(mcp_tool_result_json(txt, .Some(sc), false, .None, notice))
+            }
+            .StaleEpoch { token_epoch, current_epoch, current_db } => {
+                tool_error(
+                    "stale session epoch: arrow handle '${handle_id}' belongs to epoch ${token_epoch}, but active database is '${current_db}' (epoch ${current_epoch}). Re-run draw_telemetry to obtain a fresh handle."
+                    notice
+                )
+            }
+            .StaleGeneration { token_gen, current_gen } => {
+                tool_error(
+                    "stale session cache generation: arrow handle '${handle_id}' belongs to commit generation ${token_gen}, but current generation is ${current_gen}. Re-run draw_telemetry."
+                    notice
+                )
+            }
+            .NotFound => {
+                tool_error("arrow handle \"${handle_id}\" not found or evicted", notice)
+            }
+            .Malformed => {
+                tool_error("arrow handle \"${handle_id}\" not found or evicted", notice)
+            }
+        }
     }
 
     if tool_name == "fetch_cached_frame" {
@@ -957,6 +1278,29 @@ priv fn encode_jsonrpc_error_traced(
     encoded
 }
 
+priv fn dispatch_err(
+    rpc_tok: self_telemetry.SpanToken
+    id_raw: str
+    code: i64
+    err_msg: str
+    http_status: u16
+    session_id_opt: Option<str>
+    method: str
+    trust: DispatchTrust
+) -> (DispatchOutcome, str, DispatchTrust, Option<str>) needs { self_telemetry.SelfTelemetry } {
+    (
+        DispatchOutcome {
+            http_status: http_status
+            response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, code, err_msg))
+            session_id: session_id_opt.clone()
+            is_notification: false
+        },
+        method.clone(),
+        trust,
+        .Some(err_msg.clone()),
+    )
+}
+
 priv fn dispatch_jsonrpc_inner(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     session_id_opt: Option<str>
@@ -965,33 +1309,13 @@ priv fn dispatch_jsonrpc_inner(
     rpc_tok: self_telemetry.SpanToken
 ) -> (DispatchOutcome, str, DispatchTrust, Option<str>) needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry, ResourceStore } {
     if !root.is_object() {
-        let err_msg = "Invalid Request: expected JSON object"
-        return (
-            DispatchOutcome {
-                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, "null", -32600i64, err_msg))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            },
-            "",
-            .Dispatched,
-            .Some(err_msg),
-        )
+        return dispatch_err(rpc_tok, "null", -32600i64, "Invalid Request: expected JSON object", 200u16, session_id_opt, "", .Dispatched)
     }
 
     let (has_id, id_raw) = match parse_canonical_jsonrpc_id(root) {
         .Ok(pair) => move pair
         .Err(msg) => {
-            return (
-                DispatchOutcome {
-                    http_status: 400u16
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, "null", -32600i64, msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                "",
-                .Dispatched,
-                .Some(msg),
-            )
+            return dispatch_err(rpc_tok, "null", -32600i64, msg, 400u16, session_id_opt, "", .Dispatched)
         }
     }
 
@@ -1000,44 +1324,14 @@ priv fn dispatch_jsonrpc_inner(
         .None => false
     }
     if !jrpc_ok {
-        let err_msg = "Invalid Request: jsonrpc must be \"2.0\""
-        return (
-            DispatchOutcome {
-                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            },
-            "",
-            .Dispatched,
-            .Some(err_msg),
-        )
+        return dispatch_err(rpc_tok, id_raw, -32600i64, "Invalid Request: jsonrpc must be \"2.0\"", 200u16, session_id_opt, "", .Dispatched)
     }
 
     let .Some(method_node) = root.get("method") else {
-        let err_msg = "Invalid Request: missing method"
-        return (
-            DispatchOutcome {
-                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            },
-            "",
-            .Dispatched,
-            .Some(err_msg),
-        )
+        return dispatch_err(rpc_tok, id_raw, -32600i64, "Invalid Request: missing method", 200u16, session_id_opt, "", .Dispatched)
     }
     let .Some(method) = method_node.as_str() else {
-        let err_msg = "Invalid Request: method must be a string"
-        return (
-            DispatchOutcome {
-                response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
-                session_id: session_id_opt.clone()
-                is_notification: false
-            },
-            "",
-            .Dispatched,
-            .Some(err_msg),
-        )
+        return dispatch_err(rpc_tok, id_raw, -32600i64, "Invalid Request: method must be a string", 200u16, session_id_opt, "", .Dispatched)
     }
 
     if method == "initialize" {
@@ -1080,48 +1374,24 @@ priv fn dispatch_jsonrpc_inner(
     // Mcp-Session-Id headers and never fall back to `stdio_session`.
     if is_http {
         let .Some(sid) = session_id_opt else {
-            let err_msg = "Invalid Request: missing Mcp-Session-Id header"
-            return (
-                DispatchOutcome {
-                    http_status: 400u16
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
-                    session_id: .None
-                    is_notification: false
-                },
-                method,
-                .PreSessionRejected,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32600i64, "Invalid Request: missing Mcp-Session-Id header", 400u16, .None, method, .PreSessionRejected)
         }
         if sid.is_empty() {
-            let err_msg = "Invalid Request: empty Mcp-Session-Id header"
-            return (
-                DispatchOutcome {
-                    http_status: 400u16
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32600i64, err_msg))
-                    session_id: .None
-                    is_notification: false
-                },
-                method,
-                .PreSessionRejected,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32600i64, "Invalid Request: empty Mcp-Session-Id header", 400u16, .None, method, .PreSessionRejected)
         }
         let exists = std.sync.Shared.with_mutex(shared) { mut st =>
             find_session_index(st.sessions.view_of(), sid).is_some()
         }
         if !exists {
-            let err_msg = "MCP session not found or expired; call initialize to start a new session"
-            return (
-                DispatchOutcome {
-                    http_status: 404u16
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32001i64, err_msg))
-                    session_id: .None
-                    is_notification: false
-                },
-                method,
-                .PreSessionRejected,
-                .Some(err_msg),
+            return dispatch_err(
+                rpc_tok
+                id_raw
+                -32001i64
+                "MCP session not found or expired; call initialize to start a new session"
+                404u16
+                .None
+                method
+                .PreSessionRejected
             )
         }
     }
@@ -1208,64 +1478,25 @@ priv fn dispatch_jsonrpc_inner(
 
     if method == "resources/read" {
         let .Some(params) = root.get("params") else {
-            let err_msg = "Invalid params: missing params object"
-            return (
-                DispatchOutcome {
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                method,
-                .Dispatched,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32602i64, "Invalid params: missing params object", 200u16, session_id_opt, method, .Dispatched)
         }
         let .Some(uri_node) = params.get("uri") else {
-            let err_msg = "Invalid params: missing resource uri"
-            return (
-                DispatchOutcome {
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                method,
-                .Dispatched,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32602i64, "Invalid params: missing resource uri", 200u16, session_id_opt, method, .Dispatched)
         }
         let .Some(uri) = uri_node.as_str() else {
-            let err_msg = "Invalid params: resource uri must be a string"
-            return (
-                DispatchOutcome {
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                method,
-                .Dispatched,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32602i64, "Invalid params: resource uri must be a string", 200u16, session_id_opt, method, .Dispatched)
         }
         let supports_ui = session_supports_ui(shared, session_id_opt, is_http)
         if is_ui_only_resource(uri) && !supports_ui {
             let err_msg = "${uri} requires a client that advertises MCP Apps UI support (${MCP_APPS_EXTENSION_KEY})"
-            return (
-                DispatchOutcome {
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                method,
-                .Dispatched,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32602i64, err_msg, 200u16, session_id_opt, method, .Dispatched)
         }
-        let res = try { ResourceStore.read_resource(uri)? }
+        let res = try { ResourceStore.read_resource_result_json(uri)? }
         match res {
-            .Ok((mime_type, text)) => {
+            .Ok(result_json) => {
                 return (
                     DispatchOutcome {
-                        response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_resource_read_result(uri, mime_type, text)))
+                        response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, result_json))
                         session_id: session_id_opt.clone()
                         is_notification: false
                     },
@@ -1275,73 +1506,23 @@ priv fn dispatch_jsonrpc_inner(
                 )
             }
             .Err(.NotFound { uri: missing }) => {
-                let err_msg = "Resource not found: ${missing}"
-                return (
-                    DispatchOutcome {
-                        response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32002i64, err_msg))
-                        session_id: session_id_opt.clone()
-                        is_notification: false
-                    },
-                    method,
-                    .Dispatched,
-                    .Some(err_msg),
-                )
+                return dispatch_err(rpc_tok, id_raw, -32002i64, "Resource not found: ${missing}", 200u16, session_id_opt, method, .Dispatched)
             }
             .Err(.Unavailable { uri: target, reason }) => {
-                let err_msg = "Resource ${target} unavailable: ${reason}"
-                return (
-                    DispatchOutcome {
-                        response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32603i64, err_msg))
-                        session_id: session_id_opt.clone()
-                        is_notification: false
-                    },
-                    method,
-                    .Dispatched,
-                    .Some(err_msg),
-                )
+                return dispatch_err(rpc_tok, id_raw, -32603i64, "Resource ${target} unavailable: ${reason}", 200u16, session_id_opt, method, .Dispatched)
             }
         }
     }
 
     if method == "tools/call" {
         let .Some(params) = root.get("params") else {
-            let err_msg = "Invalid params: missing params object"
-            return (
-                DispatchOutcome {
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                method,
-                .Dispatched,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32602i64, "Invalid params: missing params object", 200u16, session_id_opt, method, .Dispatched)
         }
         let .Some(name_node) = params.get("name") else {
-            let err_msg = "Invalid params: missing tool name"
-            return (
-                DispatchOutcome {
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                method,
-                .Dispatched,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32602i64, "Invalid params: missing tool name", 200u16, session_id_opt, method, .Dispatched)
         }
         let .Some(tool_name) = name_node.as_str() else {
-            let err_msg = "Invalid params: tool name must be a string"
-            return (
-                DispatchOutcome {
-                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
-                    session_id: session_id_opt.clone()
-                    is_notification: false
-                },
-                method,
-                .Dispatched,
-                .Some(err_msg),
-            )
+            return dispatch_err(rpc_tok, id_raw, -32602i64, "Invalid params: tool name must be a string", 200u16, session_id_opt, method, .Dispatched)
         }
         let supports_ui = session_supports_ui(shared, session_id_opt, is_http)
         let args_opt = params.get("arguments")
@@ -1365,17 +1546,7 @@ priv fn dispatch_jsonrpc_inner(
         )
     }
 
-    let err_msg = "Method not found: ${method}"
-    (
-        DispatchOutcome {
-            response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32601i64, err_msg))
-            session_id: session_id_opt.clone()
-            is_notification: false
-        },
-        method,
-        .Dispatched,
-        .Some(err_msg),
-    )
+    dispatch_err(rpc_tok, id_raw, -32601i64, "Method not found: ${method}", 200u16, session_id_opt, method, .Dispatched)
 }
 
 /// Dispatches one JSON-RPC 2.0 MCP message with full `SelfTelemetry` instrumentation:

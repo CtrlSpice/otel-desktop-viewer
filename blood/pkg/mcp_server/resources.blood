@@ -18,6 +18,9 @@ pub const TOOL_FETCH_ARROW_FRAME: str = "fetch_arrow_frame"
 priv const REL_APP_HTML_PATH: str = "internal/mcpserver/assets/mcp-app.html"
 priv const REL_SQL_GUIDE_PATH: str = "plugins/otel-desktop-viewer/skills/otel/references/sql-guide.md"
 priv const REL_IR_GUIDE_PATH: str = "skills/ir_guide.md"
+priv const DIRECT_APP_HTML_NAME: str = "mcp-app.html"
+priv const DIRECT_SQL_GUIDE_NAME: str = "sql-guide.md"
+priv const DIRECT_IR_GUIDE_NAME: str = "ir_guide.md"
 priv const DDL_REPO_SUFFIX: str = "desktopexporter/internal/store/queries/ddl"
 priv const MAX_RESOURCE_BYTES: u64 = 16_777_216u64
 
@@ -80,25 +83,30 @@ pub fn client_supports_mcp_apps(params: Option<std.json.DocNode>) -> bool {
     false
 }
 
-/// Resolved filesystem paths for MCP App HTML and Markdown guide resources.
+/// Startup-anchored filesystem paths for MCP App HTML and Markdown guide resources.
+/// Missing assets remain `.None` so request-time reads never fall back to process CWD.
 @derive(Eq, Show)
 pub struct ResourcePaths {
-    priv app_html: str
-    priv sql_guide: str
-    priv ir_guide: str
+    priv app_html: Option<str>
+    priv sql_guide: Option<str>
+    priv ir_guide: Option<str>
+}
+
+priv fn non_empty_opt(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
 }
 
 pub fn ResourcePaths.new(app_html: str, sql_guide: str, ir_guide: str) -> ResourcePaths {
     ResourcePaths {
-        app_html: app_html.clone()
-        sql_guide: sql_guide.clone()
-        ir_guide: ir_guide.clone()
+        app_html: non_empty_opt(app_html)
+        sql_guide: non_empty_opt(sql_guide)
+        ir_guide: non_empty_opt(ir_guide)
     }
 }
 
-pub fn ResourcePaths.app_html_path(p: ResourcePaths) -> view str { p.app_html }
-pub fn ResourcePaths.sql_guide_path(p: ResourcePaths) -> view str { p.sql_guide }
-pub fn ResourcePaths.ir_guide_path(p: ResourcePaths) -> view str { p.ir_guide }
+pub fn ResourcePaths.app_html_path(p: ResourcePaths) -> Option<str> { p.app_html.clone() }
+pub fn ResourcePaths.sql_guide_path(p: ResourcePaths) -> Option<str> { p.sql_guide.clone() }
+pub fn ResourcePaths.ir_guide_path(p: ResourcePaths) -> Option<str> { p.ir_guide.clone() }
 
 priv fn join_root_rel(root: str, rel: str) -> str {
     if root.is_empty() || root == "." {
@@ -108,6 +116,25 @@ priv fn join_root_rel(root: str, rel: str) -> str {
         return "${root}${rel}"
     }
     "${root}/${rel}"
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let bs: [u8] = path
+    let end = bs.len
+    while end > 1u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..end {
+        if bs[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .None => .None
+        .Some(0u64) => if end > 1u64 { .Some("/") } else { .None }
+        .Some(pos) => .Some(path[0u64..pos].clone())
+    }
 }
 
 priv fn infer_repo_root_from_ddl_dir(ddl_dir: str) -> Option<str> {
@@ -132,36 +159,76 @@ priv fn infer_repo_root_from_ddl_dir(ddl_dir: str) -> Option<str> {
     .None
 }
 
-priv fn find_existing_resource(roots: [str], rel: str) -> str needs { std.sys.Fs } {
-    for i in 0u64..roots.len {
-        let cand = join_root_rel(roots[i], rel)
-        let ok = std.sys.Fs.exists(cand) catch {
-            std.sys.IoError { .. } => false
-        }
-        if ok {
-            return move cand
-        }
+priv fn try_existing_file(cand: str) -> Option<str> needs { std.sys.Fs } {
+    let ok = std.sys.Fs.exists(cand) catch {
+        std.sys.IoError { .. } => false
     }
-    rel.clone()
+    if ok {
+        .Some(cand.clone())
+    } else {
+        .None
+    }
 }
 
-/// Resolves paths to `mcp-app.html`, `sql-guide.md`, and `ir_guide.md` lazily without
-/// reading file contents at startup (keeping OTLP ingest RSS unaffected).
-pub fn resolve_resource_paths(ddl_dir: str) -> ResourcePaths needs { std.sys.Fs } {
+priv fn find_existing_resource(
+    assets_dir: Option<str>
+    direct_name: str
+    roots: [str]
+    rel: str
+) -> Option<str> needs { std.sys.Fs } {
+    if assets_dir is .Some(dir) && !dir.trim().is_empty() {
+        let trimmed = dir.trim().clone()
+        if try_existing_file(join_root_rel(trimmed, direct_name)) is .Some(found) {
+            return .Some(move found)
+        }
+        if try_existing_file(join_root_rel(trimmed, rel)) is .Some(found) {
+            return .Some(move found)
+        }
+    }
+    for i in 0u64..roots.len {
+        let cand = join_root_rel(roots[i], rel)
+        if try_existing_file(cand) is .Some(found) {
+            return .Some(move found)
+        }
+    }
+    .None
+}
+
+/// Resolves startup-anchored paths to `mcp-app.html`, `sql-guide.md`, and `ir_guide.md`
+/// using explicit `--assets-dir`, `--ddl-dir` inferred repo root, and executable ancestor
+/// directories. Never falls back to an unverified relative path under process CWD.
+pub fn resolve_resource_paths_anchored(
+    assets_dir: Option<str>
+    ddl_dir: str
+    exe_path: Option<str>
+) -> ResourcePaths needs { std.sys.Fs } {
     let roots: Vec<str> = []
     if infer_repo_root_from_ddl_dir(ddl_dir) is .Some(inferred) {
         roots.push(move inferred)
     }
-    roots.push(".")
-    roots.push("..")
-    roots.push("../..")
-    roots.push("../../..")
+    // Walk up from executable path (e.g. `<repo>/blood/target/release/otel-blood-ingest`)
+    // so launching from any working directory still locates repository assets cleanly.
+    if exe_path is .Some(exe) && !exe.trim().is_empty() {
+        let cur_opt = parent_dir(exe.trim().clone())
+        let steps: u64 = 0u64
+        while steps < 6u64 {
+            let .Some(cur) = cur_opt else { break }
+            roots.push(cur.clone())
+            cur_opt = parent_dir(cur)
+            steps += 1u64
+        }
+    }
     let root_view = roots.view_of()
     ResourcePaths {
-        app_html: find_existing_resource(root_view, REL_APP_HTML_PATH)
-        sql_guide: find_existing_resource(root_view, REL_SQL_GUIDE_PATH)
-        ir_guide: find_existing_resource(root_view, REL_IR_GUIDE_PATH)
+        app_html: find_existing_resource(assets_dir, DIRECT_APP_HTML_NAME, root_view, REL_APP_HTML_PATH)
+        sql_guide: find_existing_resource(assets_dir, DIRECT_SQL_GUIDE_NAME, root_view, REL_SQL_GUIDE_PATH)
+        ir_guide: find_existing_resource(assets_dir, DIRECT_IR_GUIDE_NAME, root_view, REL_IR_GUIDE_PATH)
     }
+}
+
+/// Convenience wrapper resolving resource paths anchored to `--ddl-dir` (no CWD fallback).
+pub fn resolve_resource_paths(ddl_dir: str) -> ResourcePaths needs { std.sys.Fs } {
+    resolve_resource_paths_anchored(.None, ddl_dir, .None)
 }
 
 /// Typed failure modes when loading an MCP resource via `ResourceStore`.
@@ -175,11 +242,22 @@ pub enum ResourceError {
 /// `otel://guide`, `otel://ir-guide`).
 pub shareable service ResourceStore default ResourceStore.Unavailable {
     fn read_resource(uri: str) -> (str, str) fails { ResourceError }
+    fn read_resource_result_json(uri: str) -> str fails { ResourceError }
 }
 
 /// Default fail-closed resource layer when no filesystem or in-memory bundle is wired.
 pub layer ResourceStore.Unavailable: ResourceStore {
     fn read_resource(uri: str) -> (str, str) fails { ResourceError } {
+        if uri == APP_RESOURCE_URI || uri == GUIDE_RESOURCE_URI || uri == IR_GUIDE_RESOURCE_URI {
+            fail ResourceError.Unavailable {
+                uri: uri.clone()
+                reason: "MCP resource store is not configured"
+            }
+        }
+        fail ResourceError.NotFound { uri: uri.clone() }
+    }
+
+    fn read_resource_result_json(uri: str) -> str fails { ResourceError } {
         if uri == APP_RESOURCE_URI || uri == GUIDE_RESOURCE_URI || uri == IR_GUIDE_RESOURCE_URI {
             fail ResourceError.Unavailable {
                 uri: uri.clone()
@@ -204,29 +282,145 @@ pub layer ResourceStore.Memory(app_html: str, sql_guide: str, ir_guide: str): Re
         }
         fail ResourceError.NotFound { uri: uri.clone() }
     }
+
+    fn read_resource_result_json(uri: str) -> str fails { ResourceError } {
+        if uri == APP_RESOURCE_URI {
+            return format_resource_read_result(uri, MCP_APPS_MIME_TYPE, app_html)
+        }
+        if uri == GUIDE_RESOURCE_URI {
+            return format_resource_read_result(uri, MARKDOWN_MIME_TYPE, sql_guide)
+        }
+        if uri == IR_GUIDE_RESOURCE_URI {
+            return format_resource_read_result(uri, MARKDOWN_MIME_TYPE, ir_guide)
+        }
+        fail ResourceError.NotFound { uri: uri.clone() }
+    }
 }
 
-priv fn read_utf8_resource_file(uri: str, path: str, mime_type: str) -> (str, str) needs { std.sys.Fs } fails { ResourceError } {
+/// Reads and UTF-8 validates one configured asset without ever exposing host filesystem
+/// paths in returned `ResourceError` messages.
+priv fn read_utf8_resource_file(uri: str, path_opt: Option<str>, mime_type: str) -> (str, str) needs { std.sys.Fs } fails { ResourceError } {
+    let .Some(path) = path_opt else {
+        fail ResourceError.Unavailable {
+            uri: uri.clone()
+            reason: "resource asset is not configured"
+        }
+    }
     let raw = std.sys.Fs.read_regular_bounded(path, MAX_RESOURCE_BYTES) catch {
-        std.sys.IoError { kind, path: err_path } => {
+        std.sys.IoError { .. } => {
             fail ResourceError.Unavailable {
                 uri: uri.clone()
-                reason: "failed to read ${err_path}: ${kind}"
+                reason: "resource asset could not be read"
             }
         }
     }
     let text = std.bytes.to_str(raw.view_of()) catch {
-        std.Malformed { at } => {
+        std.Malformed { .. } => {
             fail ResourceError.Unavailable {
                 uri: uri.clone()
-                reason: "invalid UTF-8 in ${path} at byte ${at}"
+                reason: "resource asset is not valid UTF-8"
             }
         }
     }
     (mime_type.clone(), move text)
 }
 
-/// Lazy filesystem-backed `ResourceStore` loading `mcp-app.html` and Markdown guides on demand.
+@derive(Eq, Show)
+priv struct CachedResourceEntry {
+    mime_type: str
+    text: str
+    result_json: str
+}
+
+priv struct CachedResourceState {
+    paths: ResourcePaths
+    app_html: Option<CachedResourceEntry>
+    sql_guide: Option<CachedResourceEntry>
+    ir_guide: Option<CachedResourceEntry>
+}
+
+/// Thread-safe lazy in-memory cache for startup-anchored filesystem MCP resources.
+/// Reads, validates UTF-8, and JSON-escapes each resource (including 2.8 MiB `mcp-app.html`)
+/// at most once on first `resources/read`, keeping startup RSS low and subsequent reads fast.
+pub struct ResourceCacheHandle {
+    priv inner: std.sync.Shared<std.sync.Mutex<CachedResourceState>>
+}
+
+pub fn ResourceCacheHandle.new(paths: ResourcePaths) -> ResourceCacheHandle {
+    ResourceCacheHandle {
+        inner: std.sync.Shared.new_mutex(CachedResourceState {
+            paths: paths.clone()
+            app_html: .None
+            sql_guide: .None
+            ir_guide: .None
+        })
+    }
+}
+
+pub fn ResourceCacheHandle.share(h: ResourceCacheHandle) -> ResourceCacheHandle {
+    ResourceCacheHandle {
+        inner: std.sync.Shared.share(h.inner)
+    }
+}
+
+pub fn ResourceCacheHandle.release(move h: ResourceCacheHandle) {
+    let ResourceCacheHandle { inner } = move h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn load_or_get_cached_resource(
+    handle: ResourceCacheHandle
+    uri: str
+) -> CachedResourceEntry needs { std.sys.Fs } fails { ResourceError } {
+    if uri != APP_RESOURCE_URI && uri != GUIDE_RESOURCE_URI && uri != IR_GUIDE_RESOURCE_URI {
+        fail ResourceError.NotFound { uri: uri.clone() }
+    }
+    // Fast path: check in-memory cache first.
+    let cached_opt: Option<CachedResourceEntry> = std.sync.Shared.with_mutex(handle.inner) { mut st =>
+        if uri == APP_RESOURCE_URI { st.app_html.clone() }
+        else if uri == GUIDE_RESOURCE_URI { st.sql_guide.clone() }
+        else { st.ir_guide.clone() }
+    }
+    if cached_opt is .Some(hit) {
+        return hit
+    }
+
+    // Read path under startup-anchored paths without holding the mutex across disk I/O.
+    let (path_opt, mime): (Option<str>, str) = std.sync.Shared.with_mutex(handle.inner) { mut st =>
+        if uri == APP_RESOURCE_URI { (st.paths.app_html.clone(), MCP_APPS_MIME_TYPE) }
+        else if uri == GUIDE_RESOURCE_URI { (st.paths.sql_guide.clone(), MARKDOWN_MIME_TYPE) }
+        else { (st.paths.ir_guide.clone(), MARKDOWN_MIME_TYPE) }
+    }
+    let (mime_type, text) = read_utf8_resource_file(uri, path_opt, mime)?
+    let result_json = format_resource_read_result(uri, mime_type, text)
+    let entry = CachedResourceEntry {
+        mime_type: move mime_type
+        text: move text
+        result_json: move result_json
+    }
+    std.sync.Shared.with_mutex(handle.inner) { mut st =>
+        if uri == APP_RESOURCE_URI { st.app_html = .Some(entry.clone()) }
+        else if uri == GUIDE_RESOURCE_URI { st.sql_guide = .Some(entry.clone()) }
+        else { st.ir_guide = .Some(entry.clone()) }
+    }
+    entry
+}
+
+/// Lazy cached filesystem-backed `ResourceStore` loading and pre-escaping `mcp-app.html`
+/// and Markdown guides once on demand.
+pub layer ResourceStore.CachedFs(handle: ResourceCacheHandle): ResourceStore needs { std.sys.Fs } {
+    fn read_resource(uri: str) -> (str, str) fails { ResourceError } {
+        let entry = load_or_get_cached_resource(handle, uri)?
+        (entry.mime_type, entry.text)
+    }
+
+    fn read_resource_result_json(uri: str) -> str fails { ResourceError } {
+        let entry = load_or_get_cached_resource(handle, uri)?
+        entry.result_json
+    }
+}
+
+/// Uncached filesystem-backed `ResourceStore` (kept for direct one-shot tests; never leaks paths).
 pub layer ResourceStore.Fs(paths: ResourcePaths): ResourceStore needs { std.sys.Fs } {
     fn read_resource(uri: str) -> (str, str) fails { ResourceError } {
         if uri == APP_RESOURCE_URI {
@@ -239,6 +433,19 @@ pub layer ResourceStore.Fs(paths: ResourcePaths): ResourceStore needs { std.sys.
             return read_utf8_resource_file(uri, paths.ir_guide, MARKDOWN_MIME_TYPE)?
         }
         fail ResourceError.NotFound { uri: uri.clone() }
+    }
+
+    fn read_resource_result_json(uri: str) -> str fails { ResourceError } {
+        let (mime_type, text) = if uri == APP_RESOURCE_URI {
+            read_utf8_resource_file(uri, paths.app_html, MCP_APPS_MIME_TYPE)?
+        } else if uri == GUIDE_RESOURCE_URI {
+            read_utf8_resource_file(uri, paths.sql_guide, MARKDOWN_MIME_TYPE)?
+        } else if uri == IR_GUIDE_RESOURCE_URI {
+            read_utf8_resource_file(uri, paths.ir_guide, MARKDOWN_MIME_TYPE)?
+        } else {
+            fail ResourceError.NotFound { uri: uri.clone() }
+        }
+        format_resource_read_result(uri, mime_type, text)
     }
 }
 

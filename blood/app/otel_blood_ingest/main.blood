@@ -22,6 +22,7 @@ priv struct CliOptions {
     listen: str
     grpc_listen: Option<str>
     ddl_dir: Option<str>
+    assets_dir: Option<str>
     allowed_hosts: hostguard.AllowedHosts
     max_body_bytes: u64
     max_queued_items: u64
@@ -41,7 +42,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--allowed-host <pattern>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--allowed-host <pattern>] [--ddl-dir <path>] [--assets-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--assets-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -123,6 +124,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     let listen: str = DEFAULT_LISTEN
     let grpc_listen: Option<str> = .None
     let ddl_dir: Option<str> = .None
+    let assets_dir: Option<str> = .None
     let raw_allowed_hosts: Vec<str> = []
     let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
     let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
@@ -153,6 +155,8 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
             grpc_listen = .Some(next_flag_value(args, mut i, "--grpc-listen")?)
         } else if arg == "--ddl-dir" {
             ddl_dir = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+        } else if arg == "--assets-dir" {
+            assets_dir = .Some(next_flag_value(args, mut i, "--assets-dir")?)
         } else if arg == "--allowed-host" {
             raw_allowed_hosts.push(next_flag_value(args, mut i, "--allowed-host")?)
         } else if arg.starts_with("--allowed-host=") {
@@ -220,6 +224,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         listen: move listen
         grpc_listen: move grpc_listen
         ddl_dir: move ddl_dir
+        assets_dir: move assets_dir
         allowed_hosts: move allowed_hosts
         max_body_bytes: max_body_bytes
         max_queued_items: max_queued_items
@@ -390,6 +395,11 @@ priv fn supervise_unified_receiver(
     defer receiver_otlp_http.HostGuardHandle.release(move guard_handle)
     defer receiver_otlp_http.HostGuardHandle.release(move guard_ref)
 
+    let res_cache = mcp_server.ResourceCacheHandle.new(resource_paths)
+    let res_cache_ref = res_cache.share()
+    defer mcp_server.ResourceCacheHandle.release(move res_cache)
+    defer mcp_server.ResourceCacheHandle.release(move res_cache_ref)
+
     let cancel_src = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel_src)
     let stop_tok = cancel_src.token()
@@ -411,7 +421,7 @@ priv fn supervise_unified_receiver(
         coalescer.HealthProbeCoord(probe_coord)
         query.Engine.Live(query_coord)
         receiver_otlp_http.HostGuard.Live(guard_ref)
-        mcp_server.ResourceStore.Fs(resource_paths)
+        mcp_server.ResourceStore.CachedFs(res_cache_ref)
         mcp_server.McpEndpointLive(mcp_ref)
     } {
         scope {
@@ -548,6 +558,7 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
+    std.sys.Process
     std.sys.Clock
     std.sys.Signals
     std.sys.Stdio
@@ -720,7 +731,11 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
 
     let bind_addr = "${host_str}:${bound_port}"
     let host_matcher = hostguard.HostMatcher.new(bind_addr, move opts.allowed_hosts)
-    let resource_paths = mcp_server.resolve_resource_paths(ddl_dir)
+    let exe_path: Option<str> = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+    let resource_paths = mcp_server.resolve_resource_paths_anchored(opts.assets_dir, ddl_dir, exe_path)
 
     let serve_err: Option<str> = provide {
         self_telemetry.SelfTelemetry.Configured(opts.self_telemetry_endpoint, st_mode)
@@ -777,6 +792,7 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
+    std.sys.Process
     std.sys.Clock
     std.sys.Stdio
     std.sys.Random

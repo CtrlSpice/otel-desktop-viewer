@@ -2,6 +2,7 @@ Package {
     name: "mcp_server"
     deps: [
         Dep { name: "ids" }
+        Dep { name: "arrow_ipc" }
         Dep { name: "signals" }
         Dep { name: "metrics_math" }
         Dep { name: "ingest" }

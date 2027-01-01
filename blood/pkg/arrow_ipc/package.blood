@@ -1,0 +1,5 @@
+Package {
+    name: "arrow_ipc"
+    caps: []
+    deps: []
+}

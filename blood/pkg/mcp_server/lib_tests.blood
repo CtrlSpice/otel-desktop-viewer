@@ -1133,10 +1133,21 @@ test "MCP UI negotiation gates draw_telemetry and resources/list + resources/rea
             let u_tools_raw = dispatch_jsonrpc_traced(state_ref, .Some(u_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\"}", .None).response_json ?? ""
             let u_tools_doc = std.json.Doc.parse(u_tools_raw)?
             let u_tools = u_tools_doc.root().get("result").get()?.get("tools").get()?
-            assert u_tools.len() == 12u64
+            assert u_tools.len() == 16u64
             let draw_tool = u_tools.at(11u64).get()?
             assert draw_tool.get("name").get()?.as_str() == .Some(TOOL_DRAW)
             assert draw_tool.get("_meta").get()?.get("ui").get()?.get("resourceUri").get()?.as_str() == .Some(APP_RESOURCE_URI)
+            let inspect_span_tool = u_tools.at(12u64).get()?
+            assert inspect_span_tool.get("name").get()?.as_str() == .Some(TOOL_INSPECT_SPAN)
+            assert inspect_span_tool.get("_meta").get()?.get("ui").get()?.get("visibility").get()?.at(0u64).get()?.as_str() == .Some("app")
+            assert u_tools.at(13u64).get()?.get("name").get()?.as_str() == .Some(TOOL_INSPECT_EVAL_CASE)
+            assert u_tools.at(14u64).get()?.get("name").get()?.as_str() == .Some(TOOL_INSPECT_EVAL_STEP)
+            assert u_tools.at(15u64).get()?.get("name").get()?.as_str() == .Some(TOOL_FETCH_ARROW_FRAME)
+
+            // Headless session also rejects companion UI-only tools.
+            let h_inspect = dispatch_jsonrpc_traced(state_ref, .Some(h_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_span\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\",\"spanId\":\"1111111111111111\"}}}", .None)
+            assert (h_inspect.response_json ?? "").contains("\"isError\":true")
+            assert (h_inspect.response_json ?? "").contains(MCP_APPS_EXTENSION_KEY)
 
             let u_res_raw = dispatch_jsonrpc_traced(state_ref, .Some(u_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/list\"}", .None).response_json ?? ""
             let u_res_doc = std.json.Doc.parse(u_res_raw)?
@@ -1175,11 +1186,369 @@ test "MCP UI negotiation gates draw_telemetry and resources/list + resources/rea
             assert text.contains("- [b7] Missing: Trace 00000000: not found (empty:")
             let sc = result.get("structuredContent").get()?
             assert sc.get("version").get()?.as_i64() == .Some(1i64)
-            assert sc.get("blocks").get()?.len() == 7u64
-            assert sc.get("blocks").get()?.at(0u64).get()?.get("status").get()?.as_str() == .Some("ok")
-            assert sc.get("blocks").get()?.at(6u64).get()?.get("status").get()?.as_str() == .Some("empty")
+            let sc_blocks = sc.get("blocks").get()?
+            assert sc_blocks.len() == 7u64
+            assert sc_blocks.at(0u64).get()?.get("status").get()?.as_str() == .Some("ok")
+            assert sc_blocks.at(6u64).get()?.get("status").get()?.as_str() == .Some("empty")
+
+            // Verify real non-empty base64 Arrow IPC frames on every Arrow-backed block!
+            let b0_tw = sc_blocks.at(0u64).get()?.get("traceWaterfall").get()?
+            assert b0_tw.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
+            assert (b0_tw.get("traceFrame").get()?.as_str() ?? "").len() > 32u64
+            let b1_mc = sc_blocks.at(1u64).get()?.get("metricChart").get()?
+            assert b1_mc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
+            assert (b1_mc.get("metricFrame").get()?.as_str() ?? "").len() > 32u64
+            assert (b1_mc.get("aggregateFrame").get()?.as_str() ?? "").len() > 32u64
+            assert (b1_mc.get("aggregateSummaryFrame").get()?.as_str() ?? "").len() > 32u64
+            let b2_ob = sc_blocks.at(2u64).get()?.get("overviewBubble").get()?.get("overview").get()?
+            assert b2_ob.get("bucketWidthNs").is_some()
+            assert b2_ob.get("buckets").get()?.at(0u64).get()?.get("bucketStart").is_some()
+            let b3_sm = sc_blocks.at(3u64).get()?.get("serviceMap").get()?.get("services").get()?.at(0u64).get()?
+            assert b3_sm.get("traceCount").get()?.as_u64() == .Some(1u64)
+            let b4_ep = sc_blocks.at(4u64).get()?.get("evalPareto").get()?
+            assert (b4_ep.get("runsFrame").get()?.as_str() ?? "").len() > 32u64
+            let b5_ert = sc_blocks.at(5u64).get()?.get("evalRunTree").get()?
+            assert b5_ert.get("runFrames").get()?.len() == 1u64
+            assert (b5_ert.get("runFrames").get()?.at(0u64).get()?.get("frame").get()?.as_str() ?? "").len() > 32u64
         }
         }
     }
     assert res.is_some()
+}
+
+test "UI companion tools (inspect_span, inspect_eval_case, inspect_eval_step, fetch_arrow_frame) and Arrow spill cache round-trip" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, tid, rsid, _log_id, eval_run_id) = build_rich_fixture(seq)?
+    let case_uuid = ids.EntityUuid.from_parts(0xbbbb_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    let step_uuid = ids.EntityUuid.from_parts(0xcccc_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    data.eval_details[0u64].items.push(query.EvalCaseResultRecord {
+        run_id: eval_run_id
+        case_id: case_uuid
+        case_name: "case-shared"
+        status: "passed"
+        error_message: ""
+        duration_ns: .Some(1_000_000u64)
+        total_tokens: .Some(250u64)
+        cost: .Some(0.01)
+        input: query.VariantBlob.empty()
+        target: query.VariantBlob.empty()
+        output: query.VariantBlob.empty()
+        grades: [
+            query.EvalGradeRecord {
+                name: "exact_match"
+                grader: "pytest"
+                passed: .Some(true)
+                score: .Some(1.0)
+                explanation: "ok"
+            }
+        ]
+    })
+    data.eval_details[0u64].steps.push(query.EvalStepRecord {
+        step_id: step_uuid
+        run_id: eval_run_id
+        case_id: case_uuid
+        step_order: 1u32
+        kind: "tool"
+        name: "run_tests"
+        status: "ok"
+        error_message: ""
+        duration_ns: .Some(500_000u64)
+        total_tokens: .Some(120u64)
+        cost: .Some(0.005)
+        input: query.VariantBlob.empty()
+        output: query.VariantBlob.empty()
+        extras: query.VariantBlob.empty()
+    })
+
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    // Inline state (default 700 KiB cap) + tiny-inline state (16 bytes cap) to force spilling!
+    let inline_state = std.sync.Shared.new_mutex(McpState.new(ServerConfig {}))
+    let inline_ref = std.sync.Shared.share(inline_state)
+    let spill_state = std.sync.Shared.new_mutex(McpState.new(ServerConfig { max_inline_arrow_bytes: 16u64 }))
+    let spill_ref = std.sync.Shared.share(spill_state)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+    defer std.sync.Shared.release_mutex(move inline_ref)
+    defer std.sync.Shared.release_mutex(move inline_state)
+    defer std.sync.Shared.release_mutex(move spill_ref)
+    defer std.sync.Shared.release_mutex(move spill_state)
+
+    let ui_init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]}}}}}"
+    let res: Option<()> = provide { query.Engine.Fixture(f_ref), std.sys.Random.Live } {
+        try {
+            // 1. Inline companion tool calls.
+            let sid_in = dispatch_jsonrpc(inline_ref, .None, true, ui_init).session_id.get()?
+
+            let sp_raw = dispatch_jsonrpc(inline_ref, .Some(sid_in.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_span\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\",\"spanId\":\"${rsid.to_hex()}\"}}}").response_json ?? ""
+            let sp_sc = std.json.Doc.parse(sp_raw)?.root().get("result").get()?.get("structuredContent").get()?
+            assert sp_sc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
+            let inline_span_frame = sp_sc.get("spanFrame").get()?.as_str() ?? ""
+            assert inline_span_frame.len() > 32u64
+
+            let ec_raw = dispatch_jsonrpc(inline_ref, .Some(sid_in.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_eval_case\",\"arguments\":{\"runIds\":[\"${eval_run_id.to_uuid()}\"],\"caseId\":\"case-shared\"}}}").response_json ?? ""
+            let ec_sc = std.json.Doc.parse(ec_raw)?.root().get("result").get()?.get("structuredContent").get()?
+            assert ec_sc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
+            assert (ec_sc.get("caseFrame").get()?.as_str() ?? "").len() > 32u64
+
+            let es_raw = dispatch_jsonrpc(inline_ref, .Some(sid_in.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_eval_step\",\"arguments\":{\"stepId\":\"${step_uuid.to_uuid()}\",\"runId\":\"${eval_run_id.to_uuid()}\"}}}").response_json ?? ""
+            let es_sc = std.json.Doc.parse(es_raw)?.root().get("result").get()?.get("structuredContent").get()?
+            assert es_sc.get("encoding").get()?.as_str() == .Some("arrow-ipc-base64")
+            assert (es_sc.get("stepFrame").get()?.as_str() ?? "").len() > 32u64
+
+            // 2. Forced-spill session: inspect_span spills to handle and fetch_arrow_frame returns exact frame!
+            let sid_sp = dispatch_jsonrpc(spill_ref, .None, true, ui_init).session_id.get()?
+            let sp2_raw = dispatch_jsonrpc(spill_ref, .Some(sid_sp.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_span\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\",\"spanId\":\"${rsid.to_hex()}\"}}}").response_json ?? ""
+            let sp2_sc = std.json.Doc.parse(sp2_raw)?.root().get("result").get()?.get("structuredContent").get()?
+            assert sp2_sc.get("encoding").get()?.as_str() == .Some("arrow-handle")
+            let handle_id = sp2_sc.get("spanHandleId").get()?.as_str().get()?
+            assert handle_id.starts_with("ep1_g0_")
+
+            let fetch_raw = dispatch_jsonrpc(spill_ref, .Some(sid_sp.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_arrow_frame\",\"arguments\":{\"handleId\":\"${handle_id}\"}}}").response_json ?? ""
+            let fetch_sc = std.json.Doc.parse(fetch_raw)?.root().get("result").get()?.get("structuredContent").get()?
+            assert fetch_sc.get("handleId").get()?.as_str() == .Some(handle_id.clone())
+            assert fetch_sc.get("frame").get()?.as_str() == .Some(inline_span_frame)
+
+            // 3. Advancing DB epoch rejects the old Arrow handle cleanly!
+            let ep2 = seq.advance_db("next.duckdb")
+            let gen2 = seq.commit_gen()
+            std.sync.Shared.with_mutex(f_shared) { mut f =>
+                f.snapshot.epoch = ep2
+                f.snapshot.commit_gen = gen2
+            }
+            let stale_fetch = dispatch_jsonrpc(spill_ref, .Some(sid_sp.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_arrow_frame\",\"arguments\":{\"handleId\":\"${handle_id}\"}}}").response_json ?? ""
+            assert stale_fetch.contains("\"isError\":true")
+            assert stale_fetch.contains("stale session epoch")
+        }
+    }
+    assert res.is_some()
+}
+
+priv struct DriftState {
+    calls: u64
+    max_drifts: u64
+    seq: session.EpochSequence
+}
+
+priv layer DriftingEngine(
+    inner_fixture: std.sync.Shared<std.sync.Mutex<query.FixtureData>>
+    drift: std.sync.Shared<std.sync.Mutex<DriftState>>
+): query.Engine needs { query.Engine } {
+    fn epoch_state() -> query.SessionSnapshot fails { query.Error } {
+        std.sync.Shared.with_mutex(drift) { mut d =>
+            d.calls += 1u64
+            // Drift on the second epoch_state() check (the post-resolution check of attempt 0)
+            // and optionally again on attempt 1 if max_drifts >= 2.
+            if (d.calls == 2u64 && d.max_drifts >= 1u64) || (d.calls == 4u64 && d.max_drifts >= 2u64) {
+                let next_ep = d.seq.advance_db("switched_${d.calls}.duckdb")
+                let next_gen = d.seq.commit_gen()
+                std.sync.Shared.with_mutex(inner_fixture) { mut f =>
+                    f.snapshot.epoch = next_ep
+                    f.snapshot.commit_gen = next_gen
+                }
+            }
+        }
+        query.Engine.epoch_state()?
+    }
+    fn discover_telemetry(req: query.DiscoverRequest) -> query.DiscoverResult fails { query.Error } {
+        query.Engine.discover_telemetry(req)?
+    }
+    fn overview_bubble(req: query.OverviewBubbleQuery) -> query.OverviewBubbleResult fails { query.Error } {
+        query.Engine.overview_bubble(req)?
+    }
+    fn service_map(req: query.ServiceMapQuery) -> query.ServiceMapResult fails { query.Error } {
+        query.Engine.service_map(req)?
+    }
+    fn search_traces(req: query.TraceSearchRequest) -> query.TraceSearchResult fails { query.Error } {
+        query.Engine.search_traces(req)?
+    }
+    fn get_trace(req: query.GetTraceRequest) -> query.TraceDetail fails { query.Error } {
+        query.Engine.get_trace(req)?
+    }
+    fn search_logs(req: query.LogSearchRequest) -> query.LogSearchResult fails { query.Error } {
+        query.Engine.search_logs(req)?
+    }
+    fn get_log(log_id: ids.EntityUuid) -> query.LogDetail fails { query.Error } {
+        query.Engine.get_log(log_id)?
+    }
+    fn search_metrics(req: query.MetricSearchRequest) -> query.MetricSearchResult fails { query.Error } {
+        query.Engine.search_metrics(req)?
+    }
+    fn get_metric(req: query.GetMetricRequest) -> query.MetricDetail fails { query.Error } {
+        query.Engine.get_metric(req)?
+    }
+    fn search_evals(req: query.EvalSearchRequest) -> query.EvalSearchResult fails { query.Error } {
+        query.Engine.search_evals(req)?
+    }
+    fn get_eval(req: query.GetEvalRequest) -> query.EvalDetail fails { query.Error } {
+        query.Engine.get_eval(req)?
+    }
+    fn query_telemetry(sql: str, limit: u64) -> query.SqlQueryResult fails { query.Error } {
+        query.Engine.query_telemetry(sql, limit)?
+    }
+}
+
+test "IR pre-cap bounds, metric_chart selected series serviceName, eval_pareto window-before-limit, ResourceStore.CachedFs non-leakage, and epoch fencing" {
+    // 1. Pre-cap >8 blocks rejects immediately without Go encoding/json wording.
+    let too_many_blocks = "{\"version\":1,\"title\":\"Many\",\"blocks\":[1,2,3,4,5,6,7,8,9,10,11,12]}"
+    match try { decode_and_validate_spec(too_many_blocks)? } {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert e.field == "blocks"
+            assert !e.format().contains("Go struct")
+            assert !e.format().contains("Go value")
+        }
+    }
+
+    // 2. Non-object root error uses neutral Blood phrasing (no "Go value").
+    match try { decode_and_validate_spec("[1,2,3]")? } {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert !e.format().contains("Go value")
+            assert e.format().contains("expected a JSON object")
+        }
+    }
+
+    // 3. metric_chart selects serviceName from matching seriesRefs + eval_pareto filters time before limit!
+    let seq = session.EpochSequence.new("db_a.duckdb")
+    let (data, tid, _rsid, _log_id, _eval_run_id) = build_rich_fixture(seq)?
+    let mid = data.metrics[0u64].metric_id
+    let sid_b = ids.EntityUuid.from_parts(0x4444_0000_0000_4000u64, 0x8000_0000_0000_0002u64)
+    data.metric_details[0u64].series.push(query.MetricSeriesSummary {
+        series_id: sid_b
+        metric_id: mid
+        service_name: "billing-svc"
+        attribute_key: "route=/charge"
+        attributes: query.VariantBlob.empty()
+        datapoint_count: 5u64
+        latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_020_000_000_000u64))
+        latest_scalar: .None
+        scalar_view: .None
+        gauge_buckets: []
+        histogram_count: .None
+        histogram_sum: .None
+        histogram_extents: .None
+        quantiles: []
+        density_cells: []
+        reset_count: 0u64
+    })
+    // Add a newer eval run OUTSIDE the requested [1_699..., 1_700_000_000_000_000_500] window BEFORE the in-window run.
+    let newer_run_id = ids.EntityUuid.from_parts(0xdddd_0000_0000_4000u64, 0x8000_0000_0000_0099u64)
+    let newer_run = query.EvalRunSummary {
+        run_id: newer_run_id
+        evaluation: "swe-bench"
+        name: "run-future"
+        source: "pytest"
+        model: "gemini-3"
+        agent: "blood-agent"
+        prompt_variant: "v2"
+        observed_timestamp: ids.TimestampNs.from_u64(1_800_000_000_000_000_000u64)
+        duration_ns: .Some(2_000_000_000u64)
+        total_tokens: .Some(800u64)
+        cost: .Some(0.02)
+        cost_currency: "USD"
+        case_count: 1u64
+        passed_count: 1u64
+        failed_count: 0u64
+        avg_score: .Some(1.0)
+    }
+    let existing_run = data.eval_runs[0u64].clone()
+    data.eval_runs = [move newer_run, move existing_run]
+
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    let spec_sel = decode_and_validate_spec(
+        "{\"version\":1,\"title\":\"Targeted\",\"blocks\":[{\"kind\":\"metric_chart\",\"ref\":{\"metricRef\":\"${mid.to_uuid()}\",\"seriesRefs\":[\"${sid_b.to_uuid()}\"]}},{\"kind\":\"eval_pareto\",\"ref\":{\"datasets\":[\"swe-bench\"],\"startTime\":\"1699000000000000000\",\"endTime\":\"1700000000000000500\",\"limit\":1}}]}"
+    )?
+    provide { query.Engine.Fixture(f_ref) } {
+        let resolved = resolve_illustration(spec_sel)
+        assert resolved.blocks[0u64].status == .Ok
+        match resolved.blocks[0u64].data {
+            .MetricChart(mc) => {
+                assert mc.service_name == "billing-svc"
+                assert mc.datapoint_count == 5u64
+            }
+            _ => assert false
+        }
+        assert resolved.blocks[1u64].status == .Ok
+        match resolved.blocks[1u64].data {
+            .EvalPareto(ep) => assert ep.run_count == 1u64
+            _ => assert false
+        }
+    }
+
+    // 4. Epoch fencing: single mid-illustration drift retries cleanly -> status ok; double drift aborts cleanly -> status error!
+    let spec_fenced = decode_and_validate_spec(
+        "{\"version\":1,\"title\":\"Fenced\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"ref\":{\"traceId\":\"${tid.to_hex()}\"}}]}"
+    )?
+    let d1 = std.sync.Shared.new_mutex(DriftState { calls: 0u64, max_drifts: 1u64, seq: seq.clone() })
+    let d1_ref = std.sync.Shared.share(d1)
+    defer std.sync.Shared.release_mutex(move d1_ref)
+    defer std.sync.Shared.release_mutex(move d1)
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { DriftingEngine(f_ref, d1_ref) } {
+            let r1 = resolve_illustration(spec_fenced)
+            assert r1.blocks[0u64].status == .Ok
+        }
+    }
+    let d1_calls = std.sync.Shared.with_mutex(d1) { mut d => d.calls }
+    assert d1_calls == 4u64
+
+    let seq2 = session.EpochSequence.new("db_b.duckdb")
+    let ep_b0 = seq2.epoch()
+    let gen_b0 = seq2.commit_gen()
+    std.sync.Shared.with_mutex(f_shared) { mut f =>
+        f.snapshot.epoch = ep_b0
+        f.snapshot.commit_gen = gen_b0
+    }
+    let d2 = std.sync.Shared.new_mutex(DriftState { calls: 0u64, max_drifts: 2u64, seq: move seq2 })
+    let d2_ref = std.sync.Shared.share(d2)
+    defer std.sync.Shared.release_mutex(move d2_ref)
+    defer std.sync.Shared.release_mutex(move d2)
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { DriftingEngine(f_ref, d2_ref) } {
+            let r2 = resolve_illustration(spec_fenced)
+            assert r2.blocks[0u64].status == .Error
+            assert r2.blocks[0u64].notice.contains("active database switched")
+        }
+    }
+
+    // 5. ResourceStore.CachedFs never leaks host paths on missing files and serves cached pre-escaped JSON on valid files!
+    provide { std.sys.Host } {
+        let missing_paths = ResourcePaths.new("/nonexistent/secret/host/path/mcp-app.html", "", "")
+        let bad_cache = ResourceCacheHandle.new(missing_paths)
+        let bad_ref = bad_cache.share()
+        defer ResourceCacheHandle.release(move bad_cache)
+        defer ResourceCacheHandle.release(move bad_ref)
+        provide { ResourceStore.CachedFs(bad_ref) } {
+            match try { ResourceStore.read_resource_result_json(APP_RESOURCE_URI)? } {
+                .Ok(_) => assert false
+                .Err(.Unavailable { reason, .. }) => {
+                    assert !reason.contains("/nonexistent")
+                    assert !reason.contains("secret")
+                }
+                .Err(_) => assert false
+            }
+            match try { ResourceStore.read_resource_result_json(GUIDE_RESOURCE_URI)? } {
+                .Ok(_) => assert false
+                .Err(.Unavailable { reason, .. }) => assert !reason.contains("/")
+                .Err(_) => assert false
+            }
+        }
+
+        let good_paths = resolve_resource_paths_anchored(.None, "../desktopexporter/internal/store/queries/ddl", .None)
+        let good_cache = ResourceCacheHandle.new(good_paths)
+        let good_ref = good_cache.share()
+        defer ResourceCacheHandle.release(move good_cache)
+        defer ResourceCacheHandle.release(move good_ref)
+        provide { ResourceStore.CachedFs(good_ref) } {
+            let j1 = ResourceStore.read_resource_result_json(GUIDE_RESOURCE_URI)?
+            let j2 = ResourceStore.read_resource_result_json(GUIDE_RESOURCE_URI)?
+            assert j1 == j2
+            assert j1.contains("\"mimeType\":\"text/markdown\"")
+        }
+    }
 }

@@ -705,6 +705,7 @@ priv fn run_mcp_stdio_subcommand(
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
+    std.sys.Process
     std.sys.Random
     std.sys.Stdio
     std.sys.TlsRoots
@@ -712,6 +713,7 @@ priv fn run_mcp_stdio_subcommand(
     let db_path: str = ""
     let sessions_dir: str = ""
     let ddl_dir_opt: Option<str> = .None
+    let assets_dir_opt: Option<str> = .None
     let st_endpoint_opt: Option<self_telemetry.ValidatedEndpoint> = .None
     let i: u64 = 0u64
     let parse_res: Result<(), CliError> = try {
@@ -723,13 +725,15 @@ priv fn run_mcp_stdio_subcommand(
                 sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
             } else if a == "--ddl-dir" {
                 ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--assets-dir" {
+                assets_dir_opt = .Some(next_flag_value(args, mut i, "--assets-dir")?)
             } else if a == "--self-telemetry-endpoint" {
                 let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
                 st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
                     e => fail cli_err("invalid --self-telemetry-endpoint '${raw_ep}': ${e}")
                 }
             } else if a == "--help" || a == "-h" {
-                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]")
+                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--assets-dir <path>] [--self-telemetry-endpoint <url>]")
                 return 0u8
             } else {
                 fail cli_err("unknown flag for mcp: ${a}")
@@ -761,13 +765,22 @@ priv fn run_mcp_stdio_subcommand(
         }
     }
 
-    let resource_paths = mcp_server.resolve_resource_paths(ddl_dir)
+    let exe_path: Option<str> = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+    let resource_paths = mcp_server.resolve_resource_paths_anchored(assets_dir_opt, ddl_dir, exe_path)
+    let res_cache = mcp_server.ResourceCacheHandle.new(resource_paths)
+    let res_cache_ref = res_cache.share()
+    defer mcp_server.ResourceCacheHandle.release(move res_cache)
+    defer mcp_server.ResourceCacheHandle.release(move res_cache_ref)
+
     let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
     let eng_ref = std.sync.Shared.share(shared)
 
     let serve_res: Result<(), std.sys.IoError> = provide {
         query.Engine.Live(eng_ref)
-        mcp_server.ResourceStore.Fs(resource_paths)
+        mcp_server.ResourceStore.CachedFs(res_cache_ref)
         self_telemetry.SelfTelemetry.Configured(st_endpoint_opt, .Enabled)
     } {
         try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }

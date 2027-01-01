@@ -1,0 +1,50 @@
+namespace arrow_ipc
+
+test "encode_ipc_stream framing and eos" {
+    let schema = [
+        ArrowField.of("id", .Utf8)
+        ArrowField.of("count", .UInt64)
+        ArrowField.of("ok", .Bool)
+        ArrowField.of("score", .Float64)
+        ArrowField.variant("attrs")
+        ArrowField.of("quantiles", .MapUtf8Float64)
+    ]
+    let cols = [
+        ArrowColumn.from_strs(["a", "b"])
+        ArrowColumn.from_u64s([10u64, 20u64])
+        ArrowColumn.Bool { values: [.Some(true), .None] }
+        ArrowColumn.Float64 { values: [.Some(1.5), .None] }
+        ArrowColumn.Variant { values: [.Some(([1u8, 0u8], [0u8])), .None] }
+        ArrowColumn.MapUtf8Float64 {
+            valid: [true, false]
+            offsets: [0i32, 1i32, 1i32]
+            keys: ["p95"]
+            values: [.Some(42.5)]
+        }
+    ]
+    let bytes = encode_ipc_stream(schema, 2u64, cols)
+    assert bytes.len() > 32u64
+    std.test.assert_eq("cont0", bytes[0u64], 0xffu8)
+    std.test.assert_eq("cont1", bytes[1u64], 0xffu8)
+    std.test.assert_eq("cont2", bytes[2u64], 0xffu8)
+    std.test.assert_eq("cont3", bytes[3u64], 0xffu8)
+    let n = bytes.len()
+    std.test.assert_eq("eos0", bytes[n - 8u64], 0xffu8)
+    std.test.assert_eq("eos1", bytes[n - 7u64], 0xffu8)
+    std.test.assert_eq("eos2", bytes[n - 6u64], 0xffu8)
+    std.test.assert_eq("eos3", bytes[n - 5u64], 0xffu8)
+    std.test.assert_eq("eos4", bytes[n - 4u64], 0x00u8)
+    std.test.assert_eq("eos5", bytes[n - 3u64], 0x00u8)
+    std.test.assert_eq("eos6", bytes[n - 2u64], 0x00u8)
+    std.test.assert_eq("eos7", bytes[n - 1u64], 0x00u8)
+}
+
+test "encode_ipc_stream zero rows" {
+    let schema = [ArrowField.of("logRef", .Utf8)]
+    let bytes = encode_ipc_stream(schema, 0u64, [])
+    let n = bytes.len()
+    assert n > 16u64
+    std.test.assert_eq("cont0", bytes[0u64], 0xffu8)
+    std.test.assert_eq("eos0", bytes[n - 8u64], 0xffu8)
+    std.test.assert_eq("eos7", bytes[n - 1u64], 0x00u8)
+}

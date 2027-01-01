@@ -384,9 +384,17 @@ priv struct RawSpanRow {
     flags: u32
     trace_state: str
     attributes: VariantBlob
+    dropped_attributes_count: u32
+    dropped_events_count: u32
+    dropped_links_count: u32
     resource_attributes: VariantBlob
+    resource_dropped_attributes_count: u32
+    resource_schema_url: str
     scope_name: str
     scope_version: str
+    scope_attributes: VariantBlob
+    scope_dropped_attributes_count: u32
+    scope_schema_url: str
     events: Vec<SpanEventRecord>
     links: Vec<SpanLinkRecord>
 }
@@ -450,7 +458,7 @@ priv fn live_get_trace(
     let tid_uuid = target_trace_id.to_uuid()
     let qb = SqlBuilder.new()
     qb.push(
-        "select span_id, parent_span_id, name, service_name, kind, start_time, end_time, status_code, status_message, flags, trace_state, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(resource.attributes))::struct(metadata blob, value blob), scope.name, scope.version from spans where trace_id = "
+        "select span_id, parent_span_id, name, service_name, kind, start_time, end_time, status_code, status_message, flags, trace_state, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(resource.attributes))::struct(metadata blob, value blob), scope.name, scope.version, coalesce(dropped_attributes_count, 0)::ubigint, coalesce(dropped_events_count, 0)::ubigint, coalesce(dropped_links_count, 0)::ubigint, coalesce(resource.dropped_attributes_count, 0)::ubigint, coalesce(resource.schema_url, ''), variant_to_parquet_variant(variant_normalize(scope.attributes))::struct(metadata blob, value blob), coalesce(scope.dropped_attributes_count, 0)::ubigint, coalesce(scope.schema_url, '') from spans where trace_id = "
     )
     qb.bind_str(tid_uuid)
     qb.push("::uuid order by start_time asc, span_id asc")
@@ -491,9 +499,17 @@ priv fn live_get_trace(
             flags: rs.get_u64(9u64, r).to_u32()
             trace_state: rs_str_or_empty(rs, 10u64, r)
             attributes: rs_variant_blob(rs, 11u64, r)
+            dropped_attributes_count: rs.get_u64(15u64, r).to_u32()
+            dropped_events_count: rs.get_u64(16u64, r).to_u32()
+            dropped_links_count: rs.get_u64(17u64, r).to_u32()
             resource_attributes: rs_variant_blob(rs, 12u64, r)
+            resource_dropped_attributes_count: rs.get_u64(18u64, r).to_u32()
+            resource_schema_url: rs_str_or_empty(rs, 19u64, r)
             scope_name: rs_str_or_empty(rs, 13u64, r)
             scope_version: rs_str_or_empty(rs, 14u64, r)
+            scope_attributes: rs_variant_blob(rs, 20u64, r)
+            scope_dropped_attributes_count: rs.get_u64(21u64, r).to_u32()
+            scope_schema_url: rs_str_or_empty(rs, 22u64, r)
             events: []
             links: []
         })
@@ -526,7 +542,7 @@ priv fn live_get_trace(
 
     let lqb = SqlBuilder.new()
     lqb.push(
-        "select span_id, linked_trace_id, linked_span_id, trace_state, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), flags from links where trace_id = "
+        "select span_id, linked_trace_id, linked_span_id, trace_state, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), flags, coalesce(dropped_attributes_count, 0)::ubigint from links where trace_id = "
     )
     lqb.bind_str(tid_uuid)
     lqb.push("::uuid order by ordinal asc")
@@ -539,6 +555,7 @@ priv fn live_get_trace(
             linked_span_id: rs_span_id(lrs, 2u64, r)
             trace_state: rs_str_or_empty(lrs, 3u64, r)
             attributes: rs_variant_blob(lrs, 4u64, r)
+            dropped_attributes_count: lrs.get_u64(6u64, r).to_u32()
             flags: lrs.get_u64(5u64, r).to_u32()
         }
         for i in 0u64..raw_rows.len() {
@@ -595,9 +612,17 @@ priv fn live_get_trace(
             flags: raw.flags
             trace_state: raw.trace_state.clone()
             attributes: raw.attributes.clone()
+            dropped_attributes_count: raw.dropped_attributes_count
+            dropped_events_count: raw.dropped_events_count
+            dropped_links_count: raw.dropped_links_count
             resource_attributes: raw.resource_attributes.clone()
+            resource_dropped_attributes_count: raw.resource_dropped_attributes_count
+            resource_schema_url: raw.resource_schema_url.clone()
             scope_name: raw.scope_name.clone()
             scope_version: raw.scope_version.clone()
+            scope_attributes: raw.scope_attributes.clone()
+            scope_dropped_attributes_count: raw.scope_dropped_attributes_count
+            scope_schema_url: raw.scope_schema_url.clone()
             events: raw.events.clone()
             links: raw.links.clone()
         })
@@ -924,6 +949,15 @@ priv struct MetricDescRow {
     metric_type_raw: str
     temporality_code: i32
     is_monotonic: bool
+    metadata: VariantBlob
+    resource_attributes: VariantBlob
+    resource_dropped_attributes_count: u32
+    resource_schema_url: str
+    scope_name: str
+    scope_version: str
+    scope_attributes: VariantBlob
+    scope_dropped_attributes_count: u32
+    scope_schema_url: str
 }
 
 priv struct RawExpRow {
@@ -1180,7 +1214,7 @@ priv fn live_get_metric(
 
     // Resolve matching metric descriptors.
     let mqb = SqlBuilder.new()
-    mqb.push("select m.id, m.name, m.description, m.unit, m.service_name, m.metric_type, m.aggregation_temporality, m.is_monotonic from metrics m where 1 = 1")
+    mqb.push("select m.id, m.name, m.description, m.unit, m.service_name, m.metric_type, m.aggregation_temporality, m.is_monotonic, variant_to_parquet_variant(variant_normalize(m.metadata))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(m.resource.attributes))::struct(metadata blob, value blob), coalesce(m.resource.dropped_attributes_count, 0)::ubigint, coalesce(m.resource.schema_url, ''), coalesce(m.scope.name, ''), coalesce(m.scope.version, ''), variant_to_parquet_variant(variant_normalize(m.scope.attributes))::struct(metadata blob, value blob), coalesce(m.scope.dropped_attributes_count, 0)::ubigint, coalesce(m.scope.schema_url, '') from metrics m where 1 = 1")
     if req.metric_id is .Some(mid) {
         mqb.push(" and m.id = ")
         mqb.bind_str(mid.to_uuid())
@@ -1219,6 +1253,15 @@ priv fn live_get_metric(
             metric_type_raw: rs_str_or_empty(mrs, 5u64, r)
             temporality_code: mrs.get_i64(6u64, r).to_i32()
             is_monotonic: mrs.get_bool(7u64, r)
+            metadata: rs_variant_blob(mrs, 8u64, r)
+            resource_attributes: rs_variant_blob(mrs, 9u64, r)
+            resource_dropped_attributes_count: mrs.get_u64(10u64, r).to_u32()
+            resource_schema_url: rs_str_or_empty(mrs, 11u64, r)
+            scope_name: rs_str_or_empty(mrs, 12u64, r)
+            scope_version: rs_str_or_empty(mrs, 13u64, r)
+            scope_attributes: rs_variant_blob(mrs, 14u64, r)
+            scope_dropped_attributes_count: mrs.get_u64(15u64, r).to_u32()
+            scope_schema_url: rs_str_or_empty(mrs, 16u64, r)
         })
     }
     let first = descs[0u64]
@@ -1226,6 +1269,8 @@ priv fn live_get_metric(
     let series_accs: Vec<SeriesBucketAcc> = []
     let out_dps: Vec<MetricDatapointSummary> = []
     let truncated = false
+    let want_dps = req.mode is .Datapoints || req.include_datapoints
+    let dp_cap = if req.include_datapoints { 5_000u64 } else { lim }
 
     // Read points strictly through the kept pure columnar `metric_points_for` table macro.
     for di in 0u64..descs.len() {
@@ -1233,7 +1278,7 @@ priv fn live_get_metric(
         let desc_metric_type = parse_metric_type(desc.metric_type_raw, desc.temporality_code, desc.is_monotonic)
         let pqb = SqlBuilder.new()
         pqb.push(
-            "select p.id, p.series_id, p.timestamp, p.start_time, p.double_value, p.int_value, p.value_type, p.count, p.sum, p.min, p.max, p.bucket_counts, p.explicit_bounds, p.scale, p.zero_count, p.zero_threshold, p.positive_bucket_offset, p.positive_bucket_counts, p.negative_bucket_offset, p.negative_bucket_counts, variant_to_parquet_variant(variant_normalize(p.attributes))::struct(metadata blob, value blob), coalesce(ms.attribute_key, '') from metric_points_for("
+            "select p.id, p.series_id, p.timestamp, p.start_time, p.double_value, p.int_value, p.value_type, p.count, p.sum, p.min, p.max, p.bucket_counts, p.explicit_bounds, p.scale, p.zero_count, p.zero_threshold, p.positive_bucket_offset, p.positive_bucket_counts, p.negative_bucket_offset, p.negative_bucket_counts, variant_to_parquet_variant(variant_normalize(p.attributes))::struct(metadata blob, value blob), coalesce(ms.attribute_key, ''), coalesce(p.flags, 0)::ubigint from metric_points_for("
         )
         pqb.bind_str(desc.metric_id.to_uuid())
         pqb.push("::uuid, ")
@@ -1258,6 +1303,7 @@ priv fn live_get_metric(
             let st_ts = ids.TimestampNs.from_u64(prs.get_u64(3u64, r))
             let attrs = rs_variant_blob(prs, 20u64, r)
             let attr_key = rs_str_or_empty(prs, 21u64, r)
+            let dp_flags = prs.get_u64(22u64, r).to_u32()
 
             let sv = scalar_value_from_cols(prs, 6u64, 5u64, 4u64, r)
             let has_scalar = !(sv is .Empty)
@@ -1266,21 +1312,41 @@ priv fn live_get_metric(
             let dp_min = rs_opt_f64(prs, 9u64, r)
             let dp_max = rs_opt_f64(prs, 10u64, r)
 
-            if req.mode is .Datapoints {
-                if out_dps.len() < lim {
+            let bcounts: Vec<u64> = if desc.metric_type_raw == "Histogram" { prs.get_u64_list(11u64, r) } else { [] }
+            let ebounds: Vec<f64> = if desc.metric_type_raw == "Histogram" { prs.get_f64_list(12u64, r) } else { [] }
+            let exp_scale: i32 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_i64(13u64, r).to_i32() } else { 0i32 }
+            let exp_zc: u64 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_u64(14u64, r) } else { 0u64 }
+            let exp_zt: f64 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_f64(15u64, r) } else { 0.0 }
+            let exp_poff: i32 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_i64(16u64, r).to_i32() } else { 0i32 }
+            let exp_pcounts: Vec<u64> = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_u64_list(17u64, r) } else { [] }
+            let exp_noff: i32 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_i64(18u64, r).to_i32() } else { 0i32 }
+            let exp_ncounts: Vec<u64> = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_u64_list(19u64, r) } else { [] }
+
+            if want_dps {
+                if out_dps.len() < dp_cap {
                     out_dps.push(MetricDatapointSummary {
                         point_id: pid
                         series_id: sid
                         timestamp: ts
                         start_time: st_ts
+                        flags: dp_flags
                         value_scalar: if has_scalar { .Some(sv) } else { .None }
                         count: dp_count
                         sum: dp_sum
                         min: dp_min
                         max: dp_max
+                        bucket_counts: bcounts.clone()
+                        explicit_bounds: ebounds.clone()
+                        scale: exp_scale
+                        zero_count: exp_zc
+                        zero_threshold: exp_zt
+                        positive_offset: exp_poff
+                        positive_counts: exp_pcounts.clone()
+                        negative_offset: exp_noff
+                        negative_counts: exp_ncounts.clone()
                         attributes: attrs.clone()
                     })
-                } else {
+                } else if req.mode is .Datapoints {
                     truncated = true
                 }
             }
@@ -1334,8 +1400,6 @@ priv fn live_get_metric(
                     value: sv
                 })
             } else if desc.metric_type_raw == "Histogram" {
-                let bcounts = prs.get_u64_list(11u64, r)
-                let ebounds = prs.get_f64_list(12u64, r)
                 series_accs[s_idx].hist_points.push(metrics_math.RawHistogramPoint {
                     timestamp: ts
                     start_time: st_ts
@@ -1345,25 +1409,18 @@ priv fn live_get_metric(
                     bucket_counts: move bcounts
                 })
             } else if desc.metric_type_raw == "ExponentialHistogram" {
-                let scale = prs.get_i64(13u64, r).to_i32()
-                let zc = prs.get_u64(14u64, r)
-                let zt = prs.get_f64(15u64, r)
-                let poff = prs.get_i64(16u64, r).to_i32()
-                let pcounts = prs.get_u64_list(17u64, r)
-                let noff = prs.get_i64(18u64, r).to_i32()
-                let ncounts = prs.get_u64_list(19u64, r)
                 series_accs[s_idx].exp_rows.push(RawExpRow {
                     timestamp: ts
                     start_time: st_ts
-                    scale: scale
+                    scale: exp_scale
                     count: dp_count ?? 0u64
                     sum: dp_sum
-                    zero_count: zc
-                    zero_threshold: zt
-                    positive_offset: poff
-                    positive_counts: move pcounts
-                    negative_offset: noff
-                    negative_counts: move ncounts
+                    zero_count: exp_zc
+                    zero_threshold: exp_zt
+                    positive_offset: exp_poff
+                    positive_counts: move exp_pcounts
+                    negative_offset: exp_noff
+                    negative_counts: move exp_ncounts
                 })
             }
         }
@@ -1403,13 +1460,24 @@ priv fn live_get_metric(
     MetricDetail {
         epoch: epoch.clone()
         commit_gen: commit_gen
+        metric_id: .Some(first.metric_id)
         name: first.name.clone()
         description: first.description.clone()
         unit: first.unit.clone()
+        service_name: first.service_name.clone()
         metric_type_raw: first.metric_type_raw.clone()
         temporality_code: first.temporality_code
         is_monotonic: first.is_monotonic
         mode: req.mode
+        metadata: first.metadata.clone()
+        resource_attributes: first.resource_attributes.clone()
+        resource_dropped_attributes_count: first.resource_dropped_attributes_count
+        resource_schema_url: first.resource_schema_url.clone()
+        scope_name: first.scope_name.clone()
+        scope_version: first.scope_version.clone()
+        scope_attributes: first.scope_attributes.clone()
+        scope_dropped_attributes_count: first.scope_dropped_attributes_count
+        scope_schema_url: first.scope_schema_url.clone()
         series: move out_series
         datapoints: move out_dps
         truncated: truncated
@@ -1425,11 +1493,13 @@ priv fn query_eval_runs(
     datasets: [str]
     query_text: Option<str>
     run_ids: [ids.EntityUuid]
+    start_time_ns: Option<u64>
+    end_time_ns: Option<u64>
     lim: u64
 ) -> (Vec<EvalRunSummary>, bool) needs { duckdb_sys.DuckDb } fails { Error } {
     let qb = SqlBuilder.new()
     qb.push(
-        "with case_agg as (select r.experiment_id, count(distinct r.case_id)::ubigint as case_count, count(*) filter (where lower(coalesce(r.status, '')) in ('pass', 'passed', 'ok', 'success'))::ubigint as passed_count, count(*) filter (where lower(coalesce(r.status, '')) in ('fail', 'failed', 'error'))::ubigint as failed_count from eval_results r group by r.experiment_id), grade_agg as (select g.experiment_id, avg(g.score) as avg_score from eval_grades g where g.score is not null group by g.experiment_id) select e.id, e.evaluation, e.name, e.source, coalesce(e.model, ''), coalesce(e.agent, ''), coalesce(e.prompt_variant, ''), e.observed_timestamp, e.duration, e.total_tokens, e.cost, coalesce(e.cost_currency, ''), coalesce(ca.case_count, 0)::ubigint, coalesce(ca.passed_count, 0)::ubigint, coalesce(ca.failed_count, 0)::ubigint, ga.avg_score from eval_experiments e left join case_agg ca on ca.experiment_id = e.id left join grade_agg ga on ga.experiment_id = e.id where 1 = 1"
+        "with case_agg as (select r.experiment_id, count(distinct r.case_id)::ubigint as case_count, count(*)::ubigint as result_count, count(*) filter (where lower(coalesce(r.status, '')) in ('pass', 'passed', 'ok', 'success'))::ubigint as passed_count, count(*) filter (where lower(coalesce(r.status, '')) in ('fail', 'failed', 'error'))::ubigint as failed_count, count(*) filter (where lower(coalesce(r.status, '')) = 'error' or (r.error_message is not null and r.error_message <> ''))::ubigint as error_count from eval_results r group by r.experiment_id), grade_agg as (select g.experiment_id, avg(g.score) as avg_score from eval_grades g where g.score is not null group by g.experiment_id), step_agg as (select s.experiment_id, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::ubigint as tool_call_count, coalesce(bool_or(lower(coalesce(s.kind, '')) = 'tool' and (lower(coalesce(s.status, '')) in ('error', 'failed', 'fail') or (s.error_message is not null and s.error_message <> ''))), false) as has_tool_error from eval_step_rows s group by s.experiment_id) select e.id, e.evaluation, e.name, e.source, coalesce(e.model, ''), coalesce(e.agent, ''), coalesce(e.prompt_variant, ''), e.observed_timestamp, e.duration, e.total_tokens, e.cost, coalesce(e.cost_currency, ''), coalesce(ca.case_count, 0)::ubigint, coalesce(ca.passed_count, 0)::ubigint, coalesce(ca.failed_count, 0)::ubigint, ga.avg_score, e.source_eval_id, e.source_path, e.start_time, e.end_time, e.input_tokens, e.output_tokens, coalesce(ca.result_count, 0)::ubigint, coalesce(ca.error_count, 0)::ubigint, coalesce(sa.tool_call_count, 0)::ubigint, coalesce(sa.has_tool_error, false), e.trace_id, e.span_id from eval_experiments e left join case_agg ca on ca.experiment_id = e.id left join grade_agg ga on ga.experiment_id = e.id left join step_agg sa on sa.experiment_id = e.id where 1 = 1"
     )
     if datasets.len > 0u64 {
         qb.push(" and e.evaluation in (")
@@ -1447,6 +1517,14 @@ priv fn query_eval_runs(
             qb.push("::uuid")
         }
         qb.push(")")
+    }
+    if start_time_ns is .Some(t0) {
+        qb.push(" and e.observed_timestamp >= ")
+        qb.bind_u64(t0)
+    }
+    if end_time_ns is .Some(t1) {
+        qb.push(" and e.observed_timestamp <= ")
+        qb.bind_u64(t1)
     }
     if query_text is .Some(q) && !q.trim().is_empty() {
         qb.push(" and (contains(lower(e.name), lower(")
@@ -1469,23 +1547,39 @@ priv fn query_eval_runs(
 
     for r in 0u64..take_rows {
         let .Some(rid) = rs_entity_uuid(rs, 0u64, r) else { continue }
+        let src_eval_id: Option<str> = if rs.is_null(16u64, r) { .None } else { .Some(rs_str_or_empty(rs, 16u64, r)) }
+        let src_path: Option<str> = if rs.is_null(17u64, r) { .None } else { .Some(rs_str_or_empty(rs, 17u64, r)) }
+        let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 18u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 19u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
         runs.push(EvalRunSummary {
             run_id: rid
             evaluation: rs_str_or_empty(rs, 1u64, r)
             name: rs_str_or_empty(rs, 2u64, r)
             source: rs_str_or_empty(rs, 3u64, r)
+            source_eval_id: move src_eval_id
+            source_path: move src_path
             model: rs_str_or_empty(rs, 4u64, r)
             agent: rs_str_or_empty(rs, 5u64, r)
             prompt_variant: rs_str_or_empty(rs, 6u64, r)
             observed_timestamp: ids.TimestampNs.from_u64(rs.get_u64(7u64, r))
+            start_time: st_ts
+            end_time: en_ts
             duration_ns: rs_opt_u64(rs, 8u64, r)
+            input_tokens: rs_opt_u64(rs, 20u64, r)
+            output_tokens: rs_opt_u64(rs, 21u64, r)
             total_tokens: rs_opt_u64(rs, 9u64, r)
             cost: rs_opt_f64(rs, 10u64, r)
             cost_currency: rs_str_or_empty(rs, 11u64, r)
             case_count: rs.get_u64(12u64, r)
+            result_count: rs.get_u64(22u64, r)
             passed_count: rs.get_u64(13u64, r)
             failed_count: rs.get_u64(14u64, r)
+            error_count: rs.get_u64(23u64, r)
             avg_score: rs_opt_f64(rs, 15u64, r)
+            tool_call_count: rs.get_u64(24u64, r)
+            has_tool_error: rs.get_bool(25u64, r)
+            trace_id: rs_trace_id(rs, 26u64, r)
+            span_id: rs_span_id(rs, 27u64, r)
         })
     }
     (move runs, truncated)
@@ -1505,7 +1599,15 @@ priv fn live_search_evals(
 
     match req.kind {
         .Runs | .Overview => {
-            let (r_list, tr) = query_eval_runs(conn, req.datasets.view_of(), req.query_text, req.run_ids.view_of(), lim)?
+            let (r_list, tr) = query_eval_runs(
+                conn
+                req.datasets.view_of()
+                req.query_text
+                req.run_ids.view_of()
+                req.start_time_ns
+                req.end_time_ns
+                lim
+            )?
             runs = move r_list
             truncated = tr
         }
@@ -1574,19 +1676,63 @@ priv fn live_search_evals(
     }
 }
 
+priv fn read_eval_steps_rows(
+    rs: duckdb_sys.ResultSet
+) -> Vec<EvalStepRecord> needs { duckdb_sys.DuckDb } {
+    let steps: Vec<EvalStepRecord> = Vec.with_capacity<EvalStepRecord>(rs.row_count())
+    for r in 0u64..rs.row_count() {
+        let .Some(sid) = rs_entity_uuid(rs, 0u64, r) else { continue }
+        let .Some(eid) = rs_entity_uuid(rs, 1u64, r) else { continue }
+        let .Some(cid) = rs_entity_uuid(rs, 2u64, r) else { continue }
+        let obs_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 16u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 17u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 18u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let src_step: Option<str> = if rs.is_null(15u64, r) { .None } else { .Some(rs_str_or_empty(rs, 15u64, r)) }
+        steps.push(EvalStepRecord {
+            step_id: sid
+            run_id: eid
+            result_id: rs_entity_uuid(rs, 14u64, r)
+            case_id: cid
+            source_step_id: move src_step
+            step_order: rs.get_u64(3u64, r).to_u32()
+            kind: rs_str_or_empty(rs, 4u64, r)
+            name: rs_str_or_empty(rs, 5u64, r)
+            status: rs_str_or_empty(rs, 6u64, r)
+            error_message: rs_str_or_empty(rs, 7u64, r)
+            observed_timestamp: obs_ts
+            start_time: st_ts
+            end_time: en_ts
+            duration_ns: rs_opt_u64(rs, 8u64, r)
+            input_tokens: rs_opt_u64(rs, 19u64, r)
+            output_tokens: rs_opt_u64(rs, 20u64, r)
+            cache_tokens: rs_opt_u64(rs, 21u64, r)
+            reasoning_tokens: rs_opt_u64(rs, 22u64, r)
+            total_tokens: rs_opt_u64(rs, 9u64, r)
+            cost: rs_opt_f64(rs, 10u64, r)
+            cost_currency: rs_str_or_empty(rs, 23u64, r)
+            trace_id: rs_trace_id(rs, 24u64, r)
+            span_id: rs_span_id(rs, 25u64, r)
+            input: rs_variant_blob(rs, 11u64, r)
+            output: rs_variant_blob(rs, 12u64, r)
+            extras: rs_variant_blob(rs, 13u64, r)
+        })
+    }
+    steps
+}
+
 priv fn live_get_eval(
     conn: session.LeasedReadHandle
     epoch: session.Epoch
     commit_gen: session.CommitGen
     req: GetEvalRequest
 ) -> EvalDetail needs { duckdb_sys.DuckDb } fails { Error } {
-    if req.run_ids.is_empty() && req.case_id.is_none() && req.step_id.is_none() {
+    if req.run_ids.is_empty() && req.case_id.is_none() && req.case_key.is_none() && req.step_id.is_none() && req.step_key.is_none() {
         fail Error.invalid("runIds, caseId, or stepId is required")
     }
-    let lim = clamp_limit(req.limit, 50u64, 100u64)
+    let lim = clamp_limit(req.limit, 50u64, 500u64)
 
     let (runs, _rtrunc): (Vec<EvalRunSummary>, bool) = if !req.run_ids.is_empty() {
-        query_eval_runs(conn, [], .None, req.run_ids.view_of(), 25u64)?
+        query_eval_runs(conn, [], .None, req.run_ids.view_of(), .None, .None, 25u64)?
     } else {
         (Vec.new<EvalRunSummary>(), false)
     }
@@ -1595,44 +1741,43 @@ priv fn live_get_eval(
     let steps: Vec<EvalStepRecord> = []
     let truncated = false
 
-    if req.step_id is .Some(st_id) {
+    let step_select = "select id, experiment_id, case_id, step_order, coalesce(kind, ''), coalesce(name, ''), coalesce(status, ''), coalesce(error_message, ''), duration, total_tokens, cost, variant_to_parquet_variant(variant_normalize(input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(output))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob), result_id, source_step_id, observed_timestamp, start_time, end_time, input_tokens, output_tokens, cache_tokens, reasoning_tokens, coalesce(cost_currency, ''), trace_id, span_id from eval_steps where 1 = 1"
+
+    if req.step_id.is_some() || req.step_key.is_some() {
         let sqb = SqlBuilder.new()
-        sqb.push(
-            "select id, experiment_id, case_id, step_order, coalesce(kind, ''), coalesce(name, ''), coalesce(status, ''), coalesce(error_message, ''), duration, total_tokens, cost, variant_to_parquet_variant(variant_normalize(input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(output))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob) from eval_steps where id = "
-        )
-        sqb.bind_str(st_id.to_uuid())
-        sqb.push("::uuid order by step_order asc limit ")
+        sqb.push(step_select)
+        if req.step_id is .Some(st_id) {
+            sqb.push(" and id = ")
+            sqb.bind_str(st_id.to_uuid())
+            sqb.push("::uuid")
+        } else if req.step_key is .Some(sk) {
+            sqb.push(" and (id::varchar = ")
+            sqb.bind_str(sk)
+            sqb.push(" or source_step_id = ")
+            sqb.bind_str(sk)
+            sqb.push(")")
+        }
+        if !req.run_ids.is_empty() {
+            sqb.push(" and experiment_id in (")
+            for i in 0u64..req.run_ids.len() {
+                if i > 0u64 { sqb.push(", ") }
+                sqb.bind_str(req.run_ids[i].to_uuid())
+                sqb.push("::uuid")
+            }
+            sqb.push(")")
+        }
+        sqb.push(" order by step_order asc limit ")
         sqb.push_u64_lit(lim)
         let srs = sqb.query(conn)?
         defer duckdb_sys.ResultSet.destroy(move srs)
-        for r in 0u64..srs.row_count() {
-            let .Some(sid) = rs_entity_uuid(srs, 0u64, r) else { continue }
-            let .Some(eid) = rs_entity_uuid(srs, 1u64, r) else { continue }
-            let .Some(cid) = rs_entity_uuid(srs, 2u64, r) else { continue }
-            steps.push(EvalStepRecord {
-                step_id: sid
-                run_id: eid
-                case_id: cid
-                step_order: srs.get_u64(3u64, r).to_u32()
-                kind: rs_str_or_empty(srs, 4u64, r)
-                name: rs_str_or_empty(srs, 5u64, r)
-                status: rs_str_or_empty(srs, 6u64, r)
-                error_message: rs_str_or_empty(srs, 7u64, r)
-                duration_ns: rs_opt_u64(srs, 8u64, r)
-                total_tokens: rs_opt_u64(srs, 9u64, r)
-                cost: rs_opt_f64(srs, 10u64, r)
-                input: rs_variant_blob(srs, 11u64, r)
-                output: rs_variant_blob(srs, 12u64, r)
-                extras: rs_variant_blob(srs, 13u64, r)
-            })
-        }
+        steps = read_eval_steps_rows(srs)
         if steps.is_empty() {
-            fail Error.not_found("eval step ${st_id.to_uuid()} not found")
+            fail Error.not_found("eval step not found")
         }
     } else {
         let iqb = SqlBuilder.new()
         iqb.push(
-            "select r.experiment_id, r.case_id, coalesce(c.name, ''), coalesce(r.status, ''), coalesce(r.error_message, ''), r.duration, r.total_tokens, r.cost, variant_to_parquet_variant(variant_normalize(c.input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(c.target))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(r.output))::struct(metadata blob, value blob), r.id from eval_results r left join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id where 1 = 1"
+            "select r.experiment_id, r.case_id, coalesce(c.name, ''), coalesce(r.status, ''), coalesce(r.error_message, ''), r.duration, r.total_tokens, r.cost, variant_to_parquet_variant(variant_normalize(c.input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(c.target))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(r.output))::struct(metadata blob, value blob), r.id, c.source_case_id, c.ordinal, variant_to_parquet_variant(variant_normalize(c.metadata))::struct(metadata blob, value blob), r.observed_timestamp, r.start_time, r.end_time, r.input_tokens, r.output_tokens, coalesce(r.cost_currency, '') from eval_results r left join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id where 1 = 1"
         )
         if !req.run_ids.is_empty() {
             iqb.push(" and r.experiment_id in (")
@@ -1647,6 +1792,14 @@ priv fn live_get_eval(
             iqb.push(" and r.case_id = ")
             iqb.bind_str(cid.to_uuid())
             iqb.push("::uuid")
+        } else if req.case_key is .Some(ck) && !ck.is_empty() {
+            iqb.push(" and (r.case_id::varchar = ")
+            iqb.bind_str(ck)
+            iqb.push(" or c.source_case_id = ")
+            iqb.bind_str(ck)
+            iqb.push(" or c.name = ")
+            iqb.bind_str(ck)
+            iqb.push(")")
         }
         iqb.push(" order by r.ordinal asc, r.case_id asc limit ")
         iqb.push_u64_lit(lim + 1u64)
@@ -1663,7 +1816,7 @@ priv fn live_get_eval(
             let grades: Vec<EvalGradeRecord> = []
             if res_id_opt is .Some(rid) {
                 let gqb = SqlBuilder.new()
-                gqb.push("select coalesce(name, ''), coalesce(grader, ''), passed, score, coalesce(explanation, '') from eval_grades where experiment_id = ")
+                gqb.push("select coalesce(name, ''), coalesce(grader, ''), passed, score, coalesce(explanation, ''), id, source_grade_id from eval_grades where experiment_id = ")
                 gqb.bind_str(eid.to_uuid())
                 gqb.push("::uuid and result_id = ")
                 gqb.bind_str(rid.to_uuid())
@@ -1671,7 +1824,10 @@ priv fn live_get_eval(
                 let grs = gqb.query(conn)?
                 defer duckdb_sys.ResultSet.destroy(move grs)
                 for gr in 0u64..grs.row_count() {
+                    let sgid: Option<str> = if grs.is_null(6u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 6u64, gr)) }
                     grades.push(EvalGradeRecord {
+                        grade_id: rs_entity_uuid(grs, 5u64, gr)
+                        source_grade_id: move sgid
                         name: rs_str_or_empty(grs, 0u64, gr)
                         grader: rs_str_or_empty(grs, 1u64, gr)
                         passed: rs_opt_bool(grs, 2u64, gr)
@@ -1681,20 +1837,65 @@ priv fn live_get_eval(
                 }
             }
 
+            let src_cid: Option<str> = if irs.is_null(12u64, r) { .None } else { .Some(rs_str_or_empty(irs, 12u64, r)) }
+            let obs_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 15u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+            let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 16u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+            let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 17u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
             items.push(EvalCaseResultRecord {
                 run_id: eid
+                result_id: res_id_opt
                 case_id: cid
+                source_case_id: move src_cid
+                ordinal: rs_opt_i64(irs, 13u64, r)
                 case_name: rs_str_or_empty(irs, 2u64, r)
                 status: rs_str_or_empty(irs, 3u64, r)
                 error_message: rs_str_or_empty(irs, 4u64, r)
+                observed_timestamp: obs_ts
+                start_time: st_ts
+                end_time: en_ts
                 duration_ns: rs_opt_u64(irs, 5u64, r)
+                input_tokens: rs_opt_u64(irs, 18u64, r)
+                output_tokens: rs_opt_u64(irs, 19u64, r)
                 total_tokens: rs_opt_u64(irs, 6u64, r)
                 cost: rs_opt_f64(irs, 7u64, r)
+                cost_currency: rs_str_or_empty(irs, 20u64, r)
                 input: rs_variant_blob(irs, 8u64, r)
                 target: rs_variant_blob(irs, 9u64, r)
+                metadata: rs_variant_blob(irs, 14u64, r)
                 output: rs_variant_blob(irs, 10u64, r)
                 grades: move grades
             })
+        }
+
+        if req.include_steps && (!items.is_empty() || !runs.is_empty()) {
+            let sqb = SqlBuilder.new()
+            sqb.push(step_select)
+            if !req.run_ids.is_empty() {
+                sqb.push(" and experiment_id in (")
+                for i in 0u64..req.run_ids.len() {
+                    if i > 0u64 { sqb.push(", ") }
+                    sqb.bind_str(req.run_ids[i].to_uuid())
+                    sqb.push("::uuid")
+                }
+                sqb.push(")")
+            }
+            if req.case_id is .Some(cid) {
+                sqb.push(" and case_id = ")
+                sqb.bind_str(cid.to_uuid())
+                sqb.push("::uuid")
+            } else if !items.is_empty() && req.case_key.is_some() {
+                sqb.push(" and case_id in (")
+                for i in 0u64..items.len() {
+                    if i > 0u64 { sqb.push(", ") }
+                    sqb.bind_str(items[i].case_id.to_uuid())
+                    sqb.push("::uuid")
+                }
+                sqb.push(")")
+            }
+            sqb.push(" order by experiment_id asc, case_id asc, step_order asc limit 2000")
+            let srs = sqb.query(conn)?
+            defer duckdb_sys.ResultSet.destroy(move srs)
+            steps = read_eval_steps_rows(srs)
         }
 
         if runs.is_empty() && items.is_empty() {
@@ -1777,5 +1978,396 @@ priv fn live_query_telemetry(
         columns: move columns
         rows: move rows
         truncated: truncated
+    }
+}
+
+
+priv fn append_time_cond(mut qb: SqlBuilder, col: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns is .Some(s) {
+        qb.push(" and ")
+        qb.push(col)
+        qb.push(" >= ")
+        qb.bind_u64(s)
+    }
+    if end_ns is .Some(e) {
+        qb.push(" and ")
+        qb.push(col)
+        qb.push(" <= ")
+        qb.bind_u64(e)
+    }
+}
+
+priv fn append_log_time_cond(mut qb: SqlBuilder, alias: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns.is_none() && end_ns.is_none() {
+        return
+    }
+    if start_ns is .Some(s) {
+        qb.push(" and greatest(")
+        qb.push(alias)
+        qb.push(".timestamp, ")
+        qb.push(alias)
+        qb.push(".observed_timestamp) >= ")
+        qb.bind_u64(s)
+    }
+    qb.push(" and ((")
+    qb.push(alias)
+    qb.push(".timestamp > 0")
+    if start_ns is .Some(s) {
+        qb.push(" and ")
+        qb.push(alias)
+        qb.push(".timestamp >= ")
+        qb.bind_u64(s)
+    }
+    if end_ns is .Some(e) {
+        qb.push(" and ")
+        qb.push(alias)
+        qb.push(".timestamp <= ")
+        qb.bind_u64(e)
+    }
+    qb.push(") or ((")
+    qb.push(alias)
+    qb.push(".timestamp is null or ")
+    qb.push(alias)
+    qb.push(".timestamp = 0)")
+    if start_ns is .Some(s) {
+        qb.push(" and ")
+        qb.push(alias)
+        qb.push(".observed_timestamp >= ")
+        qb.bind_u64(s)
+    }
+    if end_ns is .Some(e) {
+        qb.push(" and ")
+        qb.push(alias)
+        qb.push(".observed_timestamp <= ")
+        qb.bind_u64(e)
+    }
+    qb.push("))")
+}
+
+priv fn append_overview_window_ctes(
+    mut qb: SqlBuilder
+    ts_cte: str
+    start_ns: Option<u64>
+    end_ns: Option<u64>
+    target_buckets: u64
+) {
+    let clamped = if target_buckets == 0u64 {
+        48u64
+    } else if target_buckets > 200u64 {
+        200u64
+    } else {
+        target_buckets
+    }
+    qb.push(", overview_bounds as (select ")
+    match start_ns {
+        .Some(s) => {
+            qb.push("coalesce(")
+            qb.bind_u64(s)
+            qb.push("::ubigint, min(ts))")
+        }
+        .None => qb.push("min(ts)")
+    }
+    qb.push(" as start_ns, ")
+    match end_ns {
+        .Some(e) => {
+            qb.push("coalesce(")
+            qb.bind_u64(e)
+            qb.push("::ubigint, max(ts))")
+        }
+        .None => qb.push("max(ts)")
+    }
+    qb.push(" as end_ns from ")
+    qb.push(ts_cte)
+    qb.push("), overview_span as (select start_ns, end_ns, case when start_ns is not null and end_ns is not null and end_ns >= start_ns then least(end_ns::hugeint - start_ns::hugeint + 1, 9223372036854775807::hugeint)::bigint end as span_ns from overview_bounds), overview_width as (select start_ns, end_ns, case when span_ns is not null then bucket_width_ns(span_ns, ")
+    qb.push_u64_lit(clamped)
+    qb.push("::bigint) end as width_ns from overview_span)")
+}
+
+priv fn append_svc_name_filter(mut qb: SqlBuilder, alias: str, svc_opt: Option<str>) {
+    if svc_opt is .Some(svc) && !svc.is_empty() {
+        qb.push(" and ")
+        qb.push(alias)
+        qb.push(".name = ")
+        qb.bind_str(svc)
+    }
+}
+
+/// Pure-columnar multi-bucket overview query matching Go `internal/discovery/overview.go`
+/// across all four signals (`home`, `traces`, `logs`, `metrics`) with zero SQL JSON construction.
+priv fn live_overview_bubble(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: OverviewBubbleQuery
+) -> OverviewBubbleResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = SqlBuilder.new()
+    match req.signal {
+        .Home => {
+            qb.push("with overview_spans as (select sp.start_time as ts, sv.ref as service_identity, sp.trace_id, sp.status_code from spans sp join search_service_resources sr on sr.resource_id = sp.resource.id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_time_cond(mut qb, "sp.start_time", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            qb.push("), overview_logs as (select coalesce(nullif(lg.timestamp, 0), lg.observed_timestamp) as ts, sv.ref as service_identity, lg.severity_number from logs lg join search_service_resources sr on sr.resource_id = lg.resource.id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_log_time_cond(mut qb, "lg", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            qb.push("), overview_metrics as (select mp.timestamp as ts, sv.ref as service_identity from metric_points mp join search_service_resources sr on sr.resource_id = mp.resource_id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_time_cond(mut qb, "mp.timestamp", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            qb.push("), overview_timestamps as (select ts from overview_spans union all select ts from overview_logs union all select ts from overview_metrics)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            qb.push(
+                ", overview_span_buckets as (select (((os.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, os.service_identity, count(distinct os.trace_id)::ubigint as trace_count, count(*) filter (where os.status_code = 2)::ubigint as error_span_count from overview_spans os cross join overview_width ow where ow.width_ns is not null group by 1, 2), overview_log_buckets as (select (((ol.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, ol.service_identity, count(*)::ubigint as log_count, count(*) filter (where ol.severity_number between 17 and 24)::ubigint as error_log_count from overview_logs ol cross join overview_width ow where ow.width_ns is not null group by 1, 2), overview_metric_buckets as (select (((om.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, om.service_identity, count(*)::ubigint as metric_datapoint_count from overview_metrics om cross join overview_width ow where ow.width_ns is not null group by 1, 2), overview_keys as (select bucket_start, service_identity from overview_span_buckets union select bucket_start, service_identity from overview_log_buckets union select bucket_start, service_identity from overview_metric_buckets) select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, k.bucket_start, k.service_identity, sv.name, sv.namespace, coalesce(sb.trace_count, 0)::ubigint, coalesce(mb.metric_datapoint_count, 0)::ubigint, coalesce(lb.log_count, 0)::ubigint, coalesce(sb.error_span_count, 0)::ubigint, coalesce(lb.error_log_count, 0)::ubigint from overview_keys k join search_services sv on sv.ref = k.service_identity cross join overview_width ow left join overview_span_buckets sb on sb.bucket_start = k.bucket_start and sb.service_identity = k.service_identity left join overview_log_buckets lb on lb.bucket_start = k.bucket_start and lb.service_identity = k.service_identity left join overview_metric_buckets mb on mb.bucket_start = k.bucket_start and mb.service_identity = k.service_identity order by k.bucket_start, sv.namespace, sv.name, k.service_identity"
+            )
+            let rs = qb.query(conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                let tc = rs.get_u64(7u64, r)
+                let mc = rs.get_u64(8u64, r)
+                let lc = rs.get_u64(9u64, r)
+                let es = rs.get_u64(10u64, r)
+                let el = rs.get_u64(11u64, r)
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    trace_count: tc
+                    metric_datapoint_count: mc
+                    log_count: lc
+                    total_count: tc + mc + lc
+                    error_span_count: es
+                    error_log_count: el
+                    error_count: es + el
+                })
+            }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                buckets: move buckets
+            }
+        }
+        .Traces => {
+            qb.push("with overview_trace_ids as (select distinct sp.trace_id from spans sp where 1 = 1")
+            append_time_cond(mut qb, "sp.start_time", req.start_time_ns, req.end_time_ns)
+            if req.service_name is .Some(svc) && !svc.is_empty() {
+                qb.push(" and sp.service_name = ")
+                qb.bind_str(svc)
+            }
+            qb.push("), overview_trace_spans as (select sp.trace_id, sp.span_id, sp.parent_span_id, sp.start_time, sp.end_time, sp.status_code, sp.resource from spans sp join overview_trace_ids ti on ti.trace_id = sp.trace_id), overview_trace_bounds as (select sp.trace_id, min(sp.start_time) as min_start_time, max(sp.end_time) as max_end_time, bool_or(sp.status_code = 2) as has_error from overview_trace_spans sp group by sp.trace_id), overview_trace_roots as (select distinct on (sp.trace_id) sp.trace_id, sp.start_time as root_start_time, sv.ref as service_identity from overview_trace_spans sp join search_service_resources sr on sr.resource_id = sp.resource.id join search_services sv on sv.ref = sr.service_ref order by sp.trace_id, case when sp.parent_span_id is null then 0 else 1 end, sp.start_time asc nulls last, sp.span_id asc), overview_traces as (select tb.trace_id, coalesce(tr.root_start_time, tb.min_start_time) as ts, tr.service_identity, coalesce(tb.has_error, false) as has_error, case when tb.min_start_time is not null and tb.max_end_time is not null and tb.max_end_time >= tb.min_start_time then (tb.max_end_time - tb.min_start_time)::ubigint end as duration_ns from overview_trace_bounds tb join overview_trace_roots tr on tr.trace_id = tb.trace_id), overview_timestamps as (select ts from overview_traces where ts is not null)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            qb.push(
+                " select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, (((ot.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, ot.service_identity, sv.name, sv.namespace, count(*)::ubigint as trace_count, count(*) filter (where ot.has_error)::ubigint as error_count, round(median(ot.duration_ns))::ubigint as median_duration_ns, max(ot.duration_ns)::ubigint as max_duration_ns from overview_traces ot join search_services sv on sv.ref = ot.service_identity cross join overview_width ow where ow.width_ns is not null and ot.ts is not null and ot.ts >= ow.start_ns and ot.ts <= ow.end_ns group by 1, 2, 3, 4, 5, 6, 7 order by bucket_start, sv.namespace, sv.name, ot.service_identity"
+            )
+            let rs = qb.query(conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let y_max: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                let med = rs_opt_u64(rs, 9u64, r)
+                let maxd = rs_opt_u64(rs, 10u64, r)
+                if med is .Some(m) {
+                    y_max = match y_max {
+                        .None => .Some(m)
+                        .Some(cur) => .Some(if m > cur { m } else { cur })
+                    }
+                }
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    trace_count: rs.get_u64(7u64, r)
+                    error_count: rs.get_u64(8u64, r)
+                    median_duration_ns: med
+                    max_duration_ns: maxd
+                })
+            }
+            let y_min: Option<u64> = if y_max.is_some() { .Some(0u64) } else { .None }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                y_min_ns: y_min
+                y_max_ns: y_max
+                buckets: move buckets
+            }
+        }
+        .Logs => {
+            qb.push("with overview_logs as (select coalesce(nullif(lg.timestamp, 0), lg.observed_timestamp) as ts, sv.ref as service_identity, case when lg.severity_number >= 21 then 'FATAL' when lg.severity_number between 17 and 20 then 'ERROR' when lg.severity_number between 13 and 16 then 'WARN' when lg.severity_number between 9 and 12 then 'INFO' when lg.severity_number between 5 and 8 then 'DEBUG' else 'TRACE' end as severity_category from logs lg join search_service_resources sr on sr.resource_id = lg.resource.id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_log_time_cond(mut qb, "lg", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            qb.push("), overview_timestamps as (select ts from overview_logs)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            qb.push(
+                " select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, (((ol.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, ol.service_identity, sv.name, sv.namespace, ol.severity_category, count(*)::ubigint as log_count, count(*) filter (where ol.severity_category in ('ERROR', 'FATAL'))::ubigint as error_count from overview_logs ol join search_services sv on sv.ref = ol.service_identity cross join overview_width ow where ow.width_ns is not null and ol.ts >= ow.start_ns and ol.ts <= ow.end_ns group by 1, 2, 3, 4, 5, 6, 7, 8 order by bucket_start, sv.namespace, sv.name, ol.service_identity, ol.severity_category"
+            )
+            let rs = qb.query(conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    severity_category: rs_str_or_empty(rs, 7u64, r)
+                    log_count: rs.get_u64(8u64, r)
+                    error_count: rs.get_u64(9u64, r)
+                })
+            }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                buckets: move buckets
+            }
+        }
+        .Metrics => {
+            qb.push("with overview_metrics as (select mp.timestamp as ts, mp.metric_id, sv.ref as service_identity from metric_points mp join search_service_resources sr on sr.resource_id = mp.resource_id join search_services sv on sv.ref = sr.service_ref where 1 = 1")
+            append_time_cond(mut qb, "mp.timestamp", req.start_time_ns, req.end_time_ns)
+            append_svc_name_filter(mut qb, "sv", req.service_name)
+            qb.push("), overview_timestamps as (select ts from overview_metrics)")
+            append_overview_window_ctes(mut qb, "overview_timestamps", req.start_time_ns, req.end_time_ns, req.target_buckets)
+            qb.push(
+                " select ow.start_ns, ow.end_ns, ow.width_ns::ubigint, (((om.ts)::hugeint // (ow.width_ns)::hugeint) * (ow.width_ns)::hugeint)::ubigint as bucket_start, om.service_identity, sv.name, sv.namespace, count(distinct om.metric_id)::ubigint as metric_count, count(*)::ubigint as datapoint_count from overview_metrics om join search_services sv on sv.ref = om.service_identity cross join overview_width ow where ow.width_ns is not null and om.ts >= ow.start_ns and om.ts <= ow.end_ns group by 1, 2, 3, 4, 5, 6, 7 order by bucket_start, sv.namespace, sv.name, om.service_identity"
+            )
+            let rs = qb.query(conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            let start_t: Option<u64> = .None
+            let end_t: Option<u64> = .None
+            let width_t: Option<u64> = .None
+            let buckets: Vec<OverviewBubbleBucket> = Vec.with_capacity<OverviewBubbleBucket>(rs.row_count())
+            for r in 0u64..rs.row_count() {
+                if r == 0u64 {
+                    start_t = rs_opt_u64(rs, 0u64, r)
+                    end_t = rs_opt_u64(rs, 1u64, r)
+                    width_t = rs_opt_u64(rs, 2u64, r)
+                }
+                buckets.push(OverviewBubbleBucket {
+                    bucket_start: rs.get_u64(3u64, r)
+                    service_identity: rs_str_or_empty(rs, 4u64, r)
+                    service_name: rs_str_or_empty(rs, 5u64, r)
+                    service_namespace: rs_str_or_empty(rs, 6u64, r)
+                    metric_count: rs.get_u64(7u64, r)
+                    datapoint_count: rs.get_u64(8u64, r)
+                })
+            }
+            return OverviewBubbleResult {
+                epoch: epoch.clone()
+                commit_gen: commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: width_t
+                buckets: move buckets
+            }
+        }
+    }
+}
+
+/// Pure-columnar full service map query (unbounded service list + real trace/log/metric/exemplar/lastSeen
+/// counts and real parent->child edge trace/span/error counts, matching Go `internal/discovery`).
+priv fn live_service_map(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: ServiceMapQuery
+) -> ServiceMapResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = SqlBuilder.new()
+    qb.push("with resource_counts as materialized (select s.resource_id, list(distinct trace_id) as trace_ids, count(*)::ubigint as span_count, count(*) filter (where status_code = 2)::ubigint as error_span_count, max(time_ns) as last_seen from (select resource.id as resource_id, trace_id, start_time as time_ns, status_code from spans) s where 1 = 1")
+    append_time_cond(mut qb, "s.time_ns", req.start_time_ns, req.end_time_ns)
+    qb.push(" group by s.resource_id union all by name select s.resource_id, count(*)::ubigint as log_count, count(*) filter (where severity_number between 17 and 24)::ubigint as error_log_count, count(*) filter (where severity_number between 1 and 4)::ubigint as trace_log_count, count(*) filter (where severity_number between 5 and 8)::ubigint as debug_log_count, count(*) filter (where severity_number between 9 and 12)::ubigint as info_log_count, count(*) filter (where severity_number between 13 and 16)::ubigint as warn_log_count, count(*) filter (where severity_number between 17 and 20)::ubigint as error_sev_log_count, count(*) filter (where severity_number between 21 and 24)::ubigint as fatal_log_count, count(*) filter (where severity_number is null or severity_number not between 1 and 24)::ubigint as other_log_count, max(time_ns) as last_seen from (select resource.id as resource_id, timestamp, observed_timestamp, coalesce(nullif(timestamp, 0), observed_timestamp) as time_ns, severity_number from logs) s where 1 = 1")
+    append_log_time_cond(mut qb, "s", req.start_time_ns, req.end_time_ns)
+    qb.push(" group by s.resource_id union all by name select d.resource_id, list(distinct d.metric_id) as metric_ids, count(*)::ubigint as data_point_count, coalesce(sum(d.exemplar_count), 0)::ubigint as exemplar_count, max(d.timestamp) as last_seen from metric_points d where 1 = 1")
+    append_time_cond(mut qb, "d.timestamp", req.start_time_ns, req.end_time_ns)
+    qb.push(" group by d.resource_id), service_counts as (select c.* exclude(resource_id), s.ref as service_identity, s.name as service_name, s.namespace as service_namespace, s.name_kind, s.namespace_kind from resource_counts c join search_service_resources r using(resource_id) join search_services s on s.ref = r.service_ref) select c.service_identity, c.service_namespace, c.service_name, c.name_kind, c.namespace_kind, len(list_distinct(flatten(list(coalesce(c.trace_ids, []::uuid[])))))::ubigint, coalesce(sum(c.span_count), 0)::ubigint, coalesce(sum(c.error_span_count), 0)::ubigint, coalesce(sum(c.log_count), 0)::ubigint, coalesce(sum(c.error_log_count), 0)::ubigint, coalesce(sum(c.trace_log_count), 0)::ubigint, coalesce(sum(c.debug_log_count), 0)::ubigint, coalesce(sum(c.info_log_count), 0)::ubigint, coalesce(sum(c.warn_log_count), 0)::ubigint, coalesce(sum(c.error_sev_log_count), 0)::ubigint, coalesce(sum(c.fatal_log_count), 0)::ubigint, coalesce(sum(c.other_log_count), 0)::ubigint, len(list_distinct(flatten(list(coalesce(c.metric_ids, []::uuid[])))))::ubigint, coalesce(sum(c.data_point_count), 0)::ubigint, coalesce(sum(c.exemplar_count), 0)::ubigint, max(c.last_seen) from service_counts c group by c.service_identity, c.service_namespace, c.service_name, c.name_kind, c.namespace_kind order by c.service_namespace, c.service_name, c.service_identity")
+
+    let rs = qb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let services: Vec<ServiceMapNodeRecord> = Vec.with_capacity<ServiceMapNodeRecord>(rs.row_count())
+    for r in 0u64..rs.row_count() {
+        services.push(ServiceMapNodeRecord {
+            service_identity: rs_str_or_empty(rs, 0u64, r)
+            service_namespace: rs_str_or_empty(rs, 1u64, r)
+            service_name: rs_str_or_empty(rs, 2u64, r)
+            service_name_kind: rs_str_or_empty(rs, 3u64, r)
+            service_namespace_kind: rs_str_or_empty(rs, 4u64, r)
+            trace_count: rs.get_u64(5u64, r)
+            span_count: rs.get_u64(6u64, r)
+            error_span_count: rs.get_u64(7u64, r)
+            log_count: rs.get_u64(8u64, r)
+            error_log_count: rs.get_u64(9u64, r)
+            log_severity_counts: ServiceMapSeverityCounts {
+                trace: rs.get_u64(10u64, r)
+                debug: rs.get_u64(11u64, r)
+                info: rs.get_u64(12u64, r)
+                warn: rs.get_u64(13u64, r)
+                error: rs.get_u64(14u64, r)
+                fatal: rs.get_u64(15u64, r)
+                other: rs.get_u64(16u64, r)
+            }
+            metric_count: rs.get_u64(17u64, r)
+            datapoint_count: rs.get_u64(18u64, r)
+            exemplar_count: rs.get_u64(19u64, r)
+            last_seen: rs_opt_u64(rs, 20u64, r)
+        })
+    }
+
+    let cqb = SqlBuilder.new()
+    cqb.push("with selected_spans as (select s.trace_id, s.span_id, s.parent_span_id, s.status_code, sr.service_ref as identity from spans s join search_service_resources sr on sr.resource_id = s.resource.id where 1 = 1")
+    append_time_cond(mut cqb, "s.start_time", req.start_time_ns, req.end_time_ns)
+    cqb.push(") select p.identity, c.identity, count(*)::ubigint, count(distinct c.trace_id)::ubigint, count(*) filter (where c.status_code = 2)::ubigint from selected_spans c join selected_spans p on p.trace_id = c.trace_id and p.span_id = c.parent_span_id where p.identity <> c.identity group by p.identity, c.identity order by p.identity, c.identity")
+
+    let crs = cqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move crs)
+    let edges: Vec<ServiceMapEdgeRecord> = Vec.with_capacity<ServiceMapEdgeRecord>(crs.row_count())
+    for r in 0u64..crs.row_count() {
+        edges.push(ServiceMapEdgeRecord {
+            source_identity: rs_str_or_empty(crs, 0u64, r)
+            target_identity: rs_str_or_empty(crs, 1u64, r)
+            span_count: crs.get_u64(2u64, r)
+            trace_count: crs.get_u64(3u64, r)
+            error_span_count: crs.get_u64(4u64, r)
+        })
+    }
+
+    let total_services = services.len()
+    ServiceMapResult {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        services: move services
+        edges: move edges
+        total_services: total_services
     }
 }

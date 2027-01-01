@@ -1285,31 +1285,87 @@ pub fn allow_loopback_origin(
     !eq_fold_cross_site_bytes(trimmed)
 }
 
-/// Reports whether `path.Clean(path) == "/mcp"` using constant stack space and zero heap
-/// allocations (handles `//mcp`, `/mcp/`, `/./mcp`, `/a/../mcp`, `/mcp/a/..`, etc.).
-pub fn is_mcp_clean_path(path: [u8]) -> bool {
-    if path.len == 0u64 || path[0u64] != '/' {
+priv fn hex_nibble_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10u8).to_i32() }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10u8).to_i32() }
+    -1i32
+}
+
+priv fn next_percent_decoded_byte(path: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= path.len {
+        return .None
+    }
+    let c = path[pos]
+    if c == '%' {
+        if pos + 2u64 >= path.len {
+            return .None
+        }
+        let hi = hex_nibble_val(path[pos + 1u64])
+        let lo = hex_nibble_val(path[pos + 2u64])
+        if hi < 0i32 || lo < 0i32 {
+            return .None
+        }
+        pos += 3u64
+        return .Some(((hi << 4i32) | lo).to_u8())
+    }
+    pos += 1u64
+    .Some(c)
+}
+
+/// Reports whether `path.Clean(unescape(path)) == "/mcp"` using constant stack space
+/// and zero heap allocations (handles `//mcp`, `/mcp/`, `/./mcp`, `/a/../mcp`,
+/// `/mcp/a/..`, `/%6dcp`, `/%2e/mcp`, `/a/%2e%2e/mcp`, etc.).
+/// Returns `false` on malformed percent escapes.
+pub fn is_mcp_clean_path(raw_path: [u8]) -> bool {
+    let q_end: u64 = 0u64
+    while q_end < raw_path.len && raw_path[q_end] != '?' {
+        q_end += 1u64
+    }
+    let path = raw_path[0u64..q_end]
+    if path.len == 0u64 {
         return false
     }
+    let pos: u64 = 0u64
+    let .Some(first) = next_percent_decoded_byte(path, mut pos) else {
+        return false
+    }
+    if first != '/' {
+        return false
+    }
+
     let depth: u64 = 0u64
     let depth1_is_mcp: bool = false
-    let i: u64 = 0u64
-    while i < path.len {
-        while i < path.len && path[i] == '/' {
-            i += 1u64
+    let cur: Option<u8> = next_percent_decoded_byte(path, mut pos)
+    loop {
+        while cur is .Some(b) && b == '/' {
+            cur = next_percent_decoded_byte(path, mut pos)
         }
-        if i >= path.len {
+        if cur.is_none() {
+            // Check whether loop stopped due to malformed '%' before EOF.
+            if pos < path.len {
+                return false
+            }
             break
         }
-        let start = i
-        while i < path.len && path[i] != '/' {
-            i += 1u64
+        let seg_len: u64 = 0u64
+        let b0: u8 = 0u8
+        let b1: u8 = 0u8
+        let b2: u8 = 0u8
+        while cur is .Some(b) && b != '/' {
+            if seg_len == 0u64 { b0 = b }
+            else if seg_len == 1u64 { b1 = b }
+            else if seg_len == 2u64 { b2 = b }
+            seg_len += 1u64
+            cur = next_percent_decoded_byte(path, mut pos)
         }
-        let seg = path[start..i]
-        if seg.len == 1u64 && seg[0u64] == '.' {
+        if cur.is_none() && pos < path.len {
+            return false
+        }
+        if seg_len == 1u64 && b0 == '.' {
             continue
         }
-        if seg.len == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' {
+        if seg_len == 2u64 && b0 == '.' && b1 == '.' {
             if depth > 0u64 {
                 depth -= 1u64
                 if depth == 0u64 {
@@ -1319,7 +1375,7 @@ pub fn is_mcp_clean_path(path: [u8]) -> bool {
             continue
         }
         if depth == 0u64 {
-            depth1_is_mcp = bytes_eq(seg, "mcp")
+            depth1_is_mcp = seg_len == 3u64 && b0 == 'm' && b1 == 'c' && b2 == 'p'
         }
         depth += 1u64
     }

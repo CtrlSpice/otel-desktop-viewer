@@ -1,0 +1,2431 @@
+namespace mcp_server
+
+// ============================================================================
+// Pure-Blood Apache Arrow IPC V5 Frame Encoders for MCP App Canvas Blocks
+// and App-Only Drill-Down Tools (1:1 parity with desktopexporter/src/services/arrow/)
+// ============================================================================
+
+pub const DEFAULT_MAX_INLINE_ARROW_BYTES: u64 = 716_800u64
+
+priv fn opt_non_empty(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+priv fn variant_opt(vb: query.VariantBlob) -> Option<(Vec<u8>, Vec<u8>)> {
+    if vb.is_empty() {
+        .None
+    } else {
+        .Some((vb.metadata.clone(), vb.value.clone()))
+    }
+}
+
+priv fn span_status_code(st: signals.SpanStatus) -> i32 {
+    match st {
+        .Unset => 0i32
+        .Ok => 1i32
+        .Error { .. } => 2i32
+    }
+}
+
+priv fn span_status_msg(st: signals.SpanStatus) -> str {
+    match st {
+        .Error { message } => message.clone()
+        _ => ""
+    }
+}
+
+priv fn is_step_error(status: str, err_msg: str) -> bool {
+    if !err_msg.is_empty() {
+        return true
+    }
+    let up = ascii_upper(status)
+    up == "ERROR" || up == "FAILED" || up == "FAIL"
+}
+
+pub fn encode_arrow_base64(raw: [u8]) -> str {
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+pub fn arrow_base64_len(raw_len: u64) -> u64 {
+    std.enc.base64_encoded_len(raw_len, std.enc.Base64.Standard)
+}
+
+// ============================================================================
+// 1. trace_waterfall (`traceWaterfallData`)
+// ============================================================================
+
+pub fn encode_trace_waterfall_arrow(detail: query.TraceDetail) -> Vec<u8> {
+    let avail_col_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("source", .Utf8)
+            arrow_ipc.ArrowField.of("key", .Utf8)
+            arrow_ipc.ArrowField.of("count", .UInt64)
+        ]
+    }
+    let res_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("serviceName", .Utf8)
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+        ]
+    }
+    let scope_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("version", .Utf8)
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+        ]
+    }
+    let ev_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("timestamp", .UInt64)
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.variant("summaryAttributes")
+        ]
+    }
+    let span_data_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("traceState", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+            arrow_ipc.ArrowField.of("parentSpanId", .Utf8)
+            arrow_ipc.ArrowField.of("flags", .UInt32)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("kindCode", .Int32)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("endTime", .UInt64)
+            arrow_ipc.ArrowField.list_of("events", ev_type)
+            arrow_ipc.ArrowField.of("r", .UInt32)
+            arrow_ipc.ArrowField.of("s", .UInt32)
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.of("droppedEventsCount", .UInt32)
+            arrow_ipc.ArrowField.of("droppedLinksCount", .UInt32)
+            arrow_ipc.ArrowField.of("statusCodeValue", .Int32)
+            arrow_ipc.ArrowField.of("statusMessage", .Utf8)
+        ]
+    }
+    let span_node_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("spanData", span_data_type)
+            arrow_ipc.ArrowField.of("depth", .UInt32)
+            arrow_ipc.ArrowField.of("matched", .Bool)
+            arrow_ipc.ArrowField.of("salvaged", .Bool)
+            arrow_ipc.ArrowField.of("cyclePoint", .Bool)
+        ]
+    }
+    let schema = [
+        arrow_ipc.ArrowField.of("traceId", .Utf8)
+        arrow_ipc.ArrowField.list_of("availableColumns", avail_col_type)
+        arrow_ipc.ArrowField.of("traceStart", .UInt64)
+        arrow_ipc.ArrowField.list_of("resources", res_type)
+        arrow_ipc.ArrowField.list_of("scopes", scope_type)
+        arrow_ipc.ArrowField.of("unplacedSpanCount", .UInt64)
+        arrow_ipc.ArrowField.list_of("spans", span_node_type)
+    ]
+
+    let n = detail.spans.len()
+    let res_svc: Vec<str> = Vec.with_capacity<str>(n)
+    let res_drop: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sc_name: Vec<str> = Vec.with_capacity<str>(n)
+    let sc_ver: Vec<str> = Vec.with_capacity<str>(n)
+    let sc_drop: Vec<u32> = Vec.with_capacity<u32>(n)
+
+    let sp_tstate: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_sid: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_pid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let sp_flags: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_name: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_kind: Vec<i32> = Vec.with_capacity<i32>(n)
+    let sp_start: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sp_end: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sp_r: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_s: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_da: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_de: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_dl: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_sc: Vec<i32> = Vec.with_capacity<i32>(n)
+    let sp_sm: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_depth: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_matched: Vec<bool> = Vec.with_capacity<bool>(n)
+    let sp_salvaged: Vec<bool> = Vec.with_capacity<bool>(n)
+    let sp_cycle: Vec<bool> = Vec.with_capacity<bool>(n)
+
+    let ev_offsets: Vec<i32> = [0i32]
+    let ev_names: Vec<str> = []
+    let ev_ts: Vec<u64> = []
+    let ev_drop: Vec<u32> = []
+    let ev_attrs: Vec<Option<(Vec<u8>, Vec<u8>)>> = []
+
+    for i in 0u64..n {
+        let sp = detail.spans[i]
+        res_svc.push(sp.service_name.clone())
+        res_drop.push(sp.resource_dropped_attributes_count)
+        sc_name.push(sp.scope_name.clone())
+        sc_ver.push(sp.scope_version.clone())
+        sc_drop.push(sp.scope_dropped_attributes_count)
+
+        sp_tstate.push(sp.trace_state.clone())
+        sp_sid.push(sp.span_id.to_hex())
+        let pid_opt: Option<str> = match sp.parent_span_id {
+            .Some(p) => .Some(p.to_hex())
+            .None => .None
+        }
+        sp_pid.push(move pid_opt)
+        sp_flags.push(sp.flags)
+        sp_name.push(sp.name.clone())
+        sp_kind.push(sp.kind)
+        sp_start.push(sp.interval.start().as_u64())
+        sp_end.push(sp.interval.end().as_u64())
+        sp_r.push((i + 1u64).to_u32())
+        sp_s.push((i + 1u64).to_u32())
+        sp_da.push(sp.dropped_attributes_count)
+        sp_de.push(sp.dropped_events_count)
+        sp_dl.push(sp.dropped_links_count)
+        sp_sc.push(span_status_code(sp.status))
+        sp_sm.push(span_status_msg(sp.status))
+        sp_depth.push(sp.depth)
+        sp_matched.push(true)
+        sp_salvaged.push(sp.salvaged)
+        sp_cycle.push(sp.parent_link is signals.ParentLink.CycleCut { .. })
+
+        for ei in 0u64..sp.events.len() {
+            let ev = sp.events[ei]
+            ev_names.push(ev.name.clone())
+            ev_ts.push(ev.timestamp.as_u64())
+            ev_drop.push(ev.dropped_attributes_count)
+            ev_attrs.push(variant_opt(ev.attributes))
+        }
+        ev_offsets.push(ev_names.len().to_i32())
+    }
+
+    let ev_len = ev_names.len()
+    let ev_struct = arrow_ipc.ArrowColumn.struct_non_null(ev_len, [
+        arrow_ipc.ArrowColumn.from_strs(ev_names)
+        arrow_ipc.ArrowColumn.from_u64s(ev_ts)
+        arrow_ipc.ArrowColumn.from_u32s(ev_drop)
+        arrow_ipc.ArrowColumn.Variant { values: move ev_attrs }
+    ])
+    let ev_list = arrow_ipc.ArrowColumn.List {
+        valid: Vec.filled<bool>(n, true)
+        offsets: move ev_offsets
+        child: [move ev_struct]
+    }
+    let span_data_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        arrow_ipc.ArrowColumn.from_strs(sp_tstate)
+        arrow_ipc.ArrowColumn.from_strs(sp_sid)
+        arrow_ipc.ArrowColumn.Utf8 { values: move sp_pid }
+        arrow_ipc.ArrowColumn.from_u32s(sp_flags)
+        arrow_ipc.ArrowColumn.from_strs(sp_name)
+        arrow_ipc.ArrowColumn.from_i32s(sp_kind)
+        arrow_ipc.ArrowColumn.from_u64s(sp_start)
+        arrow_ipc.ArrowColumn.from_u64s(sp_end)
+        move ev_list
+        arrow_ipc.ArrowColumn.from_u32s(sp_r)
+        arrow_ipc.ArrowColumn.from_u32s(sp_s)
+        arrow_ipc.ArrowColumn.from_u32s(sp_da)
+        arrow_ipc.ArrowColumn.from_u32s(sp_de)
+        arrow_ipc.ArrowColumn.from_u32s(sp_dl)
+        arrow_ipc.ArrowColumn.from_i32s(sp_sc)
+        arrow_ipc.ArrowColumn.from_strs(sp_sm)
+    ])
+    let span_nodes_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        move span_data_col
+        arrow_ipc.ArrowColumn.from_u32s(sp_depth)
+        arrow_ipc.ArrowColumn.from_bools(sp_matched)
+        arrow_ipc.ArrowColumn.from_bools(sp_salvaged)
+        arrow_ipc.ArrowColumn.from_bools(sp_cycle)
+    ])
+
+    let empty_avail = arrow_ipc.ArrowColumn.struct_non_null(0u64, [
+        arrow_ipc.ArrowColumn.from_strs([])
+        arrow_ipc.ArrowColumn.from_strs([])
+        arrow_ipc.ArrowColumn.from_u64s([])
+    ])
+    let res_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        arrow_ipc.ArrowColumn.from_strs(res_svc)
+        arrow_ipc.ArrowColumn.from_u32s(res_drop)
+    ])
+    let scope_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        arrow_ipc.ArrowColumn.from_strs(sc_name)
+        arrow_ipc.ArrowColumn.from_strs(sc_ver)
+        arrow_ipc.ArrowColumn.from_u32s(sc_drop)
+    ])
+    let trace_start_ns: u64 = match detail.trace_start {
+        .Some(ts) => ts.as_u64()
+        .None => 0u64
+    }
+
+    let cols = [
+        arrow_ipc.ArrowColumn.from_strs([detail.trace_id.to_hex()])
+        arrow_ipc.ArrowColumn.single_list(move empty_avail, 0u64)
+        arrow_ipc.ArrowColumn.from_u64s([trace_start_ns])
+        arrow_ipc.ArrowColumn.single_list(move res_col, n)
+        arrow_ipc.ArrowColumn.single_list(move scope_col, n)
+        arrow_ipc.ArrowColumn.from_u64s([0u64])
+        arrow_ipc.ArrowColumn.single_list(move span_nodes_col, n)
+    ]
+    arrow_ipc.encode_ipc_stream(schema, 1u64, cols)
+}
+
+// ============================================================================
+// 2. trace_logs (`traceLogSummary`)
+// ============================================================================
+
+pub fn encode_trace_logs_arrow(logs: [query.LogSummary]) -> Vec<u8> {
+    let schema = [
+        arrow_ipc.ArrowField.of("logRef", .Utf8)
+        arrow_ipc.ArrowField.of("timestamp", .UInt64)
+        arrow_ipc.ArrowField.of("spanId", .Utf8)
+        arrow_ipc.ArrowField.of("severityText", .Utf8)
+        arrow_ipc.ArrowField.of("severityNumber", .Int32)
+        arrow_ipc.ArrowField.of("serviceName", .Utf8)
+        arrow_ipc.ArrowField.of("eventName", .Utf8)
+        arrow_ipc.ArrowField.of("bodyPreview", .Utf8)
+        arrow_ipc.ArrowField.of("bodyType", .Utf8)
+    ]
+    let n = logs.len
+    if n == 0u64 {
+        return arrow_ipc.encode_ipc_stream(schema, 0u64, [])
+    }
+    let refs: Vec<str> = Vec.with_capacity<str>(n)
+    let ts: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sids: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let stxt: Vec<str> = Vec.with_capacity<str>(n)
+    let snum: Vec<i32> = Vec.with_capacity<i32>(n)
+    let svcs: Vec<str> = Vec.with_capacity<str>(n)
+    let evs: Vec<str> = Vec.with_capacity<str>(n)
+    let bodies: Vec<str> = Vec.with_capacity<str>(n)
+    let btypes: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let lg = logs[i]
+        refs.push(lg.log_id.to_uuid())
+        ts.push(lg.timestamp.as_u64())
+        let sid_opt: Option<str> = match lg.span_link {
+            .Some(sl) => match sl.span_id {
+                .Some(s) => .Some(s.to_hex())
+                .None => .None
+            }
+            .None => .None
+        }
+        sids.push(move sid_opt)
+        stxt.push(lg.severity_text.clone())
+        snum.push(lg.severity.number().to_i32())
+        svcs.push(lg.service_name.clone())
+        evs.push(lg.event_name.clone())
+        if lg.body.is_empty() {
+            bodies.push("")
+            btypes.push("empty")
+        } else {
+            bodies.push(lg.body.to_text_edge())
+            btypes.push("string")
+        }
+    }
+    let cols = [
+        arrow_ipc.ArrowColumn.from_strs(refs)
+        arrow_ipc.ArrowColumn.from_u64s(ts)
+        arrow_ipc.ArrowColumn.Utf8 { values: move sids }
+        arrow_ipc.ArrowColumn.from_strs(stxt)
+        arrow_ipc.ArrowColumn.from_i32s(snum)
+        arrow_ipc.ArrowColumn.from_strs(svcs)
+        arrow_ipc.ArrowColumn.from_strs(evs)
+        arrow_ipc.ArrowColumn.from_strs(bodies)
+        arrow_ipc.ArrowColumn.from_strs(btypes)
+    ]
+    arrow_ipc.encode_ipc_stream(schema, n, cols)
+}
+
+// ============================================================================
+// 3. inspect_span (`traceData`)
+// ============================================================================
+
+pub fn encode_span_detail_arrow(detail: query.TraceDetail) -> Vec<u8> {
+    let res_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.of("schemaUrl", .Utf8)
+        ]
+    }
+    let scope_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("version", .Utf8)
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.of("schemaUrl", .Utf8)
+        ]
+    }
+    let ev_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("timestamp", .UInt64)
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+        ]
+    }
+    let target_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("serviceName", .Utf8)
+        ]
+    }
+    let link_summary_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("target", target_type)
+        ]
+    }
+    let link_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("traceId", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+            arrow_ipc.ArrowField.of("traceState", .Utf8)
+            arrow_ipc.ArrowField.of("flags", .UInt32)
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.of("summary", link_summary_type)
+        ]
+    }
+    let span_data_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("traceState", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+            arrow_ipc.ArrowField.of("parentSpanId", .Utf8)
+            arrow_ipc.ArrowField.of("flags", .UInt32)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("kindCode", .Int32)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("endTime", .UInt64)
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.list_of("events", ev_type)
+            arrow_ipc.ArrowField.list_of("links", link_type)
+            arrow_ipc.ArrowField.of("r", .UInt32)
+            arrow_ipc.ArrowField.of("s", .UInt32)
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.of("droppedEventsCount", .UInt32)
+            arrow_ipc.ArrowField.of("droppedLinksCount", .UInt32)
+            arrow_ipc.ArrowField.of("statusCodeValue", .Int32)
+            arrow_ipc.ArrowField.of("statusMessage", .Utf8)
+        ]
+    }
+    let span_node_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("spanData", span_data_type)
+            arrow_ipc.ArrowField.of("depth", .UInt32)
+            arrow_ipc.ArrowField.of("matched", .Bool)
+            arrow_ipc.ArrowField.of("salvaged", .Bool)
+            arrow_ipc.ArrowField.of("cyclePoint", .Bool)
+        ]
+    }
+    let schema = [
+        arrow_ipc.ArrowField.of("traceId", .Utf8)
+        arrow_ipc.ArrowField.of("traceStart", .UInt64)
+        arrow_ipc.ArrowField.list_of("resources", res_type)
+        arrow_ipc.ArrowField.list_of("scopes", scope_type)
+        arrow_ipc.ArrowField.of("unplacedSpanCount", .UInt64)
+        arrow_ipc.ArrowField.list_of("spans", span_node_type)
+    ]
+
+    let n = detail.spans.len()
+    let res_attrs: Vec<Option<(Vec<u8>, Vec<u8>)>> = Vec.with_capacity<Option<(Vec<u8>, Vec<u8>)>>(n)
+    let res_drop: Vec<u32> = Vec.with_capacity<u32>(n)
+    let res_url: Vec<str> = Vec.with_capacity<str>(n)
+    let sc_name: Vec<str> = Vec.with_capacity<str>(n)
+    let sc_ver: Vec<str> = Vec.with_capacity<str>(n)
+    let sc_attrs: Vec<Option<(Vec<u8>, Vec<u8>)>> = Vec.with_capacity<Option<(Vec<u8>, Vec<u8>)>>(n)
+    let sc_drop: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sc_url: Vec<str> = Vec.with_capacity<str>(n)
+
+    let sp_tstate: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_sid: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_pid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let sp_flags: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_name: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_kind: Vec<i32> = Vec.with_capacity<i32>(n)
+    let sp_start: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sp_end: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sp_attrs: Vec<Option<(Vec<u8>, Vec<u8>)>> = Vec.with_capacity<Option<(Vec<u8>, Vec<u8>)>>(n)
+    let sp_r: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_s: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_da: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_de: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_dl: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_sc: Vec<i32> = Vec.with_capacity<i32>(n)
+    let sp_sm: Vec<str> = Vec.with_capacity<str>(n)
+    let sp_depth: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sp_matched: Vec<bool> = Vec.with_capacity<bool>(n)
+    let sp_salvaged: Vec<bool> = Vec.with_capacity<bool>(n)
+    let sp_cycle: Vec<bool> = Vec.with_capacity<bool>(n)
+
+    let ev_offsets: Vec<i32> = [0i32]
+    let ev_names: Vec<str> = []
+    let ev_ts: Vec<u64> = []
+    let ev_attrs: Vec<Option<(Vec<u8>, Vec<u8>)>> = []
+    let ev_drop: Vec<u32> = []
+
+    let lk_offsets: Vec<i32> = [0i32]
+    let lk_tids: Vec<Option<str>> = []
+    let lk_sids: Vec<Option<str>> = []
+    let lk_tstates: Vec<str> = []
+    let lk_flags: Vec<u32> = []
+    let lk_attrs: Vec<Option<(Vec<u8>, Vec<u8>)>> = []
+    let lk_drop: Vec<u32> = []
+
+    for i in 0u64..n {
+        let sp = detail.spans[i]
+        res_attrs.push(variant_opt(sp.resource_attributes))
+        res_drop.push(sp.resource_dropped_attributes_count)
+        res_url.push(sp.resource_schema_url.clone())
+        sc_name.push(sp.scope_name.clone())
+        sc_ver.push(sp.scope_version.clone())
+        sc_attrs.push(variant_opt(sp.scope_attributes))
+        sc_drop.push(sp.scope_dropped_attributes_count)
+        sc_url.push(sp.scope_schema_url.clone())
+
+        sp_tstate.push(sp.trace_state.clone())
+        sp_sid.push(sp.span_id.to_hex())
+        let pid_opt: Option<str> = match sp.parent_span_id {
+            .Some(p) => .Some(p.to_hex())
+            .None => .None
+        }
+        sp_pid.push(move pid_opt)
+        sp_flags.push(sp.flags)
+        sp_name.push(sp.name.clone())
+        sp_kind.push(sp.kind)
+        sp_start.push(sp.interval.start().as_u64())
+        sp_end.push(sp.interval.end().as_u64())
+        sp_attrs.push(variant_opt(sp.attributes))
+        sp_r.push((i + 1u64).to_u32())
+        sp_s.push((i + 1u64).to_u32())
+        sp_da.push(sp.dropped_attributes_count)
+        sp_de.push(sp.dropped_events_count)
+        sp_dl.push(sp.dropped_links_count)
+        sp_sc.push(span_status_code(sp.status))
+        sp_sm.push(span_status_msg(sp.status))
+        sp_depth.push(sp.depth)
+        sp_matched.push(true)
+        sp_salvaged.push(sp.salvaged)
+        sp_cycle.push(sp.parent_link is signals.ParentLink.CycleCut { .. })
+
+        for ei in 0u64..sp.events.len() {
+            let ev = sp.events[ei]
+            ev_names.push(ev.name.clone())
+            ev_ts.push(ev.timestamp.as_u64())
+            ev_attrs.push(variant_opt(ev.attributes))
+            ev_drop.push(ev.dropped_attributes_count)
+        }
+        ev_offsets.push(ev_names.len().to_i32())
+
+        for li in 0u64..sp.links.len() {
+            let lk = sp.links[li]
+            let ltid: Option<str> = match lk.linked_trace_id { .Some(t) => .Some(t.to_hex()), .None => .None }
+            let lsid: Option<str> = match lk.linked_span_id { .Some(s) => .Some(s.to_hex()), .None => .None }
+            lk_tids.push(move ltid)
+            lk_sids.push(move lsid)
+            lk_tstates.push(lk.trace_state.clone())
+            lk_flags.push(lk.flags)
+            lk_attrs.push(variant_opt(lk.attributes))
+            lk_drop.push(lk.dropped_attributes_count)
+        }
+        lk_offsets.push(lk_tids.len().to_i32())
+    }
+
+    let ev_len = ev_names.len()
+    let ev_struct = arrow_ipc.ArrowColumn.struct_non_null(ev_len, [
+        arrow_ipc.ArrowColumn.from_strs(ev_names)
+        arrow_ipc.ArrowColumn.from_u64s(ev_ts)
+        arrow_ipc.ArrowColumn.Variant { values: move ev_attrs }
+        arrow_ipc.ArrowColumn.from_u32s(ev_drop)
+    ])
+    let ev_list = arrow_ipc.ArrowColumn.List {
+        valid: Vec.filled<bool>(n, true)
+        offsets: move ev_offsets
+        child: [move ev_struct]
+    }
+
+    let lk_len = lk_tids.len()
+    let lk_target = arrow_ipc.ArrowColumn.Struct {
+        valid: Vec.filled<bool>(lk_len, false)
+        children: [
+            arrow_ipc.ArrowColumn.from_strs(Vec.filled<str>(lk_len, ""))
+            arrow_ipc.ArrowColumn.from_strs(Vec.filled<str>(lk_len, ""))
+        ]
+    }
+    let lk_summary = arrow_ipc.ArrowColumn.struct_non_null(lk_len, [move lk_target])
+    let lk_struct = arrow_ipc.ArrowColumn.struct_non_null(lk_len, [
+        arrow_ipc.ArrowColumn.Utf8 { values: move lk_tids }
+        arrow_ipc.ArrowColumn.Utf8 { values: move lk_sids }
+        arrow_ipc.ArrowColumn.from_strs(lk_tstates)
+        arrow_ipc.ArrowColumn.from_u32s(lk_flags)
+        arrow_ipc.ArrowColumn.Variant { values: move lk_attrs }
+        arrow_ipc.ArrowColumn.from_u32s(lk_drop)
+        move lk_summary
+    ])
+    let lk_list = arrow_ipc.ArrowColumn.List {
+        valid: Vec.filled<bool>(n, true)
+        offsets: move lk_offsets
+        child: [move lk_struct]
+    }
+
+    let span_data_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        arrow_ipc.ArrowColumn.from_strs(sp_tstate)
+        arrow_ipc.ArrowColumn.from_strs(sp_sid)
+        arrow_ipc.ArrowColumn.Utf8 { values: move sp_pid }
+        arrow_ipc.ArrowColumn.from_u32s(sp_flags)
+        arrow_ipc.ArrowColumn.from_strs(sp_name)
+        arrow_ipc.ArrowColumn.from_i32s(sp_kind)
+        arrow_ipc.ArrowColumn.from_u64s(sp_start)
+        arrow_ipc.ArrowColumn.from_u64s(sp_end)
+        arrow_ipc.ArrowColumn.Variant { values: move sp_attrs }
+        move ev_list
+        move lk_list
+        arrow_ipc.ArrowColumn.from_u32s(sp_r)
+        arrow_ipc.ArrowColumn.from_u32s(sp_s)
+        arrow_ipc.ArrowColumn.from_u32s(sp_da)
+        arrow_ipc.ArrowColumn.from_u32s(sp_de)
+        arrow_ipc.ArrowColumn.from_u32s(sp_dl)
+        arrow_ipc.ArrowColumn.from_i32s(sp_sc)
+        arrow_ipc.ArrowColumn.from_strs(sp_sm)
+    ])
+    let span_nodes_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        move span_data_col
+        arrow_ipc.ArrowColumn.from_u32s(sp_depth)
+        arrow_ipc.ArrowColumn.from_bools(sp_matched)
+        arrow_ipc.ArrowColumn.from_bools(sp_salvaged)
+        arrow_ipc.ArrowColumn.from_bools(sp_cycle)
+    ])
+
+    let res_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        arrow_ipc.ArrowColumn.Variant { values: move res_attrs }
+        arrow_ipc.ArrowColumn.from_u32s(res_drop)
+        arrow_ipc.ArrowColumn.from_strs(res_url)
+    ])
+    let scope_col = arrow_ipc.ArrowColumn.struct_non_null(n, [
+        arrow_ipc.ArrowColumn.from_strs(sc_name)
+        arrow_ipc.ArrowColumn.from_strs(sc_ver)
+        arrow_ipc.ArrowColumn.Variant { values: move sc_attrs }
+        arrow_ipc.ArrowColumn.from_u32s(sc_drop)
+        arrow_ipc.ArrowColumn.from_strs(sc_url)
+    ])
+    let trace_start_ns: u64 = match detail.trace_start {
+        .Some(ts) => ts.as_u64()
+        .None => 0u64
+    }
+
+    let cols = [
+        arrow_ipc.ArrowColumn.from_strs([detail.trace_id.to_hex()])
+        arrow_ipc.ArrowColumn.from_u64s([trace_start_ns])
+        arrow_ipc.ArrowColumn.single_list(move res_col, n)
+        arrow_ipc.ArrowColumn.single_list(move scope_col, n)
+        arrow_ipc.ArrowColumn.from_u64s([0u64])
+        arrow_ipc.ArrowColumn.single_list(move span_nodes_col, n)
+    ]
+    arrow_ipc.encode_ipc_stream(schema, 1u64, cols)
+}
+
+// ============================================================================
+// 4 & 5. metric_chart (`metricView` and `metricAggregateView`)
+// ============================================================================
+
+priv fn scalar_bucket_type() -> arrow_ipc.ArrowType {
+    arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("bucketStart", .Int64)
+            arrow_ipc.ArrowField.of("sampleCount", .UInt64)
+            arrow_ipc.ArrowField.of("sum", .Float64)
+            arrow_ipc.ArrowField.of("avg", .Float64)
+            arrow_ipc.ArrowField.of("rate", .Float64)
+            arrow_ipc.ArrowField.of("slope", .Float64)
+            arrow_ipc.ArrowField.of("hasReset", .Bool)
+        ]
+    }
+}
+
+priv fn pack_scalar_buckets_col(buckets: [metrics_math.ScalarViewBucket]) -> arrow_ipc.ArrowColumn {
+    let n = buckets.len
+    let starts: Vec<i64> = Vec.with_capacity<i64>(n)
+    let cnts: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sums: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let avgs: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let rates: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let slopes: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let resets: Vec<bool> = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        let b = buckets[i]
+        starts.push(b.bucket_start_ns)
+        cnts.push(b.sample_count)
+        sums.push(b.sum)
+        avgs.push(b.avg)
+        rates.push(b.rate)
+        slopes.push(.None)
+        resets.push(b.has_reset)
+    }
+    arrow_ipc.ArrowColumn.struct_non_null(n, [
+        arrow_ipc.ArrowColumn.from_i64s(starts)
+        arrow_ipc.ArrowColumn.from_u64s(cnts)
+        arrow_ipc.ArrowColumn.Float64 { values: move sums }
+        arrow_ipc.ArrowColumn.Float64 { values: move avgs }
+        arrow_ipc.ArrowColumn.Float64 { values: move rates }
+        arrow_ipc.ArrowColumn.Float64 { values: move slopes }
+        arrow_ipc.ArrowColumn.from_bools(resets)
+    ])
+}
+
+pub fn encode_metric_view_arrow(
+    detail: query.MetricDetail
+    metric_ref: str
+    visible_series_refs: [str]
+    req_start_ns: Option<u64>
+    req_end_ns: Option<u64>
+) -> Vec<u8> {
+    let res_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.of("schemaUrl", .Utf8)
+        ]
+    }
+    let scope_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("version", .Utf8)
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.of("droppedAttributesCount", .UInt32)
+            arrow_ipc.ArrowField.of("schemaUrl", .Utf8)
+        ]
+    }
+    let ex_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("timestamp", .UInt64)
+            arrow_ipc.ArrowField.of("traceId", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+            arrow_ipc.ArrowField.variant("filteredAttributes")
+            arrow_ipc.ArrowField.of("valueType", .Utf8)
+            arrow_ipc.ArrowField.of("intValue", .Int64)
+            arrow_ipc.ArrowField.of("doubleValue", .Float64)
+        ]
+    }
+    let dp_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("timestamp", .UInt64)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("flags", .UInt32)
+            arrow_ipc.ArrowField.list_of("exemplars", ex_type)
+            arrow_ipc.ArrowField.of("exemplarCount", .UInt32)
+            arrow_ipc.ArrowField.of("metricType", .Utf8)
+            arrow_ipc.ArrowField.of("aggregationTemporalityCode", .Int32)
+            arrow_ipc.ArrowField.of("isMonotonic", .Bool)
+            arrow_ipc.ArrowField.of("valueType", .Utf8)
+            arrow_ipc.ArrowField.of("intValue", .Int64)
+            arrow_ipc.ArrowField.of("doubleValue", .Float64)
+            arrow_ipc.ArrowField.of("deltaInt", .Int64)
+            arrow_ipc.ArrowField.of("deltaDouble", .Float64)
+            arrow_ipc.ArrowField.of("isReset", .Bool)
+            arrow_ipc.ArrowField.of("count", .UInt64)
+            arrow_ipc.ArrowField.of("sum", .Float64)
+            arrow_ipc.ArrowField.of("min", .Float64)
+            arrow_ipc.ArrowField.of("max", .Float64)
+            arrow_ipc.ArrowField.of("quantiles", .MapUtf8Float64)
+            arrow_ipc.ArrowField.list_of("bucketCounts", .UInt64)
+            arrow_ipc.ArrowField.list_of("explicitBounds", .Float64)
+            arrow_ipc.ArrowField.of("scale", .Int32)
+            arrow_ipc.ArrowField.of("zeroCount", .UInt64)
+            arrow_ipc.ArrowField.of("zeroThreshold", .Float64)
+            arrow_ipc.ArrowField.of("positiveBucketOffset", .Int32)
+            arrow_ipc.ArrowField.list_of("positiveBucketCounts", .UInt64)
+            arrow_ipc.ArrowField.of("negativeBucketOffset", .Int32)
+            arrow_ipc.ArrowField.list_of("negativeBucketCounts", .UInt64)
+        ]
+    }
+    let stats_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("count", .UInt64)
+            arrow_ipc.ArrowField.of("min", .Float64)
+            arrow_ipc.ArrowField.of("max", .Float64)
+            arrow_ipc.ArrowField.of("sum", .Float64)
+            arrow_ipc.ArrowField.of("avg", .Float64)
+        ]
+    }
+    let rate_stats_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("min", .Float64)
+            arrow_ipc.ArrowField.of("max", .Float64)
+            arrow_ipc.ArrowField.of("avg", .Float64)
+        ]
+    }
+    let spark_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("timestamp", .UInt64)
+            arrow_ipc.ArrowField.of("value", .Float64)
+        ]
+    }
+    let series_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("seriesRef", .Utf8)
+            arrow_ipc.ArrowField.variant("attributes")
+            arrow_ipc.ArrowField.of("attributesComplete", .Bool)
+            arrow_ipc.ArrowField.list_of("datapoints", dp_type)
+            arrow_ipc.ArrowField.of("stats", stats_type)
+            arrow_ipc.ArrowField.of("datapointCount", .UInt64)
+            arrow_ipc.ArrowField.of("lastSeenNs", .UInt64)
+            arrow_ipc.ArrowField.list_of("views", scalar_bucket_type())
+            arrow_ipc.ArrowField.of("rateStats", rate_stats_type)
+            arrow_ipc.ArrowField.list_of("sparkline", spark_type)
+        ]
+    }
+    let bounds_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("startNs", .UInt64)
+            arrow_ipc.ArrowField.of("endNs", .UInt64)
+        ]
+    }
+    let win_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("requested", bounds_type)
+            arrow_ipc.ArrowField.of("effective", bounds_type)
+        ]
+    }
+    let bm_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("seriesBuckets", .UInt64)
+            arrow_ipc.ArrowField.of("aggregateBuckets", .UInt64)
+        ]
+    }
+    let schema = [
+        arrow_ipc.ArrowField.of("metricRef", .Utf8)
+        arrow_ipc.ArrowField.of("name", .Utf8)
+        arrow_ipc.ArrowField.of("description", .Utf8)
+        arrow_ipc.ArrowField.of("unit", .Utf8)
+        arrow_ipc.ArrowField.variant("metadata")
+        arrow_ipc.ArrowField.of("metricType", .Utf8)
+        arrow_ipc.ArrowField.of("aggregationTemporalityCode", .Int32)
+        arrow_ipc.ArrowField.of("isMonotonic", .Bool)
+        arrow_ipc.ArrowField.of("resource", res_type)
+        arrow_ipc.ArrowField.of("scope", scope_type)
+        arrow_ipc.ArrowField.of("lastSeenNs", .UInt64)
+        arrow_ipc.ArrowField.of("datapointCount", .UInt64)
+        arrow_ipc.ArrowField.of("boundsMismatch", bm_type)
+        arrow_ipc.ArrowField.of("window", win_type)
+        arrow_ipc.ArrowField.list_of("timeseries", series_type)
+    ]
+
+    // Filter series to requested/visible subset (or all if visible_series_refs is empty).
+    let chosen: Vec<query.MetricSeriesSummary> = []
+    for i in 0u64..detail.series.len() {
+        let s = detail.series[i]
+        if visible_series_refs.len == 0u64 || vec_contains_str(visible_series_refs, s.series_id.to_uuid()) {
+            chosen.push(s.clone())
+        }
+    }
+    let ns = chosen.len()
+    let total_dp_count: u64 = 0u64
+    let min_ts_opt: Option<u64> = .None
+    let max_ts_opt: Option<u64> = .None
+
+    let s_refs: Vec<str> = Vec.with_capacity<str>(ns)
+    let s_attrs: Vec<Option<(Vec<u8>, Vec<u8>)>> = Vec.with_capacity<Option<(Vec<u8>, Vec<u8>)>>(ns)
+    let s_attr_comp: Vec<bool> = Vec.filled<bool>(ns, true)
+    let s_dp_counts: Vec<u64> = Vec.with_capacity<u64>(ns)
+    let s_last_seen: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(ns)
+
+    let dp_offsets: Vec<i32> = [0i32]
+    let dp_ids: Vec<str> = []
+    let dp_ts: Vec<u64> = []
+    let dp_st: Vec<u64> = []
+    let dp_flags: Vec<u32> = []
+    let dp_ex_cnt: Vec<Option<u32>> = []
+    let dp_mtype: Vec<str> = []
+    let dp_tcode: Vec<i32> = []
+    let dp_mono: Vec<bool> = []
+    let dp_vtype: Vec<str> = []
+    let dp_ival: Vec<Option<i64>> = []
+    let dp_dval: Vec<Option<f64>> = []
+    let dp_dint: Vec<Option<i64>> = []
+    let dp_ddbl: Vec<Option<f64>> = []
+    let dp_reset: Vec<Option<bool>> = []
+    let dp_cnt: Vec<u64> = []
+    let dp_sum: Vec<Option<f64>> = []
+    let dp_min: Vec<Option<f64>> = []
+    let dp_max: Vec<Option<f64>> = []
+    let dp_bc_offsets: Vec<i32> = [0i32]
+    let dp_bc_vals: Vec<u64> = []
+    let dp_eb_offsets: Vec<i32> = [0i32]
+    let dp_eb_vals: Vec<f64> = []
+    let dp_scale: Vec<i32> = []
+    let dp_zc: Vec<u64> = []
+    let dp_zt: Vec<f64> = []
+    let dp_poff: Vec<i32> = []
+    let dp_pc_offsets: Vec<i32> = [0i32]
+    let dp_pc_vals: Vec<u64> = []
+    let dp_noff: Vec<i32> = []
+    let dp_nc_offsets: Vec<i32> = [0i32]
+    let dp_nc_vals: Vec<u64> = []
+
+    let st_valid: Vec<bool> = Vec.with_capacity<bool>(ns)
+    let st_cnt: Vec<u64> = Vec.with_capacity<u64>(ns)
+    let st_min: Vec<f64> = Vec.with_capacity<f64>(ns)
+    let st_max: Vec<f64> = Vec.with_capacity<f64>(ns)
+    let st_sum: Vec<f64> = Vec.with_capacity<f64>(ns)
+    let st_avg: Vec<f64> = Vec.with_capacity<f64>(ns)
+
+    let vw_valid: Vec<bool> = Vec.with_capacity<bool>(ns)
+    let vw_offsets: Vec<i32> = [0i32]
+    let vw_all: Vec<metrics_math.ScalarViewBucket> = []
+
+    let rs_valid: Vec<bool> = Vec.with_capacity<bool>(ns)
+    let rs_min: Vec<f64> = Vec.with_capacity<f64>(ns)
+    let rs_max: Vec<f64> = Vec.with_capacity<f64>(ns)
+    let rs_avg: Vec<f64> = Vec.with_capacity<f64>(ns)
+
+    for si in 0u64..ns {
+        let s = chosen[si]
+        let sid_str = s.series_id.to_uuid()
+        s_refs.push(sid_str.clone())
+        s_attrs.push(variant_opt(s.attributes))
+        s_dp_counts.push(s.datapoint_count)
+        total_dp_count += s.datapoint_count
+        let ls_opt: Option<u64> = match s.latest_timestamp {
+            .Some(t) => .Some(t.as_u64())
+            .None => .None
+        }
+        s_last_seen.push(ls_opt)
+        if ls_opt is .Some(t) {
+            max_ts_opt = match max_ts_opt {
+                .None => .Some(t)
+                .Some(cur) => .Some(if t > cur { t } else { cur })
+            }
+        }
+
+        let sc_n: u64 = 0u64
+        let sc_min: f64 = 0.0
+        let sc_max: f64 = 0.0
+        let sc_sum: f64 = 0.0
+        for di in 0u64..detail.datapoints.len() {
+            let dp = detail.datapoints[di]
+            if dp.series_id != s.series_id {
+                continue
+            }
+            let t = dp.timestamp.as_u64()
+            min_ts_opt = match min_ts_opt {
+                .None => .Some(t)
+                .Some(cur) => .Some(if t < cur { t } else { cur })
+            }
+            max_ts_opt = match max_ts_opt {
+                .None => .Some(t)
+                .Some(cur) => .Some(if t > cur { t } else { cur })
+            }
+            dp_ids.push(dp.point_id.to_uuid())
+            dp_ts.push(t)
+            dp_st.push(dp.start_time.as_u64())
+            dp_flags.push(dp.flags)
+            dp_ex_cnt.push(.None)
+            dp_mtype.push(detail.metric_type_raw.clone())
+            dp_tcode.push(detail.temporality_code)
+            dp_mono.push(detail.is_monotonic)
+            match dp.value_scalar {
+                .Some(.Int(v)) => {
+                    dp_vtype.push("Int")
+                    dp_ival.push(.Some(v))
+                    dp_dval.push(.None)
+                    let fv = v.to_f64()
+                    if sc_n == 0u64 { sc_min = fv; sc_max = fv } else {
+                        if fv < sc_min { sc_min = fv }
+                        if fv > sc_max { sc_max = fv }
+                    }
+                    sc_sum += fv
+                    sc_n += 1u64
+                }
+                .Some(.Double(v)) => {
+                    dp_vtype.push("Double")
+                    dp_ival.push(.None)
+                    dp_dval.push(.Some(v))
+                    if sc_n == 0u64 { sc_min = v; sc_max = v } else {
+                        if v < sc_min { sc_min = v }
+                        if v > sc_max { sc_max = v }
+                    }
+                    sc_sum += v
+                    sc_n += 1u64
+                }
+                _ => {
+                    dp_vtype.push("Empty")
+                    dp_ival.push(.None)
+                    dp_dval.push(.None)
+                }
+            }
+            dp_dint.push(.None)
+            dp_ddbl.push(.None)
+            dp_reset.push(.None)
+            dp_cnt.push(dp.count ?? 0u64)
+            dp_sum.push(dp.sum)
+            dp_min.push(dp.min)
+            dp_max.push(dp.max)
+            for k in 0u64..dp.bucket_counts.len() { dp_bc_vals.push(dp.bucket_counts[k]) }
+            dp_bc_offsets.push(dp_bc_vals.len().to_i32())
+            for k in 0u64..dp.explicit_bounds.len() { dp_eb_vals.push(dp.explicit_bounds[k]) }
+            dp_eb_offsets.push(dp_eb_vals.len().to_i32())
+            dp_scale.push(dp.scale)
+            dp_zc.push(dp.zero_count)
+            dp_zt.push(dp.zero_threshold)
+            dp_poff.push(dp.positive_offset)
+            for k in 0u64..dp.positive_counts.len() { dp_pc_vals.push(dp.positive_counts[k]) }
+            dp_pc_offsets.push(dp_pc_vals.len().to_i32())
+            dp_noff.push(dp.negative_offset)
+            for k in 0u64..dp.negative_counts.len() { dp_nc_vals.push(dp.negative_counts[k]) }
+            dp_nc_offsets.push(dp_nc_vals.len().to_i32())
+        }
+        dp_offsets.push(dp_ids.len().to_i32())
+
+        if sc_n > 0u64 {
+            st_valid.push(true)
+            st_cnt.push(sc_n)
+            st_min.push(sc_min)
+            st_max.push(sc_max)
+            st_sum.push(sc_sum)
+            st_avg.push(sc_sum / sc_n.to_f64())
+        } else {
+            st_valid.push(false)
+            st_cnt.push(0u64)
+            st_min.push(0.0)
+            st_max.push(0.0)
+            st_sum.push(0.0)
+            st_avg.push(0.0)
+        }
+
+        match s.scalar_view {
+            .Some(sv) => {
+                vw_valid.push(true)
+                for bi in 0u64..sv.buckets.len() {
+                    vw_all.push(sv.buckets[bi].clone())
+                }
+                vw_offsets.push(vw_all.len().to_i32())
+                match sv.rate_stats {
+                    .Some(rst) => {
+                        rs_valid.push(true)
+                        rs_min.push(rst.min)
+                        rs_max.push(rst.max)
+                        rs_avg.push(rst.avg)
+                    }
+                    .None => {
+                        rs_valid.push(false)
+                        rs_min.push(0.0)
+                        rs_max.push(0.0)
+                        rs_avg.push(0.0)
+                    }
+                }
+            }
+            .None => {
+                vw_valid.push(false)
+                vw_offsets.push(vw_all.len().to_i32())
+                rs_valid.push(false)
+                rs_min.push(0.0)
+                rs_max.push(0.0)
+                rs_avg.push(0.0)
+            }
+        }
+    }
+
+    let ndp = dp_ids.len()
+    let empty_ex = arrow_ipc.ArrowColumn.struct_non_null(0u64, [
+        arrow_ipc.ArrowColumn.from_u64s([])
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.Variant { values: [] }
+        arrow_ipc.ArrowColumn.from_strs([])
+        arrow_ipc.ArrowColumn.Int64 { values: [] }
+        arrow_ipc.ArrowColumn.Float64 { values: [] }
+    ])
+    let dp_struct = arrow_ipc.ArrowColumn.struct_non_null(ndp, [
+        arrow_ipc.ArrowColumn.from_strs(dp_ids)
+        arrow_ipc.ArrowColumn.from_u64s(dp_ts)
+        arrow_ipc.ArrowColumn.from_u64s(dp_st)
+        arrow_ipc.ArrowColumn.from_u32s(dp_flags)
+        arrow_ipc.ArrowColumn.empty_lists(ndp, move empty_ex)
+        arrow_ipc.ArrowColumn.UInt32 { values: move dp_ex_cnt }
+        arrow_ipc.ArrowColumn.from_strs(dp_mtype)
+        arrow_ipc.ArrowColumn.from_i32s(dp_tcode)
+        arrow_ipc.ArrowColumn.from_bools(dp_mono)
+        arrow_ipc.ArrowColumn.from_strs(dp_vtype)
+        arrow_ipc.ArrowColumn.Int64 { values: move dp_ival }
+        arrow_ipc.ArrowColumn.Float64 { values: move dp_dval }
+        arrow_ipc.ArrowColumn.Int64 { values: move dp_dint }
+        arrow_ipc.ArrowColumn.Float64 { values: move dp_ddbl }
+        arrow_ipc.ArrowColumn.Bool { values: move dp_reset }
+        arrow_ipc.ArrowColumn.from_u64s(dp_cnt)
+        arrow_ipc.ArrowColumn.Float64 { values: move dp_sum }
+        arrow_ipc.ArrowColumn.Float64 { values: move dp_min }
+        arrow_ipc.ArrowColumn.Float64 { values: move dp_max }
+        arrow_ipc.ArrowColumn.MapUtf8Float64 {
+            valid: Vec.filled<bool>(ndp, false)
+            offsets: Vec.filled<i32>(ndp + 1u64, 0i32)
+            keys: []
+            values: []
+        }
+        arrow_ipc.ArrowColumn.List {
+            valid: Vec.filled<bool>(ndp, true)
+            offsets: move dp_bc_offsets
+            child: [arrow_ipc.ArrowColumn.from_u64s(dp_bc_vals)]
+        }
+        arrow_ipc.ArrowColumn.List {
+            valid: Vec.filled<bool>(ndp, true)
+            offsets: move dp_eb_offsets
+            child: [arrow_ipc.ArrowColumn.from_f64s(dp_eb_vals)]
+        }
+        arrow_ipc.ArrowColumn.from_i32s(dp_scale)
+        arrow_ipc.ArrowColumn.from_u64s(dp_zc)
+        arrow_ipc.ArrowColumn.from_f64s(dp_zt)
+        arrow_ipc.ArrowColumn.from_i32s(dp_poff)
+        arrow_ipc.ArrowColumn.List {
+            valid: Vec.filled<bool>(ndp, true)
+            offsets: move dp_pc_offsets
+            child: [arrow_ipc.ArrowColumn.from_u64s(dp_pc_vals)]
+        }
+        arrow_ipc.ArrowColumn.from_i32s(dp_noff)
+        arrow_ipc.ArrowColumn.List {
+            valid: Vec.filled<bool>(ndp, true)
+            offsets: move dp_nc_offsets
+            child: [arrow_ipc.ArrowColumn.from_u64s(dp_nc_vals)]
+        }
+    ])
+
+    let empty_spark = arrow_ipc.ArrowColumn.struct_non_null(0u64, [
+        arrow_ipc.ArrowColumn.from_u64s([])
+        arrow_ipc.ArrowColumn.from_f64s([])
+    ])
+    let series_struct = arrow_ipc.ArrowColumn.struct_non_null(ns, [
+        arrow_ipc.ArrowColumn.from_strs(s_refs)
+        arrow_ipc.ArrowColumn.Variant { values: move s_attrs }
+        arrow_ipc.ArrowColumn.from_bools(s_attr_comp)
+        arrow_ipc.ArrowColumn.List {
+            valid: Vec.filled<bool>(ns, true)
+            offsets: move dp_offsets
+            child: [move dp_struct]
+        }
+        arrow_ipc.ArrowColumn.Struct {
+            valid: move st_valid
+            children: [
+                arrow_ipc.ArrowColumn.from_u64s(st_cnt)
+                arrow_ipc.ArrowColumn.from_f64s(st_min)
+                arrow_ipc.ArrowColumn.from_f64s(st_max)
+                arrow_ipc.ArrowColumn.from_f64s(st_sum)
+                arrow_ipc.ArrowColumn.from_f64s(st_avg)
+            ]
+        }
+        arrow_ipc.ArrowColumn.from_u64s(s_dp_counts)
+        arrow_ipc.ArrowColumn.UInt64 { values: move s_last_seen }
+        arrow_ipc.ArrowColumn.List {
+            valid: move vw_valid
+            offsets: move vw_offsets
+            child: [pack_scalar_buckets_col(vw_all.view_of())]
+        }
+        arrow_ipc.ArrowColumn.Struct {
+            valid: move rs_valid
+            children: [
+                arrow_ipc.ArrowColumn.from_f64s(rs_min)
+                arrow_ipc.ArrowColumn.from_f64s(rs_max)
+                arrow_ipc.ArrowColumn.from_f64s(rs_avg)
+            ]
+        }
+        arrow_ipc.ArrowColumn.null_list(ns, move empty_spark)
+    ])
+
+    let temp_col: Option<i32> = if detail.metric_type_raw == "Gauge" { .None } else { .Some(detail.temporality_code) }
+    let mono_col: Option<bool> = if detail.metric_type_raw == "Sum" { .Some(detail.is_monotonic) } else { .None }
+
+    let res_col = arrow_ipc.ArrowColumn.struct_non_null(1u64, [
+        arrow_ipc.ArrowColumn.Variant { values: [variant_opt(detail.resource_attributes)] }
+        arrow_ipc.ArrowColumn.from_u32s([detail.resource_dropped_attributes_count])
+        arrow_ipc.ArrowColumn.from_strs([detail.resource_schema_url.clone()])
+    ])
+    let scope_col = arrow_ipc.ArrowColumn.struct_non_null(1u64, [
+        arrow_ipc.ArrowColumn.from_strs([detail.scope_name.clone()])
+        arrow_ipc.ArrowColumn.from_strs([detail.scope_version.clone()])
+        arrow_ipc.ArrowColumn.Variant { values: [variant_opt(detail.scope_attributes)] }
+        arrow_ipc.ArrowColumn.from_u32s([detail.scope_dropped_attributes_count])
+        arrow_ipc.ArrowColumn.from_strs([detail.scope_schema_url.clone()])
+    ])
+    let bm_col = arrow_ipc.ArrowColumn.Struct {
+        valid: [false]
+        children: [
+            arrow_ipc.ArrowColumn.from_u64s([0u64])
+            arrow_ipc.ArrowColumn.from_u64s([0u64])
+        ]
+    }
+    let req_bounds = arrow_ipc.ArrowColumn.struct_non_null(1u64, [
+        arrow_ipc.ArrowColumn.UInt64 { values: [req_start_ns] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [req_end_ns] }
+    ])
+    let eff_bounds = arrow_ipc.ArrowColumn.struct_non_null(1u64, [
+        arrow_ipc.ArrowColumn.UInt64 { values: [min_ts_opt] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [max_ts_opt] }
+    ])
+    let win_col = arrow_ipc.ArrowColumn.struct_non_null(1u64, [move req_bounds, move eff_bounds])
+
+    let cols = [
+        arrow_ipc.ArrowColumn.from_strs([metric_ref.clone()])
+        arrow_ipc.ArrowColumn.from_strs([detail.name.clone()])
+        arrow_ipc.ArrowColumn.from_strs([detail.description.clone()])
+        arrow_ipc.ArrowColumn.from_strs([detail.unit.clone()])
+        arrow_ipc.ArrowColumn.Variant { values: [variant_opt(detail.metadata)] }
+        arrow_ipc.ArrowColumn.from_strs([detail.metric_type_raw.clone()])
+        arrow_ipc.ArrowColumn.Int32 { values: [temp_col] }
+        arrow_ipc.ArrowColumn.Bool { values: [mono_col] }
+        move res_col
+        move scope_col
+        arrow_ipc.ArrowColumn.UInt64 { values: [max_ts_opt] }
+        arrow_ipc.ArrowColumn.from_u64s([total_dp_count])
+        move bm_col
+        move win_col
+        arrow_ipc.ArrowColumn.single_list(move series_struct, ns)
+    ]
+    arrow_ipc.encode_ipc_stream(schema, 1u64, cols)
+}
+
+pub fn encode_metric_aggregate_arrow(
+    detail: query.MetricDetail
+    visible_series_refs: [str]
+) -> Vec<u8> {
+    let agg_bucket_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("timestamp", .UInt64)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("count", .UInt64)
+            arrow_ipc.ArrowField.of("sum", .Float64)
+            arrow_ipc.ArrowField.of("min", .Float64)
+            arrow_ipc.ArrowField.of("max", .Float64)
+            arrow_ipc.ArrowField.of("quantiles", .MapUtf8Float64)
+            arrow_ipc.ArrowField.list_of("explicitBounds", .Float64)
+            arrow_ipc.ArrowField.list_of("bucketCounts", .UInt64)
+            arrow_ipc.ArrowField.of("scale", .Int32)
+            arrow_ipc.ArrowField.of("zeroThreshold", .Float64)
+            arrow_ipc.ArrowField.of("zeroCount", .UInt64)
+            arrow_ipc.ArrowField.of("positiveBucketOffset", .Int32)
+            arrow_ipc.ArrowField.list_of("positiveBucketCounts", .UInt64)
+            arrow_ipc.ArrowField.of("negativeBucketOffset", .Int32)
+            arrow_ipc.ArrowField.list_of("negativeBucketCounts", .UInt64)
+        ]
+    }
+    let scalar_agg_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.list_of("selected", scalar_bucket_type())
+            arrow_ipc.ArrowField.list_of("all", scalar_bucket_type())
+        ]
+    }
+    let schema = [
+        arrow_ipc.ArrowField.list_of("aggregate", agg_bucket_type)
+        arrow_ipc.ArrowField.of("scalarAggregate", scalar_agg_type)
+    ]
+
+    let is_hist = detail.metric_type_raw == "Histogram" || detail.metric_type_raw == "ExponentialHistogram"
+    if is_hist {
+        let b_ts: Vec<u64> = []
+        let b_st: Vec<u64> = []
+        let b_cnt: Vec<u64> = []
+        let b_sum: Vec<Option<f64>> = []
+        let b_min: Vec<Option<f64>> = []
+        let b_max: Vec<Option<f64>> = []
+        let q_valid: Vec<bool> = []
+        let q_offsets: Vec<i32> = [0i32]
+        let q_keys: Vec<str> = []
+        let q_vals: Vec<Option<f64>> = []
+        let eb_valid: Vec<bool> = []
+        let eb_offsets: Vec<i32> = [0i32]
+        let eb_vals: Vec<f64> = []
+        let bc_valid: Vec<bool> = []
+        let bc_offsets: Vec<i32> = [0i32]
+        let bc_vals: Vec<u64> = []
+        let b_scale: Vec<i32> = []
+        let b_zt: Vec<f64> = []
+        let b_zc: Vec<u64> = []
+        let b_poff: Vec<i32> = []
+        let pc_offsets: Vec<i32> = [0i32]
+        let pc_vals: Vec<u64> = []
+        let b_noff: Vec<i32> = []
+        let nc_offsets: Vec<i32> = [0i32]
+        let nc_vals: Vec<u64> = []
+
+        for di in 0u64..detail.datapoints.len() {
+            let dp = detail.datapoints[di]
+            if visible_series_refs.len > 0u64 && !vec_contains_str(visible_series_refs, dp.series_id.to_uuid()) {
+                continue
+            }
+            b_ts.push(dp.timestamp.as_u64())
+            b_st.push(dp.start_time.as_u64())
+            b_cnt.push(dp.count ?? 0u64)
+            b_sum.push(dp.sum)
+            b_min.push(dp.min)
+            b_max.push(dp.max)
+            q_valid.push(true)
+            // Attach computed series quantiles when available.
+            for si in 0u64..detail.series.len() {
+                if detail.series[si].series_id == dp.series_id {
+                    for qi in 0u64..detail.series[si].quantiles.len() {
+                        let mq = detail.series[si].quantiles[qi]
+                        q_keys.push("p${(mq.q * 100.0).to_u64()}")
+                        q_vals.push(mq.value)
+                    }
+                    break
+                }
+            }
+            q_offsets.push(q_keys.len().to_i32())
+            if detail.metric_type_raw == "Histogram" {
+                eb_valid.push(true)
+                for k in 0u64..dp.explicit_bounds.len() { eb_vals.push(dp.explicit_bounds[k]) }
+                eb_offsets.push(eb_vals.len().to_i32())
+                bc_valid.push(true)
+                for k in 0u64..dp.bucket_counts.len() { bc_vals.push(dp.bucket_counts[k]) }
+                bc_offsets.push(bc_vals.len().to_i32())
+            } else {
+                eb_valid.push(false)
+                eb_offsets.push(eb_vals.len().to_i32())
+                bc_valid.push(false)
+                bc_offsets.push(bc_vals.len().to_i32())
+            }
+            b_scale.push(dp.scale)
+            b_zt.push(dp.zero_threshold)
+            b_zc.push(dp.zero_count)
+            b_poff.push(dp.positive_offset)
+            for k in 0u64..dp.positive_counts.len() { pc_vals.push(dp.positive_counts[k]) }
+            pc_offsets.push(pc_vals.len().to_i32())
+            b_noff.push(dp.negative_offset)
+            for k in 0u64..dp.negative_counts.len() { nc_vals.push(dp.negative_counts[k]) }
+            nc_offsets.push(nc_vals.len().to_i32())
+        }
+
+        let nb = b_ts.len()
+        let agg_struct = arrow_ipc.ArrowColumn.struct_non_null(nb, [
+            arrow_ipc.ArrowColumn.from_u64s(b_ts)
+            arrow_ipc.ArrowColumn.from_u64s(b_st)
+            arrow_ipc.ArrowColumn.from_u64s(b_cnt)
+            arrow_ipc.ArrowColumn.Float64 { values: move b_sum }
+            arrow_ipc.ArrowColumn.Float64 { values: move b_min }
+            arrow_ipc.ArrowColumn.Float64 { values: move b_max }
+            arrow_ipc.ArrowColumn.MapUtf8Float64 {
+                valid: move q_valid
+                offsets: move q_offsets
+                keys: move q_keys
+                values: move q_vals
+            }
+            arrow_ipc.ArrowColumn.List {
+                valid: move eb_valid
+                offsets: move eb_offsets
+                child: [arrow_ipc.ArrowColumn.from_f64s(eb_vals)]
+            }
+            arrow_ipc.ArrowColumn.List {
+                valid: move bc_valid
+                offsets: move bc_offsets
+                child: [arrow_ipc.ArrowColumn.from_u64s(bc_vals)]
+            }
+            arrow_ipc.ArrowColumn.from_i32s(b_scale)
+            arrow_ipc.ArrowColumn.from_f64s(b_zt)
+            arrow_ipc.ArrowColumn.from_u64s(b_zc)
+            arrow_ipc.ArrowColumn.from_i32s(b_poff)
+            arrow_ipc.ArrowColumn.List {
+                valid: Vec.filled<bool>(nb, true)
+                offsets: move pc_offsets
+                child: [arrow_ipc.ArrowColumn.from_u64s(pc_vals)]
+            }
+            arrow_ipc.ArrowColumn.from_i32s(b_noff)
+            arrow_ipc.ArrowColumn.List {
+                valid: Vec.filled<bool>(nb, true)
+                offsets: move nc_offsets
+                child: [arrow_ipc.ArrowColumn.from_u64s(nc_vals)]
+            }
+        ])
+        let null_scalar = arrow_ipc.ArrowColumn.Struct {
+            valid: [false]
+            children: [
+                arrow_ipc.ArrowColumn.empty_lists(1u64, pack_scalar_buckets_col([]))
+                arrow_ipc.ArrowColumn.empty_lists(1u64, pack_scalar_buckets_col([]))
+            ]
+        }
+        return arrow_ipc.encode_ipc_stream(schema, 1u64, [
+            arrow_ipc.ArrowColumn.single_list(move agg_struct, nb)
+            move null_scalar
+        ])
+    }
+
+    // Scalar aggregate across series.
+    let all_buckets: Vec<metrics_math.ScalarViewBucket> = []
+    for si in 0u64..detail.series.len() {
+        let s = detail.series[si]
+        if visible_series_refs.len > 0u64 && !vec_contains_str(visible_series_refs, s.series_id.to_uuid()) {
+            continue
+        }
+        if s.scalar_view is .Some(sv) {
+            for bi in 0u64..sv.buckets.len() {
+                all_buckets.push(sv.buckets[bi].clone())
+            }
+        }
+    }
+    let empty_agg = arrow_ipc.ArrowColumn.struct_non_null(0u64, [
+        arrow_ipc.ArrowColumn.from_u64s([])
+        arrow_ipc.ArrowColumn.from_u64s([])
+        arrow_ipc.ArrowColumn.from_u64s([])
+        arrow_ipc.ArrowColumn.Float64 { values: [] }
+        arrow_ipc.ArrowColumn.Float64 { values: [] }
+        arrow_ipc.ArrowColumn.Float64 { values: [] }
+        arrow_ipc.ArrowColumn.MapUtf8Float64 { valid: [], offsets: [0i32], keys: [], values: [] }
+        arrow_ipc.ArrowColumn.empty_lists(0u64, arrow_ipc.ArrowColumn.from_f64s([]))
+        arrow_ipc.ArrowColumn.empty_lists(0u64, arrow_ipc.ArrowColumn.from_u64s([]))
+        arrow_ipc.ArrowColumn.from_i32s([])
+        arrow_ipc.ArrowColumn.from_f64s([])
+        arrow_ipc.ArrowColumn.from_u64s([])
+        arrow_ipc.ArrowColumn.from_i32s([])
+        arrow_ipc.ArrowColumn.empty_lists(0u64, arrow_ipc.ArrowColumn.from_u64s([]))
+        arrow_ipc.ArrowColumn.from_i32s([])
+        arrow_ipc.ArrowColumn.empty_lists(0u64, arrow_ipc.ArrowColumn.from_u64s([]))
+    ])
+    let scalar_agg = arrow_ipc.ArrowColumn.struct_non_null(1u64, [
+        arrow_ipc.ArrowColumn.single_list(pack_scalar_buckets_col([]), 0u64)
+        arrow_ipc.ArrowColumn.single_list(pack_scalar_buckets_col(all_buckets.view_of()), all_buckets.len())
+    ])
+    arrow_ipc.encode_ipc_stream(schema, 1u64, [
+        arrow_ipc.ArrowColumn.null_list(1u64, move empty_agg)
+        move scalar_agg
+    ])
+}
+
+// ============================================================================
+// 6, 7, 8, 9. Evals Arrow Encoders (`evalRunSummaries`, `evalRunView`,
+//             `evalCaseDetail`, `evalStepDetail`)
+// ============================================================================
+
+priv fn full_grade_fields(include_run_result: bool) -> Vec<arrow_ipc.ArrowField> {
+    let f: Vec<arrow_ipc.ArrowField> = []
+    if include_run_result {
+        f.push(arrow_ipc.ArrowField.of("runID", .Utf8))
+        f.push(arrow_ipc.ArrowField.of("resultID", .Utf8))
+    }
+    f.push(arrow_ipc.ArrowField.of("id", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("sourceGradeID", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("name", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("rawName", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("grader", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("passed", .Bool))
+    f.push(arrow_ipc.ArrowField.of("score", .Float64))
+    f.push(arrow_ipc.ArrowField.of("explanation", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("traceId", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("spanId", .Utf8))
+    f.push(arrow_ipc.ArrowField.of("observedTimestamp", .UInt64))
+    f.push(arrow_ipc.ArrowField.variant("extras"))
+    f
+}
+
+priv fn eval_run_summary_fields(include_trace_span: bool) -> Vec<arrow_ipc.ArrowField> {
+    let f: Vec<arrow_ipc.ArrowField> = [
+        arrow_ipc.ArrowField.of("id", .Utf8)
+        arrow_ipc.ArrowField.of("evaluation", .Utf8)
+        arrow_ipc.ArrowField.of("name", .Utf8)
+        arrow_ipc.ArrowField.of("source", .Utf8)
+        arrow_ipc.ArrowField.of("sourceEvalID", .Utf8)
+        arrow_ipc.ArrowField.of("sourcePath", .Utf8)
+        arrow_ipc.ArrowField.of("model", .Utf8)
+        arrow_ipc.ArrowField.of("agent", .Utf8)
+        arrow_ipc.ArrowField.of("promptVariant", .Utf8)
+        arrow_ipc.ArrowField.of("observedTimestamp", .UInt64)
+        arrow_ipc.ArrowField.of("startTime", .UInt64)
+        arrow_ipc.ArrowField.of("endTime", .UInt64)
+        arrow_ipc.ArrowField.of("duration", .UInt64)
+        arrow_ipc.ArrowField.of("inputTokens", .UInt64)
+        arrow_ipc.ArrowField.of("outputTokens", .UInt64)
+        arrow_ipc.ArrowField.of("totalTokens", .UInt64)
+        arrow_ipc.ArrowField.of("totalCost", .Float64)
+        arrow_ipc.ArrowField.of("costCurrency", .Utf8)
+        arrow_ipc.ArrowField.list_of("summaryGrades", arrow_ipc.ArrowType.Struct { fields: full_grade_fields(false) })
+        arrow_ipc.ArrowField.of("caseCount", .UInt64)
+        arrow_ipc.ArrowField.of("resultCount", .UInt64)
+        arrow_ipc.ArrowField.of("repeatCount", .UInt64)
+        arrow_ipc.ArrowField.of("passedCount", .UInt64)
+        arrow_ipc.ArrowField.of("failedCount", .UInt64)
+        arrow_ipc.ArrowField.of("errorCount", .UInt64)
+        arrow_ipc.ArrowField.of("hasPassRule", .Bool)
+        arrow_ipc.ArrowField.of("hasError", .Bool)
+        arrow_ipc.ArrowField.of("passRate", .Float64)
+        arrow_ipc.ArrowField.of("passAt1", .Float64)
+        arrow_ipc.ArrowField.of("passPowK", .Float64)
+        arrow_ipc.ArrowField.of("passAtK", .Float64)
+        arrow_ipc.ArrowField.of("toolCallCount", .UInt64)
+        arrow_ipc.ArrowField.of("hasToolError", .Bool)
+        arrow_ipc.ArrowField.of("primaryMetricName", .Utf8)
+        arrow_ipc.ArrowField.of("primaryMetricMean", .Float64)
+    ]
+    if include_trace_span {
+        f.push(arrow_ipc.ArrowField.of("traceId", .Utf8))
+        f.push(arrow_ipc.ArrowField.of("spanId", .Utf8))
+    }
+    f
+}
+
+priv fn pack_eval_run_summary_cols(runs: [query.EvalRunSummary], include_trace_span: bool) -> Vec<arrow_ipc.ArrowColumn> {
+    let n = runs.len
+    let ids_v: Vec<str> = Vec.with_capacity<str>(n)
+    let evals_v: Vec<str> = Vec.with_capacity<str>(n)
+    let names_v: Vec<str> = Vec.with_capacity<str>(n)
+    let sources_v: Vec<str> = Vec.with_capacity<str>(n)
+    let src_eids: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let src_paths: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let models_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let agents_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let prompts_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let obs_ts: Vec<u64> = Vec.with_capacity<u64>(n)
+    let st_ts: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let en_ts: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let durs: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let in_toks: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let out_toks: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let tot_toks: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let costs: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let currs: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let c_cnt: Vec<u64> = Vec.with_capacity<u64>(n)
+    let r_cnt: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rep_cnt: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let p_cnt: Vec<u64> = Vec.with_capacity<u64>(n)
+    let f_cnt: Vec<u64> = Vec.with_capacity<u64>(n)
+    let e_cnt: Vec<u64> = Vec.with_capacity<u64>(n)
+    let has_pr: Vec<bool> = Vec.with_capacity<bool>(n)
+    let has_err: Vec<bool> = Vec.with_capacity<bool>(n)
+    let prate: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let pat1: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let ppowk: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let patk: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let t_cnt: Vec<u64> = Vec.with_capacity<u64>(n)
+    let has_terr: Vec<bool> = Vec.with_capacity<bool>(n)
+    let pm_name: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let pm_mean: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let tids: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let sids: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+
+    for i in 0u64..n {
+        let r = runs[i]
+        ids_v.push(r.run_id.to_uuid())
+        evals_v.push(r.evaluation.clone())
+        names_v.push(r.name.clone())
+        sources_v.push(r.source.clone())
+        src_eids.push(r.source_eval_id.clone())
+        src_paths.push(r.source_path.clone())
+        models_v.push(opt_non_empty(r.model))
+        agents_v.push(opt_non_empty(r.agent))
+        prompts_v.push(opt_non_empty(r.prompt_variant))
+        obs_ts.push(r.observed_timestamp.as_u64())
+        st_ts.push(match r.start_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        en_ts.push(match r.end_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        durs.push(r.duration_ns)
+        in_toks.push(r.input_tokens)
+        out_toks.push(r.output_tokens)
+        tot_toks.push(r.total_tokens)
+        costs.push(r.cost)
+        currs.push(opt_non_empty(r.cost_currency))
+        c_cnt.push(r.case_count)
+        let eff_rc = if r.result_count > 0u64 { r.result_count } else { r.case_count }
+        r_cnt.push(eff_rc)
+        rep_cnt.push(if r.case_count > 0u64 { .Some(eff_rc / r.case_count) } else { .None })
+        p_cnt.push(r.passed_count)
+        f_cnt.push(r.failed_count)
+        e_cnt.push(r.error_count)
+        let denom = r.passed_count + r.failed_count
+        has_pr.push(denom > 0u64)
+        has_err.push(r.error_count > 0u64)
+        let rate_opt: Option<f64> = if denom > 0u64 { .Some(r.passed_count.to_f64() / denom.to_f64()) } else { .None }
+        prate.push(rate_opt)
+        pat1.push(rate_opt)
+        ppowk.push(rate_opt)
+        patk.push(rate_opt)
+        t_cnt.push(r.tool_call_count)
+        has_terr.push(r.has_tool_error)
+        if r.avg_score is .Some(sc) {
+            pm_name.push(.Some("score"))
+            pm_mean.push(.Some(sc))
+        } else {
+            pm_name.push(.None)
+            pm_mean.push(.None)
+        }
+        tids.push(match r.trace_id { .Some(t) => .Some(t.to_hex()), .None => .None })
+        sids.push(match r.span_id { .Some(s) => .Some(s.to_hex()), .None => .None })
+    }
+
+    let empty_grade = arrow_ipc.ArrowColumn.struct_non_null(0u64, [
+        arrow_ipc.ArrowColumn.from_strs([])
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.from_strs([])
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.Bool { values: [] }
+        arrow_ipc.ArrowColumn.Float64 { values: [] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [] }
+        arrow_ipc.ArrowColumn.Variant { values: [] }
+    ])
+
+    let cols: Vec<arrow_ipc.ArrowColumn> = [
+        arrow_ipc.ArrowColumn.from_strs(ids_v)
+        arrow_ipc.ArrowColumn.from_strs(evals_v)
+        arrow_ipc.ArrowColumn.from_strs(names_v)
+        arrow_ipc.ArrowColumn.from_strs(sources_v)
+        arrow_ipc.ArrowColumn.Utf8 { values: move src_eids }
+        arrow_ipc.ArrowColumn.Utf8 { values: move src_paths }
+        arrow_ipc.ArrowColumn.Utf8 { values: move models_v }
+        arrow_ipc.ArrowColumn.Utf8 { values: move agents_v }
+        arrow_ipc.ArrowColumn.Utf8 { values: move prompts_v }
+        arrow_ipc.ArrowColumn.from_u64s(obs_ts)
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_ts }
+        arrow_ipc.ArrowColumn.UInt64 { values: move en_ts }
+        arrow_ipc.ArrowColumn.UInt64 { values: move durs }
+        arrow_ipc.ArrowColumn.UInt64 { values: move in_toks }
+        arrow_ipc.ArrowColumn.UInt64 { values: move out_toks }
+        arrow_ipc.ArrowColumn.UInt64 { values: move tot_toks }
+        arrow_ipc.ArrowColumn.Float64 { values: move costs }
+        arrow_ipc.ArrowColumn.Utf8 { values: move currs }
+        arrow_ipc.ArrowColumn.empty_lists(n, move empty_grade)
+        arrow_ipc.ArrowColumn.from_u64s(c_cnt)
+        arrow_ipc.ArrowColumn.from_u64s(r_cnt)
+        arrow_ipc.ArrowColumn.UInt64 { values: move rep_cnt }
+        arrow_ipc.ArrowColumn.from_u64s(p_cnt)
+        arrow_ipc.ArrowColumn.from_u64s(f_cnt)
+        arrow_ipc.ArrowColumn.from_u64s(e_cnt)
+        arrow_ipc.ArrowColumn.from_bools(has_pr)
+        arrow_ipc.ArrowColumn.from_bools(has_err)
+        arrow_ipc.ArrowColumn.Float64 { values: move prate }
+        arrow_ipc.ArrowColumn.Float64 { values: move pat1 }
+        arrow_ipc.ArrowColumn.Float64 { values: move ppowk }
+        arrow_ipc.ArrowColumn.Float64 { values: move patk }
+        arrow_ipc.ArrowColumn.from_u64s(t_cnt)
+        arrow_ipc.ArrowColumn.from_bools(has_terr)
+        arrow_ipc.ArrowColumn.Utf8 { values: move pm_name }
+        arrow_ipc.ArrowColumn.Float64 { values: move pm_mean }
+    ]
+    if include_trace_span {
+        cols.push(arrow_ipc.ArrowColumn.Utf8 { values: move tids })
+        cols.push(arrow_ipc.ArrowColumn.Utf8 { values: move sids })
+    }
+    cols
+}
+
+pub fn encode_eval_run_summaries_arrow(runs: [query.EvalRunSummary]) -> Vec<u8> {
+    let schema = eval_run_summary_fields(false)
+    if runs.len == 0u64 {
+        return arrow_ipc.encode_ipc_stream(schema.view_of(), 0u64, [])
+    }
+    let cols = pack_eval_run_summary_cols(runs, false)
+    arrow_ipc.encode_ipc_stream(schema.view_of(), runs.len, cols.view_of())
+}
+
+pub fn encode_eval_run_view_arrow(detail: query.EvalDetail) -> Vec<u8> {
+    let run_type = arrow_ipc.ArrowType.Struct { fields: eval_run_summary_fields(true) }
+    let case_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("sourceCaseID", .Utf8)
+            arrow_ipc.ArrowField.of("ordinal", .Int64)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("hasInput", .Bool)
+            arrow_ipc.ArrowField.of("inputPreview", .Utf8)
+            arrow_ipc.ArrowField.variant("metadata")
+            arrow_ipc.ArrowField.of("hasError", .Bool)
+            arrow_ipc.ArrowField.of("toolCallCount", .UInt64)
+            arrow_ipc.ArrowField.of("hasToolError", .Bool)
+        ]
+    }
+    let result_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("caseID", .Utf8)
+            arrow_ipc.ArrowField.of("sourceResultID", .Utf8)
+            arrow_ipc.ArrowField.of("repeatIndex", .Int64)
+            arrow_ipc.ArrowField.of("ordinal", .Int64)
+            arrow_ipc.ArrowField.of("status", .Utf8)
+            arrow_ipc.ArrowField.of("errorMessage", .Utf8)
+            arrow_ipc.ArrowField.of("hasError", .Bool)
+            arrow_ipc.ArrowField.of("observedTimestamp", .UInt64)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("endTime", .UInt64)
+            arrow_ipc.ArrowField.of("duration", .UInt64)
+            arrow_ipc.ArrowField.of("inputTokens", .UInt64)
+            arrow_ipc.ArrowField.of("outputTokens", .UInt64)
+            arrow_ipc.ArrowField.of("cacheTokens", .UInt64)
+            arrow_ipc.ArrowField.of("reasoningTokens", .UInt64)
+            arrow_ipc.ArrowField.of("totalTokens", .UInt64)
+            arrow_ipc.ArrowField.of("cost", .Float64)
+            arrow_ipc.ArrowField.of("costCurrency", .Utf8)
+            arrow_ipc.ArrowField.of("traceId", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+            arrow_ipc.ArrowField.of("toolCallCount", .UInt64)
+            arrow_ipc.ArrowField.of("hasToolError", .Bool)
+            arrow_ipc.ArrowField.of("stepCount", .UInt64)
+        ]
+    }
+    let grade_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("resultID", .Utf8)
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("sourceGradeID", .Utf8)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("rawName", .Utf8)
+            arrow_ipc.ArrowField.of("grader", .Utf8)
+            arrow_ipc.ArrowField.of("passed", .Bool)
+            arrow_ipc.ArrowField.of("score", .Float64)
+        ]
+    }
+    let step_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("resultID", .Utf8)
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("ordinal", .Int64)
+            arrow_ipc.ArrowField.of("kind", .Utf8)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("status", .Utf8)
+            arrow_ipc.ArrowField.of("hasError", .Bool)
+            arrow_ipc.ArrowField.of("duration", .UInt64)
+            arrow_ipc.ArrowField.of("totalTokens", .UInt64)
+            arrow_ipc.ArrowField.of("cost", .Float64)
+            arrow_ipc.ArrowField.of("costCurrency", .Utf8)
+        ]
+    }
+    let schema = [
+        arrow_ipc.ArrowField.of("run", run_type)
+        arrow_ipc.ArrowField.list_of("graders", .Utf8)
+        arrow_ipc.ArrowField.list_of("comparableRunIDs", .Utf8)
+        arrow_ipc.ArrowField.list_of("cases", case_type)
+        arrow_ipc.ArrowField.list_of("results", result_type)
+        arrow_ipc.ArrowField.list_of("grades", grade_type)
+        arrow_ipc.ArrowField.list_of("steps", step_type)
+    ]
+
+    if detail.runs.is_empty() {
+        return arrow_ipc.encode_ipc_stream(schema, 0u64, [])
+    }
+
+    let run_cols = pack_eval_run_summary_cols([detail.runs[0u64].clone()], true)
+    let run_struct = arrow_ipc.ArrowColumn.struct_non_null(1u64, move run_cols)
+
+    let graders_list: Vec<str> = []
+    let seen_cases: Vec<str> = []
+    let c_id: Vec<str> = []
+    let c_src: Vec<Option<str>> = []
+    let c_ord: Vec<Option<i64>> = []
+    let c_name: Vec<Option<str>> = []
+    let c_has_in: Vec<bool> = []
+    let c_in_prev: Vec<Option<str>> = []
+    let c_meta: Vec<Option<(Vec<u8>, Vec<u8>)>> = []
+    let c_err: Vec<bool> = []
+    let c_tc: Vec<u64> = []
+    let c_te: Vec<bool> = []
+
+    let r_id: Vec<str> = []
+    let r_cid: Vec<str> = []
+    let r_src: Vec<Option<str>> = []
+    let r_rep: Vec<Option<i64>> = []
+    let r_ord: Vec<Option<i64>> = []
+    let r_stat: Vec<Option<str>> = []
+    let r_emsg: Vec<Option<str>> = []
+    let r_herr: Vec<bool> = []
+    let r_obs: Vec<Option<u64>> = []
+    let r_st: Vec<Option<u64>> = []
+    let r_en: Vec<Option<u64>> = []
+    let r_dur: Vec<Option<u64>> = []
+    let r_it: Vec<Option<u64>> = []
+    let r_ot: Vec<Option<u64>> = []
+    let r_ct: Vec<Option<u64>> = []
+    let r_rt: Vec<Option<u64>> = []
+    let r_tt: Vec<Option<u64>> = []
+    let r_cost: Vec<Option<f64>> = []
+    let r_curr: Vec<Option<str>> = []
+    let r_tid: Vec<Option<str>> = []
+    let r_sid: Vec<Option<str>> = []
+    let r_tc: Vec<u64> = []
+    let r_te: Vec<bool> = []
+    let r_scnt: Vec<u64> = []
+
+    let g_rid: Vec<str> = []
+    let g_id: Vec<str> = []
+    let g_src: Vec<Option<str>> = []
+    let g_name: Vec<str> = []
+    let g_raw: Vec<Option<str>> = []
+    let g_grader: Vec<Option<str>> = []
+    let g_passed: Vec<Option<bool>> = []
+    let g_score: Vec<Option<f64>> = []
+
+    for i in 0u64..detail.items.len() {
+        let it = detail.items[i]
+        let cid_str = it.case_id.to_uuid()
+        let rid_str = match it.result_id {
+            .Some(u) => u.to_uuid()
+            .None => "${cid_str}_r${i}"
+        }
+        let step_cnt: u64 = 0u64
+        let tool_cnt: u64 = 0u64
+        let tool_err = false
+        for si in 0u64..detail.steps.len() {
+            let st = detail.steps[si]
+            if st.case_id == it.case_id {
+                step_cnt += 1u64
+                if ascii_upper(st.kind) == "TOOL" {
+                    tool_cnt += 1u64
+                    if is_step_error(st.status, st.error_message) {
+                        tool_err = true
+                    }
+                }
+            }
+        }
+        let err_flag = is_step_error(it.status, it.error_message)
+        if !vec_contains_str(seen_cases.view_of(), cid_str) {
+            seen_cases.push(cid_str.clone())
+            c_id.push(cid_str.clone())
+            c_src.push(it.source_case_id.clone())
+            c_ord.push(it.ordinal)
+            c_name.push(opt_non_empty(it.case_name))
+            c_has_in.push(!it.input.is_empty())
+            c_in_prev.push(if it.input.is_empty() { .None } else { .Some(it.input.to_text_edge()) })
+            c_meta.push(variant_opt(it.metadata))
+            c_err.push(err_flag)
+            c_tc.push(tool_cnt)
+            c_te.push(tool_err)
+        }
+        r_id.push(rid_str.clone())
+        r_cid.push(cid_str.clone())
+        r_src.push(.None)
+        r_rep.push(.Some(0i64))
+        r_ord.push(it.ordinal)
+        r_stat.push(opt_non_empty(it.status))
+        r_emsg.push(opt_non_empty(it.error_message))
+        r_herr.push(err_flag)
+        r_obs.push(match it.observed_timestamp { .Some(t) => .Some(t.as_u64()), .None => .None })
+        r_st.push(match it.start_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        r_en.push(match it.end_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        r_dur.push(it.duration_ns)
+        r_it.push(it.input_tokens)
+        r_ot.push(it.output_tokens)
+        r_ct.push(.None)
+        r_rt.push(.None)
+        r_tt.push(it.total_tokens)
+        r_cost.push(it.cost)
+        r_curr.push(opt_non_empty(it.cost_currency))
+        r_tid.push(.None)
+        r_sid.push(.None)
+        r_tc.push(tool_cnt)
+        r_te.push(tool_err)
+        r_scnt.push(step_cnt)
+
+        for gi in 0u64..it.grades.len() {
+            let g = it.grades[gi]
+            if !g.name.is_empty() && !vec_contains_str(graders_list.view_of(), g.name) {
+                graders_list.push(g.name.clone())
+            }
+            g_rid.push(rid_str.clone())
+            g_id.push(match g.grade_id { .Some(u) => u.to_uuid(), .None => "${rid_str}_g${gi}" })
+            g_src.push(g.source_grade_id.clone())
+            g_name.push(g.name.clone())
+            g_raw.push(opt_non_empty(g.name))
+            g_grader.push(opt_non_empty(g.grader))
+            g_passed.push(g.passed)
+            g_score.push(g.score)
+        }
+    }
+
+    let st_rid: Vec<str> = Vec.with_capacity<str>(detail.steps.len())
+    let st_id: Vec<str> = Vec.with_capacity<str>(detail.steps.len())
+    let st_ord: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(detail.steps.len())
+    let st_kind: Vec<Option<str>> = Vec.with_capacity<Option<str>>(detail.steps.len())
+    let st_name: Vec<Option<str>> = Vec.with_capacity<Option<str>>(detail.steps.len())
+    let st_stat: Vec<Option<str>> = Vec.with_capacity<Option<str>>(detail.steps.len())
+    let st_err: Vec<bool> = Vec.with_capacity<bool>(detail.steps.len())
+    let st_dur: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(detail.steps.len())
+    let st_tok: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(detail.steps.len())
+    let st_cost: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(detail.steps.len())
+    let st_curr: Vec<Option<str>> = Vec.with_capacity<Option<str>>(detail.steps.len())
+    for si in 0u64..detail.steps.len() {
+        let st = detail.steps[si]
+        let rstr = match st.result_id {
+            .Some(u) => u.to_uuid()
+            .None => st.case_id.to_uuid()
+        }
+        st_rid.push(move rstr)
+        st_id.push(st.step_id.to_uuid())
+        st_ord.push(.Some(st.step_order.to_i64()))
+        st_kind.push(opt_non_empty(st.kind))
+        st_name.push(opt_non_empty(st.name))
+        st_stat.push(opt_non_empty(st.status))
+        st_err.push(is_step_error(st.status, st.error_message))
+        st_dur.push(st.duration_ns)
+        st_tok.push(st.total_tokens)
+        st_cost.push(st.cost)
+        st_curr.push(opt_non_empty(st.cost_currency))
+    }
+
+    let nc = c_id.len()
+    let nr = r_id.len()
+    let ng = g_id.len()
+    let nst = st_id.len()
+    let ng_names = graders_list.len()
+
+    let cases_col = arrow_ipc.ArrowColumn.struct_non_null(nc, [
+        arrow_ipc.ArrowColumn.from_strs(c_id)
+        arrow_ipc.ArrowColumn.Utf8 { values: move c_src }
+        arrow_ipc.ArrowColumn.Int64 { values: move c_ord }
+        arrow_ipc.ArrowColumn.Utf8 { values: move c_name }
+        arrow_ipc.ArrowColumn.from_bools(c_has_in)
+        arrow_ipc.ArrowColumn.Utf8 { values: move c_in_prev }
+        arrow_ipc.ArrowColumn.Variant { values: move c_meta }
+        arrow_ipc.ArrowColumn.from_bools(c_err)
+        arrow_ipc.ArrowColumn.from_u64s(c_tc)
+        arrow_ipc.ArrowColumn.from_bools(c_te)
+    ])
+    let results_col = arrow_ipc.ArrowColumn.struct_non_null(nr, [
+        arrow_ipc.ArrowColumn.from_strs(r_id)
+        arrow_ipc.ArrowColumn.from_strs(r_cid)
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_src }
+        arrow_ipc.ArrowColumn.Int64 { values: move r_rep }
+        arrow_ipc.ArrowColumn.Int64 { values: move r_ord }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_stat }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_emsg }
+        arrow_ipc.ArrowColumn.from_bools(r_herr)
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_obs }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_st }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_en }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_dur }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_it }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_ot }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_ct }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_rt }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_tt }
+        arrow_ipc.ArrowColumn.Float64 { values: move r_cost }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_curr }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_tid }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_sid }
+        arrow_ipc.ArrowColumn.from_u64s(r_tc)
+        arrow_ipc.ArrowColumn.from_bools(r_te)
+        arrow_ipc.ArrowColumn.from_u64s(r_scnt)
+    ])
+    let grades_col = arrow_ipc.ArrowColumn.struct_non_null(ng, [
+        arrow_ipc.ArrowColumn.from_strs(g_rid)
+        arrow_ipc.ArrowColumn.from_strs(g_id)
+        arrow_ipc.ArrowColumn.Utf8 { values: move g_src }
+        arrow_ipc.ArrowColumn.from_strs(g_name)
+        arrow_ipc.ArrowColumn.Utf8 { values: move g_raw }
+        arrow_ipc.ArrowColumn.Utf8 { values: move g_grader }
+        arrow_ipc.ArrowColumn.Bool { values: move g_passed }
+        arrow_ipc.ArrowColumn.Float64 { values: move g_score }
+    ])
+    let steps_col = arrow_ipc.ArrowColumn.struct_non_null(nst, [
+        arrow_ipc.ArrowColumn.from_strs(st_rid)
+        arrow_ipc.ArrowColumn.from_strs(st_id)
+        arrow_ipc.ArrowColumn.Int64 { values: move st_ord }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_kind }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_name }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_stat }
+        arrow_ipc.ArrowColumn.from_bools(st_err)
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_dur }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_tok }
+        arrow_ipc.ArrowColumn.Float64 { values: move st_cost }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_curr }
+    ])
+
+    arrow_ipc.encode_ipc_stream(schema, 1u64, [
+        move run_struct
+        arrow_ipc.ArrowColumn.single_list(arrow_ipc.ArrowColumn.from_strs(graders_list), ng_names)
+        arrow_ipc.ArrowColumn.single_list(arrow_ipc.ArrowColumn.from_strs([]), 0u64)
+        arrow_ipc.ArrowColumn.single_list(move cases_col, nc)
+        arrow_ipc.ArrowColumn.single_list(move results_col, nr)
+        arrow_ipc.ArrowColumn.single_list(move grades_col, ng)
+        arrow_ipc.ArrowColumn.single_list(move steps_col, nst)
+    ])
+}
+
+pub fn encode_eval_case_detail_arrow(detail: query.EvalDetail, case_id_str: str) -> Vec<u8> {
+    let case_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("sourceCaseID", .Utf8)
+            arrow_ipc.ArrowField.of("ordinal", .Int64)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.variant("input")
+            arrow_ipc.ArrowField.variant("target")
+            arrow_ipc.ArrowField.variant("metadata")
+        ]
+    }
+    let run_info_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("runID", .Utf8)
+            arrow_ipc.ArrowField.of("evaluation", .Utf8)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("source", .Utf8)
+            arrow_ipc.ArrowField.of("sourceEvalID", .Utf8)
+            arrow_ipc.ArrowField.of("sourcePath", .Utf8)
+            arrow_ipc.ArrowField.of("model", .Utf8)
+            arrow_ipc.ArrowField.of("agent", .Utf8)
+            arrow_ipc.ArrowField.of("promptVariant", .Utf8)
+            arrow_ipc.ArrowField.of("observedTimestamp", .UInt64)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("endTime", .UInt64)
+            arrow_ipc.ArrowField.of("duration", .UInt64)
+            arrow_ipc.ArrowField.of("costCurrency", .Utf8)
+            arrow_ipc.ArrowField.of("traceId", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+            arrow_ipc.ArrowField.variant("config")
+            arrow_ipc.ArrowField.variant("metadata")
+            arrow_ipc.ArrowField.of("caseFound", .Bool)
+            arrow_ipc.ArrowField.of("caseID", .Utf8)
+            arrow_ipc.ArrowField.of("caseOrdinal", .Int64)
+            arrow_ipc.ArrowField.of("caseName", .Utf8)
+            arrow_ipc.ArrowField.of("hasError", .Bool)
+            arrow_ipc.ArrowField.of("toolCallCount", .UInt64)
+            arrow_ipc.ArrowField.of("hasToolError", .Bool)
+        ]
+    }
+    let result_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("runID", .Utf8)
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("caseID", .Utf8)
+            arrow_ipc.ArrowField.of("sourceResultID", .Utf8)
+            arrow_ipc.ArrowField.of("repeatIndex", .Int64)
+            arrow_ipc.ArrowField.of("ordinal", .Int64)
+            arrow_ipc.ArrowField.of("status", .Utf8)
+            arrow_ipc.ArrowField.of("errorMessage", .Utf8)
+            arrow_ipc.ArrowField.of("hasError", .Bool)
+            arrow_ipc.ArrowField.variant("output")
+            arrow_ipc.ArrowField.of("observedTimestamp", .UInt64)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("endTime", .UInt64)
+            arrow_ipc.ArrowField.of("duration", .UInt64)
+            arrow_ipc.ArrowField.of("inputTokens", .UInt64)
+            arrow_ipc.ArrowField.of("outputTokens", .UInt64)
+            arrow_ipc.ArrowField.of("cacheTokens", .UInt64)
+            arrow_ipc.ArrowField.of("reasoningTokens", .UInt64)
+            arrow_ipc.ArrowField.of("totalTokens", .UInt64)
+            arrow_ipc.ArrowField.of("cost", .Float64)
+            arrow_ipc.ArrowField.of("costCurrency", .Utf8)
+            arrow_ipc.ArrowField.of("traceId", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+            arrow_ipc.ArrowField.variant("extras")
+            arrow_ipc.ArrowField.of("toolCallCount", .UInt64)
+            arrow_ipc.ArrowField.of("hasToolError", .Bool)
+        ]
+    }
+    let grade_type = arrow_ipc.ArrowType.Struct { fields: full_grade_fields(true) }
+    let step_type = arrow_ipc.ArrowType.Struct {
+        fields: [
+            arrow_ipc.ArrowField.of("runID", .Utf8)
+            arrow_ipc.ArrowField.of("resultID", .Utf8)
+            arrow_ipc.ArrowField.of("id", .Utf8)
+            arrow_ipc.ArrowField.of("sourceStepID", .Utf8)
+            arrow_ipc.ArrowField.of("ordinal", .Int64)
+            arrow_ipc.ArrowField.of("kind", .Utf8)
+            arrow_ipc.ArrowField.of("name", .Utf8)
+            arrow_ipc.ArrowField.of("status", .Utf8)
+            arrow_ipc.ArrowField.of("errorMessage", .Utf8)
+            arrow_ipc.ArrowField.of("hasError", .Bool)
+            arrow_ipc.ArrowField.of("observedTimestamp", .UInt64)
+            arrow_ipc.ArrowField.of("startTime", .UInt64)
+            arrow_ipc.ArrowField.of("endTime", .UInt64)
+            arrow_ipc.ArrowField.of("duration", .UInt64)
+            arrow_ipc.ArrowField.of("inputTokens", .UInt64)
+            arrow_ipc.ArrowField.of("outputTokens", .UInt64)
+            arrow_ipc.ArrowField.of("cacheTokens", .UInt64)
+            arrow_ipc.ArrowField.of("reasoningTokens", .UInt64)
+            arrow_ipc.ArrowField.of("totalTokens", .UInt64)
+            arrow_ipc.ArrowField.of("cost", .Float64)
+            arrow_ipc.ArrowField.of("costCurrency", .Utf8)
+            arrow_ipc.ArrowField.of("traceId", .Utf8)
+            arrow_ipc.ArrowField.of("spanId", .Utf8)
+        ]
+    }
+    let schema = [
+        arrow_ipc.ArrowField.of("case", case_type)
+        arrow_ipc.ArrowField.list_of("runs", run_info_type)
+        arrow_ipc.ArrowField.list_of("results", result_type)
+        arrow_ipc.ArrowField.list_of("grades", grade_type)
+        arrow_ipc.ArrowField.list_of("steps", step_type)
+    ]
+
+    let eff_cid = if !detail.items.is_empty() { detail.items[0u64].case_id.to_uuid() } else { case_id_str.clone() }
+    let eff_src_cid: Option<str> = if !detail.items.is_empty() { detail.items[0u64].source_case_id.clone() } else { .None }
+    let eff_ord: Option<i64> = if !detail.items.is_empty() { detail.items[0u64].ordinal } else { .None }
+    let eff_cname: Option<str> = if !detail.items.is_empty() { opt_non_empty(detail.items[0u64].case_name) } else { .None }
+    let eff_in: Option<(Vec<u8>, Vec<u8>)> = if !detail.items.is_empty() { variant_opt(detail.items[0u64].input) } else { .None }
+    let eff_tgt: Option<(Vec<u8>, Vec<u8>)> = if !detail.items.is_empty() { variant_opt(detail.items[0u64].target) } else { .None }
+    let eff_meta: Option<(Vec<u8>, Vec<u8>)> = if !detail.items.is_empty() { variant_opt(detail.items[0u64].metadata) } else { .None }
+
+    let case_col = arrow_ipc.ArrowColumn.struct_non_null(1u64, [
+        arrow_ipc.ArrowColumn.from_strs([eff_cid.clone()])
+        arrow_ipc.ArrowColumn.Utf8 { values: [move eff_src_cid] }
+        arrow_ipc.ArrowColumn.Int64 { values: [eff_ord] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [move eff_cname] }
+        arrow_ipc.ArrowColumn.Variant { values: [move eff_in] }
+        arrow_ipc.ArrowColumn.Variant { values: [move eff_tgt] }
+        arrow_ipc.ArrowColumn.Variant { values: [move eff_meta] }
+    ])
+
+    let nrun = detail.runs.len()
+    let ri_rid: Vec<str> = Vec.with_capacity<str>(nrun)
+    let ri_eval: Vec<str> = Vec.with_capacity<str>(nrun)
+    let ri_name: Vec<str> = Vec.with_capacity<str>(nrun)
+    let ri_src: Vec<str> = Vec.with_capacity<str>(nrun)
+    let ri_seid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_spath: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_model: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_agent: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_prompt: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_obs: Vec<u64> = Vec.with_capacity<u64>(nrun)
+    let ri_st: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nrun)
+    let ri_en: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nrun)
+    let ri_dur: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nrun)
+    let ri_curr: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_tid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_sid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_found: Vec<bool> = Vec.with_capacity<bool>(nrun)
+    let ri_cid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_cord: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(nrun)
+    let ri_cname: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nrun)
+    let ri_herr: Vec<bool> = Vec.with_capacity<bool>(nrun)
+    let ri_tc: Vec<u64> = Vec.with_capacity<u64>(nrun)
+    let ri_te: Vec<bool> = Vec.with_capacity<bool>(nrun)
+
+    for i in 0u64..nrun {
+        let r = detail.runs[i]
+        ri_rid.push(r.run_id.to_uuid())
+        ri_eval.push(r.evaluation.clone())
+        ri_name.push(r.name.clone())
+        ri_src.push(r.source.clone())
+        ri_seid.push(r.source_eval_id.clone())
+        ri_spath.push(r.source_path.clone())
+        ri_model.push(opt_non_empty(r.model))
+        ri_agent.push(opt_non_empty(r.agent))
+        ri_prompt.push(opt_non_empty(r.prompt_variant))
+        ri_obs.push(r.observed_timestamp.as_u64())
+        ri_st.push(match r.start_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        ri_en.push(match r.end_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        ri_dur.push(r.duration_ns)
+        ri_curr.push(opt_non_empty(r.cost_currency))
+        ri_tid.push(match r.trace_id { .Some(t) => .Some(t.to_hex()), .None => .None })
+        ri_sid.push(match r.span_id { .Some(s) => .Some(s.to_hex()), .None => .None })
+        let found_item = false
+        let item_err = false
+        let item_cid: Option<str> = .None
+        let item_ord: Option<i64> = .None
+        let item_cname: Option<str> = .None
+        for ii in 0u64..detail.items.len() {
+            let it = detail.items[ii]
+            if it.run_id == r.run_id {
+                found_item = true
+                item_cid = .Some(it.case_id.to_uuid())
+                item_ord = it.ordinal
+                item_cname = opt_non_empty(it.case_name)
+                if is_step_error(it.status, it.error_message) { item_err = true }
+            }
+        }
+        ri_found.push(found_item)
+        ri_cid.push(move item_cid)
+        ri_cord.push(item_ord)
+        ri_cname.push(move item_cname)
+        ri_herr.push(item_err)
+        ri_tc.push(r.tool_call_count)
+        ri_te.push(r.has_tool_error)
+    }
+
+    let r_run_id: Vec<str> = []
+    let r_id: Vec<str> = []
+    let r_cid: Vec<str> = []
+    let r_src: Vec<Option<str>> = []
+    let r_rep: Vec<Option<i64>> = []
+    let r_ord: Vec<Option<i64>> = []
+    let r_stat: Vec<Option<str>> = []
+    let r_emsg: Vec<Option<str>> = []
+    let r_herr: Vec<bool> = []
+    let r_out: Vec<Option<(Vec<u8>, Vec<u8>)>> = []
+    let r_obs: Vec<Option<u64>> = []
+    let r_st: Vec<Option<u64>> = []
+    let r_en: Vec<Option<u64>> = []
+    let r_dur: Vec<Option<u64>> = []
+    let r_it: Vec<Option<u64>> = []
+    let r_ot: Vec<Option<u64>> = []
+    let r_ct: Vec<Option<u64>> = []
+    let r_rt: Vec<Option<u64>> = []
+    let r_tt: Vec<Option<u64>> = []
+    let r_cost: Vec<Option<f64>> = []
+    let r_curr: Vec<Option<str>> = []
+    let r_tid: Vec<Option<str>> = []
+    let r_sid: Vec<Option<str>> = []
+    let r_tc: Vec<u64> = []
+    let r_te: Vec<bool> = []
+
+    let g_run_id: Vec<str> = []
+    let g_res_id: Vec<str> = []
+    let g_id: Vec<str> = []
+    let g_src: Vec<Option<str>> = []
+    let g_name: Vec<str> = []
+    let g_raw: Vec<Option<str>> = []
+    let g_grader: Vec<Option<str>> = []
+    let g_passed: Vec<Option<bool>> = []
+    let g_score: Vec<Option<f64>> = []
+    let g_expl: Vec<Option<str>> = []
+
+    for i in 0u64..detail.items.len() {
+        let it = detail.items[i]
+        let run_s = it.run_id.to_uuid()
+        let cid_s = it.case_id.to_uuid()
+        let res_s = match it.result_id { .Some(u) => u.to_uuid(), .None => "${cid_s}_r${i}" }
+        r_run_id.push(run_s.clone())
+        r_id.push(res_s.clone())
+        r_cid.push(cid_s.clone())
+        r_src.push(.None)
+        r_rep.push(.Some(0i64))
+        r_ord.push(it.ordinal)
+        r_stat.push(opt_non_empty(it.status))
+        r_emsg.push(opt_non_empty(it.error_message))
+        r_herr.push(is_step_error(it.status, it.error_message))
+        r_out.push(variant_opt(it.output))
+        r_obs.push(match it.observed_timestamp { .Some(t) => .Some(t.as_u64()), .None => .None })
+        r_st.push(match it.start_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        r_en.push(match it.end_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        r_dur.push(it.duration_ns)
+        r_it.push(it.input_tokens)
+        r_ot.push(it.output_tokens)
+        r_ct.push(.None)
+        r_rt.push(.None)
+        r_tt.push(it.total_tokens)
+        r_cost.push(it.cost)
+        r_curr.push(opt_non_empty(it.cost_currency))
+        r_tid.push(.None)
+        r_sid.push(.None)
+        r_tc.push(0u64)
+        r_te.push(false)
+
+        for gi in 0u64..it.grades.len() {
+            let g = it.grades[gi]
+            g_run_id.push(run_s.clone())
+            g_res_id.push(res_s.clone())
+            g_id.push(match g.grade_id { .Some(u) => u.to_uuid(), .None => "${res_s}_g${gi}" })
+            g_src.push(g.source_grade_id.clone())
+            g_name.push(g.name.clone())
+            g_raw.push(opt_non_empty(g.name))
+            g_grader.push(opt_non_empty(g.grader))
+            g_passed.push(g.passed)
+            g_score.push(g.score)
+            g_expl.push(opt_non_empty(g.explanation))
+        }
+    }
+
+    let nst = detail.steps.len()
+    let st_run: Vec<str> = Vec.with_capacity<str>(nst)
+    let st_res: Vec<str> = Vec.with_capacity<str>(nst)
+    let st_id: Vec<str> = Vec.with_capacity<str>(nst)
+    let st_src: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+    let st_ord: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(nst)
+    let st_kind: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+    let st_name: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+    let st_stat: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+    let st_emsg: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+    let st_err: Vec<bool> = Vec.with_capacity<bool>(nst)
+    let st_obs: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_st: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_en: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_dur: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_it: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_ot: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_ct: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_rt: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_tt: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nst)
+    let st_cost: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(nst)
+    let st_curr: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+    let st_tid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+    let st_sid: Vec<Option<str>> = Vec.with_capacity<Option<str>>(nst)
+
+    for si in 0u64..nst {
+        let st = detail.steps[si]
+        st_run.push(st.run_id.to_uuid())
+        st_res.push(match st.result_id { .Some(u) => u.to_uuid(), .None => st.case_id.to_uuid() })
+        st_id.push(st.step_id.to_uuid())
+        st_src.push(st.source_step_id.clone())
+        st_ord.push(.Some(st.step_order.to_i64()))
+        st_kind.push(opt_non_empty(st.kind))
+        st_name.push(opt_non_empty(st.name))
+        st_stat.push(opt_non_empty(st.status))
+        st_emsg.push(opt_non_empty(st.error_message))
+        st_err.push(is_step_error(st.status, st.error_message))
+        st_obs.push(match st.observed_timestamp { .Some(t) => .Some(t.as_u64()), .None => .None })
+        st_st.push(match st.start_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        st_en.push(match st.end_time { .Some(t) => .Some(t.as_u64()), .None => .None })
+        st_dur.push(st.duration_ns)
+        st_it.push(st.input_tokens)
+        st_ot.push(st.output_tokens)
+        st_ct.push(st.cache_tokens)
+        st_rt.push(st.reasoning_tokens)
+        st_tt.push(st.total_tokens)
+        st_cost.push(st.cost)
+        st_curr.push(opt_non_empty(st.cost_currency))
+        st_tid.push(match st.trace_id { .Some(t) => .Some(t.to_hex()), .None => .None })
+        st_sid.push(match st.span_id { .Some(s) => .Some(s.to_hex()), .None => .None })
+    }
+
+    let nr = r_id.len()
+    let ng = g_id.len()
+
+    let runs_col = arrow_ipc.ArrowColumn.struct_non_null(nrun, [
+        arrow_ipc.ArrowColumn.from_strs(ri_rid)
+        arrow_ipc.ArrowColumn.from_strs(ri_eval)
+        arrow_ipc.ArrowColumn.from_strs(ri_name)
+        arrow_ipc.ArrowColumn.from_strs(ri_src)
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_seid }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_spath }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_model }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_agent }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_prompt }
+        arrow_ipc.ArrowColumn.from_u64s(ri_obs)
+        arrow_ipc.ArrowColumn.UInt64 { values: move ri_st }
+        arrow_ipc.ArrowColumn.UInt64 { values: move ri_en }
+        arrow_ipc.ArrowColumn.UInt64 { values: move ri_dur }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_curr }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_tid }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_sid }
+        arrow_ipc.ArrowColumn.Variant { values: Vec.filled<Option<(Vec<u8>, Vec<u8>)>>(nrun, .None) }
+        arrow_ipc.ArrowColumn.Variant { values: Vec.filled<Option<(Vec<u8>, Vec<u8>)>>(nrun, .None) }
+        arrow_ipc.ArrowColumn.from_bools(ri_found)
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_cid }
+        arrow_ipc.ArrowColumn.Int64 { values: move ri_cord }
+        arrow_ipc.ArrowColumn.Utf8 { values: move ri_cname }
+        arrow_ipc.ArrowColumn.from_bools(ri_herr)
+        arrow_ipc.ArrowColumn.from_u64s(ri_tc)
+        arrow_ipc.ArrowColumn.from_bools(ri_te)
+    ])
+    let results_col = arrow_ipc.ArrowColumn.struct_non_null(nr, [
+        arrow_ipc.ArrowColumn.from_strs(r_run_id)
+        arrow_ipc.ArrowColumn.from_strs(r_id)
+        arrow_ipc.ArrowColumn.from_strs(r_cid)
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_src }
+        arrow_ipc.ArrowColumn.Int64 { values: move r_rep }
+        arrow_ipc.ArrowColumn.Int64 { values: move r_ord }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_stat }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_emsg }
+        arrow_ipc.ArrowColumn.from_bools(r_herr)
+        arrow_ipc.ArrowColumn.Variant { values: move r_out }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_obs }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_st }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_en }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_dur }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_it }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_ot }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_ct }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_rt }
+        arrow_ipc.ArrowColumn.UInt64 { values: move r_tt }
+        arrow_ipc.ArrowColumn.Float64 { values: move r_cost }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_curr }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_tid }
+        arrow_ipc.ArrowColumn.Utf8 { values: move r_sid }
+        arrow_ipc.ArrowColumn.Variant { values: Vec.filled<Option<(Vec<u8>, Vec<u8>)>>(nr, .None) }
+        arrow_ipc.ArrowColumn.from_u64s(r_tc)
+        arrow_ipc.ArrowColumn.from_bools(r_te)
+    ])
+    let grades_col = arrow_ipc.ArrowColumn.struct_non_null(ng, [
+        arrow_ipc.ArrowColumn.from_strs(g_run_id)
+        arrow_ipc.ArrowColumn.from_strs(g_res_id)
+        arrow_ipc.ArrowColumn.from_strs(g_id)
+        arrow_ipc.ArrowColumn.Utf8 { values: move g_src }
+        arrow_ipc.ArrowColumn.from_strs(g_name)
+        arrow_ipc.ArrowColumn.Utf8 { values: move g_raw }
+        arrow_ipc.ArrowColumn.Utf8 { values: move g_grader }
+        arrow_ipc.ArrowColumn.Bool { values: move g_passed }
+        arrow_ipc.ArrowColumn.Float64 { values: move g_score }
+        arrow_ipc.ArrowColumn.Utf8 { values: move g_expl }
+        arrow_ipc.ArrowColumn.Utf8 { values: Vec.filled<Option<str>>(ng, .None) }
+        arrow_ipc.ArrowColumn.Utf8 { values: Vec.filled<Option<str>>(ng, .None) }
+        arrow_ipc.ArrowColumn.UInt64 { values: Vec.filled<Option<u64>>(ng, .None) }
+        arrow_ipc.ArrowColumn.Variant { values: Vec.filled<Option<(Vec<u8>, Vec<u8>)>>(ng, .None) }
+    ])
+    let steps_col = arrow_ipc.ArrowColumn.struct_non_null(nst, [
+        arrow_ipc.ArrowColumn.from_strs(st_run)
+        arrow_ipc.ArrowColumn.from_strs(st_res)
+        arrow_ipc.ArrowColumn.from_strs(st_id)
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_src }
+        arrow_ipc.ArrowColumn.Int64 { values: move st_ord }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_kind }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_name }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_stat }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_emsg }
+        arrow_ipc.ArrowColumn.from_bools(st_err)
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_obs }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_st }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_en }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_dur }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_it }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_ot }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_ct }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_rt }
+        arrow_ipc.ArrowColumn.UInt64 { values: move st_tt }
+        arrow_ipc.ArrowColumn.Float64 { values: move st_cost }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_curr }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_tid }
+        arrow_ipc.ArrowColumn.Utf8 { values: move st_sid }
+    ])
+
+    arrow_ipc.encode_ipc_stream(schema, 1u64, [
+        move case_col
+        arrow_ipc.ArrowColumn.single_list(move runs_col, nrun)
+        arrow_ipc.ArrowColumn.single_list(move results_col, nr)
+        arrow_ipc.ArrowColumn.single_list(move grades_col, ng)
+        arrow_ipc.ArrowColumn.single_list(move steps_col, nst)
+    ])
+}
+
+pub fn encode_eval_step_detail_arrow(st: query.EvalStepRecord) -> Vec<u8> {
+    let schema = [
+        arrow_ipc.ArrowField.of("runID", .Utf8)
+        arrow_ipc.ArrowField.of("caseID", .Utf8)
+        arrow_ipc.ArrowField.of("resultID", .Utf8)
+        arrow_ipc.ArrowField.of("id", .Utf8)
+        arrow_ipc.ArrowField.of("sourceStepID", .Utf8)
+        arrow_ipc.ArrowField.of("ordinal", .Int64)
+        arrow_ipc.ArrowField.of("kind", .Utf8)
+        arrow_ipc.ArrowField.of("name", .Utf8)
+        arrow_ipc.ArrowField.of("status", .Utf8)
+        arrow_ipc.ArrowField.of("errorMessage", .Utf8)
+        arrow_ipc.ArrowField.of("hasError", .Bool)
+        arrow_ipc.ArrowField.variant("input")
+        arrow_ipc.ArrowField.variant("output")
+        arrow_ipc.ArrowField.of("observedTimestamp", .UInt64)
+        arrow_ipc.ArrowField.of("startTime", .UInt64)
+        arrow_ipc.ArrowField.of("endTime", .UInt64)
+        arrow_ipc.ArrowField.of("duration", .UInt64)
+        arrow_ipc.ArrowField.of("inputTokens", .UInt64)
+        arrow_ipc.ArrowField.of("outputTokens", .UInt64)
+        arrow_ipc.ArrowField.of("cacheTokens", .UInt64)
+        arrow_ipc.ArrowField.of("reasoningTokens", .UInt64)
+        arrow_ipc.ArrowField.of("totalTokens", .UInt64)
+        arrow_ipc.ArrowField.of("cost", .Float64)
+        arrow_ipc.ArrowField.of("costCurrency", .Utf8)
+        arrow_ipc.ArrowField.of("traceId", .Utf8)
+        arrow_ipc.ArrowField.of("spanId", .Utf8)
+        arrow_ipc.ArrowField.variant("extras")
+    ]
+    let res_s = match st.result_id { .Some(u) => u.to_uuid(), .None => st.case_id.to_uuid() }
+    let cols = [
+        arrow_ipc.ArrowColumn.from_strs([st.run_id.to_uuid()])
+        arrow_ipc.ArrowColumn.from_strs([st.case_id.to_uuid()])
+        arrow_ipc.ArrowColumn.from_strs([move res_s])
+        arrow_ipc.ArrowColumn.from_strs([st.step_id.to_uuid()])
+        arrow_ipc.ArrowColumn.Utf8 { values: [st.source_step_id.clone()] }
+        arrow_ipc.ArrowColumn.Int64 { values: [.Some(st.step_order.to_i64())] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [opt_non_empty(st.kind)] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [opt_non_empty(st.name)] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [opt_non_empty(st.status)] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [opt_non_empty(st.error_message)] }
+        arrow_ipc.ArrowColumn.from_bools([is_step_error(st.status, st.error_message)])
+        arrow_ipc.ArrowColumn.Variant { values: [variant_opt(st.input)] }
+        arrow_ipc.ArrowColumn.Variant { values: [variant_opt(st.output)] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [match st.observed_timestamp { .Some(t) => .Some(t.as_u64()), .None => .None }] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [match st.start_time { .Some(t) => .Some(t.as_u64()), .None => .None }] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [match st.end_time { .Some(t) => .Some(t.as_u64()), .None => .None }] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [st.duration_ns] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [st.input_tokens] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [st.output_tokens] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [st.cache_tokens] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [st.reasoning_tokens] }
+        arrow_ipc.ArrowColumn.UInt64 { values: [st.total_tokens] }
+        arrow_ipc.ArrowColumn.Float64 { values: [st.cost] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [opt_non_empty(st.cost_currency)] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [match st.trace_id { .Some(t) => .Some(t.to_hex()), .None => .None }] }
+        arrow_ipc.ArrowColumn.Utf8 { values: [match st.span_id { .Some(s) => .Some(s.to_hex()), .None => .None }] }
+        arrow_ipc.ArrowColumn.Variant { values: [variant_opt(st.extras)] }
+    ]
+    arrow_ipc.encode_ipc_stream(schema, 1u64, cols)
+}

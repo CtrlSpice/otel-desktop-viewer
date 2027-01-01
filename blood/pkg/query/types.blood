@@ -254,6 +254,7 @@ pub struct SpanLinkRecord {
     pub linked_span_id: Option<ids.SpanId>
     pub trace_state: str
     pub attributes: VariantBlob
+    pub dropped_attributes_count: u32 = 0u32
     pub flags: u32
 }
 
@@ -273,9 +274,17 @@ pub struct TraceSpanNode {
     pub flags: u32
     pub trace_state: str
     pub attributes: VariantBlob
+    pub dropped_attributes_count: u32 = 0u32
+    pub dropped_events_count: u32 = 0u32
+    pub dropped_links_count: u32 = 0u32
     pub resource_attributes: VariantBlob
+    pub resource_dropped_attributes_count: u32 = 0u32
+    pub resource_schema_url: str = ""
     pub scope_name: str
     pub scope_version: str
+    pub scope_attributes: VariantBlob = VariantBlob.empty()
+    pub scope_dropped_attributes_count: u32 = 0u32
+    pub scope_schema_url: str = ""
     pub events: Vec<SpanEventRecord>
     pub links: Vec<SpanLinkRecord>
 }
@@ -441,6 +450,7 @@ pub struct GetMetricRequest {
     pub series_id: Option<ids.EntityUuid> = .None
     pub service_name: Option<str> = .None
     pub mode: MetricReadMode = .Summary
+    pub include_datapoints: bool = false
     pub start_time_ns: Option<u64> = .None
     pub end_time_ns: Option<u64> = .None
     pub buckets: u64 = 12u64
@@ -460,11 +470,21 @@ pub struct MetricDatapointSummary {
     pub series_id: ids.EntityUuid
     pub timestamp: ids.TimestampNs
     pub start_time: ids.TimestampNs
+    pub flags: u32 = 0u32
     pub value_scalar: Option<metrics_math.ScalarValue>
     pub count: Option<u64>
     pub sum: Option<f64>
     pub min: Option<f64>
     pub max: Option<f64>
+    pub bucket_counts: Vec<u64> = []
+    pub explicit_bounds: Vec<f64> = []
+    pub scale: i32 = 0i32
+    pub zero_count: u64 = 0u64
+    pub zero_threshold: f64 = 0.0
+    pub positive_offset: i32 = 0i32
+    pub positive_counts: Vec<u64> = []
+    pub negative_offset: i32 = 0i32
+    pub negative_counts: Vec<u64> = []
     pub attributes: VariantBlob
 }
 
@@ -492,13 +512,24 @@ pub struct MetricSeriesSummary {
 pub struct MetricDetail {
     pub epoch: session.Epoch
     pub commit_gen: session.CommitGen
+    pub metric_id: Option<ids.EntityUuid> = .None
     pub name: str
     pub description: str
     pub unit: str
+    pub service_name: str = ""
     pub metric_type_raw: str
     pub temporality_code: i32
     pub is_monotonic: bool
     pub mode: MetricReadMode
+    pub metadata: VariantBlob = VariantBlob.empty()
+    pub resource_attributes: VariantBlob = VariantBlob.empty()
+    pub resource_dropped_attributes_count: u32 = 0u32
+    pub resource_schema_url: str = ""
+    pub scope_name: str = ""
+    pub scope_version: str = ""
+    pub scope_attributes: VariantBlob = VariantBlob.empty()
+    pub scope_dropped_attributes_count: u32 = 0u32
+    pub scope_schema_url: str = ""
     pub series: Vec<MetricSeriesSummary>
     pub datapoints: Vec<MetricDatapointSummary>
     pub truncated: bool
@@ -522,6 +553,8 @@ pub struct EvalSearchRequest {
     pub datasets: Vec<str> = []
     pub query_text: Option<str> = .None
     pub run_ids: Vec<ids.EntityUuid> = []
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
     pub limit: u64 = DEFAULT_SEARCH_LIMIT
 }
 
@@ -531,18 +564,30 @@ pub struct EvalRunSummary {
     pub evaluation: str
     pub name: str
     pub source: str
+    pub source_eval_id: Option<str> = .None
+    pub source_path: Option<str> = .None
     pub model: str
     pub agent: str
     pub prompt_variant: str
     pub observed_timestamp: ids.TimestampNs
+    pub start_time: Option<ids.TimestampNs> = .None
+    pub end_time: Option<ids.TimestampNs> = .None
     pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
     pub total_tokens: Option<u64>
     pub cost: Option<f64>
     pub cost_currency: str
     pub case_count: u64
+    pub result_count: u64 = 0u64
     pub passed_count: u64
     pub failed_count: u64
+    pub error_count: u64 = 0u64
     pub avg_score: Option<f64>
+    pub tool_call_count: u64 = 0u64
+    pub has_tool_error: bool = false
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
 }
 
 @derive(Eq, Show)
@@ -575,12 +620,17 @@ pub struct EvalSearchResult {
 pub struct GetEvalRequest {
     pub run_ids: Vec<ids.EntityUuid> = []
     pub case_id: Option<ids.EntityUuid> = .None
+    pub case_key: Option<str> = .None
     pub step_id: Option<ids.EntityUuid> = .None
+    pub step_key: Option<str> = .None
+    pub include_steps: bool = false
     pub limit: u64 = 50u64
 }
 
 @derive(Eq, Show)
 pub struct EvalGradeRecord {
+    pub grade_id: Option<ids.EntityUuid> = .None
+    pub source_grade_id: Option<str> = .None
     pub name: str
     pub grader: str
     pub passed: Option<bool>
@@ -591,15 +641,25 @@ pub struct EvalGradeRecord {
 @derive(Eq, Show)
 pub struct EvalCaseResultRecord {
     pub run_id: ids.EntityUuid
+    pub result_id: Option<ids.EntityUuid> = .None
     pub case_id: ids.EntityUuid
+    pub source_case_id: Option<str> = .None
+    pub ordinal: Option<i64> = .None
     pub case_name: str
     pub status: str
     pub error_message: str
+    pub observed_timestamp: Option<ids.TimestampNs> = .None
+    pub start_time: Option<ids.TimestampNs> = .None
+    pub end_time: Option<ids.TimestampNs> = .None
     pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
     pub total_tokens: Option<u64>
     pub cost: Option<f64>
+    pub cost_currency: str = ""
     pub input: VariantBlob
     pub target: VariantBlob
+    pub metadata: VariantBlob = VariantBlob.empty()
     pub output: VariantBlob
     pub grades: Vec<EvalGradeRecord>
 }
@@ -608,15 +668,27 @@ pub struct EvalCaseResultRecord {
 pub struct EvalStepRecord {
     pub step_id: ids.EntityUuid
     pub run_id: ids.EntityUuid
+    pub result_id: Option<ids.EntityUuid> = .None
     pub case_id: ids.EntityUuid
+    pub source_step_id: Option<str> = .None
     pub step_order: u32
     pub kind: str
     pub name: str
     pub status: str
     pub error_message: str
+    pub observed_timestamp: Option<ids.TimestampNs> = .None
+    pub start_time: Option<ids.TimestampNs> = .None
+    pub end_time: Option<ids.TimestampNs> = .None
     pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub cache_tokens: Option<u64> = .None
+    pub reasoning_tokens: Option<u64> = .None
     pub total_tokens: Option<u64>
     pub cost: Option<f64>
+    pub cost_currency: str = ""
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
     pub input: VariantBlob
     pub output: VariantBlob
     pub extras: VariantBlob
@@ -680,6 +752,113 @@ pub struct SqlQueryResult {
 }
 
 // ============================================================================
+// Overview Bubble & Service Map Pure-Columnar Query Types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OverviewSignalKind {
+    Home
+    Traces
+    Logs
+    Metrics
+}
+
+@derive(Eq, Show)
+pub struct OverviewBubbleQuery {
+    pub signal: OverviewSignalKind
+    pub service_name: Option<str> = .None
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
+    pub target_buckets: u64 = 48u64
+}
+
+@derive(Eq, Show)
+pub struct OverviewBubbleBucket {
+    pub bucket_start: u64
+    pub service_identity: str
+    pub service_name: str
+    pub service_namespace: str
+    pub trace_count: u64 = 0u64
+    pub metric_datapoint_count: u64 = 0u64
+    pub log_count: u64 = 0u64
+    pub total_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+    pub error_log_count: u64 = 0u64
+    pub error_count: u64 = 0u64
+    pub median_duration_ns: Option<u64> = .None
+    pub max_duration_ns: Option<u64> = .None
+    pub severity_category: str = ""
+    pub metric_count: u64 = 0u64
+    pub datapoint_count: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct OverviewBubbleResult {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub start_time: Option<u64>
+    pub end_time: Option<u64>
+    pub bucket_width_ns: Option<u64>
+    pub y_min_ns: Option<u64> = .None
+    pub y_max_ns: Option<u64> = .None
+    pub buckets: Vec<OverviewBubbleBucket>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServiceMapQuery {
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServiceMapSeverityCounts {
+    pub trace: u64 = 0u64
+    pub debug: u64 = 0u64
+    pub info: u64 = 0u64
+    pub warn: u64 = 0u64
+    pub error: u64 = 0u64
+    pub fatal: u64 = 0u64
+    pub other: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapNodeRecord {
+    pub service_identity: str
+    pub service_namespace: str
+    pub service_name: str
+    pub service_name_kind: str = "string"
+    pub service_namespace_kind: str = "empty"
+    pub trace_count: u64 = 0u64
+    pub span_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+    pub log_count: u64 = 0u64
+    pub error_log_count: u64 = 0u64
+    pub log_severity_counts: ServiceMapSeverityCounts = ServiceMapSeverityCounts {}
+    pub metric_count: u64 = 0u64
+    pub datapoint_count: u64 = 0u64
+    pub exemplar_count: u64 = 0u64
+    pub last_seen: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapEdgeRecord {
+    pub source_identity: str
+    pub target_identity: str
+    pub span_count: u64 = 0u64
+    pub trace_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapResult {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub services: Vec<ServiceMapNodeRecord>
+    pub edges: Vec<ServiceMapEdgeRecord>
+    pub total_services: u64
+}
+
+// ============================================================================
 // Algebraic Effect Seam: query.Engine
 // ============================================================================
 
@@ -690,6 +869,8 @@ pub struct SqlQueryResult {
 pub shareable service Engine {
     fn epoch_state() -> SessionSnapshot fails { Error }
     fn discover_telemetry(req: DiscoverRequest) -> DiscoverResult fails { Error }
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error }
+    fn service_map(req: ServiceMapQuery) -> ServiceMapResult fails { Error }
     fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error }
     fn get_trace(req: GetTraceRequest) -> TraceDetail fails { Error }
     fn search_logs(req: LogSearchRequest) -> LogSearchResult fails { Error }

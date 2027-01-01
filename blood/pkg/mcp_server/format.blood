@@ -1207,6 +1207,10 @@ priv fn mcp_tool_result_json(
 }
 
 priv const DRAW_TELEMETRY_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"version\",\"title\",\"blocks\"],\"properties\":{\"version\":{\"type\":\"integer\",\"const\":1},\"title\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"mode\":{\"type\":\"string\",\"enum\":[\"stack\",\"tabs\"]},\"blocks\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"required\":[\"kind\",\"ref\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"trace_waterfall\",\"metric_chart\",\"overview_bubble\",\"service_map\",\"eval_pareto\",\"eval_run_tree\",\"eval_step_chart\"]},\"title\":{\"type\":\"string\",\"maxLength\":160},\"note\":{\"type\":\"string\",\"maxLength\":240},\"tone\":{\"type\":\"string\",\"enum\":[\"neutral\",\"positive\",\"warning\",\"danger\",\"accent\"]},\"ref\":{\"type\":\"object\"},\"overlay\":{\"type\":\"object\",\"description\":\"Optional view overlay. For trace_waterfall, focusSpanId crops the waterfall to a subtree. Use highlightSpanIds alone to keep the full trace.\"}}}}}}"
+priv const INSPECT_SPAN_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"traceId\",\"spanId\"],\"properties\":{\"traceId\":{\"type\":\"string\",\"minLength\":1},\"spanId\":{\"type\":\"string\",\"minLength\":1}}}"
+priv const INSPECT_EVAL_CASE_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"runIds\",\"caseId\"],\"properties\":{\"runIds\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":22,\"items\":{\"type\":\"string\",\"minLength\":1}},\"caseId\":{\"type\":\"string\",\"minLength\":1}}}"
+priv const INSPECT_EVAL_STEP_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"stepId\"],\"properties\":{\"stepId\":{\"type\":\"string\",\"minLength\":1},\"runId\":{\"type\":\"string\",\"minLength\":1}}}"
+priv const FETCH_ARROW_FRAME_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"handleId\"],\"properties\":{\"handleId\":{\"type\":\"string\",\"minLength\":1}}}"
 
 priv fn format_initialize_result(supports_ui: bool) -> str {
     let w = JsonWriter.new()
@@ -1236,6 +1240,7 @@ priv struct ToolDef {
     description: str
     schema_raw: str
     ui_resource_uri: Option<str> = .None
+    ui_visibility_app: bool = false
 }
 
 priv fn push_tool_def(
@@ -1257,6 +1262,8 @@ priv fn push_tool_def(
         w.raw(",\"_meta\":{\"ui\":{\"resourceUri\":")
         w.str_val(uri)
         w.raw("}}")
+    } else if def.ui_visibility_app {
+        w.raw(",\"_meta\":{\"ui\":{\"visibility\":[\"app\"]}}")
     }
     w.byte('}')
 }
@@ -1384,6 +1391,50 @@ priv fn format_tools_list_result(supports_ui: bool) -> str {
                 description: "Render DuckDB-backed visuals from stored IDs and filters, never inline datapoints. Kinds and required ref: overview_bubble(signal: home|traces|logs|metrics), service_map(ref: {}), trace_waterfall(traceId), metric_chart(metricRef), eval_pareto(ref: {}), eval_run_tree(baseRunId), eval_step_chart(runIds, caseId). See otel://ir-guide for optional filters, overlays, and examples."
                 schema_raw: DRAW_TELEMETRY_INPUT_SCHEMA
                 ui_resource_uri: .Some(APP_RESOURCE_URI)
+            }
+        )
+        push_tool_def(
+            mut w
+            false
+            ToolDef {
+                name: TOOL_INSPECT_SPAN
+                title: "Inspect Span"
+                description: "App-only helper to load full span details on click inside the waterfall."
+                schema_raw: INSPECT_SPAN_INPUT_SCHEMA
+                ui_visibility_app: true
+            }
+        )
+        push_tool_def(
+            mut w
+            false
+            ToolDef {
+                name: TOOL_INSPECT_EVAL_CASE
+                title: "Inspect Eval Case"
+                description: "App-only helper to load full evaluation case details and steps on click inside the eval run tree."
+                schema_raw: INSPECT_EVAL_CASE_INPUT_SCHEMA
+                ui_visibility_app: true
+            }
+        )
+        push_tool_def(
+            mut w
+            false
+            ToolDef {
+                name: TOOL_INSPECT_EVAL_STEP
+                title: "Inspect Eval Step"
+                description: "App-only helper to load full evaluation step input, output, and extras payloads on click."
+                schema_raw: INSPECT_EVAL_STEP_INPUT_SCHEMA
+                ui_visibility_app: true
+            }
+        )
+        push_tool_def(
+            mut w
+            false
+            ToolDef {
+                name: TOOL_FETCH_ARROW_FRAME
+                title: "Fetch Arrow Frame"
+                description: "App-only helper to fetch spilled Arrow IPC frames by handleId."
+                schema_raw: FETCH_ARROW_FRAME_INPUT_SCHEMA
+                ui_visibility_app: true
             }
         )
     }

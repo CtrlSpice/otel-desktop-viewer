@@ -255,6 +255,19 @@ pub fn BlockStatus.as_str(s: BlockStatus) -> str {
     }
 }
 
+@derive(Copy, Eq, Hash, Show)
+pub enum FrameEncoding {
+    ArrowBase64
+    ArrowHandle
+}
+
+pub fn FrameEncoding.as_str(e: FrameEncoding) -> str {
+    match e {
+        .ArrowBase64 => "arrow-ipc-base64"
+        .ArrowHandle => "arrow-handle"
+    }
+}
+
 // ============================================================================
 // Validation Error & Opaque Validated IR Spec
 // ============================================================================
@@ -729,13 +742,13 @@ priv fn check_allowed_object_keys(
     hint: str
 ) fails { IrValidationError } {
     if !obj.is_object() {
-        fail ir_err(field, "json: cannot unmarshal non-object into Go value", hint)
+        fail ir_err(field, "expected a JSON object", hint)
     }
     let it = obj.fields()
     while it.next(obj) is .Some(f) {
         let key = f.key_str()
         if !vec_contains_str(allowed, key) {
-            fail ir_err(field, "json: unknown field \"${key}\"", hint)
+            fail ir_err(field, "unknown field \"${key}\"", hint)
         }
     }
 }
@@ -749,7 +762,7 @@ priv fn read_opt_str_field(
     let .Some(n) = obj.get(key) else { return "" }
     if n.is_null() { return "" }
     let .Some(s) = n.as_str() else {
-        fail ir_err(field, "json: cannot unmarshal non-string into field ${key}", hint)
+        fail ir_err(field, "expected string for field ${key}", hint)
     }
     s.clone()
 }
@@ -763,7 +776,7 @@ priv fn read_opt_bool_field(
     let .Some(n) = obj.get(key) else { return false }
     if n.is_null() { return false }
     let .Some(b) = n.as_bool() else {
-        fail ir_err(field, "json: cannot unmarshal non-boolean into field ${key}", hint)
+        fail ir_err(field, "expected boolean for field ${key}", hint)
     }
     b
 }
@@ -777,34 +790,64 @@ priv fn read_opt_i64_field(
     let .Some(n) = obj.get(key) else { return .None }
     if n.is_null() { return .None }
     let .Some(v) = n.as_i64() else {
-        fail ir_err(field, "json: cannot unmarshal non-integer into field ${key}", hint)
+        fail ir_err(field, "expected integer for field ${key}", hint)
     }
     .Some(v)
 }
 
+/// Reads an optional JSON string array while enforcing `max_len` BEFORE cloning strings
+/// onto the heap so oversized inputs fail in bounded time and memory.
 priv fn read_opt_str_array_field(
     obj: std.json.DocNode
     key: str
     field: str
+    max_len: u64
+    max_field: str
+    max_hint: str
     hint: str
 ) -> Vec<str> fails { IrValidationError } {
     let out: Vec<str> = []
     let .Some(n) = obj.get(key) else { return out }
     if n.is_null() { return out }
     if !n.is_array() {
-        fail ir_err(field, "json: cannot unmarshal non-array into field ${key}", hint)
+        fail ir_err(field, "expected array for field ${key}", hint)
     }
     let it = n.elems()
     while it.next(n) is .Some(item) {
+        if out.len() >= max_len {
+            fail ir_err(max_field, "at most ${max_len} ${key} allowed", max_hint)
+        }
         if item.is_null() {
             out.push("")
         } else if item.as_str() is .Some(s) {
             out.push(s.clone())
         } else {
-            fail ir_err(field, "json: cannot unmarshal non-string array element in field ${key}", hint)
+            fail ir_err(field, "expected string array element in field ${key}", hint)
         }
     }
     out
+}
+
+priv fn parse_time_window(
+    ref_node: std.json.DocNode
+    prefix: str
+    hint: str
+) -> (str, str, Option<u64>, Option<u64>) fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    let raw_start = read_opt_str_field(ref_node, "startTime", ref_field, hint)?
+    let (start_str, start_ns) = match normalize_timestamp_bound(raw_start) {
+        .Ok(pair) => move pair
+        .Err(msg) => fail ir_err("${prefix}.ref.startTime", msg, hint)
+    }
+    let raw_end = read_opt_str_field(ref_node, "endTime", ref_field, hint)?
+    let (end_str, end_ns) = match normalize_timestamp_bound(raw_end) {
+        .Ok(pair) => move pair
+        .Err(msg) => fail ir_err("${prefix}.ref.endTime", msg, hint)
+    }
+    if start_ns is .Some(s) && end_ns is .Some(e) && s > e {
+        fail ir_err("${prefix}.ref.endTime", "endTime must be greater than or equal to startTime", hint)
+    }
+    (move start_str, move end_str, start_ns, end_ns)
 }
 
 priv fn normalize_uuid_list(
@@ -883,10 +926,15 @@ priv fn validate_trace_waterfall_block(
             } else {
                 ""
             }
-            let raw_hl = read_opt_str_array_field(ov, "highlightSpanIds", ov_field, TRACE_WATERFALL_HINT)?
-            if raw_hl.len() > MAX_HIGHLIGHT_SPANS {
-                fail ir_err("${prefix}.overlay.highlightSpanIds", "at most ${MAX_HIGHLIGHT_SPANS} highlightSpanIds allowed", TRACE_WATERFALL_HINT)
-            }
+            let raw_hl = read_opt_str_array_field(
+                ov
+                "highlightSpanIds"
+                ov_field
+                MAX_HIGHLIGHT_SPANS
+                "${prefix}.overlay.highlightSpanIds"
+                TRACE_WATERFALL_HINT
+                TRACE_WATERFALL_HINT
+            )?
             let cleaned_hl: Vec<str> = []
             for j in 0u64..raw_hl.len() {
                 let sid = match normalize_hex_id(raw_hl[j], 16u64) {
@@ -897,14 +945,15 @@ priv fn validate_trace_waterfall_block(
                     cleaned_hl.push(move sid)
                 }
             }
-            let raw_fields = read_opt_str_array_field(ov, "fields", ov_field, TRACE_WATERFALL_HINT)?
-            if raw_fields.len() > MAX_OVERLAY_FIELDS {
-                fail ir_err(
-                    "${prefix}.overlay.fields"
-                    "at most ${MAX_OVERLAY_FIELDS} fields allowed (got ${raw_fields.len()})"
-                    "pick at most 6 span or attribute keys that directly support your explanation"
-                )
-            }
+            let raw_fields = read_opt_str_array_field(
+                ov
+                "fields"
+                ov_field
+                MAX_OVERLAY_FIELDS
+                "${prefix}.overlay.fields"
+                "pick at most 6 span or attribute keys that directly support your explanation"
+                TRACE_WATERFALL_HINT
+            )?
             let cleaned_fields: Vec<str> = []
             for j in 0u64..raw_fields.len() {
                 let key = raw_fields[j].trim().clone()
@@ -950,28 +999,17 @@ priv fn validate_metric_chart_block(
         )
     }
 
-    let raw_start = read_opt_str_field(ref_node, "startTime", ref_field, METRIC_CHART_HINT)?
-    let (start_str, start_ns) = match normalize_timestamp_bound(raw_start) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.startTime", msg, METRIC_CHART_HINT)
-    }
-    let raw_end = read_opt_str_field(ref_node, "endTime", ref_field, METRIC_CHART_HINT)?
-    let (end_str, end_ns) = match normalize_timestamp_bound(raw_end) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.endTime", msg, METRIC_CHART_HINT)
-    }
-    if start_ns is .Some(s) && end_ns is .Some(e) && s > e {
-        fail ir_err("${prefix}.ref.endTime", "endTime must be greater than or equal to startTime", METRIC_CHART_HINT)
-    }
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, METRIC_CHART_HINT)?
 
-    let raw_series = read_opt_str_array_field(ref_node, "seriesRefs", ref_field, METRIC_CHART_HINT)?
-    if raw_series.len() > MAX_METRIC_SERIES_REFS {
-        fail ir_err(
-            "${prefix}.ref.seriesRefs"
-            "at most ${MAX_METRIC_SERIES_REFS} seriesRefs allowed (got ${raw_series.len()})"
-            METRIC_CHART_HINT
-        )
-    }
+    let raw_series = read_opt_str_array_field(
+        ref_node
+        "seriesRefs"
+        ref_field
+        MAX_METRIC_SERIES_REFS
+        "${prefix}.ref.seriesRefs"
+        METRIC_CHART_HINT
+        METRIC_CHART_HINT
+    )?
     let cleaned_series: Vec<str> = []
     for j in 0u64..raw_series.len() {
         let sid = match normalize_uuid_id(raw_series[j]) {
@@ -1040,19 +1078,7 @@ priv fn validate_overview_bubble_block(
         fail ir_err("${prefix}.ref.signal", "unsupported signal \"${raw_sig}\"", OVERVIEW_BUBBLE_HINT)
     }
     let service_name = read_opt_str_field(ref_node, "serviceName", ref_field, OVERVIEW_BUBBLE_HINT)?.trim().clone()
-    let raw_start = read_opt_str_field(ref_node, "startTime", ref_field, OVERVIEW_BUBBLE_HINT)?
-    let (start_str, start_ns) = match normalize_timestamp_bound(raw_start) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.startTime", msg, OVERVIEW_BUBBLE_HINT)
-    }
-    let raw_end = read_opt_str_field(ref_node, "endTime", ref_field, OVERVIEW_BUBBLE_HINT)?
-    let (end_str, end_ns) = match normalize_timestamp_bound(raw_end) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.endTime", msg, OVERVIEW_BUBBLE_HINT)
-    }
-    if start_ns is .Some(s) && end_ns is .Some(e) && s > e {
-        fail ir_err("${prefix}.ref.endTime", "endTime must be greater than or equal to startTime", OVERVIEW_BUBBLE_HINT)
-    }
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, OVERVIEW_BUBBLE_HINT)?
     if overlay_opt is .Some(ov) && !ov.is_null() {
         check_allowed_object_keys(ov, [], "${prefix}.overlay", OVERVIEW_BUBBLE_HINT)?
     }
@@ -1076,19 +1102,7 @@ priv fn validate_service_map_block(
     let ref_field = "${prefix}.ref"
     check_allowed_object_keys(ref_node, ["serviceName", "startTime", "endTime", "maxNodes"], ref_field, SERVICE_MAP_HINT)?
     let service_name = read_opt_str_field(ref_node, "serviceName", ref_field, SERVICE_MAP_HINT)?.trim().clone()
-    let raw_start = read_opt_str_field(ref_node, "startTime", ref_field, SERVICE_MAP_HINT)?
-    let (start_str, start_ns) = match normalize_timestamp_bound(raw_start) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.startTime", msg, SERVICE_MAP_HINT)
-    }
-    let raw_end = read_opt_str_field(ref_node, "endTime", ref_field, SERVICE_MAP_HINT)?
-    let (end_str, end_ns) = match normalize_timestamp_bound(raw_end) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.endTime", msg, SERVICE_MAP_HINT)
-    }
-    if start_ns is .Some(s) && end_ns is .Some(e) && s > e {
-        fail ir_err("${prefix}.ref.endTime", "endTime must be greater than or equal to startTime", SERVICE_MAP_HINT)
-    }
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, SERVICE_MAP_HINT)?
     let max_nodes = read_opt_i64_field(ref_node, "maxNodes", ref_field, SERVICE_MAP_HINT)?
     if max_nodes is .Some(mn) && (mn < 1i64 || mn > MAX_SERVICE_MAP_NODES) {
         fail ir_err("${prefix}.ref.maxNodes", "must be between 1 and ${MAX_SERVICE_MAP_NODES} (got ${mn})", SERVICE_MAP_HINT)
@@ -1135,10 +1149,15 @@ priv fn validate_eval_pareto_block(
 ) -> ValidatedBlockPayload fails { IrValidationError } {
     let ref_field = "${prefix}.ref"
     check_allowed_object_keys(ref_node, ["datasets", "startTime", "endTime", "runIds", "limit"], ref_field, EVAL_PARETO_HINT)?
-    let raw_datasets = read_opt_str_array_field(ref_node, "datasets", ref_field, EVAL_PARETO_HINT)?
-    if raw_datasets.len() > MAX_EVAL_PARETO_DATASETS {
-        fail ir_err("${prefix}.ref.datasets", "at most ${MAX_EVAL_PARETO_DATASETS} datasets allowed (got ${raw_datasets.len()})", EVAL_PARETO_HINT)
-    }
+    let raw_datasets = read_opt_str_array_field(
+        ref_node
+        "datasets"
+        ref_field
+        MAX_EVAL_PARETO_DATASETS
+        "${prefix}.ref.datasets"
+        EVAL_PARETO_HINT
+        EVAL_PARETO_HINT
+    )?
     let cleaned_datasets: Vec<str> = []
     for j in 0u64..raw_datasets.len() {
         let name = raw_datasets[j].trim().clone()
@@ -1150,21 +1169,17 @@ priv fn validate_eval_pareto_block(
         }
     }
 
-    let raw_start = read_opt_str_field(ref_node, "startTime", ref_field, EVAL_PARETO_HINT)?
-    let (start_str, start_ns) = match normalize_timestamp_bound(raw_start) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.startTime", msg, EVAL_PARETO_HINT)
-    }
-    let raw_end = read_opt_str_field(ref_node, "endTime", ref_field, EVAL_PARETO_HINT)?
-    let (end_str, end_ns) = match normalize_timestamp_bound(raw_end) {
-        .Ok(pair) => move pair
-        .Err(msg) => fail ir_err("${prefix}.ref.endTime", msg, EVAL_PARETO_HINT)
-    }
-    if start_ns is .Some(s) && end_ns is .Some(e) && s > e {
-        fail ir_err("${prefix}.ref.endTime", "endTime must be greater than or equal to startTime", EVAL_PARETO_HINT)
-    }
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, EVAL_PARETO_HINT)?
 
-    let raw_rids = read_opt_str_array_field(ref_node, "runIds", ref_field, EVAL_PARETO_HINT)?
+    let raw_rids = read_opt_str_array_field(
+        ref_node
+        "runIds"
+        ref_field
+        MAX_EVAL_PARETO_RUN_IDS
+        "${prefix}.ref.runIds"
+        EVAL_RUN_ID_HINT
+        EVAL_PARETO_HINT
+    )?
     let cleaned_rids = if raw_rids.len() > 0u64 {
         normalize_uuid_list(raw_rids.view_of(), "${prefix}.ref.runIds", MAX_EVAL_PARETO_RUN_IDS, EVAL_RUN_ID_HINT)?
     } else {
@@ -1221,7 +1236,15 @@ priv fn validate_eval_pareto_block(
             } else {
                 fail ir_err("${prefix}.overlay.xScaleMode", "unsupported xScaleMode \"${raw_scale}\"", "allowed xScaleMode values: \"linear\", \"log\"")
             }
-            let raw_hl = read_opt_str_array_field(ov, "highlightRunIds", ov_field, EVAL_PARETO_HINT)?
+            let raw_hl = read_opt_str_array_field(
+                ov
+                "highlightRunIds"
+                ov_field
+                MAX_EVAL_PARETO_RUN_IDS
+                "${prefix}.overlay.highlightRunIds"
+                EVAL_RUN_ID_HINT
+                EVAL_PARETO_HINT
+            )?
             let cleaned_hl = if raw_hl.len() > 0u64 {
                 normalize_uuid_list(raw_hl.view_of(), "${prefix}.overlay.highlightRunIds", MAX_EVAL_PARETO_RUN_IDS, EVAL_RUN_ID_HINT)?
             } else {
@@ -1273,7 +1296,15 @@ priv fn validate_eval_run_tree_block(
         .Err(msg) => fail ir_err("${prefix}.ref.baseRunId", msg, EVAL_RUN_ID_HINT)
     }
 
-    let raw_cmp = read_opt_str_array_field(ref_node, "compareRunIds", ref_field, EVAL_RUN_TREE_HINT)?
+    let raw_cmp = read_opt_str_array_field(
+        ref_node
+        "compareRunIds"
+        ref_field
+        MAX_EVAL_PARETO_RUN_IDS
+        "${prefix}.ref.compareRunIds"
+        EVAL_RUN_TREE_HINT
+        EVAL_RUN_TREE_HINT
+    )?
     let cleaned_cmp: Vec<str> = []
     for j in 0u64..raw_cmp.len() {
         let id = match normalize_uuid_id(raw_cmp[j]) {
@@ -1300,7 +1331,15 @@ priv fn validate_eval_run_tree_block(
             let ov_field = "${prefix}.overlay"
             check_allowed_object_keys(ov, ["failedOnly", "outcomes", "focusCaseId"], ov_field, EVAL_RUN_TREE_HINT)?
             let failed_only = read_opt_bool_field(ov, "failedOnly", ov_field, EVAL_RUN_TREE_HINT)?
-            let raw_outcomes = read_opt_str_array_field(ov, "outcomes", ov_field, EVAL_RUN_TREE_HINT)?
+            let raw_outcomes = read_opt_str_array_field(
+                ov
+                "outcomes"
+                ov_field
+                16u64
+                "${prefix}.overlay.outcomes"
+                EVAL_RUN_TREE_HINT
+                EVAL_RUN_TREE_HINT
+            )?
             let cleaned_outcomes: Vec<EvalRunOutcomeFilter> = []
             for j in 0u64..raw_outcomes.len() {
                 let raw_o = raw_outcomes[j]
@@ -1354,7 +1393,15 @@ priv fn validate_eval_step_chart_block(
 ) -> ValidatedBlockPayload fails { IrValidationError } {
     let ref_field = "${prefix}.ref"
     check_allowed_object_keys(ref_node, ["runIds", "caseId"], ref_field, EVAL_STEP_CHART_HINT)?
-    let raw_rids = read_opt_str_array_field(ref_node, "runIds", ref_field, EVAL_STEP_CHART_HINT)?
+    let raw_rids = read_opt_str_array_field(
+        ref_node
+        "runIds"
+        ref_field
+        MAX_EVAL_STEP_CHART_RUN_IDS
+        "${prefix}.ref.runIds"
+        EVAL_RUN_ID_HINT
+        EVAL_STEP_CHART_HINT
+    )?
     if raw_rids.is_empty() {
         fail ir_err("${prefix}.ref.runIds", "at least 1 runId is required", EVAL_RUN_ID_HINT)
     }
@@ -1460,22 +1507,19 @@ pub fn decode_and_validate_spec_node(root: std.json.DocNode) -> ValidatedIllustr
     let raw_title = read_opt_str_field(root, "title", "spec", ROOT_HINT)?
     let raw_mode = read_opt_str_field(root, "mode", "spec", ROOT_HINT)?
 
-    // Validate blocks JSON shape before semantic checks (matching Go json.Decoder unmarshaling).
+    // Pre-cap `blocks` array length BEFORE inspecting element keys or cloning any block strings.
     let raw_blocks: Vec<std.json.DocNode> = []
+    let blocks_overflow = false
     if root.get("blocks") is .Some(bnode) && !bnode.is_null() {
         if !bnode.is_array() {
-            fail ir_err("spec", "json: cannot unmarshal non-array into Go struct field IllustrationSpec.blocks", ROOT_HINT)
+            fail ir_err("spec", "expected array for field blocks", ROOT_HINT)
         }
         let it = bnode.elems()
         while it.next(bnode) is .Some(item) {
-            if !item.is_object() {
-                fail ir_err("spec", "json: cannot unmarshal non-object into BlockSpec", ROOT_HINT)
+            if raw_blocks.len() >= MAX_BLOCKS {
+                blocks_overflow = true
+                break
             }
-            check_allowed_object_keys(item, ["kind", "title", "note", "tone", "ref", "overlay"], "spec", ROOT_HINT)?
-            let _ = read_opt_str_field(item, "kind", "spec", ROOT_HINT)?
-            let _ = read_opt_str_field(item, "title", "spec", ROOT_HINT)?
-            let _ = read_opt_str_field(item, "note", "spec", ROOT_HINT)?
-            let _ = read_opt_str_field(item, "tone", "spec", ROOT_HINT)?
             raw_blocks.push(item)
         }
     }
@@ -1494,11 +1538,14 @@ pub fn decode_and_validate_spec_node(root: std.json.DocNode) -> ValidatedIllustr
     } else {
         fail ir_err("mode", "unsupported mode \"${raw_mode}\"", "use \"stack\" or \"tabs\"")
     }
-    if raw_blocks.is_empty() || raw_blocks.len() > MAX_BLOCKS {
-        fail ir_err("blocks", "must contain 1 to ${MAX_BLOCKS} blocks (got ${raw_blocks.len()})", ROOT_HINT)
+    if blocks_overflow {
+        fail ir_err("blocks", "must contain 1 to ${MAX_BLOCKS} blocks (got more than ${MAX_BLOCKS})", ROOT_HINT)
+    }
+    if raw_blocks.is_empty() {
+        fail ir_err("blocks", "must contain 1 to ${MAX_BLOCKS} blocks (got 0)", ROOT_HINT)
     }
 
-    let blocks: Vec<ValidatedBlock> = []
+    let blocks: Vec<ValidatedBlock> = Vec.with_capacity<ValidatedBlock>(raw_blocks.len())
     for i in 0u64..raw_blocks.len() {
         blocks.push(validate_block_node(i, raw_blocks[i])?)
     }
@@ -1540,6 +1587,11 @@ pub struct ResolvedTraceWaterfallData {
     pub span_count: u64
     pub log_count: u64
     pub duration_ns: str
+    pub encoding: FrameEncoding = .ArrowBase64
+    pub trace_frame: str = ""
+    pub logs_frame: str = ""
+    pub trace_handle_id: str = ""
+    pub logs_handle_id: str = ""
 }
 
 @derive(Eq, Show)
@@ -1555,6 +1607,13 @@ pub struct ResolvedMetricChartData {
     pub series_count: u64
     pub visible_series_count: u64
     pub datapoint_count: u64
+    pub encoding: FrameEncoding = .ArrowBase64
+    pub metric_frame: str = ""
+    pub aggregate_frame: str = ""
+    pub aggregate_summary_frame: str = ""
+    pub metric_handle_id: str = ""
+    pub aggregate_handle_id: str = ""
+    pub aggregate_summary_handle_id: str = ""
 }
 
 @derive(Eq, Show)
@@ -1570,13 +1629,46 @@ pub struct ResolvedServiceMapNode {
     pub service_identity: str
     pub service_namespace: str
     pub service_name: str
-    pub trace_count: u64
-    pub span_count: u64
-    pub error_span_count: u64
-    pub log_count: u64
-    pub error_log_count: u64
-    pub metric_count: u64
-    pub datapoint_count: u64
+    pub service_name_kind: str = ""
+    pub service_namespace_kind: str = ""
+    pub trace_count: u64 = 0u64
+    pub span_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+    pub log_count: u64 = 0u64
+    pub error_log_count: u64 = 0u64
+    pub log_severity_counts: query.ServiceMapSeverityCounts = query.ServiceMapSeverityCounts {}
+    pub metric_count: u64 = 0u64
+    pub datapoint_count: u64 = 0u64
+    pub exemplar_count: u64 = 0u64
+    pub last_seen: Option<u64> = .None
+}
+
+priv fn ResolvedServiceMapNode.zero(identity: str, ns: str, name: str) -> ResolvedServiceMapNode {
+    ResolvedServiceMapNode {
+        service_identity: identity.clone()
+        service_namespace: ns.clone()
+        service_name: name.clone()
+    }
+}
+
+priv fn ResolvedServiceMapNode.from_record(rec: query.ServiceMapNodeRecord) -> ResolvedServiceMapNode {
+    ResolvedServiceMapNode {
+        service_identity: rec.service_identity.clone()
+        service_namespace: rec.service_namespace.clone()
+        service_name: rec.service_name.clone()
+        service_name_kind: rec.service_name_kind.clone()
+        service_namespace_kind: rec.service_namespace_kind.clone()
+        trace_count: rec.trace_count
+        span_count: rec.span_count
+        error_span_count: rec.error_span_count
+        log_count: rec.log_count
+        error_log_count: rec.error_log_count
+        log_severity_counts: rec.log_severity_counts
+        metric_count: rec.metric_count
+        datapoint_count: rec.datapoint_count
+        exemplar_count: rec.exemplar_count
+        last_seen: rec.last_seen
+    }
 }
 
 @derive(Eq, Show)
@@ -1602,18 +1694,33 @@ pub struct ResolvedEvalParetoData {
     pub run_count: u64
     pub datasets: Vec<str>
     pub run_ids: Vec<str>
+    pub encoding: FrameEncoding = .ArrowBase64
+    pub runs_frame: str = ""
+    pub runs_handle_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEvalRunFrame {
+    pub run_id: str
+    pub frame: str = ""
+    pub handle_id: str = ""
 }
 
 @derive(Eq, Show)
 pub struct ResolvedEvalRunTreeData {
     pub base_run_id: str
     pub compare_run_ids: Vec<str>
+    pub encoding: FrameEncoding = .ArrowBase64
+    pub run_frames: Vec<ResolvedEvalRunFrame> = []
 }
 
 @derive(Eq, Show)
 pub struct ResolvedEvalStepChartData {
     pub run_ids: Vec<str>
     pub case_id: str
+    pub encoding: FrameEncoding = .ArrowBase64
+    pub case_frame: str = ""
+    pub case_handle_id: str = ""
 }
 
 @derive(Eq, Show)
@@ -1870,33 +1977,111 @@ pub fn format_fallback_text(resolved: ResolvedIllustration) -> str {
 }
 
 // ============================================================================
-// Pure `query.Engine` Resolver (hydrates all 7 block kinds deterministically)
+// Pure `query.Engine` Resolver with Epoch Fencing & Arrow IPC Frame Encoding
 // ============================================================================
 
+priv fn ResolvedBlock.empty(
+    block_id: str
+    blk: ValidatedBlock
+    move overlay: ResolvedBlockOverlay
+    notice: str
+    summary: str
+) -> ResolvedBlock {
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: blk.kind
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Empty
+        notice: notice.clone()
+        summary: summary.clone()
+        overlay: move overlay
+        data: .None
+    }
+}
+
+priv fn ResolvedBlock.error(
+    block_id: str
+    blk: ValidatedBlock
+    move overlay: ResolvedBlockOverlay
+    notice: str
+    summary: str
+) -> ResolvedBlock {
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: blk.kind
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Error
+        notice: notice.clone()
+        summary: summary.clone()
+        overlay: move overlay
+        data: .None
+    }
+}
+
+priv service ArrowSpillSink default ArrowSpillSink.Disabled {
+    fn can_spill() -> bool
+    fn spill(epoch: session.Epoch, commit_gen: session.CommitGen, encoded_b64: str) -> Result<str, str>
+}
+
+priv layer ArrowSpillSink.Disabled: ArrowSpillSink {
+    fn can_spill() -> bool { false }
+    fn spill(_epoch: session.Epoch, _commit_gen: session.CommitGen, _encoded_b64: str) -> Result<str, str> {
+        .Err("arrow spill cache is not configured")
+    }
+}
+
+priv layer ArrowSpillSink.Session(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id: Option<str>
+    is_http: bool
+): ArrowSpillSink {
+    fn can_spill() -> bool { true }
+    fn spill(epoch: session.Epoch, commit_gen: session.CommitGen, encoded_b64: str) -> Result<str, str> {
+        match store_cached_frame(shared, session_id, is_http, epoch, commit_gen, encoded_b64) {
+            .Ok(tok) => .Ok(tok.wire_id())
+            .Err(err) => .Err(err)
+        }
+    }
+}
+
+priv struct ResolveCtx {
+    expected_epoch: session.Epoch
+    commit_gen: session.CommitGen
+    remaining_inline: u64
+    epoch_drifted: bool
+}
+
+priv fn ResolveCtx.observe(mut ctx: ResolveCtx, ep: session.Epoch, gen: session.CommitGen) {
+    if ep.id() != ctx.expected_epoch.id() || ep.db_name() != ctx.expected_epoch.db_name() {
+        ctx.epoch_drifted = true
+    } else if gen.value() > ctx.commit_gen.value() {
+        ctx.commit_gen = gen
+    }
+}
+
+priv fn ResolveCtx.spill_arrow(ctx: ResolveCtx, raw: [u8]) -> Result<str, str> needs { ArrowSpillSink } {
+    let encoded = encode_arrow_base64(raw)
+    ArrowSpillSink.spill(ctx.expected_epoch, ctx.commit_gen, encoded)
+}
+
 priv fn resolve_trace_waterfall_block(
+    mut ctx: ResolveCtx
     block_id: str
     blk: ValidatedBlock
     ref_data: TraceWaterfallRef
     overlay: Option<TraceWaterfallOverlay>
-) -> ResolvedBlock needs { query.Engine } {
+) -> ResolvedBlock needs { query.Engine, ArrowSpillSink } {
     let ov_wrapped: ResolvedBlockOverlay = match overlay {
         .Some(ov) => .TraceWaterfall(ov.clone())
         .None => .None
     }
     let tid = ids.TraceId.from_hex(ref_data.trace_id) catch {
         e => {
-            return ResolvedBlock {
-                id: block_id.clone()
-                kind: .TraceWaterfall
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: "${e}"
-                summary: "Trace ${short_id(ref_data.trace_id)}: error (${e})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            return ResolvedBlock.error(block_id, blk, move ov_wrapped, "${e}", "Trace ${short_id(ref_data.trace_id)}: error (${e})")
         }
     }
     let detail_res = try {
@@ -1909,46 +2094,26 @@ priv fn resolve_trace_waterfall_block(
     match detail_res {
         .Err(e) => {
             if e.code == "not_found" {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .TraceWaterfall
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "Trace ${short_id(ref_data.trace_id)} was not found in the active session. Call discover_telemetry or query_telemetry on spans to find valid 32-hex trace IDs."
-                    summary: "Trace ${short_id(ref_data.trace_id)}: not found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ov_wrapped
+                    "Trace ${short_id(ref_data.trace_id)} was not found in the active session. Call discover_telemetry or query_telemetry on spans to find valid 32-hex trace IDs."
+                    "Trace ${short_id(ref_data.trace_id)}: not found"
+                )
             }
-            ResolvedBlock {
-                id: block_id.clone()
-                kind: .TraceWaterfall
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: e.message.clone()
-                summary: "Trace ${short_id(ref_data.trace_id)}: error (${e.message})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            ResolvedBlock.error(block_id, blk, move ov_wrapped, e.message, "Trace ${short_id(ref_data.trace_id)}: error (${e.message})")
         }
         .Ok(detail) => {
+            ctx.observe(detail.epoch, detail.commit_gen)
             if detail.total_spans == 0u64 && detail.spans.is_empty() {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .TraceWaterfall
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "Trace ${short_id(ref_data.trace_id)} was not found in the active session. Call discover_telemetry or query_telemetry on spans to find valid 32-hex trace IDs."
-                    summary: "Trace ${short_id(ref_data.trace_id)}: not found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ov_wrapped
+                    "Trace ${short_id(ref_data.trace_id)} was not found in the active session. Call discover_telemetry or query_telemetry on spans to find valid 32-hex trace IDs."
+                    "Trace ${short_id(ref_data.trace_id)}: not found"
+                )
             }
             let dur_ns: u64 = match (detail.trace_start, detail.trace_end) {
                 (.Some(s), .Some(e)) if e.as_u64() >= s.as_u64() => e.as_u64() - s.as_u64()
@@ -1956,6 +2121,50 @@ priv fn resolve_trace_waterfall_block(
             }
             let log_count = detail.linked_logs.len()
             let dur_str = if dur_ns > 0u64 { "${dur_ns}" } else { "" }
+
+            let trace_bytes = encode_trace_waterfall_arrow(detail)
+            let logs_bytes: Vec<u8> = if ref_data.include_logs && !detail.linked_logs.is_empty() {
+                encode_trace_logs_arrow(detail.linked_logs.view_of())
+            } else {
+                []
+            }
+            let total_enc = arrow_base64_len(trace_bytes.len())
+                + (if logs_bytes.is_empty() { 0u64 } else { arrow_base64_len(logs_bytes.len()) })
+
+            let data = ResolvedTraceWaterfallData {
+                trace_id: ref_data.trace_id.clone()
+                span_count: detail.total_spans
+                log_count: log_count
+                duration_ns: move dur_str
+            }
+            if total_enc <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
+                data.encoding = .ArrowBase64
+                data.trace_frame = encode_arrow_base64(trace_bytes.view_of())
+                if !logs_bytes.is_empty() {
+                    data.logs_frame = encode_arrow_base64(logs_bytes.view_of())
+                }
+                if total_enc <= ctx.remaining_inline {
+                    ctx.remaining_inline -= total_enc
+                } else {
+                    ctx.remaining_inline = 0u64
+                }
+            } else {
+                data.encoding = .ArrowHandle
+                match ctx.spill_arrow(trace_bytes.view_of()) {
+                    .Ok(h) => { data.trace_handle_id = move h }
+                    .Err(err) => {
+                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Trace ${short_id(ref_data.trace_id)}: error (${err})")
+                    }
+                }
+                if !logs_bytes.is_empty() {
+                    match ctx.spill_arrow(logs_bytes.view_of()) {
+                        .Ok(h) => { data.logs_handle_id = move h }
+                        .Err(err) => {
+                            return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Trace ${short_id(ref_data.trace_id)}: error (${err})")
+                        }
+                    }
+                }
+            }
             let summary = format_trace_summary(ref_data.trace_id, detail.total_spans, log_count, dur_ns, overlay)
             ResolvedBlock {
                 id: block_id.clone()
@@ -1967,41 +2176,26 @@ priv fn resolve_trace_waterfall_block(
                 notice: ""
                 summary: move summary
                 overlay: move ov_wrapped
-                data: .TraceWaterfall(ResolvedTraceWaterfallData {
-                    trace_id: ref_data.trace_id.clone()
-                    span_count: detail.total_spans
-                    log_count: log_count
-                    duration_ns: move dur_str
-                })
+                data: .TraceWaterfall(move data)
             }
         }
     }
 }
 
 priv fn resolve_metric_chart_block(
+    mut ctx: ResolveCtx
     block_id: str
     blk: ValidatedBlock
     ref_data: MetricChartRef
     overlay: Option<MetricChartOverlay>
-) -> ResolvedBlock needs { query.Engine } {
+) -> ResolvedBlock needs { query.Engine, ArrowSpillSink } {
     let ov_wrapped: ResolvedBlockOverlay = match overlay {
         .Some(ov) => .MetricChart(ov)
         .None => .None
     }
     let mid = ids.EntityUuid.from_uuid(ref_data.metric_ref) catch {
         e => {
-            return ResolvedBlock {
-                id: block_id.clone()
-                kind: .MetricChart
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: "${e}"
-                summary: "Metric ${short_id(ref_data.metric_ref)}: error (${e})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            return ResolvedBlock.error(block_id, blk, move ov_wrapped, "${e}", "Metric ${short_id(ref_data.metric_ref)}: error (${e})")
         }
     }
     let meta_res = try {
@@ -2010,79 +2204,97 @@ priv fn resolve_metric_chart_block(
             mode: .Summary
             start_time_ns: ref_data.start_ns
             end_time_ns: ref_data.end_ns
+            buckets: 120u64
             limit: 500u64
+            include_datapoints: true
         })?
     }
     match meta_res {
         .Err(e) => {
             if e.code == "not_found" {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .MetricChart
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "Metric ${short_id(ref_data.metric_ref)} was not found in the active session. Call discover_telemetry to list current metricRef IDs."
-                    summary: "Metric ${short_id(ref_data.metric_ref)}: not found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ov_wrapped
+                    "Metric ${short_id(ref_data.metric_ref)} was not found in the active session. Call discover_telemetry to list current metricRef IDs."
+                    "Metric ${short_id(ref_data.metric_ref)}: not found"
+                )
             }
-            ResolvedBlock {
-                id: block_id.clone()
-                kind: .MetricChart
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: e.message.clone()
-                summary: "Metric ${short_id(ref_data.metric_ref)}: error (${e.message})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            ResolvedBlock.error(block_id, blk, move ov_wrapped, e.message, "Metric ${short_id(ref_data.metric_ref)}: error (${e.message})")
         }
         .Ok(detail) => {
+            ctx.observe(detail.epoch, detail.commit_gen)
             let total_series = detail.series.len()
-            let visible_count: u64 = 0u64
+            let is_hist = detail.metric_type_raw == "Histogram" || detail.metric_type_raw == "ExponentialHistogram"
+            let visible_refs: Vec<str> = []
             let total_dps: u64 = 0u64
             let svc_name: str = ""
-            if !detail.series.is_empty() {
-                svc_name = detail.series[0u64].service_name.clone()
-            }
+
             if !ref_data.series_refs.is_empty() {
                 for i in 0u64..detail.series.len() {
                     let s = detail.series[i]
-                    if vec_contains_str(ref_data.series_refs.view_of(), s.series_id.to_uuid()) {
-                        visible_count += 1u64
+                    let sid = s.series_id.to_uuid()
+                    if vec_contains_str(ref_data.series_refs.view_of(), sid) {
+                        if svc_name.is_empty() && !s.service_name.is_empty() {
+                            svc_name = s.service_name.clone()
+                        }
+                        visible_refs.push(move sid)
                         total_dps += s.datapoint_count
                     }
                 }
-                if visible_count == 0u64 {
-                    return ResolvedBlock {
-                        id: block_id.clone()
-                        kind: .MetricChart
-                        title: blk.title.clone()
-                        note: blk.note.clone()
-                        tone: blk.tone
-                        status: .Empty
-                        notice: "None of the requested seriesRefs were found on metric ${detail.name}. Omit seriesRefs or inspect metric_series via query_telemetry."
-                        summary: "${detail.name}: requested series not found"
-                        overlay: move ov_wrapped
-                        data: .None
-                    }
+                if visible_refs.is_empty() {
+                    return ResolvedBlock.empty(
+                        block_id
+                        blk
+                        move ov_wrapped
+                        "None of the requested seriesRefs were found on metric ${detail.name}. Omit seriesRefs or inspect metric_series via query_telemetry."
+                        "${detail.name}: requested series not found"
+                    )
+                }
+                if svc_name.is_empty() {
+                    svc_name = detail.service_name.clone()
                 }
             } else {
-                for i in 0u64..detail.series.len() {
-                    total_dps += detail.series[i].datapoint_count
+                svc_name = if !detail.service_name.is_empty() {
+                    detail.service_name.clone()
+                } else if !detail.series.is_empty() {
+                    detail.series[0u64].service_name.clone()
+                } else {
+                    ""
                 }
-                let is_hist = detail.metric_type_raw == "Histogram" || detail.metric_type_raw == "ExponentialHistogram"
-                visible_count = if is_hist || total_series <= DEFAULT_VISIBLE_TIMESERIES {
+                let max_vis = if is_hist || total_series <= DEFAULT_VISIBLE_TIMESERIES {
                     total_series
                 } else {
                     DEFAULT_VISIBLE_TIMESERIES
                 }
+                for i in 0u64..detail.series.len() {
+                    total_dps += detail.series[i].datapoint_count
+                    if visible_refs.len() < max_vis {
+                        visible_refs.push(detail.series[i].series_id.to_uuid())
+                    }
+                }
             }
+
+            let metric_bytes = encode_metric_view_arrow(
+                detail
+                ref_data.metric_ref
+                visible_refs.view_of()
+                ref_data.start_ns
+                ref_data.end_ns
+            )
+            let agg_bytes: Vec<u8> = if (is_hist && !visible_refs.is_empty()) || (!is_hist && visible_refs.len() >= 2u64) {
+                encode_metric_aggregate_arrow(detail, visible_refs.view_of())
+            } else {
+                []
+            }
+            let agg_summary_bytes: Vec<u8> = if is_hist && !visible_refs.is_empty() {
+                encode_metric_aggregate_arrow(detail, visible_refs.view_of())
+            } else {
+                []
+            }
+            let total_enc = arrow_base64_len(metric_bytes.len())
+                + (if agg_bytes.is_empty() { 0u64 } else { arrow_base64_len(agg_bytes.len()) })
+                + (if agg_summary_bytes.is_empty() { 0u64 } else { arrow_base64_len(agg_summary_bytes.len()) })
 
             let temp = ir_temporality_label(detail.metric_type_raw, detail.temporality_code)
             let is_mono_opt: Option<bool> = if detail.metric_type_raw == "Sum" {
@@ -2100,9 +2312,49 @@ priv fn resolve_metric_chart_block(
                 is_monotonic: is_mono_opt
                 service_name: move svc_name
                 series_count: total_series
-                visible_series_count: visible_count
+                visible_series_count: visible_refs.len()
                 datapoint_count: total_dps
             }
+            if total_enc <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
+                data.encoding = .ArrowBase64
+                data.metric_frame = encode_arrow_base64(metric_bytes.view_of())
+                if !agg_bytes.is_empty() {
+                    data.aggregate_frame = encode_arrow_base64(agg_bytes.view_of())
+                }
+                if !agg_summary_bytes.is_empty() {
+                    data.aggregate_summary_frame = encode_arrow_base64(agg_summary_bytes.view_of())
+                }
+                if total_enc <= ctx.remaining_inline {
+                    ctx.remaining_inline -= total_enc
+                } else {
+                    ctx.remaining_inline = 0u64
+                }
+            } else {
+                data.encoding = .ArrowHandle
+                match ctx.spill_arrow(metric_bytes.view_of()) {
+                    .Ok(h) => { data.metric_handle_id = move h }
+                    .Err(err) => {
+                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "${detail.name}: error (${err})")
+                    }
+                }
+                if !agg_bytes.is_empty() {
+                    match ctx.spill_arrow(agg_bytes.view_of()) {
+                        .Ok(h) => { data.aggregate_handle_id = move h }
+                        .Err(err) => {
+                            return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "${detail.name}: error (${err})")
+                        }
+                    }
+                }
+                if !agg_summary_bytes.is_empty() {
+                    match ctx.spill_arrow(agg_summary_bytes.view_of()) {
+                        .Ok(h) => { data.aggregate_summary_handle_id = move h }
+                        .Err(err) => {
+                            return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "${detail.name}: error (${err})")
+                        }
+                    }
+                }
+            }
+
             let summary = format_metric_summary(data, overlay)
             ResolvedBlock {
                 id: block_id.clone()
@@ -2117,15 +2369,6 @@ priv fn resolve_metric_chart_block(
                 data: .MetricChart(move data)
             }
         }
-    }
-}
-
-priv fn signal_total_count(counts: query.SignalCounts, sig: OverviewBubbleSignal) -> u64 {
-    match sig {
-        .Home => counts.spans + counts.logs + counts.metric_points
-        .Traces => counts.spans
-        .Logs => counts.logs
-        .Metrics => counts.metric_points
     }
 }
 
@@ -2161,7 +2404,111 @@ priv fn signal_time_bound(bounds: query.SignalTimeBounds, sig: OverviewBubbleSig
     }
 }
 
+priv fn default_overview_window_ns(mut ctx: ResolveCtx, sig: OverviewBubbleSignal) -> (Option<u64>, Option<u64>) needs { query.Engine } {
+    let disc_res = try {
+        query.Engine.discover_telemetry(query.DiscoverRequest {
+            kind: .Overview
+            limit: 1u64
+        })?
+    }
+    let .Ok(disc) = disc_res else { return (.None, .None) }
+    ctx.observe(disc.epoch, disc.commit_gen)
+    let .Some(tb) = signal_time_bound(disc.time_bounds, sig) else { return (.None, .None) }
+    let latest = tb.max_ns.as_u64()
+    if latest == 0u64 {
+        return (.None, .None)
+    }
+    let start = if latest > ONE_HOUR_NS { latest - ONE_HOUR_NS } else { 0u64 }
+    (.Some(start), .Some(latest))
+}
+
+priv fn push_opt_ns_str(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(ns) => {
+            b.push_byte('"')
+            b.push_u64(ns)
+            b.push_byte('"')
+        }
+        .None => b.push_str("null")
+    }
+}
+
+priv fn format_overview_bubble_json(sig: OverviewBubbleSignal, ob: query.OverviewBubbleResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"startTime\":")
+    push_opt_ns_str(mut b, ob.start_time)
+    b.push_str(",\"endTime\":")
+    push_opt_ns_str(mut b, ob.end_time)
+    b.push_str(",\"bucketWidthNs\":")
+    push_opt_ns_str(mut b, ob.bucket_width_ns)
+    if sig == .Traces {
+        b.push_str(",\"yMinNs\":")
+        push_opt_ns_str(mut b, ob.y_min_ns)
+        b.push_str(",\"yMaxNs\":")
+        push_opt_ns_str(mut b, ob.y_max_ns)
+    }
+    b.push_str(",\"buckets\":[")
+    for i in 0u64..ob.buckets.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let bk = ob.buckets[i]
+        b.push_str("{\"bucketStart\":\"")
+        b.push_u64(bk.bucket_start)
+        b.push_str("\",\"serviceIdentity\":")
+        std.json.push_str(mut b, bk.service_identity)
+        b.push_str(",\"serviceName\":")
+        std.json.push_str(mut b, bk.service_name)
+        b.push_str(",\"serviceNamespace\":")
+        std.json.push_str(mut b, bk.service_namespace)
+        match sig {
+            .Home => {
+                b.push_str(",\"traceCount\":")
+                b.push_u64(bk.trace_count)
+                b.push_str(",\"metricDatapointCount\":")
+                b.push_u64(bk.metric_datapoint_count)
+                b.push_str(",\"logCount\":")
+                b.push_u64(bk.log_count)
+                b.push_str(",\"totalCount\":")
+                b.push_u64(bk.total_count)
+                b.push_str(",\"errorSpanCount\":")
+                b.push_u64(bk.error_span_count)
+                b.push_str(",\"errorLogCount\":")
+                b.push_u64(bk.error_log_count)
+                b.push_str(",\"errorCount\":")
+                b.push_u64(bk.error_count)
+            }
+            .Traces => {
+                b.push_str(",\"traceCount\":")
+                b.push_u64(bk.trace_count)
+                b.push_str(",\"errorCount\":")
+                b.push_u64(bk.error_count)
+                b.push_str(",\"medianDurationNs\":")
+                push_opt_ns_str(mut b, bk.median_duration_ns)
+                b.push_str(",\"maxDurationNs\":")
+                push_opt_ns_str(mut b, bk.max_duration_ns)
+            }
+            .Logs => {
+                b.push_str(",\"severityCategory\":")
+                std.json.push_str(mut b, bk.severity_category)
+                b.push_str(",\"logCount\":")
+                b.push_u64(bk.log_count)
+                b.push_str(",\"errorCount\":")
+                b.push_u64(bk.error_count)
+            }
+            .Metrics => {
+                b.push_str(",\"metricCount\":")
+                b.push_u64(bk.metric_count)
+                b.push_str(",\"datapointCount\":")
+                b.push_u64(bk.datapoint_count)
+            }
+        }
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
 priv fn resolve_overview_bubble_block(
+    mut ctx: ResolveCtx
     block_id: str
     blk: ValidatedBlock
     ref_data: OverviewBubbleRef
@@ -2171,79 +2518,48 @@ priv fn resolve_overview_bubble_block(
     } else {
         .Some(ref_data.service_name.clone())
     }
-    let disc_res = try {
-        query.Engine.discover_telemetry(query.DiscoverRequest {
-            kind: .Overview
+    let (eff_start, eff_end): (Option<u64>, Option<u64>) = if ref_data.start_ns.is_none() && ref_data.end_ns.is_none() {
+        default_overview_window_ns(mut ctx, ref_data.signal)
+    } else {
+        (ref_data.start_ns, ref_data.end_ns)
+    }
+    let qsig: query.OverviewSignalKind = match ref_data.signal {
+        .Home => .Home
+        .Traces => .Traces
+        .Logs => .Logs
+        .Metrics => .Metrics
+    }
+    let ob_res = try {
+        query.Engine.overview_bubble(query.OverviewBubbleQuery {
+            signal: qsig
             service_name: svc_opt
-            start_time_ns: ref_data.start_ns
-            end_time_ns: ref_data.end_ns
-            limit: 50u64
+            start_time_ns: eff_start
+            end_time_ns: eff_end
+            target_buckets: 48u64
         })?
     }
-    match disc_res {
+    match ob_res {
         .Err(e) => {
-            ResolvedBlock {
-                id: block_id.clone()
-                kind: .OverviewBubble
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: e.message.clone()
-                summary: "${ref_data.signal.as_str()} overview: error (${e.message})"
-                overlay: .None
-                data: .None
-            }
+            ResolvedBlock.error(block_id, blk, move ResolvedBlockOverlay.None, e.message, "${ref_data.signal.as_str()} overview: error (${e.message})")
         }
-        .Ok(disc) => {
-            let total = signal_total_count(disc.counts, ref_data.signal)
-            if total == 0u64 {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .OverviewBubble
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "No ${ref_data.signal.as_str()} telemetry found in the requested time range. Call discover_telemetry to inspect stored time bounds."
-                    summary: "${ref_data.signal.as_str()} overview: no buckets"
-                    overlay: .None
-                    data: .None
-                }
+        .Ok(ob) => {
+            ctx.observe(ob.epoch, ob.commit_gen)
+            let bucket_count = ob.buckets.len()
+            if bucket_count == 0u64 {
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ResolvedBlockOverlay.None
+                    "No ${ref_data.signal.as_str()} telemetry found in the requested time range. Call discover_telemetry to inspect stored time bounds."
+                    "${ref_data.signal.as_str()} overview: no buckets"
+                )
             }
-            let tb = signal_time_bound(disc.time_bounds, ref_data.signal)
-            let start_ns: u64 = match (ref_data.start_ns, tb) {
-                (.Some(s), _) => s
-                (.None, .Some(b)) => if b.max_ns.as_u64() > ONE_HOUR_NS { b.max_ns.as_u64() - ONE_HOUR_NS } else { 0u64 }
-                (.None, .None) => 0u64
-            }
-            let end_ns: u64 = match (ref_data.end_ns, tb) {
-                (.Some(e), _) => e
-                (.None, .Some(b)) => b.max_ns.as_u64()
-                (.None, .None) => 0u64
-            }
-            let b = std.bytes.Bytes.new()
-            b.push_str("{\"startTime\":\"")
-            b.push_u64(start_ns)
-            b.push_str("\",\"endTime\":\"")
-            b.push_u64(end_ns)
-            b.push_str("\",\"buckets\":[{\"startTime\":\"")
-            b.push_u64(start_ns)
-            b.push_str("\",\"endTime\":\"")
-            b.push_u64(end_ns)
-            b.push_str("\",\"spans\":")
-            b.push_u64(disc.counts.spans)
-            b.push_str(",\"logs\":")
-            b.push_u64(disc.counts.logs)
-            b.push_str(",\"metrics\":")
-            b.push_u64(disc.counts.metric_points)
-            b.push_str("}]}")
-            let overview_json = b.into_str_lossy()
+            let overview_json = format_overview_bubble_json(ref_data.signal, ob)
             let label = ref_data.signal.title_label()
             let summary = if ref_data.service_name.is_empty() {
-                "${label} overview: 1 buckets"
+                "${label} overview: ${bucket_count} buckets"
             } else {
-                "${label} overview (${ref_data.service_name}): 1 buckets"
+                "${label} overview (${ref_data.service_name}): ${bucket_count} buckets"
             }
             ResolvedBlock {
                 id: block_id.clone()
@@ -2258,7 +2574,7 @@ priv fn resolve_overview_bubble_block(
                 data: .OverviewBubble(ResolvedOverviewBubbleData {
                     signal: ref_data.signal
                     service_name: ref_data.service_name.clone()
-                    bucket_count: 1u64
+                    bucket_count: bucket_count
                     overview_json: move overview_json
                 })
             }
@@ -2301,6 +2617,7 @@ priv fn find_service_node_by_id(nodes: [ResolvedServiceMapNode], sid: str) -> Op
 }
 
 priv fn resolve_service_map_block(
+    mut ctx: ResolveCtx
     block_id: str
     blk: ValidatedBlock
     ref_data: ServiceMapRef
@@ -2314,76 +2631,40 @@ priv fn resolve_service_map_block(
         .Some(mn) if mn > 0i64 => mn.to_u64()
         _ => DEFAULT_SERVICE_MAP_NODES.to_u64()
     }
-    let svc_res = try {
-        query.Engine.discover_telemetry(query.DiscoverRequest {
-            kind: .Services
-            start_time_ns: ref_data.start_ns
-            end_time_ns: ref_data.end_ns
-            limit: 200u64
+    let (eff_start, eff_end): (Option<u64>, Option<u64>) = if ref_data.start_ns.is_none() && ref_data.end_ns.is_none() {
+        default_overview_window_ns(mut ctx, .Home)
+    } else {
+        (ref_data.start_ns, ref_data.end_ns)
+    }
+    let sm_res = try {
+        query.Engine.service_map(query.ServiceMapQuery {
+            start_time_ns: eff_start
+            end_time_ns: eff_end
         })?
     }
-    let svc_disc = match svc_res {
+    let sm = match sm_res {
         .Ok(d) => move d
         .Err(e) => {
-            return ResolvedBlock {
-                id: block_id.clone()
-                kind: .ServiceMap
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: e.message.clone()
-                summary: "Service map: error (${e.message})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            return ResolvedBlock.error(block_id, blk, move ov_wrapped, e.message, "Service map: error (${e.message})")
         }
     }
+    ctx.observe(sm.epoch, sm.commit_gen)
 
-    let all_nodes: Vec<ResolvedServiceMapNode> = []
-    for i in 0u64..svc_disc.services.len() {
-        let s = svc_disc.services[i]
-        all_nodes.push(ResolvedServiceMapNode {
-            service_identity: s.name.clone()
-            service_namespace: ""
-            service_name: s.name.clone()
-            trace_count: 0u64
-            span_count: s.span_count
-            error_span_count: s.error_span_count
-            log_count: s.log_count
-            error_log_count: 0u64
-            metric_count: s.metric_count
-            datapoint_count: 0u64
-        })
+    let all_nodes: Vec<ResolvedServiceMapNode> = Vec.with_capacity<ResolvedServiceMapNode>(sm.services.len())
+    for i in 0u64..sm.services.len() {
+        all_nodes.push(ResolvedServiceMapNode.from_record(sm.services[i]))
     }
     if all_nodes.is_empty() {
-        return ResolvedBlock {
-            id: block_id.clone()
-            kind: .ServiceMap
-            title: blk.title.clone()
-            note: blk.note.clone()
-            tone: blk.tone
-            status: .Empty
-            notice: "No services found in the requested time range. Call discover_telemetry to inspect stored time bounds."
-            summary: "Service map: no services"
-            overlay: move ov_wrapped
-            data: .None
-        }
+        return ResolvedBlock.empty(
+            block_id
+            blk
+            move ov_wrapped
+            "No services found in the requested time range. Call discover_telemetry to inspect stored time bounds."
+            "Service map: no services"
+        )
     }
 
-    let conn_disc_opt: Option<query.DiscoverResult> = match try {
-        query.Engine.discover_telemetry(query.DiscoverRequest {
-            kind: .Connections
-            start_time_ns: ref_data.start_ns
-            end_time_ns: ref_data.end_ns
-            limit: 200u64
-        })?
-    } {
-        .Ok(d) => .Some(move d)
-        .Err(_) => .None
-    }
-
-    // Deterministic insertion sort on all_nodes (bounded <= 200 elements).
+    // Deterministic insertion sort on all_nodes.
     for i in 1u64..all_nodes.len() {
         let key = all_nodes[i].clone()
         let j = i
@@ -2410,18 +2691,13 @@ priv fn resolve_service_map_block(
             }
         }
         if matches.is_empty() {
-            return ResolvedBlock {
-                id: block_id.clone()
-                kind: .ServiceMap
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Empty
-                notice: "Service \"${ref_data.service_name}\" was not found in the requested time range. Call discover_telemetry to list available services."
-                summary: "Service map (${ref_data.service_name}): not found"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            return ResolvedBlock.empty(
+                block_id
+                blk
+                move ov_wrapped
+                "Service \"${ref_data.service_name}\" was not found in the requested time range. Call discover_telemetry to list available services."
+                "Service map (${ref_data.service_name}): not found"
+            )
         }
         for i in 0u64..matches.len() {
             if selected.len() < max_nodes && !vec_contains_str(selected_ids.view_of(), matches[i].service_identity) {
@@ -2429,57 +2705,35 @@ priv fn resolve_service_map_block(
                 selected.push(matches[i].clone())
             }
         }
-        if conn_disc_opt is .Some(cd) {
-            for i in 0u64..cd.connections.len() {
-                let c = cd.connections[i]
-                let src_in = vec_contains_str(selected_ids.view_of(), c.source_service)
-                let dst_in = vec_contains_str(selected_ids.view_of(), c.target_service)
-                if !src_in && !dst_in { continue }
-                let needed: u64 = (if src_in { 0u64 } else { 1u64 }) + (if dst_in { 0u64 } else { 1u64 })
-                if selected.len() + needed > max_nodes { continue }
-                let src_node = find_service_node_by_id(all_nodes.view_of(), c.source_service) ?? ResolvedServiceMapNode {
-                    service_identity: c.source_service.clone()
-                    service_namespace: ""
-                    service_name: c.source_service.clone()
-                    trace_count: 0u64
-                    span_count: 0u64
-                    error_span_count: 0u64
-                    log_count: 0u64
-                    error_log_count: 0u64
-                    metric_count: 0u64
-                    datapoint_count: 0u64
-                }
-                let dst_node = find_service_node_by_id(all_nodes.view_of(), c.target_service) ?? ResolvedServiceMapNode {
-                    service_identity: c.target_service.clone()
-                    service_namespace: ""
-                    service_name: c.target_service.clone()
-                    trace_count: 0u64
-                    span_count: 0u64
-                    error_span_count: 0u64
-                    log_count: 0u64
-                    error_log_count: 0u64
-                    metric_count: 0u64
-                    datapoint_count: 0u64
-                }
-                if !src_in {
-                    selected_ids.push(src_node.service_identity.clone())
-                    selected.push(src_node.clone())
-                }
-                if !dst_in && !vec_contains_str(selected_ids.view_of(), dst_node.service_identity) {
-                    selected_ids.push(dst_node.service_identity.clone())
-                    selected.push(dst_node.clone())
-                }
-                let ekey = "${src_node.service_identity}\u{0000}${dst_node.service_identity}"
-                if !vec_contains_str(edge_keys.view_of(), ekey) {
-                    edge_keys.push(move ekey)
-                    edges.push(ResolvedServiceMapEdge {
-                        source: move src_node
-                        target: move dst_node
-                        span_count: c.span_count
-                        trace_count: 0u64
-                        error_span_count: c.error_count
-                    })
-                }
+        for i in 0u64..sm.edges.len() {
+            let c = sm.edges[i]
+            let src_in = vec_contains_str(selected_ids.view_of(), c.source_identity)
+            let dst_in = vec_contains_str(selected_ids.view_of(), c.target_identity)
+            if !src_in && !dst_in { continue }
+            let needed: u64 = (if src_in { 0u64 } else { 1u64 }) + (if dst_in { 0u64 } else { 1u64 })
+            if selected.len() + needed > max_nodes { continue }
+            let src_node = find_service_node_by_id(all_nodes.view_of(), c.source_identity)
+                ?? ResolvedServiceMapNode.zero(c.source_identity, "", c.source_identity)
+            let dst_node = find_service_node_by_id(all_nodes.view_of(), c.target_identity)
+                ?? ResolvedServiceMapNode.zero(c.target_identity, "", c.target_identity)
+            if !src_in {
+                selected_ids.push(src_node.service_identity.clone())
+                selected.push(src_node.clone())
+            }
+            if !dst_in && !vec_contains_str(selected_ids.view_of(), dst_node.service_identity) {
+                selected_ids.push(dst_node.service_identity.clone())
+                selected.push(dst_node.clone())
+            }
+            let ekey = "${src_node.service_identity}\u{0000}${dst_node.service_identity}"
+            if !vec_contains_str(edge_keys.view_of(), ekey) {
+                edge_keys.push(move ekey)
+                edges.push(ResolvedServiceMapEdge {
+                    source: move src_node
+                    target: move dst_node
+                    span_count: c.span_count
+                    trace_count: c.trace_count
+                    error_span_count: c.error_span_count
+                })
             }
         }
     } else {
@@ -2488,27 +2742,25 @@ priv fn resolve_service_map_block(
             selected_ids.push(all_nodes[i].service_identity.clone())
             selected.push(all_nodes[i].clone())
         }
-        if conn_disc_opt is .Some(cd) {
-            for i in 0u64..cd.connections.len() {
-                let c = cd.connections[i]
-                if !vec_contains_str(selected_ids.view_of(), c.source_service)
-                    || !vec_contains_str(selected_ids.view_of(), c.target_service)
-                {
-                    continue
-                }
-                let .Some(src_node) = find_service_node_by_id(all_nodes.view_of(), c.source_service) else { continue }
-                let .Some(dst_node) = find_service_node_by_id(all_nodes.view_of(), c.target_service) else { continue }
-                let ekey = "${src_node.service_identity}\u{0000}${dst_node.service_identity}"
-                if !vec_contains_str(edge_keys.view_of(), ekey) {
-                    edge_keys.push(move ekey)
-                    edges.push(ResolvedServiceMapEdge {
-                        source: move src_node
-                        target: move dst_node
-                        span_count: c.span_count
-                        trace_count: 0u64
-                        error_span_count: c.error_count
-                    })
-                }
+        for i in 0u64..sm.edges.len() {
+            let c = sm.edges[i]
+            if !vec_contains_str(selected_ids.view_of(), c.source_identity)
+                || !vec_contains_str(selected_ids.view_of(), c.target_identity)
+            {
+                continue
+            }
+            let .Some(src_node) = find_service_node_by_id(all_nodes.view_of(), c.source_identity) else { continue }
+            let .Some(dst_node) = find_service_node_by_id(all_nodes.view_of(), c.target_identity) else { continue }
+            let ekey = "${src_node.service_identity}\u{0000}${dst_node.service_identity}"
+            if !vec_contains_str(edge_keys.view_of(), ekey) {
+                edge_keys.push(move ekey)
+                edges.push(ResolvedServiceMapEdge {
+                    source: move src_node
+                    target: move dst_node
+                    span_count: c.span_count
+                    trace_count: c.trace_count
+                    error_span_count: c.error_span_count
+                })
             }
         }
     }
@@ -2523,7 +2775,7 @@ priv fn resolve_service_map_block(
         edges[j] = move key
     }
 
-    let total_services = all_nodes.len()
+    let total_services = sm.total_services
     let truncated = total_services > selected.len()
     let summary = if truncated {
         "Service map: showing ${selected.len()} of ${total_services} observed services, ${edges.len()} dependencies"
@@ -2551,11 +2803,12 @@ priv fn resolve_service_map_block(
 }
 
 priv fn resolve_eval_pareto_block(
+    mut ctx: ResolveCtx
     block_id: str
     blk: ValidatedBlock
     ref_data: EvalParetoRef
     overlay: Option<EvalParetoOverlay>
-) -> ResolvedBlock needs { query.Engine } {
+) -> ResolvedBlock needs { query.Engine, ArrowSpillSink } {
     let ov_wrapped: ResolvedBlockOverlay = match overlay {
         .Some(ov) => .EvalPareto(ov.clone())
         .None => .None
@@ -2566,69 +2819,52 @@ priv fn resolve_eval_pareto_block(
             parsed_rids.push(u)
         }
     }
+    // Pass time bounds directly to `search_evals` so filtering happens BEFORE `limit`.
     let res = try {
         query.Engine.search_evals(query.EvalSearchRequest {
             kind: .Runs
             datasets: ref_data.datasets.clone()
             run_ids: move parsed_rids
+            start_time_ns: ref_data.start_ns
+            end_time_ns: ref_data.end_ns
             limit: ref_data.limit.to_u64()
         })?
     }
     match res {
         .Err(e) => {
             if e.code == "not_found" {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .EvalPareto
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "No evaluation runs matched the requested filters."
-                    summary: "Eval pareto: no runs found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(block_id, blk, move ov_wrapped, "No evaluation runs matched the requested filters.", "Eval pareto: no runs found")
             }
-            ResolvedBlock {
-                id: block_id.clone()
-                kind: .EvalPareto
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: e.message.clone()
-                summary: "Eval pareto: error (${e.message})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            ResolvedBlock.error(block_id, blk, move ov_wrapped, e.message, "Eval pareto: error (${e.message})")
         }
         .Ok(sr) => {
-            let matched: u64 = 0u64
-            for i in 0u64..sr.runs.len() {
-                let ts = sr.runs[i].observed_timestamp.as_u64()
-                if ref_data.start_ns is .Some(s) && ts < s { continue }
-                if ref_data.end_ns is .Some(e) && ts > e { continue }
-                matched += 1u64
+            ctx.observe(sr.epoch, sr.commit_gen)
+            if sr.runs.is_empty() {
+                return ResolvedBlock.empty(block_id, blk, move ov_wrapped, "No evaluation runs matched the requested filters.", "Eval pareto: no runs found")
             }
-            if matched == 0u64 {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .EvalPareto
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "No evaluation runs matched the requested filters."
-                    summary: "Eval pareto: no runs found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
-            }
+            let runs_bytes = encode_eval_run_summaries_arrow(sr.runs.view_of())
+            let enc_len = arrow_base64_len(runs_bytes.len())
             let data = ResolvedEvalParetoData {
-                run_count: matched
+                run_count: sr.runs.len()
                 datasets: ref_data.datasets.clone()
                 run_ids: ref_data.run_ids.clone()
+            }
+            if enc_len <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
+                data.encoding = .ArrowBase64
+                data.runs_frame = encode_arrow_base64(runs_bytes.view_of())
+                if enc_len <= ctx.remaining_inline {
+                    ctx.remaining_inline -= enc_len
+                } else {
+                    ctx.remaining_inline = 0u64
+                }
+            } else {
+                data.encoding = .ArrowHandle
+                match ctx.spill_arrow(runs_bytes.view_of()) {
+                    .Ok(h) => { data.runs_handle_id = move h }
+                    .Err(err) => {
+                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval pareto: error (${err})")
+                    }
+                }
             }
             let summary = format_eval_pareto_summary(data, overlay)
             ResolvedBlock {
@@ -2648,80 +2884,56 @@ priv fn resolve_eval_pareto_block(
 }
 
 priv fn resolve_eval_run_tree_block(
+    mut ctx: ResolveCtx
     block_id: str
     blk: ValidatedBlock
     ref_data: EvalRunTreeRef
     overlay: Option<EvalRunTreeOverlay>
-) -> ResolvedBlock needs { query.Engine } {
+) -> ResolvedBlock needs { query.Engine, ArrowSpillSink } {
     let ov_wrapped: ResolvedBlockOverlay = match overlay {
         .Some(ov) => .EvalRunTree(ov.clone())
         .None => .None
     }
     let base_uuid = ids.EntityUuid.from_uuid(ref_data.base_run_id) catch {
         e => {
-            return ResolvedBlock {
-                id: block_id.clone()
-                kind: .EvalRunTree
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: "${e}"
-                summary: "Eval run ${short_id(ref_data.base_run_id)}: error (${e})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            return ResolvedBlock.error(block_id, blk, move ov_wrapped, "${e}", "Eval run ${short_id(ref_data.base_run_id)}: error (${e})")
         }
     }
     let base_res = try {
-        query.Engine.get_eval(query.GetEvalRequest { run_ids: [base_uuid], limit: 100u64 })?
+        query.Engine.get_eval(query.GetEvalRequest { run_ids: [base_uuid], include_steps: true, limit: 100u64 })?
     }
-    match base_res {
+    let base_detail = match base_res {
         .Err(e) => {
             if e.code == "not_found" {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .EvalRunTree
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "Evaluation run ${short_id(ref_data.base_run_id)} was not found in the active session. Call discover_telemetry to list valid evaluation run IDs."
-                    summary: "Eval run ${short_id(ref_data.base_run_id)}: not found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ov_wrapped
+                    "Evaluation run ${short_id(ref_data.base_run_id)} was not found in the active session. Call discover_telemetry to list valid evaluation run IDs."
+                    "Eval run ${short_id(ref_data.base_run_id)}: not found"
+                )
             }
-            return ResolvedBlock {
-                id: block_id.clone()
-                kind: .EvalRunTree
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: e.message.clone()
-                summary: "Eval run ${short_id(ref_data.base_run_id)}: error (${e.message})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            return ResolvedBlock.error(block_id, blk, move ov_wrapped, e.message, "Eval run ${short_id(ref_data.base_run_id)}: error (${e.message})")
         }
         .Ok(detail) => {
+            ctx.observe(detail.epoch, detail.commit_gen)
             if detail.runs.is_empty() {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .EvalRunTree
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "Evaluation run ${short_id(ref_data.base_run_id)} has no rows in the active session."
-                    summary: "Eval run ${short_id(ref_data.base_run_id)}: not found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ov_wrapped
+                    "Evaluation run ${short_id(ref_data.base_run_id)} has no rows in the active session."
+                    "Eval run ${short_id(ref_data.base_run_id)}: not found"
+                )
             }
+            move detail
         }
     }
+
+    let loaded_ids: Vec<str> = [ref_data.base_run_id.clone()]
+    let base_bytes = encode_eval_run_view_arrow(base_detail)
+    let total_enc = arrow_base64_len(base_bytes.len())
+    let loaded_bytes: Vec<Vec<u8>> = [move base_bytes]
 
     let resolved_cmp: Vec<str> = []
     let missing_cmp: Vec<str> = []
@@ -2731,28 +2943,58 @@ priv fn resolve_eval_run_tree_block(
             missing_cmp.push(short_id(cid_str))
             continue
         }
-        match try { query.Engine.get_eval(query.GetEvalRequest { run_ids: [cid_uuid], limit: 100u64 })? } {
-            .Ok(cd) if !cd.runs.is_empty() => resolved_cmp.push(cid_str.clone())
-            .Ok(_) => missing_cmp.push(short_id(cid_str))
+        match try { query.Engine.get_eval(query.GetEvalRequest { run_ids: [cid_uuid], include_steps: true, limit: 100u64 })? } {
+            .Ok(cd) => {
+                ctx.observe(cd.epoch, cd.commit_gen)
+                if cd.runs.is_empty() {
+                    missing_cmp.push(short_id(cid_str))
+                } else {
+                    resolved_cmp.push(cid_str.clone())
+                    loaded_ids.push(cid_str.clone())
+                    let cbytes = encode_eval_run_view_arrow(cd)
+                    total_enc += arrow_base64_len(cbytes.len())
+                    loaded_bytes.push(move cbytes)
+                }
+            }
             .Err(e) => {
                 if e.code == "not_found" {
                     missing_cmp.push(short_id(cid_str))
                 } else {
-                    return ResolvedBlock {
-                        id: block_id.clone()
-                        kind: .EvalRunTree
-                        title: blk.title.clone()
-                        note: blk.note.clone()
-                        tone: blk.tone
-                        status: .Error
-                        notice: e.message.clone()
-                        summary: "Eval run ${short_id(ref_data.base_run_id)}: error (${e.message})"
-                        overlay: move ov_wrapped
-                        data: .None
-                    }
+                    return ResolvedBlock.error(block_id, blk, move ov_wrapped, e.message, "Eval run ${short_id(ref_data.base_run_id)}: error (${e.message})")
                 }
             }
         }
+    }
+
+    let run_frames: Vec<ResolvedEvalRunFrame> = Vec.with_capacity<ResolvedEvalRunFrame>(loaded_ids.len())
+    let encoding: FrameEncoding = if total_enc <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
+        for i in 0u64..loaded_ids.len() {
+            run_frames.push(ResolvedEvalRunFrame {
+                run_id: loaded_ids[i].clone()
+                frame: encode_arrow_base64(loaded_bytes[i].view_of())
+            })
+        }
+        if total_enc <= ctx.remaining_inline {
+            ctx.remaining_inline -= total_enc
+        } else {
+            ctx.remaining_inline = 0u64
+        }
+        .ArrowBase64
+    } else {
+        for i in 0u64..loaded_ids.len() {
+            match ctx.spill_arrow(loaded_bytes[i].view_of()) {
+                .Ok(h) => {
+                    run_frames.push(ResolvedEvalRunFrame {
+                        run_id: loaded_ids[i].clone()
+                        handle_id: move h
+                    })
+                }
+                .Err(err) => {
+                    return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval run ${short_id(ref_data.base_run_id)}: error (${err})")
+                }
+            }
+        }
+        .ArrowHandle
     }
 
     let notice = if missing_cmp.is_empty() {
@@ -2763,6 +3005,8 @@ priv fn resolve_eval_run_tree_block(
     let data = ResolvedEvalRunTreeData {
         base_run_id: ref_data.base_run_id.clone()
         compare_run_ids: move resolved_cmp
+        encoding: encoding
+        run_frames: move run_frames
     }
     let summary = format_eval_run_tree_summary(data, overlay)
     ResolvedBlock {
@@ -2780,11 +3024,12 @@ priv fn resolve_eval_run_tree_block(
 }
 
 priv fn resolve_eval_step_chart_block(
+    mut ctx: ResolveCtx
     block_id: str
     blk: ValidatedBlock
     ref_data: EvalStepChartRef
     overlay: Option<EvalStepChartOverlay>
-) -> ResolvedBlock needs { query.Engine } {
+) -> ResolvedBlock needs { query.Engine, ArrowSpillSink } {
     let ov_wrapped: ResolvedBlockOverlay = match overlay {
         .Some(ov) => .EvalStepChart(ov)
         .None => .None
@@ -2803,44 +3048,32 @@ priv fn resolve_eval_step_chart_block(
         query.Engine.get_eval(query.GetEvalRequest {
             run_ids: move rids
             case_id: case_uuid_opt
+            case_key: .Some(ref_data.case_id.clone())
+            include_steps: true
             limit: 100u64
         })?
     }
     match res {
         .Err(e) => {
             if e.code == "not_found" {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .EvalStepChart
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "Evaluation case ${ref_data.case_id} was not found across the requested runs. Inspect eval_cases via query_telemetry for valid case IDs."
-                    summary: "Eval case ${ref_data.case_id}: not found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ov_wrapped
+                    "Evaluation case ${ref_data.case_id} was not found across the requested runs. Inspect eval_cases via query_telemetry for valid case IDs."
+                    "Eval case ${ref_data.case_id}: not found"
+                )
             }
-            ResolvedBlock {
-                id: block_id.clone()
-                kind: .EvalStepChart
-                title: blk.title.clone()
-                note: blk.note.clone()
-                tone: blk.tone
-                status: .Error
-                notice: e.message.clone()
-                summary: "Eval case ${ref_data.case_id}: error (${e.message})"
-                overlay: move ov_wrapped
-                data: .None
-            }
+            ResolvedBlock.error(block_id, blk, move ov_wrapped, e.message, "Eval case ${ref_data.case_id}: error (${e.message})")
         }
         .Ok(detail) => {
+            ctx.observe(detail.epoch, detail.commit_gen)
             let found_item = for i in 0u64..detail.items.len() {
                 let item = detail.items[i]
                 if case_uuid_opt.is_some()
                     || item.case_name == ref_data.case_id
                     || item.case_id.to_uuid() == ref_data.case_id
+                    || item.source_case_id == .Some(ref_data.case_id.clone())
                 {
                     break true
                 }
@@ -2859,22 +3092,36 @@ priv fn resolve_eval_step_chart_block(
                 }
             }
             if !found {
-                return ResolvedBlock {
-                    id: block_id.clone()
-                    kind: .EvalStepChart
-                    title: blk.title.clone()
-                    note: blk.note.clone()
-                    tone: blk.tone
-                    status: .Empty
-                    notice: "Evaluation case ${ref_data.case_id} has no rows across the requested runs."
-                    summary: "Eval case ${ref_data.case_id}: not found"
-                    overlay: move ov_wrapped
-                    data: .None
-                }
+                return ResolvedBlock.empty(
+                    block_id
+                    blk
+                    move ov_wrapped
+                    "Evaluation case ${ref_data.case_id} has no rows across the requested runs."
+                    "Eval case ${ref_data.case_id}: not found"
+                )
             }
+            let case_bytes = encode_eval_case_detail_arrow(detail, ref_data.case_id)
+            let enc_len = arrow_base64_len(case_bytes.len())
             let data = ResolvedEvalStepChartData {
                 run_ids: ref_data.run_ids.clone()
                 case_id: ref_data.case_id.clone()
+            }
+            if enc_len <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
+                data.encoding = .ArrowBase64
+                data.case_frame = encode_arrow_base64(case_bytes.view_of())
+                if enc_len <= ctx.remaining_inline {
+                    ctx.remaining_inline -= enc_len
+                } else {
+                    ctx.remaining_inline = 0u64
+                }
+            } else {
+                data.encoding = .ArrowHandle
+                match ctx.spill_arrow(case_bytes.view_of()) {
+                    .Ok(h) => { data.case_handle_id = move h }
+                    .Err(err) => {
+                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval case ${ref_data.case_id}: error (${err})")
+                    }
+                }
             }
             let summary = format_eval_step_chart_summary(data, overlay)
             ResolvedBlock {
@@ -2893,28 +3140,148 @@ priv fn resolve_eval_step_chart_block(
     }
 }
 
-/// Hydrates a validated `draw_telemetry` spec against `query.Engine` into a `ResolvedIllustration`.
-pub fn resolve_illustration(spec: ValidatedIllustrationSpec) -> ResolvedIllustration needs { query.Engine } {
-    let blocks: Vec<ResolvedBlock> = []
+priv fn resolve_blocks_once(
+    mut ctx: ResolveCtx
+    spec: ValidatedIllustrationSpec
+) -> Vec<ResolvedBlock> needs { query.Engine, ArrowSpillSink } {
+    let blocks: Vec<ResolvedBlock> = Vec.with_capacity<ResolvedBlock>(spec.blocks.len())
     for i in 0u64..spec.blocks.len() {
         let block_id = "b${i + 1u64}"
         let blk = spec.blocks[i]
         let resolved = match blk.payload {
-            .TraceWaterfall { ref_data, overlay } => resolve_trace_waterfall_block(block_id, blk, ref_data, overlay)
-            .MetricChart { ref_data, overlay } => resolve_metric_chart_block(block_id, blk, ref_data, overlay)
-            .OverviewBubble { ref_data } => resolve_overview_bubble_block(block_id, blk, ref_data)
-            .ServiceMap { ref_data, overlay } => resolve_service_map_block(block_id, blk, ref_data, overlay)
-            .EvalPareto { ref_data, overlay } => resolve_eval_pareto_block(block_id, blk, ref_data, overlay)
-            .EvalRunTree { ref_data, overlay } => resolve_eval_run_tree_block(block_id, blk, ref_data, overlay)
-            .EvalStepChart { ref_data, overlay } => resolve_eval_step_chart_block(block_id, blk, ref_data, overlay)
+            .TraceWaterfall { ref_data, overlay } => resolve_trace_waterfall_block(mut ctx, block_id, blk, ref_data, overlay)
+            .MetricChart { ref_data, overlay } => resolve_metric_chart_block(mut ctx, block_id, blk, ref_data, overlay)
+            .OverviewBubble { ref_data } => resolve_overview_bubble_block(mut ctx, block_id, blk, ref_data)
+            .ServiceMap { ref_data, overlay } => resolve_service_map_block(mut ctx, block_id, blk, ref_data, overlay)
+            .EvalPareto { ref_data, overlay } => resolve_eval_pareto_block(mut ctx, block_id, blk, ref_data, overlay)
+            .EvalRunTree { ref_data, overlay } => resolve_eval_run_tree_block(mut ctx, block_id, blk, ref_data, overlay)
+            .EvalStepChart { ref_data, overlay } => resolve_eval_step_chart_block(mut ctx, block_id, blk, ref_data, overlay)
         }
         blocks.push(move resolved)
     }
-    ResolvedIllustration {
-        version: spec.version
-        title: spec.title.clone()
-        mode: spec.mode
-        blocks: move blocks
+    blocks
+}
+
+/// Epoch-fenced multi-block resolver: verifies `epoch_state()` before and after resolving
+/// all blocks (plus every per-block result epoch). If an active DB switch occurs mid-illustration,
+/// retries ONCE cleanly against the new epoch; if it switches again, aborts cleanly so blocks
+/// from DB A and DB B are never mixed in a single `"status":"ok"` illustration.
+priv fn resolve_illustration_fenced(
+    spec: ValidatedIllustrationSpec
+    max_inline_bytes: u64
+) -> (ResolvedIllustration, Option<query.SessionSnapshot>) needs { query.Engine, ArrowSpillSink } {
+    let last_snap: Option<query.SessionSnapshot> = .None
+    for attempt in 0u64..2u64 {
+        let before = match try { query.Engine.epoch_state()? } {
+            .Ok(s) => move s
+            .Err(e) => {
+                let err_blocks: Vec<ResolvedBlock> = Vec.with_capacity<ResolvedBlock>(spec.blocks.len())
+                for i in 0u64..spec.blocks.len() {
+                    let none_ov = ResolvedBlockOverlay.None
+                    err_blocks.push(ResolvedBlock.error(
+                        "b${i + 1u64}"
+                        spec.blocks[i]
+                        move none_ov
+                        e.message
+                        "${spec.blocks[i].kind.as_str()}: error (${e.message})"
+                    ))
+                }
+                return (
+                    ResolvedIllustration {
+                        version: spec.version
+                        title: spec.title.clone()
+                        mode: spec.mode
+                        blocks: move err_blocks
+                    },
+                    .None,
+                )
+            }
+        }
+        last_snap = .Some(before.clone())
+        let ctx = ResolveCtx {
+            expected_epoch: before.epoch.clone()
+            commit_gen: before.commit_gen
+            remaining_inline: max_inline_bytes
+            epoch_drifted: false
+        }
+        let blocks = resolve_blocks_once(mut ctx, spec)
+        let after_ok = match try { query.Engine.epoch_state()? } {
+            .Ok(after) => {
+                last_snap = .Some(after.clone())
+                !ctx.epoch_drifted
+                    && after.epoch.id() == before.epoch.id()
+                    && after.epoch.db_name() == before.epoch.db_name()
+            }
+            .Err(_) => false
+        }
+        if after_ok {
+            return (
+                ResolvedIllustration {
+                    version: spec.version
+                    title: spec.title.clone()
+                    mode: spec.mode
+                    blocks: move blocks
+                },
+                last_snap,
+            )
+        }
+        if attempt == 0u64 {
+            continue
+        }
+        // Second epoch drift during the retry attempt: abort cleanly without mixing DBs.
+        let abort_msg = "active database switched during draw_telemetry resolution; retry request"
+        let err_blocks: Vec<ResolvedBlock> = Vec.with_capacity<ResolvedBlock>(spec.blocks.len())
+        for i in 0u64..spec.blocks.len() {
+            let none_ov = ResolvedBlockOverlay.None
+            err_blocks.push(ResolvedBlock.error(
+                "b${i + 1u64}"
+                spec.blocks[i]
+                move none_ov
+                abort_msg
+                "${spec.blocks[i].kind.as_str()}: error (${abort_msg})"
+            ))
+        }
+        return (
+            ResolvedIllustration {
+                version: spec.version
+                title: spec.title.clone()
+                mode: spec.mode
+                blocks: move err_blocks
+            },
+            last_snap,
+        )
+    }
+    (
+        ResolvedIllustration {
+            version: spec.version
+            title: spec.title.clone()
+            mode: spec.mode
+            blocks: []
+        },
+        last_snap,
+    )
+}
+
+/// Hydrates a validated `draw_telemetry` spec against `query.Engine` using the active MCP
+/// session's epoch-fenced spill cache.
+priv fn resolve_illustration_for_session(
+    spec: ValidatedIllustrationSpec
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id: Option<str>
+    is_http: bool
+    max_inline_bytes: u64
+) -> (ResolvedIllustration, Option<query.SessionSnapshot>) needs { query.Engine } {
+    provide { ArrowSpillSink.Session(shared, session_id, is_http) } {
+        resolve_illustration_fenced(spec, max_inline_bytes)
+    }
+}
+
+/// Hydrates a validated `draw_telemetry` spec against `query.Engine` into a `ResolvedIllustration`
+/// with epoch consistency fencing and real inline Arrow IPC frames.
+pub fn resolve_illustration(spec: ValidatedIllustrationSpec) -> ResolvedIllustration needs { query.Engine } {
+    provide { ArrowSpillSink.Disabled } {
+        let (resolved, _) = resolve_illustration_fenced(spec, std.u64.MAX)
+        resolved
     }
 }
 
@@ -2938,6 +3305,14 @@ priv fn write_service_map_node_json(mut b: std.bytes.Bytes, n: ResolvedServiceMa
     std.json.push_str(mut b, n.service_namespace)
     b.push_str(",\"serviceName\":")
     std.json.push_str(mut b, n.service_name)
+    if !n.service_name_kind.is_empty() {
+        b.push_str(",\"serviceNameKind\":")
+        std.json.push_str(mut b, n.service_name_kind)
+    }
+    if !n.service_namespace_kind.is_empty() {
+        b.push_str(",\"serviceNamespaceKind\":")
+        std.json.push_str(mut b, n.service_namespace_kind)
+    }
     b.push_str(",\"traceCount\":")
     b.push_u64(n.trace_count)
     b.push_str(",\"spanCount\":")
@@ -2948,12 +3323,29 @@ priv fn write_service_map_node_json(mut b: std.bytes.Bytes, n: ResolvedServiceMa
     b.push_u64(n.log_count)
     b.push_str(",\"errorLogCount\":")
     b.push_u64(n.error_log_count)
-    b.push_str(",\"logSeverityCounts\":{\"trace\":0,\"debug\":0,\"info\":0,\"warn\":0,\"error\":0,\"fatal\":0,\"other\":0}")
-    b.push_str(",\"metricCount\":")
+    b.push_str(",\"logSeverityCounts\":{\"trace\":")
+    b.push_u64(n.log_severity_counts.trace)
+    b.push_str(",\"debug\":")
+    b.push_u64(n.log_severity_counts.debug)
+    b.push_str(",\"info\":")
+    b.push_u64(n.log_severity_counts.info)
+    b.push_str(",\"warn\":")
+    b.push_u64(n.log_severity_counts.warn)
+    b.push_str(",\"error\":")
+    b.push_u64(n.log_severity_counts.error)
+    b.push_str(",\"fatal\":")
+    b.push_u64(n.log_severity_counts.fatal)
+    b.push_str(",\"other\":")
+    b.push_u64(n.log_severity_counts.other)
+    b.push_str("},\"metricCount\":")
     b.push_u64(n.metric_count)
     b.push_str(",\"dataPointCount\":")
     b.push_u64(n.datapoint_count)
-    b.push_str(",\"exemplarCount\":0,\"lastSeen\":null}")
+    b.push_str(",\"exemplarCount\":")
+    b.push_u64(n.exemplar_count)
+    b.push_str(",\"lastSeen\":")
+    push_opt_ns_str(mut b, n.last_seen)
+    b.push_byte('}')
 }
 
 priv fn write_block_overlay_json(mut b: std.bytes.Bytes, ov: ResolvedBlockOverlay) {
@@ -3129,7 +3521,25 @@ pub fn format_resolved_illustration_json(resolved: ResolvedIllustration) -> str 
                     b.push_str(",\"durationNs\":")
                     std.json.push_str(mut b, d.duration_ns)
                 }
-                b.push_str(",\"encoding\":\"arrow-ipc-base64\"}")
+                b.push_str(",\"encoding\":")
+                std.json.push_str(mut b, d.encoding.as_str())
+                if !d.trace_frame.is_empty() {
+                    b.push_str(",\"traceFrame\":")
+                    std.json.push_str(mut b, d.trace_frame)
+                }
+                if !d.logs_frame.is_empty() {
+                    b.push_str(",\"logsFrame\":")
+                    std.json.push_str(mut b, d.logs_frame)
+                }
+                if !d.trace_handle_id.is_empty() {
+                    b.push_str(",\"traceHandleId\":")
+                    std.json.push_str(mut b, d.trace_handle_id)
+                }
+                if !d.logs_handle_id.is_empty() {
+                    b.push_str(",\"logsHandleId\":")
+                    std.json.push_str(mut b, d.logs_handle_id)
+                }
+                b.push_byte('}')
             }
             .MetricChart(d) => {
                 b.push_str(",\"metricChart\":{\"metricRef\":")
@@ -3164,7 +3574,33 @@ pub fn format_resolved_illustration_json(resolved: ResolvedIllustration) -> str 
                 b.push_u64(d.visible_series_count)
                 b.push_str(",\"datapointCount\":")
                 b.push_u64(d.datapoint_count)
-                b.push_str(",\"encoding\":\"arrow-ipc-base64\"}")
+                b.push_str(",\"encoding\":")
+                std.json.push_str(mut b, d.encoding.as_str())
+                if !d.metric_frame.is_empty() {
+                    b.push_str(",\"metricFrame\":")
+                    std.json.push_str(mut b, d.metric_frame)
+                }
+                if !d.aggregate_frame.is_empty() {
+                    b.push_str(",\"aggregateFrame\":")
+                    std.json.push_str(mut b, d.aggregate_frame)
+                }
+                if !d.aggregate_summary_frame.is_empty() {
+                    b.push_str(",\"aggregateSummaryFrame\":")
+                    std.json.push_str(mut b, d.aggregate_summary_frame)
+                }
+                if !d.metric_handle_id.is_empty() {
+                    b.push_str(",\"metricHandleId\":")
+                    std.json.push_str(mut b, d.metric_handle_id)
+                }
+                if !d.aggregate_handle_id.is_empty() {
+                    b.push_str(",\"aggregateHandleId\":")
+                    std.json.push_str(mut b, d.aggregate_handle_id)
+                }
+                if !d.aggregate_summary_handle_id.is_empty() {
+                    b.push_str(",\"aggregateSummaryHandleId\":")
+                    std.json.push_str(mut b, d.aggregate_summary_handle_id)
+                }
+                b.push_byte('}')
             }
             .OverviewBubble(d) => {
                 b.push_str(",\"overviewBubble\":{\"signal\":")
@@ -3223,7 +3659,17 @@ pub fn format_resolved_illustration_json(resolved: ResolvedIllustration) -> str 
                     b.push_str(",\"runIds\":")
                     write_str_array(mut b, d.run_ids.view_of())
                 }
-                b.push_str(",\"encoding\":\"arrow-ipc-base64\"}")
+                b.push_str(",\"encoding\":")
+                std.json.push_str(mut b, d.encoding.as_str())
+                if !d.runs_frame.is_empty() {
+                    b.push_str(",\"runsFrame\":")
+                    std.json.push_str(mut b, d.runs_frame)
+                }
+                if !d.runs_handle_id.is_empty() {
+                    b.push_str(",\"runsHandleId\":")
+                    std.json.push_str(mut b, d.runs_handle_id)
+                }
+                b.push_byte('}')
             }
             .EvalRunTree(d) => {
                 b.push_str(",\"evalRunTree\":{\"baseRunId\":")
@@ -3232,14 +3678,42 @@ pub fn format_resolved_illustration_json(resolved: ResolvedIllustration) -> str 
                     b.push_str(",\"compareRunIds\":")
                     write_str_array(mut b, d.compare_run_ids.view_of())
                 }
-                b.push_str(",\"encoding\":\"arrow-ipc-base64\",\"runFrames\":[]}")
+                b.push_str(",\"encoding\":")
+                std.json.push_str(mut b, d.encoding.as_str())
+                b.push_str(",\"runFrames\":[")
+                for rf_i in 0u64..d.run_frames.len() {
+                    if rf_i > 0u64 { b.push_byte(',') }
+                    let rf = d.run_frames[rf_i]
+                    b.push_str("{\"runId\":")
+                    std.json.push_str(mut b, rf.run_id)
+                    if !rf.frame.is_empty() {
+                        b.push_str(",\"frame\":")
+                        std.json.push_str(mut b, rf.frame)
+                    }
+                    if !rf.handle_id.is_empty() {
+                        b.push_str(",\"handleId\":")
+                        std.json.push_str(mut b, rf.handle_id)
+                    }
+                    b.push_byte('}')
+                }
+                b.push_str("]}")
             }
             .EvalStepChart(d) => {
                 b.push_str(",\"evalStepChart\":{\"runIds\":")
                 write_str_array(mut b, d.run_ids.view_of())
                 b.push_str(",\"caseId\":")
                 std.json.push_str(mut b, d.case_id)
-                b.push_str(",\"encoding\":\"arrow-ipc-base64\"}")
+                b.push_str(",\"encoding\":")
+                std.json.push_str(mut b, d.encoding.as_str())
+                if !d.case_frame.is_empty() {
+                    b.push_str(",\"caseFrame\":")
+                    std.json.push_str(mut b, d.case_frame)
+                }
+                if !d.case_handle_id.is_empty() {
+                    b.push_str(",\"caseHandleId\":")
+                    std.json.push_str(mut b, d.case_handle_id)
+                }
+                b.push_byte('}')
             }
         }
         b.push_byte('}')

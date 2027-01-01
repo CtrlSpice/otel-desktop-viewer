@@ -31,16 +31,16 @@ pub layer McpEndpoint.None: McpEndpoint {
     }
 }
 
-/// Shareable handle wrapping a startup-constructed immutable `hostguard.HostMatcher`.
+/// Lock-free shareable handle wrapping a startup-constructed immutable `hostguard.HostMatcher`.
 ///
 /// Clone with `HostGuardHandle.share` and release every handle with `HostGuardHandle.release`.
 pub struct HostGuardHandle {
-    priv inner: std.sync.Shared<std.sync.Mutex<hostguard.HostMatcher>>
+    priv inner: std.sync.Shared<hostguard.HostMatcher>
 }
 
 pub fn HostGuardHandle.new(move matcher: hostguard.HostMatcher) -> HostGuardHandle {
     HostGuardHandle {
-        inner: std.sync.Shared.new_mutex<hostguard.HostMatcher>(move matcher)
+        inner: std.sync.Shared.new<hostguard.HostMatcher>(move matcher)
     }
 }
 
@@ -52,7 +52,7 @@ pub fn HostGuardHandle.share(h: HostGuardHandle) -> HostGuardHandle {
 
 pub fn HostGuardHandle.release(move h: HostGuardHandle) {
     let HostGuardHandle { inner } = move h
-    std.sync.Shared.release_mutex(move inner)
+    std.sync.Shared.release(move inner)
 }
 
 /// Shareable Host / Origin / CORS security guard enforced across every HTTP route
@@ -83,22 +83,22 @@ pub layer HostGuard.Loopback: HostGuard {
     }
 }
 
-/// Live `HostGuard` backed by a startup-constructed `hostguard.HostMatcher`.
+/// Lock-free live `HostGuard` backed by a startup-constructed immutable `hostguard.HostMatcher`.
 pub layer HostGuard.Live(handle: HostGuardHandle): HostGuard {
     fn allow_host(raw_host: str) -> bool {
-        std.sync.Shared.with_mutex(handle.inner) { mut m =>
+        std.sync.Shared.with(handle.inner) { m =>
             m.matches_host(raw_host)
         }
     }
 
     fn allow_cors_origin(origin: str) -> bool {
-        std.sync.Shared.with_mutex(handle.inner) { mut m =>
+        std.sync.Shared.with(handle.inner) { m =>
             m.allow_cors_origin(origin)
         }
     }
 
     fn allow_origin(origin: str, sec_fetch_site: str, request_host: str) -> bool {
-        std.sync.Shared.with_mutex(handle.inner) { mut m =>
+        std.sync.Shared.with(handle.inner) { m =>
             m.allow_origin(origin, sec_fetch_site, request_host)
         }
     }
@@ -317,7 +317,10 @@ priv fn is_cors_preflight_request(req: http.Request) -> bool {
         return false
     }
     match req.header("access-control-request-method") {
-        .Some(m) => !m.is_empty()
+        .Some(m) => {
+            let trimmed: [u8] = std.bytes.trim_ascii(m)
+            trimmed.len > 0u64
+        }
         .None => false
     }
 }
@@ -338,9 +341,12 @@ priv fn handle_cors_preflight(req: http.Request) -> http.Response needs { HostGu
     if !hostguard.is_cors_allowed_method(trimmed_method) {
         return resp
     }
+    let method_str = std.bytes.to_str(trimmed_method) catch {
+        std.Malformed { .. } => return resp
+    }
     let out = resp
         .with_header("Access-Control-Allow-Origin", origin)
-        .with_header("Access-Control-Allow-Methods", req_method)
+        .with_header("Access-Control-Allow-Methods", method_str)
     if req.header("access-control-request-headers") is .Some(req_hdrs) && !req_hdrs.is_empty() {
         return out.with_header("Access-Control-Allow-Headers", req_hdrs)
     }
@@ -741,27 +747,12 @@ priv fn handle_ingest(
     build_ingest_response(kind, fmt, decode_rejected, report.rejected)
 }
 
-priv fn dispatch_route(
+/// Dispatches a route whose `Host`, preflight `OPTIONS`, and `Origin`/`Sec-Fetch-Site`
+/// guards have already been verified in `check_head`.
+priv fn dispatch_verified_route(
     req: http.Request,
     config: ServerConfig,
 ) -> http.Response needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, HostGuard, std.sys.Stdio } {
-    // 1. Default-deny Host validation before CORS headers or routing (DNS-rebinding defense).
-    let raw_host = req.header("host") ?? ""
-    if !HostGuard.allow_host(raw_host) {
-        return disallowed_host_response()
-    }
-
-    // 2. Standalone CORS preflight (OPTIONS + Access-Control-Request-Method) matching Go rs/cors.
-    if is_cors_preflight_request(req) {
-        return handle_cors_preflight(req)
-    }
-
-    // 3. Default-deny Origin / Sec-Fetch-Site validation on /mcp and all non-GET/HEAD requests.
-    if check_origin_guard(req, raw_host) is .Some(rejected) {
-        return rejected
-    }
-
-    // 4. Route dispatch (including unmatched 404/405), then attach actual-request CORS & nosniff headers.
     let resp = if http.unmatched_response(req) is .Some(ans) {
         move ans
     } else {
@@ -775,6 +766,30 @@ priv fn dispatch_route(
         }
     }
     apply_actual_cors_and_security_headers(req, move resp)
+}
+
+priv fn dispatch_route(
+    req: http.Request,
+    config: ServerConfig,
+) -> http.Response needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, HostGuard, std.sys.Stdio } {
+    // 1. Default-deny Host validation before CORS headers or routing (DNS-rebinding defense).
+    let raw_host = req.header("host") ?? ""
+    if !HostGuard.allow_host(raw_host) {
+        return disallowed_host_response()
+    }
+
+    // 2. Standalone CORS preflight (OPTIONS + non-blank Access-Control-Request-Method).
+    if is_cors_preflight_request(req) {
+        return handle_cors_preflight(req)
+    }
+
+    // 3. Default-deny Origin / Sec-Fetch-Site validation on /mcp and all non-GET/HEAD requests.
+    if check_origin_guard(req, raw_host) is .Some(rejected) {
+        return rejected
+    }
+
+    // 4. Route dispatch (including unmatched 404/405), then attach actual-request CORS & nosniff headers.
+    dispatch_verified_route(req, config)
 }
 
 priv fn signal_for_route(route_id: u32) -> Option<ingest.SignalKind> {
@@ -844,17 +859,18 @@ priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.Tele
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        // Reject disallowed Host headers immediately before buffering any request body or CORS.
+        // 1. Reject disallowed Host headers immediately before buffering any body or CORS.
         let raw_host = req.header("host") ?? ""
         if !HostGuard.allow_host(raw_host) {
             return .Reply(disallowed_host_response())
         }
-        // Reject cross-origin requests on /mcp and non-GET/HEAD routes before buffering bodies
-        // (leaving CORS preflight OPTIONS to return 204 keep-alive in handle).
-        if !is_cors_preflight_request(req) {
-            if check_origin_guard(req, raw_host) is .Some(rejected) {
-                return .Reply(rejected)
-            }
+        // 2. Answer standalone CORS preflight OPTIONS immediately before buffering any body.
+        if is_cors_preflight_request(req) {
+            return .Reply(handle_cors_preflight(req))
+        }
+        // 3. Reject cross-origin requests on /mcp and non-GET/HEAD routes before buffering bodies.
+        if check_origin_guard(req, raw_host) is .Some(rejected) {
+            return .Reply(rejected)
         }
         if signal_for_route(meta.route_id) is .Some(kind) {
             if parse_content_length_opt(req.header("content-length")) is .Some(cl) {
@@ -873,13 +889,13 @@ priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.Tele
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        .Reply(dispatch_route(req, config))
+        .Reply(dispatch_verified_route(req, config))
     }
 }
 
 priv layer OtlpWorkerHandler(config: ServerConfig): http.WorkerHandler needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, HostGuard, std.sys.Stdio } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        .Reply(dispatch_route(req, config))
+        .Reply(dispatch_verified_route(req, config))
     }
 }
 

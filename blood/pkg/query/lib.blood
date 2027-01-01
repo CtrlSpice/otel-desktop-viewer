@@ -56,6 +56,28 @@ pub layer Engine.Live(
         live_discover_telemetry(conn, ep, gen, ver, rej, req)?
     }
 
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error } {
+        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
+        let ep = lease.epoch()
+        let gen = lease.commit_gen()
+        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
+        defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
+        live_overview_bubble(conn, ep, gen, req)?
+    }
+
+    fn service_map(req: ServiceMapQuery) -> ServiceMapResult fails { Error } {
+        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
+        let ep = lease.epoch()
+        let gen = lease.commit_gen()
+        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
+        defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
+        live_service_map(conn, ep, gen, req)?
+    }
+
     fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {
         let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
         let ep = lease.epoch()
@@ -239,6 +261,157 @@ pub layer Engine.Fixture(
         }
     }
 
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let buckets: Vec<OverviewBubbleBucket> = []
+            let start_t = req.start_time_ns
+            let end_t = req.end_time_ns
+            let width_ns: u64 = 60_000_000_000u64
+            let has_data = match req.signal {
+                .Home => f.discover.counts.spans + f.discover.counts.logs + f.discover.counts.metric_points > 0u64
+                .Traces => f.discover.counts.spans > 0u64
+                .Logs => f.discover.counts.logs > 0u64
+                .Metrics => f.discover.counts.metric_points > 0u64
+            }
+            let y_max: Option<u64> = .None
+            if has_data {
+                let eff_start: u64 = match start_t {
+                    .Some(s) => s
+                    .None => match f.discover.time_bounds.traces {
+                        .Some(tb) => tb.min_ns.as_u64()
+                        .None => 1_000_000_000u64
+                    }
+                }
+                let eff_end: u64 = match end_t {
+                    .Some(e) => e
+                    .None => match f.discover.time_bounds.traces {
+                        .Some(tb) => tb.max_ns.as_u64()
+                        .None => eff_start + width_ns
+                    }
+                }
+                start_t = .Some(eff_start)
+                end_t = .Some(eff_end)
+                let svc_list = f.discover.services.clone()
+                for i in 0u64..svc_list.len() {
+                    let s = svc_list[i]
+                    if req.service_name is .Some(want) && !want.is_empty() && s.name != want {
+                        continue
+                    }
+                    let b_start = (eff_start / width_ns) * width_ns
+                    match req.signal {
+                        .Home => {
+                            let tot = s.span_count + s.log_count + s.metric_count
+                            if tot > 0u64 {
+                                buckets.push(OverviewBubbleBucket {
+                                    bucket_start: b_start
+                                    service_identity: s.name.clone()
+                                    service_name: s.name.clone()
+                                    service_namespace: ""
+                                    trace_count: if s.span_count > 0u64 { 1u64 } else { 0u64 }
+                                    metric_datapoint_count: s.metric_count
+                                    log_count: s.log_count
+                                    total_count: (if s.span_count > 0u64 { 1u64 } else { 0u64 }) + s.metric_count + s.log_count
+                                    error_span_count: s.error_span_count
+                                    error_log_count: 0u64
+                                    error_count: s.error_span_count
+                                })
+                            }
+                        }
+                        .Traces => {
+                            if s.span_count > 0u64 {
+                                let dur = if eff_end >= eff_start { eff_end - eff_start } else { 0u64 }
+                                y_max = .Some(dur)
+                                buckets.push(OverviewBubbleBucket {
+                                    bucket_start: b_start
+                                    service_identity: s.name.clone()
+                                    service_name: s.name.clone()
+                                    service_namespace: ""
+                                    trace_count: 1u64
+                                    error_count: if s.error_span_count > 0u64 { 1u64 } else { 0u64 }
+                                    median_duration_ns: .Some(dur)
+                                    max_duration_ns: .Some(dur)
+                                })
+                            }
+                        }
+                        .Logs => {
+                            if s.log_count > 0u64 {
+                                buckets.push(OverviewBubbleBucket {
+                                    bucket_start: b_start
+                                    service_identity: s.name.clone()
+                                    service_name: s.name.clone()
+                                    service_namespace: ""
+                                    severity_category: "INFO"
+                                    log_count: s.log_count
+                                    error_count: 0u64
+                                })
+                            }
+                        }
+                        .Metrics => {
+                            if s.metric_count > 0u64 {
+                                buckets.push(OverviewBubbleBucket {
+                                    bucket_start: b_start
+                                    service_identity: s.name.clone()
+                                    service_name: s.name.clone()
+                                    service_namespace: ""
+                                    metric_count: s.metric_count
+                                    datapoint_count: f.discover.counts.metric_points
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            OverviewBubbleResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: if buckets.is_empty() { .None } else { .Some(width_ns) }
+                y_min_ns: if y_max.is_some() { .Some(0u64) } else { .None }
+                y_max_ns: y_max
+                buckets: move buckets
+            }
+        }
+    }
+
+    fn service_map(_req: ServiceMapQuery) -> ServiceMapResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let services: Vec<ServiceMapNodeRecord> = []
+            for i in 0u64..f.discover.services.len() {
+                let s = f.discover.services[i]
+                services.push(ServiceMapNodeRecord {
+                    service_identity: s.name.clone()
+                    service_namespace: ""
+                    service_name: s.name.clone()
+                    trace_count: if s.span_count > 0u64 { 1u64 } else { 0u64 }
+                    span_count: s.span_count
+                    error_span_count: s.error_span_count
+                    log_count: s.log_count
+                    metric_count: s.metric_count
+                })
+            }
+            let edges: Vec<ServiceMapEdgeRecord> = []
+            for i in 0u64..f.discover.connections.len() {
+                let c = f.discover.connections[i]
+                edges.push(ServiceMapEdgeRecord {
+                    source_identity: c.source_service.clone()
+                    target_identity: c.target_service.clone()
+                    span_count: c.span_count
+                    trace_count: if c.span_count > 0u64 { 1u64 } else { 0u64 }
+                    error_span_count: c.error_count
+                })
+            }
+            let total_services = services.len()
+            ServiceMapResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                services: move services
+                edges: move edges
+                total_services: total_services
+            }
+        }
+    }
+
     fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {
         std.sync.Shared.with_mutex(state) { mut f =>
             let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
@@ -396,14 +569,44 @@ pub layer Engine.Fixture(
 
     fn search_evals(req: EvalSearchRequest) -> EvalSearchResult fails { Error } {
         std.sync.Shared.with_mutex(state) { mut f =>
+            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+            let out: Vec<EvalRunSummary> = []
+            let truncated = for i in 0u64..f.eval_runs.len() {
+                let r = f.eval_runs[i]
+                let ts = r.observed_timestamp.as_u64()
+                if req.start_time_ns is .Some(s) && ts < s { continue }
+                if req.end_time_ns is .Some(e) && ts > e { continue }
+                if !req.datasets.is_empty() {
+                    let match_ds = for j in 0u64..req.datasets.len() {
+                        if req.datasets[j] == r.evaluation { break true }
+                    } else {
+                        false
+                    }
+                    if !match_ds { continue }
+                }
+                if !req.run_ids.is_empty() {
+                    let match_id = for j in 0u64..req.run_ids.len() {
+                        if req.run_ids[j] == r.run_id { break true }
+                    } else {
+                        false
+                    }
+                    if !match_id { continue }
+                }
+                if out.len() >= lim {
+                    break true
+                }
+                out.push(r.clone())
+            } else {
+                false
+            }
             EvalSearchResult {
                 epoch: f.snapshot.epoch.clone()
                 commit_gen: f.snapshot.commit_gen
                 kind: req.kind
-                runs: f.eval_runs.clone()
+                runs: move out
                 error_facets: f.eval_error_facets.clone()
                 tags: f.eval_tags.clone()
-                truncated: false
+                truncated: truncated
             }
         }
     }
