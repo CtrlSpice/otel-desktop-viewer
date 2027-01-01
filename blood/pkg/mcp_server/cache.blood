@@ -176,7 +176,7 @@ pub fn FrameCache.put(
 
     let stored = c.inner.put(epoch.clone(), commit_gen, move store)
     if !stored {
-        return .Err("stale session epoch: refusing to cache frame for older epoch ${epoch.id()}")
+        return .Err("stale session state: refusing to cache frame for older epoch ${epoch.id()} / generation ${commit_gen.value()}")
     }
     .Ok(EpochFrameToken {
         epoch_id: epoch.id()

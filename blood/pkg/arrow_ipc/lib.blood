@@ -18,6 +18,30 @@ priv const TYPE_MAP: u8 = 17u8
 
 priv const PRECISION_DOUBLE: i16 = 2i16
 
+/// Checked encoding error when an Arrow IPC offset, vtable size, or column layout overflows bounds.
+@derive(Eq, Show)
+pub enum ArrowIpcError {
+    OffsetOverflow { context: str, value: u64, max: u64 }
+    InvalidOffsets { context: str }
+    ColumnCountMismatch { expected: u64, actual: u64 }
+    ColumnLengthMismatch { column_index: u64, expected: u64, actual: u64 }
+}
+
+priv fn checked_i64_len(n: u64, ctx: str) -> i64 fails { ArrowIpcError } {
+    if n > std.i64.MAX.to_u64() {
+        fail .OffsetOverflow { context: ctx.clone(), value: n, max: std.i64.MAX.to_u64() }
+    }
+    n.to_i64()
+}
+
+/// Checked `u64 -> i32` conversion for Arrow 32-bit list/string/binary offsets.
+pub fn checked_offset_i32(n: u64, ctx: str) -> i32 fails { ArrowIpcError } {
+    if n > std.i32.MAX.to_u64() {
+        fail .OffsetOverflow { context: ctx.clone(), value: n, max: std.i32.MAX.to_u64() }
+    }
+    n.to_i32()
+}
+
 /// Arrow schema field metadata key-value entry.
 @derive(Eq, Show)
 pub struct KeyValue {
@@ -167,10 +191,38 @@ pub fn ArrowColumn.struct_non_null(len: u64, move children: Vec<ArrowColumn>) ->
     .Struct { valid: Vec.filled<bool>(len, true), children: move children }
 }
 
+pub fn ArrowColumn.len(col: ArrowColumn) -> u64 {
+    match col {
+        .Null { len } => len
+        .Bool { values } => values.len()
+        .Int32 { values } => values.len()
+        .UInt32 { values } => values.len()
+        .Int64 { values } => values.len()
+        .UInt64 { values } => values.len()
+        .Float64 { values } => values.len()
+        .Utf8 { values } => values.len()
+        .Binary { values } => values.len()
+        .Variant { values } => values.len()
+        .List { valid, .. } => valid.len()
+        .Struct { valid, .. } => valid.len()
+        .MapUtf8Float64 { valid, .. } => valid.len()
+    }
+}
+
 pub fn ArrowColumn.single_list(move child: ArrowColumn, child_len: u64) -> ArrowColumn {
+    let end_off = if child_len > std.i32.MAX.to_u64() { -1i32 } else { child_len.to_i32() }
     .List {
         valid: [true]
-        offsets: [0i32, child_len.to_i32()]
+        offsets: [0i32, end_off]
+        child: [move child]
+    }
+}
+
+pub fn ArrowColumn.try_single_list(move child: ArrowColumn, child_len: u64) -> ArrowColumn fails { ArrowIpcError } {
+    let end_off = checked_offset_i32(child_len, "single_list_len")?
+    .List {
+        valid: [true]
+        offsets: [0i32, end_off]
         child: [move child]
     }
 }
@@ -195,75 +247,75 @@ pub fn ArrowColumn.empty_lists(len: u64, move empty_child: ArrowColumn) -> Arrow
 // FlatBuffer Schema Serialization
 // ============================================================================
 
-priv fn fb_key_value(mut fb: FbBuilder, key: str, value: str) -> u32 {
-    let k_off = fb_create_string(mut fb, key)
-    let v_off = fb_create_string(mut fb, value)
-    fb_start_object(mut fb, 2u64)
-    fb_prepend_uoffset_slot(mut fb, 0u64, k_off)
-    fb_prepend_uoffset_slot(mut fb, 1u64, v_off)
-    fb_end_object(mut fb)
+priv fn fb_key_value(mut fb: FbBuilder, key: str, value: str) -> u32 fails { ArrowIpcError } {
+    let k_off = fb_create_string(mut fb, key)?
+    let v_off = fb_create_string(mut fb, value)?
+    fb_start_object(mut fb, 2u64)?
+    fb_prepend_uoffset_slot(mut fb, 0u64, k_off)?
+    fb_prepend_uoffset_slot(mut fb, 1u64, v_off)?
+    fb_end_object(mut fb)?
 }
 
-priv fn fb_empty_table(mut fb: FbBuilder) -> u32 {
-    fb_start_object(mut fb, 0u64)
-    fb_end_object(mut fb)
+priv fn fb_empty_table(mut fb: FbBuilder) -> u32 fails { ArrowIpcError } {
+    fb_start_object(mut fb, 0u64)?
+    fb_end_object(mut fb)?
 }
 
-priv fn fb_int_type(mut fb: FbBuilder, bit_width: i32, is_signed: bool) -> u32 {
-    fb_start_object(mut fb, 2u64)
-    fb_prepend_i32_slot(mut fb, 0u64, bit_width, 0i32)
-    fb_prepend_bool_slot(mut fb, 1u64, is_signed, false)
-    fb_end_object(mut fb)
+priv fn fb_int_type(mut fb: FbBuilder, bit_width: i32, is_signed: bool) -> u32 fails { ArrowIpcError } {
+    fb_start_object(mut fb, 2u64)?
+    fb_prepend_i32_slot(mut fb, 0u64, bit_width, 0i32)?
+    fb_prepend_bool_slot(mut fb, 1u64, is_signed, false)?
+    fb_end_object(mut fb)?
 }
 
-priv fn fb_float_type(mut fb: FbBuilder, precision: i16) -> u32 {
-    fb_start_object(mut fb, 1u64)
-    fb_prepend_i16_slot(mut fb, 0u64, precision, 0i16)
-    fb_end_object(mut fb)
+priv fn fb_float_type(mut fb: FbBuilder, precision: i16) -> u32 fails { ArrowIpcError } {
+    fb_start_object(mut fb, 1u64)?
+    fb_prepend_i16_slot(mut fb, 0u64, precision, 0i16)?
+    fb_end_object(mut fb)?
 }
 
-priv fn fb_map_type(mut fb: FbBuilder, keys_sorted: bool) -> u32 {
-    fb_start_object(mut fb, 1u64)
-    fb_prepend_bool_slot(mut fb, 0u64, keys_sorted, false)
-    fb_end_object(mut fb)
+priv fn fb_map_type(mut fb: FbBuilder, keys_sorted: bool) -> u32 fails { ArrowIpcError } {
+    fb_start_object(mut fb, 1u64)?
+    fb_prepend_bool_slot(mut fb, 0u64, keys_sorted, false)?
+    fb_end_object(mut fb)?
 }
 
-priv fn fb_field(mut fb: FbBuilder, field: ArrowField) -> u32 {
-    let name_off = fb_create_string(mut fb, field.name)
+priv fn fb_field(mut fb: FbBuilder, field: ArrowField) -> u32 fails { ArrowIpcError } {
+    let name_off = fb_create_string(mut fb, field.name)?
     let child_offs: Vec<u32> = []
     let meta_kvs: Vec<KeyValue> = field.metadata.clone()
 
     let (type_tag, type_off): (u8, u32) = match field.arrow_type {
-        .Null => (TYPE_NULL, fb_empty_table(mut fb))
-        .Bool => (TYPE_BOOL, fb_empty_table(mut fb))
-        .Int32 => (TYPE_INT, fb_int_type(mut fb, 32i32, true))
-        .UInt32 => (TYPE_INT, fb_int_type(mut fb, 32i32, false))
-        .Int64 => (TYPE_INT, fb_int_type(mut fb, 64i32, true))
-        .UInt64 => (TYPE_INT, fb_int_type(mut fb, 64i32, false))
-        .Float64 => (TYPE_FLOATING_POINT, fb_float_type(mut fb, PRECISION_DOUBLE))
-        .Utf8 => (TYPE_UTF8, fb_empty_table(mut fb))
-        .Binary => (TYPE_BINARY, fb_empty_table(mut fb))
+        .Null => (TYPE_NULL, fb_empty_table(mut fb)?)
+        .Bool => (TYPE_BOOL, fb_empty_table(mut fb)?)
+        .Int32 => (TYPE_INT, fb_int_type(mut fb, 32i32, true)?)
+        .UInt32 => (TYPE_INT, fb_int_type(mut fb, 32i32, false)?)
+        .Int64 => (TYPE_INT, fb_int_type(mut fb, 64i32, true)?)
+        .UInt64 => (TYPE_INT, fb_int_type(mut fb, 64i32, false)?)
+        .Float64 => (TYPE_FLOATING_POINT, fb_float_type(mut fb, PRECISION_DOUBLE)?)
+        .Utf8 => (TYPE_UTF8, fb_empty_table(mut fb)?)
+        .Binary => (TYPE_BINARY, fb_empty_table(mut fb)?)
         .Variant => {
             // Arrow Parquet Variant extension: Struct { metadata: Binary, value: Binary }
-            child_offs.push(fb_field(mut fb, ArrowField.non_null("metadata", .Binary)))
-            child_offs.push(fb_field(mut fb, ArrowField.non_null("value", .Binary)))
+            child_offs.push(fb_field(mut fb, ArrowField.non_null("metadata", .Binary))?)
+            child_offs.push(fb_field(mut fb, ArrowField.non_null("value", .Binary))?)
             meta_kvs.push(KeyValue { key: "ARROW:extension:name", value: "arrow.parquet.variant" })
             meta_kvs.push(KeyValue { key: "ARROW:extension:metadata", value: "" })
-            (TYPE_STRUCT, fb_empty_table(mut fb))
+            (TYPE_STRUCT, fb_empty_table(mut fb)?)
         }
         .List { item } => {
             if !item.is_empty() {
-                child_offs.push(fb_field(mut fb, item[0u64]))
+                child_offs.push(fb_field(mut fb, item[0u64])?)
             } else {
-                child_offs.push(fb_field(mut fb, ArrowField.of("item", .Null)))
+                child_offs.push(fb_field(mut fb, ArrowField.of("item", .Null))?)
             }
-            (TYPE_LIST, fb_empty_table(mut fb))
+            (TYPE_LIST, fb_empty_table(mut fb)?)
         }
         .Struct { fields } => {
             for i in 0u64..fields.len() {
-                child_offs.push(fb_field(mut fb, fields[i]))
+                child_offs.push(fb_field(mut fb, fields[i])?)
             }
-            (TYPE_STRUCT, fb_empty_table(mut fb))
+            (TYPE_STRUCT, fb_empty_table(mut fb)?)
         }
         .MapUtf8Float64 => {
             let entry_struct = ArrowField {
@@ -277,55 +329,55 @@ priv fn fb_field(mut fb: FbBuilder, field: ArrowField) -> u32 {
                 }
                 metadata: []
             }
-            child_offs.push(fb_field(mut fb, entry_struct))
-            (TYPE_MAP, fb_map_type(mut fb, false))
+            child_offs.push(fb_field(mut fb, entry_struct)?)
+            (TYPE_MAP, fb_map_type(mut fb, false)?)
         }
     }
 
-    let children_vec_off = fb_create_uoffset_vector(mut fb, child_offs.view_of())
+    let children_vec_off = fb_create_uoffset_vector(mut fb, child_offs.view_of())?
     let meta_vec_off: u32 = if meta_kvs.is_empty() {
         0u32
     } else {
         let kv_offs: Vec<u32> = Vec.with_capacity<u32>(meta_kvs.len())
         for i in 0u64..meta_kvs.len() {
-            kv_offs.push(fb_key_value(mut fb, meta_kvs[i].key, meta_kvs[i].value))
+            kv_offs.push(fb_key_value(mut fb, meta_kvs[i].key, meta_kvs[i].value)?)
         }
-        fb_create_uoffset_vector(mut fb, kv_offs.view_of())
+        fb_create_uoffset_vector(mut fb, kv_offs.view_of())?
     }
 
-    fb_start_object(mut fb, 7u64)
-    fb_prepend_uoffset_slot(mut fb, 0u64, name_off)
-    fb_prepend_bool_slot(mut fb, 1u64, field.nullable, false)
-    fb_prepend_u8_slot(mut fb, 2u64, type_tag, 0u8)
-    fb_prepend_uoffset_slot(mut fb, 3u64, type_off)
+    fb_start_object(mut fb, 7u64)?
+    fb_prepend_uoffset_slot(mut fb, 0u64, name_off)?
+    fb_prepend_bool_slot(mut fb, 1u64, field.nullable, false)?
+    fb_prepend_u8_slot(mut fb, 2u64, type_tag, 0u8)?
+    fb_prepend_uoffset_slot(mut fb, 3u64, type_off)?
     // slot 4: dictionary (omitted)
-    fb_prepend_uoffset_slot(mut fb, 5u64, children_vec_off)
+    fb_prepend_uoffset_slot(mut fb, 5u64, children_vec_off)?
     if meta_vec_off != 0u32 {
-        fb_prepend_uoffset_slot(mut fb, 6u64, meta_vec_off)
+        fb_prepend_uoffset_slot(mut fb, 6u64, meta_vec_off)?
     }
-    fb_end_object(mut fb)
+    fb_end_object(mut fb)?
 }
 
-priv fn build_schema_message(fields: [ArrowField]) -> Vec<u8> {
+priv fn build_schema_message(fields: [ArrowField]) -> Vec<u8> fails { ArrowIpcError } {
     let fb = fb_new(1024u64)
     let f_offs: Vec<u32> = Vec.with_capacity<u32>(fields.len)
     for i in 0u64..fields.len {
-        f_offs.push(fb_field(mut fb, fields[i]))
+        f_offs.push(fb_field(mut fb, fields[i])?)
     }
-    let fields_vec = fb_create_uoffset_vector(mut fb, f_offs.view_of())
+    let fields_vec = fb_create_uoffset_vector(mut fb, f_offs.view_of())?
 
-    fb_start_object(mut fb, 4u64)
-    fb_prepend_i16_slot(mut fb, 0u64, ENDIANNESS_LITTLE, 0i16)
-    fb_prepend_uoffset_slot(mut fb, 1u64, fields_vec)
-    let schema_off = fb_end_object(mut fb)
+    fb_start_object(mut fb, 4u64)?
+    fb_prepend_i16_slot(mut fb, 0u64, ENDIANNESS_LITTLE, 0i16)?
+    fb_prepend_uoffset_slot(mut fb, 1u64, fields_vec)?
+    let schema_off = fb_end_object(mut fb)?
 
-    fb_start_object(mut fb, 5u64)
-    fb_prepend_i16_slot(mut fb, 0u64, METADATA_VERSION_V5, 0i16)
-    fb_prepend_u8_slot(mut fb, 1u64, MESSAGE_HEADER_SCHEMA, 0u8)
-    fb_prepend_uoffset_slot(mut fb, 2u64, schema_off)
-    fb_prepend_i64_slot(mut fb, 3u64, 0i64, 0i64)
-    let msg_off = fb_end_object(mut fb)
-    fb_finish(mut fb, msg_off)
+    fb_start_object(mut fb, 5u64)?
+    fb_prepend_i16_slot(mut fb, 0u64, METADATA_VERSION_V5, 0i16)?
+    fb_prepend_u8_slot(mut fb, 1u64, MESSAGE_HEADER_SCHEMA, 0u8)?
+    fb_prepend_uoffset_slot(mut fb, 2u64, schema_off)?
+    fb_prepend_i64_slot(mut fb, 3u64, 0i64, 0i64)?
+    let msg_off = fb_end_object(mut fb)?
+    fb_finish(mut fb, msg_off)?
 }
 
 // ============================================================================
@@ -368,29 +420,33 @@ priv fn BatchPacker.pad_body_to_8(mut p: BatchPacker) {
     }
 }
 
-priv fn BatchPacker.push_empty_buffer(mut p: BatchPacker) {
+priv fn BatchPacker.push_empty_buffer(mut p: BatchPacker) fails { ArrowIpcError } {
     p.pad_body_to_8()
-    let off = p.body.len().to_i64()
+    let off = checked_i64_len(p.body.len(), "buffer_offset")?
     p.buffers.push(BufferMeta { offset: off, length: 0i64 })
 }
 
-priv fn BatchPacker.push_raw_buffer(mut p: BatchPacker, data: [u8]) {
+priv fn BatchPacker.push_raw_buffer(mut p: BatchPacker, data: [u8]) fails { ArrowIpcError } {
     p.pad_body_to_8()
-    let off = p.body.len().to_i64()
+    let off = checked_i64_len(p.body.len(), "buffer_offset")?
+    let dlen = checked_i64_len(data.len, "buffer_length")?
+    if p.body.len() > std.i64.MAX.to_u64() - data.len {
+        fail .OffsetOverflow { context: "batch_body_len", value: data.len, max: std.i64.MAX.to_u64() }
+    }
     p.body.push_bytes(data)
-    p.buffers.push(BufferMeta { offset: off, length: data.len.to_i64() })
+    p.buffers.push(BufferMeta { offset: off, length: dlen })
     p.pad_body_to_8()
 }
 
-priv fn BatchPacker.push_validity_from_bools(mut p: BatchPacker, valid: [bool]) -> i64 {
-    let nulls: i64 = 0i64
+priv fn BatchPacker.push_validity_from_bools(mut p: BatchPacker, valid: [bool]) -> i64 fails { ArrowIpcError } {
+    let nulls: u64 = 0u64
     for i in 0u64..valid.len {
         if !valid[i] {
-            nulls += 1i64
+            nulls += 1u64
         }
     }
-    if nulls == 0i64 {
-        p.push_empty_buffer()
+    if nulls == 0u64 {
+        p.push_empty_buffer()?
         return 0i64
     }
     let nbytes = (valid.len + 7u64) / 8u64
@@ -400,8 +456,25 @@ priv fn BatchPacker.push_validity_from_bools(mut p: BatchPacker, valid: [bool]) 
             bm[i / 8u64] = bm[i / 8u64] | (1u8 << (i % 8u64).to_u8())
         }
     }
-    p.push_raw_buffer(bm.view_of())
-    nulls
+    p.push_raw_buffer(bm.view_of())?
+    checked_i64_len(nulls, "null_count")?
+}
+
+priv fn validate_list_offsets(offsets: [i32], expected_rows: u64, child_len: u64, ctx: str) fails { ArrowIpcError } {
+    if offsets.len != expected_rows + 1u64 {
+        fail .InvalidOffsets { context: ctx.clone() }
+    }
+    if offsets[0u64] != 0i32 {
+        fail .InvalidOffsets { context: ctx.clone() }
+    }
+    for i in 1u64..offsets.len {
+        if offsets[i] < offsets[i - 1u64] || offsets[i] < 0i32 {
+            fail .InvalidOffsets { context: ctx.clone() }
+        }
+    }
+    if offsets[expected_rows].to_u64() > child_len {
+        fail .InvalidOffsets { context: ctx.clone() }
+    }
 }
 
 priv fn push_le_u32(mut b: std.bytes.Bytes, x: u32) {
@@ -417,13 +490,15 @@ priv fn push_le_u64(mut b: std.bytes.Bytes, x: u64) {
     }
 }
 
-priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
-    match col {
+priv fn BatchPacker.pack_column(mut p: BatchPacker, move col: ArrowColumn) fails { ArrowIpcError } {
+    match move col {
         .Null { len } => {
-            p.nodes.push(FieldNodeMeta { length: len.to_i64(), null_count: len.to_i64() })
+            let n_i64 = checked_i64_len(len, "null_col_len")?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: n_i64 })
         }
         .Bool { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "bool_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let nbytes = (n + 7u64) / 8u64
             let data = Vec.filled<u8>(nbytes, 0u8)
@@ -438,12 +513,13 @@ priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
                     .None => valid.push(false)
                 }
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(data.view_of())?
         }
         .Int32 { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "i32_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let data = std.bytes.Bytes.with_capacity(n * 4u64)
             for i in 0u64..n {
@@ -458,12 +534,13 @@ priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
                     }
                 }
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(data.view_of())?
         }
         .UInt32 { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "u32_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let data = std.bytes.Bytes.with_capacity(n * 4u64)
             for i in 0u64..n {
@@ -478,12 +555,13 @@ priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
                     }
                 }
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(data.view_of())?
         }
         .Int64 { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "i64_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let data = std.bytes.Bytes.with_capacity(n * 8u64)
             for i in 0u64..n {
@@ -498,12 +576,13 @@ priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
                     }
                 }
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(data.view_of())?
         }
         .UInt64 { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "u64_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let data = std.bytes.Bytes.with_capacity(n * 8u64)
             for i in 0u64..n {
@@ -518,12 +597,13 @@ priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
                     }
                 }
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(data.view_of())?
         }
         .Float64 { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "f64_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let data = std.bytes.Bytes.with_capacity(n * 8u64)
             for i in 0u64..n {
@@ -538,59 +618,70 @@ priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
                     }
                 }
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(data.view_of())?
         }
         .Utf8 { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "utf8_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let offsets = std.bytes.Bytes.with_capacity((n + 1u64) * 4u64)
             let data = std.bytes.Bytes.new()
-            let cur_off: u32 = 0u32
+            let cur_off: u64 = 0u64
+            let max_off = std.i32.MAX.to_u64()
             push_le_u32(mut offsets, 0u32)
             for i in 0u64..n {
                 match values[i] {
                     .Some(s) => {
                         valid.push(true)
                         let bs: [u8] = s
+                        if bs.len > max_off - cur_off {
+                            fail .OffsetOverflow { context: "utf8_offsets", value: cur_off + bs.len, max: max_off }
+                        }
                         data.push_bytes(bs)
-                        cur_off += bs.len.to_u32()
+                        cur_off += bs.len
                     }
                     .None => valid.push(false)
                 }
-                push_le_u32(mut offsets, cur_off)
+                push_le_u32(mut offsets, cur_off.to_u32())
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(offsets.view_of())
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(offsets.view_of())?
+            p.push_raw_buffer(data.view_of())?
         }
         .Binary { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "binary_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let offsets = std.bytes.Bytes.with_capacity((n + 1u64) * 4u64)
             let data = std.bytes.Bytes.new()
-            let cur_off: u32 = 0u32
+            let cur_off: u64 = 0u64
+            let max_off = std.i32.MAX.to_u64()
             push_le_u32(mut offsets, 0u32)
             for i in 0u64..n {
                 match values[i] {
                     .Some(bs) => {
                         valid.push(true)
+                        if bs.len() > max_off - cur_off {
+                            fail .OffsetOverflow { context: "binary_offsets", value: cur_off + bs.len(), max: max_off }
+                        }
                         data.push_bytes(bs.view_of())
-                        cur_off += bs.len().to_u32()
+                        cur_off += bs.len()
                     }
                     .None => valid.push(false)
                 }
-                push_le_u32(mut offsets, cur_off)
+                push_le_u32(mut offsets, cur_off.to_u32())
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(offsets.view_of())
-            p.push_raw_buffer(data.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(offsets.view_of())?
+            p.push_raw_buffer(data.view_of())?
         }
         .Variant { values } => {
             let n = values.len()
+            let n_i64 = checked_i64_len(n, "variant_col_len")?
             let valid: Vec<bool> = Vec.with_capacity<bool>(n)
             let metas: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
             let vals: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
@@ -608,47 +699,57 @@ priv fn BatchPacker.pack_column(mut p: BatchPacker, col: ArrowColumn) {
                     }
                 }
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.pack_column(.Binary { values: move metas })
-            p.pack_column(.Binary { values: move vals })
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.pack_column(.Binary { values: move metas })?
+            p.pack_column(.Binary { values: move vals })?
         }
         .List { valid, offsets, child } => {
             let n = valid.len()
+            let n_i64 = checked_i64_len(n, "list_col_len")?
+            let child_len = if !child.is_empty() { child[0u64].len() } else { 0u64 }
+            validate_list_offsets(offsets.view_of(), n, child_len, "list_offsets")?
             let off_bytes = std.bytes.Bytes.with_capacity(offsets.len() * 4u64)
             for i in 0u64..offsets.len() {
                 push_le_u32(mut off_bytes, offsets[i].to_u32())
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(off_bytes.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(off_bytes.view_of())?
             if !child.is_empty() {
-                p.pack_column(child[0u64])
+                let first = child[0u64].clone()
+                p.pack_column(move first)?
             } else {
-                p.pack_column(.Null { len: 0u64 })
+                p.pack_column(.Null { len: 0u64 })?
             }
         }
         .Struct { valid, children } => {
             let n = valid.len()
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            for i in 0u64..children.len() {
-                p.pack_column(children[i])
+            let n_i64 = checked_i64_len(n, "struct_col_len")?
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            for c in move children {
+                p.pack_column(move c)?
             }
         }
         .MapUtf8Float64 { valid, offsets, keys, values } => {
             let n = valid.len()
+            let n_i64 = checked_i64_len(n, "map_col_len")?
+            if keys.len() != values.len() {
+                fail .ColumnLengthMismatch { column_index: 1u64, expected: keys.len(), actual: values.len() }
+            }
+            validate_list_offsets(offsets.view_of(), n, keys.len(), "map_offsets")?
             let off_bytes = std.bytes.Bytes.with_capacity(offsets.len() * 4u64)
             for i in 0u64..offsets.len() {
                 push_le_u32(mut off_bytes, offsets[i].to_u32())
             }
-            let nulls = p.push_validity_from_bools(valid.view_of())
-            p.nodes.push(FieldNodeMeta { length: n.to_i64(), null_count: nulls })
-            p.push_raw_buffer(off_bytes.view_of())
+            let nulls = p.push_validity_from_bools(valid.view_of())?
+            p.nodes.push(FieldNodeMeta { length: n_i64, null_count: nulls })
+            p.push_raw_buffer(off_bytes.view_of())?
             let entry_len = keys.len()
             let key_col = ArrowColumn.from_strs(keys)
-            let val_col = ArrowColumn.Float64 { values: values.clone() }
-            p.pack_column(ArrowColumn.struct_non_null(entry_len, [move key_col, move val_col]))
+            let val_col = ArrowColumn.Float64 { values: move values }
+            p.pack_column(ArrowColumn.struct_non_null(entry_len, [move key_col, move val_col]))?
         }
     }
 }
@@ -658,45 +759,45 @@ priv fn build_record_batch_message(
     nodes: [FieldNodeMeta]
     buffers: [BufferMeta]
     body_length: i64
-) -> Vec<u8> {
+) -> Vec<u8> fails { ArrowIpcError } {
     let fb = fb_new(1024u64)
 
     // Buffers vector: 16-byte structs (offset: i64, length: i64), aligned 8.
-    fb_start_vector(mut fb, 16u64, buffers.len, 8u64)
+    fb_start_vector(mut fb, 16u64, buffers.len, 8u64)?
     let bi = buffers.len
     while bi > 0u64 {
         bi -= 1u64
-        fb_prepend_i64(mut fb, buffers[bi].length)
-        fb_prepend_i64(mut fb, buffers[bi].offset)
+        fb_prepend_i64(mut fb, buffers[bi].length)?
+        fb_prepend_i64(mut fb, buffers[bi].offset)?
     }
-    let buffers_vec = fb_end_vector(mut fb, buffers.len)
+    let buffers_vec = fb_end_vector(mut fb, buffers.len)?
 
     // FieldNodes vector: 16-byte structs (length: i64, nullCount: i64), aligned 8.
-    fb_start_vector(mut fb, 16u64, nodes.len, 8u64)
+    fb_start_vector(mut fb, 16u64, nodes.len, 8u64)?
     let ni = nodes.len
     while ni > 0u64 {
         ni -= 1u64
-        fb_prepend_i64(mut fb, nodes[ni].null_count)
-        fb_prepend_i64(mut fb, nodes[ni].length)
+        fb_prepend_i64(mut fb, nodes[ni].null_count)?
+        fb_prepend_i64(mut fb, nodes[ni].length)?
     }
-    let nodes_vec = fb_end_vector(mut fb, nodes.len)
+    let nodes_vec = fb_end_vector(mut fb, nodes.len)?
 
-    fb_start_object(mut fb, 5u64)
-    fb_prepend_i64_slot(mut fb, 0u64, row_count, 0i64)
-    fb_prepend_uoffset_slot(mut fb, 1u64, nodes_vec)
-    fb_prepend_uoffset_slot(mut fb, 2u64, buffers_vec)
-    let batch_off = fb_end_object(mut fb)
+    fb_start_object(mut fb, 5u64)?
+    fb_prepend_i64_slot(mut fb, 0u64, row_count, 0i64)?
+    fb_prepend_uoffset_slot(mut fb, 1u64, nodes_vec)?
+    fb_prepend_uoffset_slot(mut fb, 2u64, buffers_vec)?
+    let batch_off = fb_end_object(mut fb)?
 
-    fb_start_object(mut fb, 5u64)
-    fb_prepend_i16_slot(mut fb, 0u64, METADATA_VERSION_V5, 0i16)
-    fb_prepend_u8_slot(mut fb, 1u64, MESSAGE_HEADER_RECORD_BATCH, 0u8)
-    fb_prepend_uoffset_slot(mut fb, 2u64, batch_off)
-    fb_prepend_i64_slot(mut fb, 3u64, body_length, 0i64)
-    let msg_off = fb_end_object(mut fb)
-    fb_finish(mut fb, msg_off)
+    fb_start_object(mut fb, 5u64)?
+    fb_prepend_i16_slot(mut fb, 0u64, METADATA_VERSION_V5, 0i16)?
+    fb_prepend_u8_slot(mut fb, 1u64, MESSAGE_HEADER_RECORD_BATCH, 0u8)?
+    fb_prepend_uoffset_slot(mut fb, 2u64, batch_off)?
+    fb_prepend_i64_slot(mut fb, 3u64, body_length, 0i64)?
+    let msg_off = fb_end_object(mut fb)?
+    fb_finish(mut fb, msg_off)?
 }
 
-priv fn push_ipc_framed_message(mut out: std.bytes.Bytes, meta: [u8], body: [u8]) {
+priv fn push_ipc_framed_message(mut out: std.bytes.Bytes, meta: [u8], body: [u8]) fails { ArrowIpcError } {
     // 4-byte continuation marker 0xFFFFFFFF
     out.push_byte(0xffu8)
     out.push_byte(0xffu8)
@@ -704,6 +805,9 @@ priv fn push_ipc_framed_message(mut out: std.bytes.Bytes, meta: [u8], body: [u8]
     out.push_byte(0xffu8)
     let rem = meta.len % 8u64
     let pad = if rem == 0u64 { 0u64 } else { 8u64 - rem }
+    if meta.len > std.i32.MAX.to_u64() - pad {
+        fail .OffsetOverflow { context: "ipc_metadata_len", value: meta.len + pad, max: std.i32.MAX.to_u64() }
+    }
     let padded_len = (meta.len + pad).to_u32()
     push_le_u32(mut out, padded_len)
     out.push_bytes(meta)
@@ -724,26 +828,34 @@ pub fn encode_ipc_stream(
     fields: [ArrowField]
     row_count: u64
     columns: [ArrowColumn]
-) -> Vec<u8> {
+) -> Vec<u8> fails { ArrowIpcError } {
     let out = std.bytes.Bytes.new()
 
-    let schema_meta = build_schema_message(fields)
-    push_ipc_framed_message(mut out, schema_meta.view_of(), [])
+    let schema_meta = build_schema_message(fields)?
+    push_ipc_framed_message(mut out, schema_meta.view_of(), [])?
 
     if row_count > 0u64 {
+        if columns.len != fields.len {
+            fail .ColumnCountMismatch { expected: fields.len, actual: columns.len }
+        }
+        let rows_i64 = checked_i64_len(row_count, "record_batch_rows")?
         let packer = BatchPacker.new()
         for i in 0u64..columns.len {
-            packer.pack_column(columns[i])
+            let col_len = columns[i].len()
+            if col_len != row_count {
+                fail .ColumnLengthMismatch { column_index: i, expected: row_count, actual: col_len }
+            }
+            packer.pack_column(columns[i].clone())?
         }
         packer.pad_body_to_8()
-        let body_len = packer.body.len().to_i64()
+        let body_len = checked_i64_len(packer.body.len(), "record_batch_body")?
         let batch_meta = build_record_batch_message(
-            row_count.to_i64()
+            rows_i64
             packer.nodes.view_of()
             packer.buffers.view_of()
             body_len
-        )
-        push_ipc_framed_message(mut out, batch_meta.view_of(), packer.body.view_of())
+        )?
+        push_ipc_framed_message(mut out, batch_meta.view_of(), packer.body.view_of())?
     }
 
     // End-of-stream marker: 0xFFFFFFFF + 0x00000000

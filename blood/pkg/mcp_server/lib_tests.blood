@@ -1552,3 +1552,287 @@ test "IR pre-cap bounds, metric_chart selected series serviceName, eval_pareto w
         }
     }
 }
+
+priv struct GenDriftState {
+    calls: u64
+    max_bumps: u64
+    seq: session.EpochSequence
+}
+
+priv layer GenDriftingEngine(
+    inner_fixture: std.sync.Shared<std.sync.Mutex<query.FixtureData>>
+    drift: std.sync.Shared<std.sync.Mutex<GenDriftState>>
+): query.Engine needs { query.Engine } {
+    fn epoch_state() -> query.SessionSnapshot fails { query.Error } {
+        std.sync.Shared.with_mutex(drift) { mut d =>
+            d.calls += 1u64
+            // Bump commit_gen (WITHOUT switching epoch!) on the post-resolution check of attempt 0,
+            // and optionally again on attempt 1 when max_bumps >= 2.
+            if (d.calls == 2u64 && d.max_bumps >= 1u64) || (d.calls == 4u64 && d.max_bumps >= 2u64) {
+                let next_gen = d.seq.advance_commit()
+                std.sync.Shared.with_mutex(inner_fixture) { mut f =>
+                    f.snapshot.commit_gen = next_gen
+                }
+            }
+        }
+        query.Engine.epoch_state()?
+    }
+    fn discover_telemetry(req: query.DiscoverRequest) -> query.DiscoverResult fails { query.Error } {
+        query.Engine.discover_telemetry(req)?
+    }
+    fn overview_bubble(req: query.OverviewBubbleQuery) -> query.OverviewBubbleResult fails { query.Error } {
+        query.Engine.overview_bubble(req)?
+    }
+    fn service_map(req: query.ServiceMapQuery) -> query.ServiceMapResult fails { query.Error } {
+        query.Engine.service_map(req)?
+    }
+    fn search_traces(req: query.TraceSearchRequest) -> query.TraceSearchResult fails { query.Error } {
+        query.Engine.search_traces(req)?
+    }
+    fn get_trace(req: query.GetTraceRequest) -> query.TraceDetail fails { query.Error } {
+        query.Engine.get_trace(req)?
+    }
+    fn search_logs(req: query.LogSearchRequest) -> query.LogSearchResult fails { query.Error } {
+        query.Engine.search_logs(req)?
+    }
+    fn get_log(log_id: ids.EntityUuid) -> query.LogDetail fails { query.Error } {
+        query.Engine.get_log(log_id)?
+    }
+    fn search_metrics(req: query.MetricSearchRequest) -> query.MetricSearchResult fails { query.Error } {
+        query.Engine.search_metrics(req)?
+    }
+    fn get_metric(req: query.GetMetricRequest) -> query.MetricDetail fails { query.Error } {
+        query.Engine.get_metric(req)?
+    }
+    fn search_evals(req: query.EvalSearchRequest) -> query.EvalSearchResult fails { query.Error } {
+        query.Engine.search_evals(req)?
+    }
+    fn get_eval(req: query.GetEvalRequest) -> query.EvalDetail fails { query.Error } {
+        query.Engine.get_eval(req)?
+    }
+    fn query_telemetry(sql: str, limit: u64) -> query.SqlQueryResult fails { query.Error } {
+        query.Engine.query_telemetry(sql, limit)?
+    }
+}
+
+test "Arrow frame parity: quantile keys, distinct 1-bucket histogram summary, scalar pools, and commit_gen spill fencing" {
+    // 1. Quantile key formatting preserves 0.999 distinctly (never truncating to duplicate "p99").
+    assert format_quantile_key(0.5) == "0.5"
+    assert format_quantile_key(0.95) == "0.95"
+    assert format_quantile_key(0.99) == "0.99"
+    assert format_quantile_key(0.999) == "0.999"
+    assert format_quantile_key(0.0) == "0.0"
+    assert format_quantile_key(1.0) == "1.0"
+
+    let seq = session.EpochSequence.new("gen_fence.duckdb")
+    let (data, tid, _rsid, _log_id, eval_run_id) = build_rich_fixture(seq)?
+    let mid = data.metrics[0u64].metric_id
+    let sid_a = data.metric_details[0u64].series[0u64].series_id
+    let sid_b = ids.EntityUuid.from_parts(0x4444_0000_0000_4000u64, 0x8000_0000_0000_0009u64)
+
+    // 2. Histogram aggregate (target_buckets=100) vs 1-bucket summary (target_buckets=1) produce distinct frames!
+    let dp1 = ids.EntityUuid.from_parts(0x5555_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    let dp2 = ids.EntityUuid.from_parts(0x5555_0000_0000_4000u64, 0x8000_0000_0000_0002u64)
+    let hist_detail = query.MetricDetail {
+        epoch: seq.epoch()
+        commit_gen: seq.commit_gen()
+        metric_id: .Some(mid)
+        name: "http.latency"
+        description: "latency"
+        unit: "ms"
+        service_name: "api"
+        metric_type_raw: "Histogram"
+        temporality_code: 1i32
+        is_monotonic: false
+        mode: .Summary
+        series: [query.MetricSeriesSummary {
+            series_id: sid_a
+            metric_id: mid
+            service_name: "api"
+            attribute_key: "route=/a"
+            attributes: query.VariantBlob.empty()
+            datapoint_count: 2u64
+            latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_060_000_000_000u64))
+            latest_scalar: .None
+            scalar_view: .None
+            gauge_buckets: []
+            histogram_count: .Some(metrics_math.Count128.from_u64(20u64))
+            histogram_sum: .Some(1200.0)
+            histogram_extents: .None
+            quantiles: []
+            density_cells: []
+            reset_count: 0u64
+        }]
+        datapoints: [
+            query.MetricDatapointSummary {
+                point_id: dp1
+                series_id: sid_a
+                timestamp: ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64)
+                start_time: ids.TimestampNs.from_u64(1_699_999_999_000_000_000u64)
+                value_scalar: .None
+                count: .Some(10u64)
+                sum: .Some(200.0)
+                min: .None
+                max: .None
+                explicit_bounds: [50.0, 100.0]
+                bucket_counts: [10u64, 0u64, 0u64]
+                attributes: query.VariantBlob.empty()
+            }
+            query.MetricDatapointSummary {
+                point_id: dp2
+                series_id: sid_a
+                timestamp: ids.TimestampNs.from_u64(1_700_000_060_000_000_000u64)
+                start_time: ids.TimestampNs.from_u64(1_700_000_059_000_000_000u64)
+                value_scalar: .None
+                count: .Some(10u64)
+                sum: .Some(1000.0)
+                min: .None
+                max: .None
+                explicit_bounds: [50.0, 100.0]
+                bucket_counts: [0u64, 0u64, 10u64]
+                attributes: query.VariantBlob.empty()
+            }
+        ]
+        truncated: false
+    }
+    let agg_multi = encode_metric_aggregate_arrow(hist_detail, [sid_a.to_uuid()], [], 100i64, [0.5, 0.99, 0.999], .None, .None)?
+    let agg_summary = encode_metric_aggregate_arrow(hist_detail, [sid_a.to_uuid()], [], 1i64, [0.5, 0.99, 0.999], .None, .None)?
+    assert agg_multi.len() > 0u64
+    assert agg_summary.len() > 0u64
+    assert agg_multi != agg_summary
+
+    // 3. Scalar aggregate computes distinct `selected` vs `all` pools using merge_scalar_pool_buckets.
+    let bucket_a = metrics_math.ScalarViewBucket {
+        bucket_start_ns: 1_700_000_000_000_000_000i64
+        sample_count: 2u64
+        sum: .Some(10.0)
+        avg: .Some(5.0)
+        increase: .Some(10.0)
+        rate: .Some(1.0)
+        slope: .Some(0.5)
+        has_reset: false
+    }
+    let bucket_b = metrics_math.ScalarViewBucket {
+        bucket_start_ns: 1_700_000_000_000_000_000i64
+        sample_count: 3u64
+        sum: .Some(30.0)
+        avg: .Some(10.0)
+        increase: .Some(30.0)
+        rate: .Some(3.0)
+        slope: .Some(1.5)
+        has_reset: false
+    }
+    let scalar_detail = query.MetricDetail {
+        epoch: seq.epoch()
+        commit_gen: seq.commit_gen()
+        metric_id: .Some(mid)
+        name: "http.requests"
+        description: "requests"
+        unit: "1"
+        service_name: "api"
+        metric_type_raw: "Sum"
+        temporality_code: 1i32
+        is_monotonic: true
+        mode: .Summary
+        series: [
+            query.MetricSeriesSummary {
+                series_id: sid_a
+                metric_id: mid
+                service_name: "api"
+                attribute_key: "route=/a"
+                attributes: query.VariantBlob.empty()
+                datapoint_count: 2u64
+                latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+                latest_scalar: .Some(.Int(10i64))
+                scalar_view: .Some(metrics_math.ScalarViewResult { width_ns: 10_000_000_000u64, buckets: [bucket_a], rate_stats: .None })
+                gauge_buckets: []
+                histogram_count: .None
+                histogram_sum: .None
+                histogram_extents: .None
+                quantiles: []
+                density_cells: []
+                reset_count: 0u64
+            }
+            query.MetricSeriesSummary {
+                series_id: sid_b
+                metric_id: mid
+                service_name: "api"
+                attribute_key: "route=/b"
+                attributes: query.VariantBlob.empty()
+                datapoint_count: 3u64
+                latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64))
+                latest_scalar: .Some(.Int(30i64))
+                scalar_view: .Some(metrics_math.ScalarViewResult { width_ns: 10_000_000_000u64, buckets: [bucket_b], rate_stats: .None })
+                gauge_buckets: []
+                histogram_count: .None
+                histogram_sum: .None
+                histogram_extents: .None
+                quantiles: []
+                density_cells: []
+                reset_count: 0u64
+            }
+        ]
+        datapoints: []
+        truncated: false
+    }
+    let sc_no_sel = encode_metric_aggregate_arrow(scalar_detail, [sid_a.to_uuid(), sid_b.to_uuid()], [], 100i64, [], .None, .None)?
+    let sc_with_sel = encode_metric_aggregate_arrow(scalar_detail, [sid_a.to_uuid(), sid_b.to_uuid()], [sid_a.to_uuid()], 100i64, [], .None, .None)?
+    assert sc_no_sel != sc_with_sel
+
+    // 4. Multi-block commit_gen spill consistency: single commit_gen bump retries cleanly and BOTH
+    //    spilled handles resolve via FrameCache; double bump aborts cleanly instead of returning
+    //    status: ok with an evicted handle!
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    let state = std.sync.Shared.new_mutex(McpState.new(ServerConfig { max_inline_arrow_bytes: 16u64 }))
+    let state_ref = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move state_ref)
+    defer std.sync.Shared.release_mutex(move state)
+
+    let spec_two = decode_and_validate_spec(
+        "{\"version\":1,\"title\":\"TwoSpill\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"ref\":{\"traceId\":\"${tid.to_hex()}\"}},{\"kind\":\"eval_pareto\",\"ref\":{\"runIds\":[\"${eval_run_id.to_uuid()}\"]}}]}"
+    )?
+    let gd1 = std.sync.Shared.new_mutex(GenDriftState { calls: 0u64, max_bumps: 1u64, seq: seq.clone() })
+    let gd1_ref = std.sync.Shared.share(gd1)
+    defer std.sync.Shared.release_mutex(move gd1_ref)
+    defer std.sync.Shared.release_mutex(move gd1)
+
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { GenDriftingEngine(f_ref, gd1_ref) } {
+            let (r1, snap1_opt) = resolve_illustration_for_session(spec_two, state_ref, .None, false, 16u64)
+            assert r1.blocks[0u64].status == .Ok
+            assert r1.blocks[1u64].status == .Ok
+            let .Some(snap1) = snap1_opt else { assert false }
+            let h1 = match r1.blocks[0u64].data { .TraceWaterfall(tw) => tw.trace_handle_id.clone(), _ => "" }
+            let h2 = match r1.blocks[1u64].data { .EvalPareto(ep) => ep.runs_handle_id.clone(), _ => "" }
+            assert !h1.is_empty()
+            assert !h2.is_empty()
+            assert lookup_cached_frame(state_ref, .None, false, h1, snap1.epoch, snap1.commit_gen) is .Hit { .. }
+            assert lookup_cached_frame(state_ref, .None, false, h2, snap1.epoch, snap1.commit_gen) is .Hit { .. }
+        }
+    }
+
+    let seq2 = session.EpochSequence.new("gen_fence_2.duckdb")
+    let ep2 = seq2.epoch()
+    let gen2 = seq2.commit_gen()
+    std.sync.Shared.with_mutex(f_shared) { mut f =>
+        f.snapshot.epoch = ep2
+        f.snapshot.commit_gen = gen2
+    }
+    let gd2 = std.sync.Shared.new_mutex(GenDriftState { calls: 0u64, max_bumps: 2u64, seq: move seq2 })
+    let gd2_ref = std.sync.Shared.share(gd2)
+    defer std.sync.Shared.release_mutex(move gd2_ref)
+    defer std.sync.Shared.release_mutex(move gd2)
+
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { GenDriftingEngine(f_ref, gd2_ref) } {
+            let (r2, _) = resolve_illustration_for_session(spec_two, state_ref, .None, false, 16u64)
+            assert r2.blocks[0u64].status == .Error
+            assert r2.blocks[0u64].notice.contains("telemetry updated")
+            assert r2.blocks[1u64].status == .Error
+        }
+    }
+}

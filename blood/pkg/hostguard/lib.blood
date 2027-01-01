@@ -1319,7 +1319,7 @@ priv fn next_percent_decoded_byte(path: [u8], mut pos: u64) -> Option<u8> {
 /// Returns `false` on malformed percent escapes.
 pub fn is_mcp_clean_path(raw_path: [u8]) -> bool {
     let q_end: u64 = 0u64
-    while q_end < raw_path.len && raw_path[q_end] != '?' {
+    while q_end < raw_path.len && raw_path[q_end] != '?' && raw_path[q_end] != '#' {
         q_end += 1u64
     }
     let path = raw_path[0u64..q_end]

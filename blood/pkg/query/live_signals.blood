@@ -1002,6 +1002,7 @@ priv fn reduce_metric_series(
     acc: SeriesBucketAcc
     metric_type_opt: Option<metrics_math.MetricType>
     req: GetMetricRequest
+    cadence_override_ns: Option<i64>
 ) -> MetricSeriesSummary needs { metrics_math.TimeZone } {
     let qs: Vec<f64> = if req.quantiles.is_empty() { [0.5, 0.9, 0.95, 0.99] } else { req.quantiles.clone() }
     let view_buckets: i64 = if req.buckets == 0u64 { 12i64 } else if req.buckets > 1000u64 { 1000i64 } else { req.buckets.to_i64() }
@@ -1021,7 +1022,7 @@ priv fn reduce_metric_series(
     if metric_type_opt is .Some(mt) {
         match mt {
             .Gauge => {
-                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, .None)
+                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, cadence_override_ns)
                 if scalar_view is .Some(sv) {
                     if sv.width_ns > 0u64 && sv.width_ns <= std.i64.MAX.to_u64() {
                         gauge_buckets = metrics_math.reduce_gauge_buckets(acc.scalar_points.view_of(), sv.width_ns, view_buckets.to_u64())
@@ -1029,7 +1030,7 @@ priv fn reduce_metric_series(
                 }
             }
             .Sum { temporality, is_monotonic } => {
-                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, .None)
+                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, cadence_override_ns)
                 if temporality is .Cumulative {
                     let deltas = metrics_math.diff_cumulative_scalar_series(acc.scalar_points.view_of(), is_monotonic)
                     for i in 0u64..deltas.len() {
@@ -1346,7 +1347,7 @@ priv fn live_get_metric(
                         negative_counts: exp_ncounts.clone()
                         attributes: attrs.clone()
                     })
-                } else if req.mode is .Datapoints {
+                } else {
                     truncated = true
                 }
             }
@@ -1426,6 +1427,31 @@ priv fn live_get_metric(
         }
     }
 
+    // Compute metric-wide median positive cadence across all scalar series (matches Go `series_cadence`).
+    let shared_cadence_ns: Option<i64> = if first.metric_type_raw == "Gauge" || first.metric_type_raw == "Sum" {
+        let per_series_cads: Vec<i64> = []
+        for i in 0u64..series_accs.len() {
+            if metrics_math.compute_series_cadence_ns(series_accs[i].scalar_points.view_of()) is .Some(c) && c > 0i64 {
+                per_series_cads.push(c)
+            }
+        }
+        if per_series_cads.is_empty() {
+            .None
+        } else {
+            per_series_cads.sort()
+            let m = per_series_cads.len()
+            if m % 2u64 == 1u64 {
+                .Some(per_series_cads[m / 2u64])
+            } else {
+                let a = per_series_cads[m / 2u64 - 1u64]
+                let b = per_series_cads[m / 2u64]
+                .Some(a + (b - a) / 2i64)
+            }
+        }
+    } else {
+        .None
+    }
+
     let out_series: Vec<MetricSeriesSummary> = Vec.with_capacity<MetricSeriesSummary>(series_accs.len())
     for i in 0u64..series_accs.len() {
         if !(req.mode is .Datapoints) && out_series.len() >= lim {
@@ -1453,7 +1479,7 @@ priv fn live_get_metric(
                 reset_count: 0u64
             })
         } else {
-            out_series.push(reduce_metric_series(series_accs[i], series_accs[i].metric_type, req))
+            out_series.push(reduce_metric_series(series_accs[i], series_accs[i].metric_type, req, shared_cadence_ns))
         }
     }
 
@@ -1499,18 +1525,10 @@ priv fn query_eval_runs(
 ) -> (Vec<EvalRunSummary>, bool) needs { duckdb_sys.DuckDb } fails { Error } {
     let qb = SqlBuilder.new()
     qb.push(
-        "with case_agg as (select r.experiment_id, count(distinct r.case_id)::ubigint as case_count, count(*)::ubigint as result_count, count(*) filter (where lower(coalesce(r.status, '')) in ('pass', 'passed', 'ok', 'success'))::ubigint as passed_count, count(*) filter (where lower(coalesce(r.status, '')) in ('fail', 'failed', 'error'))::ubigint as failed_count, count(*) filter (where lower(coalesce(r.status, '')) = 'error' or (r.error_message is not null and r.error_message <> ''))::ubigint as error_count from eval_results r group by r.experiment_id), grade_agg as (select g.experiment_id, avg(g.score) as avg_score from eval_grades g where g.score is not null group by g.experiment_id), step_agg as (select s.experiment_id, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::ubigint as tool_call_count, coalesce(bool_or(lower(coalesce(s.kind, '')) = 'tool' and (lower(coalesce(s.status, '')) in ('error', 'failed', 'fail') or (s.error_message is not null and s.error_message <> ''))), false) as has_tool_error from eval_step_rows s group by s.experiment_id) select e.id, e.evaluation, e.name, e.source, coalesce(e.model, ''), coalesce(e.agent, ''), coalesce(e.prompt_variant, ''), e.observed_timestamp, e.duration, e.total_tokens, e.cost, coalesce(e.cost_currency, ''), coalesce(ca.case_count, 0)::ubigint, coalesce(ca.passed_count, 0)::ubigint, coalesce(ca.failed_count, 0)::ubigint, ga.avg_score, e.source_eval_id, e.source_path, e.start_time, e.end_time, e.input_tokens, e.output_tokens, coalesce(ca.result_count, 0)::ubigint, coalesce(ca.error_count, 0)::ubigint, coalesce(sa.tool_call_count, 0)::ubigint, coalesce(sa.has_tool_error, false), e.trace_id, e.span_id from eval_experiments e left join case_agg ca on ca.experiment_id = e.id left join grade_agg ga on ga.experiment_id = e.id left join step_agg sa on sa.experiment_id = e.id where 1 = 1"
+        "with ranked_records as (select er.id, er.record_id, er.received_order, row_number() over (partition by er.id order by er.received_order desc) as exp_rev, first_value(er.evaluation) over (partition by er.id order by er.received_order desc) as latest_evaluation, first_value(er.name) over (partition by er.id order by er.received_order desc) as latest_name, first_value(er.model) over (partition by er.id order by er.received_order desc) as latest_model, er.evaluation, er.name, er.source, er.source_eval_id, er.source_path, er.model, er.agent, er.prompt_variant, er.observed_timestamp, er.start_time, er.end_time, er.duration, er.input_tokens, er.output_tokens, er.total_tokens, er.cost, er.cost_currency, er.trace_id, er.span_id, er.summary_grades, er.cases, er.results, er.grades from eval_records er where 1 = 1"
     )
-    if datasets.len > 0u64 {
-        qb.push(" and e.evaluation in (")
-        for i in 0u64..datasets.len {
-            if i > 0u64 { qb.push(", ") }
-            qb.bind_str(datasets[i])
-        }
-        qb.push(")")
-    }
     if run_ids.len > 0u64 {
-        qb.push(" and e.id in (")
+        qb.push(" and er.id in (")
         for i in 0u64..run_ids.len {
             if i > 0u64 { qb.push(", ") }
             qb.bind_str(run_ids[i].to_uuid())
@@ -1518,24 +1536,77 @@ priv fn query_eval_runs(
         }
         qb.push(")")
     }
-    if start_time_ns is .Some(t0) {
-        qb.push(" and e.observed_timestamp >= ")
-        qb.bind_u64(t0)
-    }
-    if end_time_ns is .Some(t1) {
-        qb.push(" and e.observed_timestamp <= ")
-        qb.bind_u64(t1)
+    qb.push("), target_records as materialized (select * from ranked_records where 1 = 1")
+    if datasets.len > 0u64 {
+        qb.push(" and latest_evaluation in (")
+        for i in 0u64..datasets.len {
+            if i > 0u64 { qb.push(", ") }
+            qb.bind_str(datasets[i])
+        }
+        qb.push(")")
     }
     if query_text is .Some(q) && !q.trim().is_empty() {
-        qb.push(" and (contains(lower(e.name), lower(")
+        qb.push(" and (contains(lower(latest_name), lower(")
         qb.bind_str(q.trim())
-        qb.push(")) or contains(lower(e.evaluation), lower(")
+        qb.push(")) or contains(lower(latest_evaluation), lower(")
         qb.bind_str(q.trim())
-        qb.push(")) or contains(lower(coalesce(e.model, '')), lower(")
+        qb.push(")) or contains(lower(coalesce(latest_model, '')), lower(")
         qb.bind_str(q.trim())
         qb.push(")))")
     }
-    qb.push(" order by e.observed_timestamp desc, e.id asc limit ")
+    qb.push(
+        "), target_experiments as materialized (select id, evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id, span_id, summary_grades from target_records where exp_rev = 1), "
+    )
+    qb.push(
+        "exp_cases as materialized (select raw_c.experiment_id, raw_c.c.id from (select id as experiment_id, received_order, unnest(cases) as c from target_records) raw_c qualify row_number() over (partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1), "
+    )
+    qb.push(
+        "exp_results as materialized (select raw_r.experiment_id, raw_r.record_id, raw_r.received_order, raw_r.r.id, raw_r.r.case_id, raw_r.r.status, raw_r.r.error_message, raw_r.r.start_time, raw_r.r.end_time, raw_r.r.duration, raw_r.r.input_tokens, raw_r.r.output_tokens, raw_r.r.total_tokens, raw_r.r.cost, raw_r.r.cost_currency from (select id as experiment_id, record_id, received_order, unnest(results) as r from target_records) raw_r qualify row_number() over (partition by raw_r.r.id order by raw_r.received_order desc) = 1), "
+    )
+    qb.push(
+        "ordered_result_grades as materialized (select g_rows.experiment_id, win.received_order, g_rows.ord as grade_ord, g_rows.g.result_id, coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name, g_rows.g.passed, g_rows.g.score from (select id as experiment_id, record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord from target_records) g_rows join exp_results win on win.record_id = g_rows.record_id and win.id = g_rows.g.result_id), "
+    )
+    qb.push(
+        "exp_summary_grades as materialized (select sg.experiment_id, sg.ord as grade_ord, coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name, sg.g.passed, sg.g.score from (select id as experiment_id, unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from target_experiments) sg), "
+    )
+    qb.push(
+        "primary_result_grader as materialized (select experiment_id, arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name, coalesce(bool_or(passed is not null), false) as any_grade_passed_rule from ordered_result_grades group by experiment_id), "
+    )
+    qb.push(
+        "primary_summary_grader as (select experiment_id, arg_min(metric_name, grade_ord) as metric_name, arg_min(score, grade_ord) as first_score, arg_min(passed, grade_ord) as first_passed, coalesce(bool_or(passed is not null), false) as any_summary_passed_rule from exp_summary_grades group by experiment_id), "
+    )
+    qb.push(
+        "result_primary_grades as (select g.experiment_id, g.result_id, g.passed, g.score from ordered_result_grades g join primary_result_grader prg on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name qualify row_number() over (partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1), "
+    )
+    qb.push(
+        "result_rollups as materialized (select r.experiment_id, r.id as result_id, r.case_id, ((r.error_message is not null and trim(r.error_message) <> '') or lower(coalesce(r.status, '')) in ('error', 'errored', 'crashed', 'timeout')) as is_error, case when rpg.passed is not null then rpg.passed when lower(coalesce(r.status, '')) in ('pass', 'passed') then true when lower(coalesce(r.status, '')) in ('fail', 'failed') then false else null end as effective_passed, rpg.score as primary_score, r.start_time, r.end_time, r.duration, r.input_tokens, r.output_tokens, case when r.total_tokens is not null then r.total_tokens::hugeint when r.input_tokens is not null or r.output_tokens is not null then coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint) else null::hugeint end as effective_total_tokens, r.cost, nullif(trim(r.cost_currency), '') as cost_currency from exp_results r left join result_primary_grades rpg on rpg.experiment_id = r.experiment_id and rpg.result_id = r.id), "
+    )
+    qb.push(
+        "result_totals as (select experiment_id, count(*)::ubigint as result_count, count(*) filter (where effective_passed is not null and not is_error)::ubigint as graded_result_count, count(*) filter (where effective_passed is null and not is_error)::ubigint as ungraded_result_count, count(*) filter (where is_error)::ubigint as error_result_count, coalesce(bool_or(is_error), false) as any_result_error, coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule, min(start_time) as min_start_time, max(end_time) as max_end_time, sum(duration)::ubigint as sum_duration, sum(input_tokens)::ubigint as sum_input_tokens, sum(output_tokens)::ubigint as sum_output_tokens, sum(effective_total_tokens)::ubigint as sum_total_tokens, sum(cost) as sum_cost, count(distinct cost_currency) as currency_count, case when count(distinct cost_currency) = 1 then min(cost_currency) else null end as single_currency from result_rollups group by experiment_id), "
+    )
+    qb.push(
+        "case_rollups as (select c.experiment_id, c.id as case_id, count(rr.result_id)::ubigint as res_count, coalesce(bool_or(rr.is_error), false) as case_has_error, count(*) filter (where rr.effective_passed is true and not rr.is_error)::ubigint as res_passed_count, count(*) filter (where rr.effective_passed is false or rr.is_error)::ubigint as res_failed_count, count(*) filter (where rr.is_error)::ubigint as res_error_count, avg(rr.primary_score) as case_mean_score from exp_cases c left join result_rollups rr on rr.experiment_id = c.experiment_id and rr.case_id = c.id group by c.experiment_id, c.id), "
+    )
+    qb.push(
+        "case_totals as (select experiment_id, count(*)::ubigint as case_count, count(*) filter (where res_count = 0)::ubigint as unrun_cases, count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) > 0)::ubigint as evaluated_case_count, count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) = 0)::ubigint as ungraded_cases, min(res_count) filter (where res_count > 0)::ubigint as min_repeats, max(res_count) filter (where res_count > 0)::ubigint as max_repeats, count(*) filter (where res_count > 0 and res_passed_count = res_count and res_error_count = 0)::ubigint as passed_cases, count(*) filter (where res_count > 0 and res_passed_count >= 1)::ubigint as passed_any_cases, count(*) filter (where res_count > 0 and res_passed_count = 0 and res_failed_count > 0)::ubigint as failed_cases, count(*) filter (where case_has_error)::ubigint as error_cases, avg(case when res_count > 0 and (res_passed_count + res_failed_count) > 0 then res_passed_count::double / res_count::double else null::double end) as pass_at_1_mean, avg(case_mean_score) as mean_primary_score from case_rollups group by experiment_id), "
+    )
+    qb.push(
+        "step_totals as (select s.experiment_id, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::ubigint as tool_call_count, coalesce(bool_or(lower(coalesce(s.kind, '')) = 'tool' and ((s.error_message is not null and trim(s.error_message) <> '') or lower(coalesce(s.status, '')) in ('error', 'errored', 'fail', 'failed'))), false) as has_tool_error from eval_step_rows s join target_experiments te on te.id = s.experiment_id group by s.experiment_id), "
+    )
+    qb.push(
+        "assembled as (select te.id, te.evaluation, te.name, te.source, coalesce(te.model, '') as model, coalesce(te.agent, '') as agent, coalesce(te.prompt_variant, '') as prompt_variant, te.observed_timestamp, coalesce(te.start_time, rt.min_start_time) as start_time, coalesce(te.end_time, rt.max_end_time) as end_time, coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) as effective_time, case when te.duration is not null then te.duration else rt.sum_duration end as duration, case when te.input_tokens is not null then te.input_tokens else rt.sum_input_tokens end as input_tokens, case when te.output_tokens is not null then te.output_tokens else rt.sum_output_tokens end as output_tokens, case when te.total_tokens is not null then te.total_tokens when te.input_tokens is not null or te.output_tokens is not null then (coalesce(te.input_tokens::hugeint, 0::hugeint) + coalesce(te.output_tokens::hugeint, 0::hugeint))::ubigint else rt.sum_total_tokens end as total_tokens, case when te.cost is not null then te.cost when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as total_cost, coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency, '') as cost_currency, coalesce(ct.case_count, 0)::ubigint as case_count, coalesce(rt.result_count, 0)::ubigint as result_count, case when coalesce(ct.case_count, 0) > 0 and coalesce(ct.unrun_cases, 0) = 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1 then ct.min_repeats::ubigint else null::ubigint end as repeat_count, ct.min_repeats::ubigint as min_repeats, ct.max_repeats::ubigint as max_repeats, coalesce(ct.evaluated_case_count, 0)::ubigint as graded_case_count, coalesce(ct.ungraded_cases, 0)::ubigint as ungraded_case_count, coalesce(ct.unrun_cases, 0)::ubigint as unrun_case_count, coalesce(rt.graded_result_count, 0)::ubigint as graded_result_count, coalesce(rt.ungraded_result_count, 0)::ubigint as ungraded_result_count, coalesce(rt.error_result_count, 0)::ubigint as error_result_count, case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)::ubigint when psg.first_passed is true then 1::ubigint else 0::ubigint end as passed_count, coalesce(ct.passed_any_cases, 0)::ubigint as passed_any_cases, case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::ubigint when psg.first_passed is false then 1::ubigint else 0::ubigint end as failed_count, case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.error_cases, 0)::ubigint else 0::ubigint end as error_count, case when coalesce(ct.case_count, 0) > 0 then coalesce(rt.any_result_pass_rule, false) or coalesce(prg.any_grade_passed_rule, false) else coalesce(psg.any_summary_passed_rule, false) end as has_pass_rule, coalesce(rt.any_result_error, false) as has_error, ct.pass_at_1_mean, coalesce(prg.metric_name, psg.metric_name) as primary_metric_name, case when prg.metric_name is not null then ct.mean_primary_score else psg.first_score end as primary_metric_mean, coalesce(st.tool_call_count, 0)::ubigint as tool_call_count, coalesce(st.has_tool_error, false) as has_tool_error, psg.first_passed as summary_first_passed, te.source_eval_id, te.source_path, te.trace_id, te.span_id from target_experiments te left join result_totals rt on rt.experiment_id = te.id left join case_totals ct on ct.experiment_id = te.id left join primary_result_grader prg on prg.experiment_id = te.id left join primary_summary_grader psg on psg.experiment_id = te.id left join step_totals st on st.experiment_id = te.id where 1 = 1"
+    )
+    if start_time_ns is .Some(t0) {
+        qb.push(" and coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) >= ")
+        qb.bind_u64(t0)
+    }
+    if end_time_ns is .Some(t1) {
+        qb.push(" and coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) <= ")
+        qb.bind_u64(t1)
+    }
+    qb.push(
+        ") select id, evaluation, name, source, model, agent, prompt_variant, observed_timestamp, duration, total_tokens, total_cost, cost_currency, case_count, passed_count, failed_count, primary_metric_mean, source_eval_id, source_path, start_time, end_time, input_tokens, output_tokens, result_count, error_count, tool_call_count, has_tool_error, trace_id, span_id, repeat_count, min_repeats, max_repeats, case when case_count = 0 and has_pass_rule then 'summary' when case_count = 0 or result_count = 0 then 'none' when unrun_case_count > 0 and coalesce(max_repeats, 0) > 1 then 'partial' when min_repeats = 1 and max_repeats = 1 then 'single' when min_repeats = max_repeats and min_repeats > 1 then 'uniform' when min_repeats <> max_repeats then 'partial' else 'none' end as repeat_scope, graded_case_count, ungraded_case_count, unrun_case_count, graded_result_count, ungraded_result_count, error_result_count, passed_any_cases, has_pass_rule, has_error, case when has_pass_rule and case_count > 0 then passed_count::double / case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_rate, case when has_pass_rule and graded_case_count > 0 then pass_at_1_mean when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_at_1, case when has_pass_rule and graded_case_count > 0 then passed_count::double / graded_case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_pow_k, case when has_pass_rule and graded_case_count > 0 then passed_any_cases::double / graded_case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_at_k, primary_metric_name from assembled order by effective_time desc, observed_timestamp desc, id asc limit "
+    )
     qb.push_u64_lit(lim + 1u64)
 
     let rs = qb.query(conn)?
@@ -1551,6 +1622,7 @@ priv fn query_eval_runs(
         let src_path: Option<str> = if rs.is_null(17u64, r) { .None } else { .Some(rs_str_or_empty(rs, 17u64, r)) }
         let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 18u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
         let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 19u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let pm_name: Option<str> = if rs.is_null(45u64, r) { .None } else { .Some(rs_str_or_empty(rs, 45u64, r)) }
         runs.push(EvalRunSummary {
             run_id: rid
             evaluation: rs_str_or_empty(rs, 1u64, r)
@@ -1572,9 +1644,27 @@ priv fn query_eval_runs(
             cost_currency: rs_str_or_empty(rs, 11u64, r)
             case_count: rs.get_u64(12u64, r)
             result_count: rs.get_u64(22u64, r)
+            repeat_count: rs_opt_u64(rs, 28u64, r)
+            min_repeats: rs_opt_u64(rs, 29u64, r)
+            max_repeats: rs_opt_u64(rs, 30u64, r)
+            repeat_scope: rs_str_or_empty(rs, 31u64, r)
             passed_count: rs.get_u64(13u64, r)
             failed_count: rs.get_u64(14u64, r)
             error_count: rs.get_u64(23u64, r)
+            graded_case_count: rs_opt_u64(rs, 32u64, r)
+            ungraded_case_count: rs_opt_u64(rs, 33u64, r)
+            unrun_case_count: rs_opt_u64(rs, 34u64, r)
+            graded_result_count: rs_opt_u64(rs, 35u64, r)
+            ungraded_result_count: rs_opt_u64(rs, 36u64, r)
+            error_result_count: rs_opt_u64(rs, 37u64, r)
+            passed_any_count: rs_opt_u64(rs, 38u64, r)
+            has_pass_rule: rs_opt_bool(rs, 39u64, r)
+            has_error: rs_opt_bool(rs, 40u64, r)
+            pass_rate: rs_opt_f64(rs, 41u64, r)
+            pass_at_1: rs_opt_f64(rs, 42u64, r)
+            pass_pow_k: rs_opt_f64(rs, 43u64, r)
+            pass_at_k: rs_opt_f64(rs, 44u64, r)
+            primary_metric_name: move pm_name
             avg_score: rs_opt_f64(rs, 15u64, r)
             tool_call_count: rs.get_u64(24u64, r)
             has_tool_error: rs.get_bool(25u64, r)
@@ -1694,6 +1784,7 @@ priv fn read_eval_steps_rows(
             result_id: rs_entity_uuid(rs, 14u64, r)
             case_id: cid
             source_step_id: move src_step
+            ordinal: rs_opt_i64(rs, 26u64, r)
             step_order: rs.get_u64(3u64, r).to_u32()
             kind: rs_str_or_empty(rs, 4u64, r)
             name: rs_str_or_empty(rs, 5u64, r)
@@ -1731,29 +1822,51 @@ priv fn live_get_eval(
     }
     let lim = clamp_limit(req.limit, 50u64, 500u64)
 
-    let (runs, _rtrunc): (Vec<EvalRunSummary>, bool) = if !req.run_ids.is_empty() {
-        query_eval_runs(conn, [], .None, req.run_ids.view_of(), .None, .None, 25u64)?
+    let (raw_runs, _rtrunc): (Vec<EvalRunSummary>, bool) = if !req.run_ids.is_empty() {
+        query_eval_runs(conn, [], .None, req.run_ids.view_of(), .None, .None, 64u64)?
     } else {
         (Vec.new<EvalRunSummary>(), false)
+    }
+    // Preserve caller-requested `run_ids` order when multiple runs are requested (matches Go `requested_runs`).
+    let runs: Vec<EvalRunSummary> = if req.run_ids.len() > 1u64 {
+        let ordered_runs: Vec<EvalRunSummary> = Vec.with_capacity<EvalRunSummary>(raw_runs.len())
+        for ri in 0u64..req.run_ids.len() {
+            for j in 0u64..raw_runs.len() {
+                if raw_runs[j].run_id == req.run_ids[ri] {
+                    ordered_runs.push(raw_runs[j].clone())
+                    break
+                }
+            }
+        }
+        move ordered_runs
+    } else {
+        move raw_runs
     }
 
     let items: Vec<EvalCaseResultRecord> = []
     let steps: Vec<EvalStepRecord> = []
     let truncated = false
 
-    let step_select = "select id, experiment_id, case_id, step_order, coalesce(kind, ''), coalesce(name, ''), coalesce(status, ''), coalesce(error_message, ''), duration, total_tokens, cost, variant_to_parquet_variant(variant_normalize(input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(output))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob), result_id, source_step_id, observed_timestamp, start_time, end_time, input_tokens, output_tokens, cache_tokens, reasoning_tokens, coalesce(cost_currency, ''), trace_id, span_id from eval_steps where 1 = 1"
+    let step_select = "select id, experiment_id, case_id, step_order, coalesce(kind, ''), coalesce(name, ''), coalesce(status, ''), coalesce(error_message, ''), duration, case when total_tokens is not null then total_tokens when input_tokens is not null or output_tokens is not null then (coalesce(input_tokens::hugeint, 0::hugeint) + coalesce(output_tokens::hugeint, 0::hugeint))::ubigint else null::ubigint end, cost, variant_to_parquet_variant(variant_normalize(input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(output))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob), result_id, source_step_id, observed_timestamp, start_time, end_time, input_tokens, output_tokens, cache_tokens, reasoning_tokens, coalesce(nullif(trim(cost_currency), ''), ''), trace_id, span_id, ordinal::bigint from eval_steps where 1 = 1"
 
     if req.step_id.is_some() || req.step_key.is_some() {
         let sqb = SqlBuilder.new()
         sqb.push(step_select)
         if req.step_id is .Some(st_id) {
-            sqb.push(" and id = ")
-            sqb.bind_str(st_id.to_uuid())
-            sqb.push("::uuid")
+            let st_uuid_str = st_id.to_uuid()
+            sqb.push(" and (id = ")
+            sqb.bind_str(st_uuid_str)
+            sqb.push("::uuid or nullif(trim(source_step_id), '') = ")
+            sqb.bind_str(st_uuid_str)
+            if req.step_key is .Some(sk) && sk.trim() != st_uuid_str && !sk.trim().is_empty() {
+                sqb.push(" or nullif(trim(source_step_id), '') = ")
+                sqb.bind_str(sk.trim())
+            }
+            sqb.push(")")
         } else if req.step_key is .Some(sk) {
             sqb.push(" and (id::varchar = ")
             sqb.bind_str(sk)
-            sqb.push(" or source_step_id = ")
+            sqb.push(" or nullif(trim(source_step_id), '') = ")
             sqb.bind_str(sk)
             sqb.push(")")
         }
@@ -1766,7 +1879,13 @@ priv fn live_get_eval(
             }
             sqb.push(")")
         }
-        sqb.push(" order by step_order asc limit ")
+        if req.step_id is .Some(st_id) {
+            sqb.push(" order by case when id = ")
+            sqb.bind_str(st_id.to_uuid())
+            sqb.push("::uuid then 0 else 1 end, step_order asc limit ")
+        } else {
+            sqb.push(" order by step_order asc limit ")
+        }
         sqb.push_u64_lit(lim)
         let srs = sqb.query(conn)?
         defer duckdb_sys.ResultSet.destroy(move srs)
@@ -1777,7 +1896,7 @@ priv fn live_get_eval(
     } else {
         let iqb = SqlBuilder.new()
         iqb.push(
-            "select r.experiment_id, r.case_id, coalesce(c.name, ''), coalesce(r.status, ''), coalesce(r.error_message, ''), r.duration, r.total_tokens, r.cost, variant_to_parquet_variant(variant_normalize(c.input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(c.target))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(r.output))::struct(metadata blob, value blob), r.id, c.source_case_id, c.ordinal, variant_to_parquet_variant(variant_normalize(c.metadata))::struct(metadata blob, value blob), r.observed_timestamp, r.start_time, r.end_time, r.input_tokens, r.output_tokens, coalesce(r.cost_currency, '') from eval_results r left join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id where 1 = 1"
+            "select r.experiment_id, r.case_id, coalesce(c.name, ''), coalesce(r.status, ''), coalesce(r.error_message, ''), r.duration, case when r.total_tokens is not null then r.total_tokens when r.input_tokens is not null or r.output_tokens is not null then (coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint))::ubigint else null::ubigint end, r.cost, variant_to_parquet_variant(variant_normalize(c.input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(c.target))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(r.output))::struct(metadata blob, value blob), r.id, c.source_case_id, c.ordinal::bigint, variant_to_parquet_variant(variant_normalize(c.metadata))::struct(metadata blob, value blob), r.observed_timestamp, r.start_time, r.end_time, r.input_tokens, r.output_tokens, coalesce(nullif(trim(r.cost_currency), ''), ''), r.source_result_id, r.repeat_index::bigint, r.ordinal::bigint, r.trace_id, r.span_id, variant_to_parquet_variant(variant_normalize(r.extras))::struct(metadata blob, value blob) from eval_results r left join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id where 1 = 1"
         )
         if !req.run_ids.is_empty() {
             iqb.push(" and r.experiment_id in (")
@@ -1789,19 +1908,26 @@ priv fn live_get_eval(
             iqb.push(")")
         }
         if req.case_id is .Some(cid) {
-            iqb.push(" and r.case_id = ")
-            iqb.bind_str(cid.to_uuid())
-            iqb.push("::uuid")
+            let cid_str = cid.to_uuid()
+            iqb.push(" and (r.case_id = ")
+            iqb.bind_str(cid_str)
+            iqb.push("::uuid or nullif(trim(c.source_case_id), '') = ")
+            iqb.bind_str(cid_str)
+            if req.case_key is .Some(ck) && ck.trim() != cid_str && !ck.trim().is_empty() {
+                iqb.push(" or nullif(trim(c.source_case_id), '') = ")
+                iqb.bind_str(ck.trim())
+            }
+            iqb.push(")")
         } else if req.case_key is .Some(ck) && !ck.is_empty() {
             iqb.push(" and (r.case_id::varchar = ")
             iqb.bind_str(ck)
-            iqb.push(" or c.source_case_id = ")
+            iqb.push(" or nullif(trim(c.source_case_id), '') = ")
             iqb.bind_str(ck)
             iqb.push(" or c.name = ")
             iqb.bind_str(ck)
             iqb.push(")")
         }
-        iqb.push(" order by r.ordinal asc, r.case_id asc limit ")
+        iqb.push(" order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc limit ")
         iqb.push_u64_lit(lim + 1u64)
         let irs = iqb.query(conn)?
         defer duckdb_sys.ResultSet.destroy(move irs)
@@ -1816,34 +1942,45 @@ priv fn live_get_eval(
             let grades: Vec<EvalGradeRecord> = []
             if res_id_opt is .Some(rid) {
                 let gqb = SqlBuilder.new()
-                gqb.push("select coalesce(name, ''), coalesce(grader, ''), passed, score, coalesce(explanation, ''), id, source_grade_id from eval_grades where experiment_id = ")
+                gqb.push("select coalesce(nullif(trim(name), ''), nullif(trim(grader), ''), 'score'), name, coalesce(grader, ''), passed, score, coalesce(explanation, ''), id, source_grade_id, trace_id, span_id, observed_timestamp, variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob) from eval_grades where target_kind = 'result' and experiment_id = ")
                 gqb.bind_str(eid.to_uuid())
                 gqb.push("::uuid and result_id = ")
                 gqb.bind_str(rid.to_uuid())
-                gqb.push("::uuid order by name asc")
+                gqb.push("::uuid order by id asc")
                 let grs = gqb.query(conn)?
                 defer duckdb_sys.ResultSet.destroy(move grs)
                 for gr in 0u64..grs.row_count() {
-                    let sgid: Option<str> = if grs.is_null(6u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 6u64, gr)) }
+                    let raw_gname: Option<str> = if grs.is_null(1u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 1u64, gr)) }
+                    let sgid: Option<str> = if grs.is_null(7u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 7u64, gr)) }
+                    let gobs: Option<ids.TimestampNs> = match rs_opt_u64(grs, 10u64, gr) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
                     grades.push(EvalGradeRecord {
-                        grade_id: rs_entity_uuid(grs, 5u64, gr)
+                        grade_id: rs_entity_uuid(grs, 6u64, gr)
                         source_grade_id: move sgid
                         name: rs_str_or_empty(grs, 0u64, gr)
-                        grader: rs_str_or_empty(grs, 1u64, gr)
-                        passed: rs_opt_bool(grs, 2u64, gr)
-                        score: rs_opt_f64(grs, 3u64, gr)
-                        explanation: rs_str_or_empty(grs, 4u64, gr)
+                        raw_name: move raw_gname
+                        grader: rs_str_or_empty(grs, 2u64, gr)
+                        passed: rs_opt_bool(grs, 3u64, gr)
+                        score: rs_opt_f64(grs, 4u64, gr)
+                        explanation: rs_str_or_empty(grs, 5u64, gr)
+                        trace_id: rs_trace_id(grs, 8u64, gr)
+                        span_id: rs_span_id(grs, 9u64, gr)
+                        observed_timestamp: gobs
+                        extras: rs_variant_blob(grs, 11u64, gr)
                     })
                 }
             }
 
             let src_cid: Option<str> = if irs.is_null(12u64, r) { .None } else { .Some(rs_str_or_empty(irs, 12u64, r)) }
+            let src_rid: Option<str> = if irs.is_null(21u64, r) { .None } else { .Some(rs_str_or_empty(irs, 21u64, r)) }
             let obs_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 15u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
             let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 16u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
             let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 17u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
             items.push(EvalCaseResultRecord {
                 run_id: eid
                 result_id: res_id_opt
+                source_result_id: move src_rid
+                repeat_index: rs_opt_i64(irs, 22u64, r)
+                result_ordinal: rs_opt_i64(irs, 23u64, r)
                 case_id: cid
                 source_case_id: move src_cid
                 ordinal: rs_opt_i64(irs, 13u64, r)
@@ -1859,12 +1996,28 @@ priv fn live_get_eval(
                 total_tokens: rs_opt_u64(irs, 6u64, r)
                 cost: rs_opt_f64(irs, 7u64, r)
                 cost_currency: rs_str_or_empty(irs, 20u64, r)
+                trace_id: rs_trace_id(irs, 24u64, r)
+                span_id: rs_span_id(irs, 25u64, r)
                 input: rs_variant_blob(irs, 8u64, r)
                 target: rs_variant_blob(irs, 9u64, r)
                 metadata: rs_variant_blob(irs, 14u64, r)
                 output: rs_variant_blob(irs, 10u64, r)
+                extras: rs_variant_blob(irs, 26u64, r)
                 grades: move grades
             })
+        }
+
+        if req.run_ids.len() > 1u64 && items.len() > 1u64 {
+            // Re-order items by caller-requested `run_ids` order, preserving `(repeat_index, result_ordinal, id)` order within each run.
+            let ordered_items: Vec<EvalCaseResultRecord> = Vec.with_capacity<EvalCaseResultRecord>(items.len())
+            for ri in 0u64..req.run_ids.len() {
+                for j in 0u64..items.len() {
+                    if items[j].run_id == req.run_ids[ri] {
+                        ordered_items.push(items[j].clone())
+                    }
+                }
+            }
+            items = move ordered_items
         }
 
         if req.include_steps && (!items.is_empty() || !runs.is_empty()) {
@@ -1879,11 +2032,7 @@ priv fn live_get_eval(
                 }
                 sqb.push(")")
             }
-            if req.case_id is .Some(cid) {
-                sqb.push(" and case_id = ")
-                sqb.bind_str(cid.to_uuid())
-                sqb.push("::uuid")
-            } else if !items.is_empty() && req.case_key.is_some() {
+            if !items.is_empty() && (req.case_id.is_some() || req.case_key.is_some()) {
                 sqb.push(" and case_id in (")
                 for i in 0u64..items.len() {
                     if i > 0u64 { sqb.push(", ") }
@@ -1891,11 +2040,26 @@ priv fn live_get_eval(
                     sqb.push("::uuid")
                 }
                 sqb.push(")")
+            } else if req.case_id is .Some(cid) {
+                sqb.push(" and case_id = ")
+                sqb.bind_str(cid.to_uuid())
+                sqb.push("::uuid")
             }
-            sqb.push(" order by experiment_id asc, case_id asc, step_order asc limit 2000")
+            sqb.push(" order by experiment_id asc, result_id::varchar asc, step_order asc, ordinal asc nulls last, id::varchar asc limit 2000")
             let srs = sqb.query(conn)?
             defer duckdb_sys.ResultSet.destroy(move srs)
             steps = read_eval_steps_rows(srs)
+            if req.run_ids.len() > 1u64 && steps.len() > 1u64 {
+                let ordered_steps: Vec<EvalStepRecord> = Vec.with_capacity<EvalStepRecord>(steps.len())
+                for ri in 0u64..req.run_ids.len() {
+                    for j in 0u64..steps.len() {
+                        if steps[j].run_id == req.run_ids[ri] {
+                            ordered_steps.push(steps[j].clone())
+                        }
+                    }
+                }
+                steps = move ordered_steps
+            }
         }
 
         if runs.is_empty() && items.is_empty() {

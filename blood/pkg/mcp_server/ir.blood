@@ -2050,22 +2050,65 @@ priv layer ArrowSpillSink.Session(
 
 priv struct ResolveCtx {
     expected_epoch: session.Epoch
-    commit_gen: session.CommitGen
+    expected_gen: session.CommitGen
     remaining_inline: u64
     epoch_drifted: bool
+    gen_drifted: bool
 }
 
 priv fn ResolveCtx.observe(mut ctx: ResolveCtx, ep: session.Epoch, gen: session.CommitGen) {
     if ep.id() != ctx.expected_epoch.id() || ep.db_name() != ctx.expected_epoch.db_name() {
         ctx.epoch_drifted = true
-    } else if gen.value() > ctx.commit_gen.value() {
-        ctx.commit_gen = gen
+    } else if gen.value() != ctx.expected_gen.value() {
+        ctx.gen_drifted = true
     }
 }
 
 priv fn ResolveCtx.spill_arrow(ctx: ResolveCtx, raw: [u8]) -> Result<str, str> needs { ArrowSpillSink } {
     let encoded = encode_arrow_base64(raw)
-    ArrowSpillSink.spill(ctx.expected_epoch, ctx.commit_gen, encoded)
+    ArrowSpillSink.spill(ctx.expected_epoch, ctx.expected_gen, encoded)
+}
+
+/// Packs one or more Arrow IPC frames for a block, either inline base64 or spilled to
+/// session-scoped handles under the block's fenced `(expected_epoch, expected_gen)`.
+/// Empty byte slices pass through as `""` while preserving slot indices.
+priv fn ResolveCtx.pack_frames(
+    mut ctx: ResolveCtx
+    raw_frames: [Vec<u8>]
+) -> Result<(FrameEncoding, Vec<str>), str> needs { ArrowSpillSink } {
+    let total_enc: u64 = 0u64
+    for i in 0u64..raw_frames.len {
+        if !raw_frames[i].is_empty() {
+            total_enc += arrow_base64_len(raw_frames[i].len())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(raw_frames.len)
+    if total_enc <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
+        for i in 0u64..raw_frames.len {
+            if raw_frames[i].is_empty() {
+                out.push("")
+            } else {
+                out.push(encode_arrow_base64(raw_frames[i].view_of()))
+            }
+        }
+        if total_enc <= ctx.remaining_inline {
+            ctx.remaining_inline -= total_enc
+        } else {
+            ctx.remaining_inline = 0u64
+        }
+        return .Ok((.ArrowBase64, move out))
+    }
+    for i in 0u64..raw_frames.len {
+        if raw_frames[i].is_empty() {
+            out.push("")
+        } else {
+            match ctx.spill_arrow(raw_frames[i].view_of()) {
+                .Ok(h) => out.push(move h)
+                .Err(err) => return .Err(err)
+            }
+        }
+    }
+    .Ok((.ArrowHandle, move out))
 }
 
 priv fn resolve_trace_waterfall_block(
@@ -2122,14 +2165,18 @@ priv fn resolve_trace_waterfall_block(
             let log_count = detail.linked_logs.len()
             let dur_str = if dur_ns > 0u64 { "${dur_ns}" } else { "" }
 
-            let trace_bytes = encode_trace_waterfall_arrow(detail)
+            let trace_bytes = match try { encode_trace_waterfall_arrow(detail)? } {
+                .Ok(b) => move b
+                .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "Trace ${short_id(ref_data.trace_id)}: error (arrow encode failed)")
+            }
             let logs_bytes: Vec<u8> = if ref_data.include_logs && !detail.linked_logs.is_empty() {
-                encode_trace_logs_arrow(detail.linked_logs.view_of())
+                match try { encode_trace_logs_arrow(detail.linked_logs.view_of())? } {
+                    .Ok(b) => move b
+                    .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "Trace ${short_id(ref_data.trace_id)}: error (arrow encode failed)")
+                }
             } else {
                 []
             }
-            let total_enc = arrow_base64_len(trace_bytes.len())
-                + (if logs_bytes.is_empty() { 0u64 } else { arrow_base64_len(logs_bytes.len()) })
 
             let data = ResolvedTraceWaterfallData {
                 trace_id: ref_data.trace_id.clone()
@@ -2137,30 +2184,21 @@ priv fn resolve_trace_waterfall_block(
                 log_count: log_count
                 duration_ns: move dur_str
             }
-            if total_enc <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
-                data.encoding = .ArrowBase64
-                data.trace_frame = encode_arrow_base64(trace_bytes.view_of())
-                if !logs_bytes.is_empty() {
-                    data.logs_frame = encode_arrow_base64(logs_bytes.view_of())
+            let raw_slots: Vec<Vec<u8>> = [move trace_bytes, move logs_bytes]
+            match ctx.pack_frames(raw_slots.view_of()) {
+                .Err(err) => {
+                    return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Trace ${short_id(ref_data.trace_id)}: error (${err})")
                 }
-                if total_enc <= ctx.remaining_inline {
-                    ctx.remaining_inline -= total_enc
-                } else {
-                    ctx.remaining_inline = 0u64
-                }
-            } else {
-                data.encoding = .ArrowHandle
-                match ctx.spill_arrow(trace_bytes.view_of()) {
-                    .Ok(h) => { data.trace_handle_id = move h }
-                    .Err(err) => {
-                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Trace ${short_id(ref_data.trace_id)}: error (${err})")
-                    }
-                }
-                if !logs_bytes.is_empty() {
-                    match ctx.spill_arrow(logs_bytes.view_of()) {
-                        .Ok(h) => { data.logs_handle_id = move h }
-                        .Err(err) => {
-                            return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Trace ${short_id(ref_data.trace_id)}: error (${err})")
+                .Ok((enc, slots)) => {
+                    data.encoding = enc
+                    match enc {
+                        .ArrowBase64 => {
+                            data.trace_frame = slots[0u64].clone()
+                            data.logs_frame = slots[1u64].clone()
+                        }
+                        .ArrowHandle => {
+                            data.trace_handle_id = slots[0u64].clone()
+                            data.logs_handle_id = slots[1u64].clone()
                         }
                     }
                 }
@@ -2198,6 +2236,7 @@ priv fn resolve_metric_chart_block(
             return ResolvedBlock.error(block_id, blk, move ov_wrapped, "${e}", "Metric ${short_id(ref_data.metric_ref)}: error (${e})")
         }
     }
+    let default_quantiles: Vec<f64> = [0.5, 0.95, 0.99]
     let meta_res = try {
         query.Engine.get_metric(query.GetMetricRequest {
             metric_id: .Some(mid)
@@ -2205,6 +2244,7 @@ priv fn resolve_metric_chart_block(
             start_time_ns: ref_data.start_ns
             end_time_ns: ref_data.end_ns
             buckets: 120u64
+            quantiles: default_quantiles.clone()
             limit: 500u64
             include_datapoints: true
         })?
@@ -2275,26 +2315,58 @@ priv fn resolve_metric_chart_block(
                 }
             }
 
-            let metric_bytes = encode_metric_view_arrow(
-                detail
-                ref_data.metric_ref
-                visible_refs.view_of()
-                ref_data.start_ns
-                ref_data.end_ns
-            )
+            let view_target_buckets: i64 = if is_hist { 100i64 } else { 120i64 }
+            let metric_bytes = match try {
+                encode_metric_view_arrow(
+                    detail
+                    ref_data.metric_ref
+                    visible_refs.view_of()
+                    ref_data.start_ns
+                    ref_data.end_ns
+                    view_target_buckets
+                    default_quantiles.view_of()
+                )?
+            } {
+                .Ok(b) => move b
+                .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "${detail.name}: error (arrow encode failed)")
+            }
             let agg_bytes: Vec<u8> = if (is_hist && !visible_refs.is_empty()) || (!is_hist && visible_refs.len() >= 2u64) {
-                encode_metric_aggregate_arrow(detail, visible_refs.view_of())
+                match try {
+                    encode_metric_aggregate_arrow(
+                        detail
+                        visible_refs.view_of()
+                        []
+                        100i64
+                        default_quantiles.view_of()
+                        ref_data.start_ns
+                        ref_data.end_ns
+                    )?
+                } {
+                    .Ok(b) => move b
+                    .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "${detail.name}: error (arrow encode failed)")
+                }
             } else {
                 []
             }
+            // Distinct 1-bucket whole-window summary frame matching Go `resolve.go` (`targetBuckets: 1`).
             let agg_summary_bytes: Vec<u8> = if is_hist && !visible_refs.is_empty() {
-                encode_metric_aggregate_arrow(detail, visible_refs.view_of())
+                match try {
+                    encode_metric_aggregate_arrow(
+                        detail
+                        visible_refs.view_of()
+                        []
+                        1i64
+                        default_quantiles.view_of()
+                        ref_data.start_ns
+                        ref_data.end_ns
+                    )?
+                } {
+                    .Ok(b) => move b
+                    .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "${detail.name}: error (arrow encode failed)")
+                }
             } else {
                 []
             }
-            let total_enc = arrow_base64_len(metric_bytes.len())
-                + (if agg_bytes.is_empty() { 0u64 } else { arrow_base64_len(agg_bytes.len()) })
-                + (if agg_summary_bytes.is_empty() { 0u64 } else { arrow_base64_len(agg_summary_bytes.len()) })
 
             let temp = ir_temporality_label(detail.metric_type_raw, detail.temporality_code)
             let is_mono_opt: Option<bool> = if detail.metric_type_raw == "Sum" {
@@ -2315,41 +2387,23 @@ priv fn resolve_metric_chart_block(
                 visible_series_count: visible_refs.len()
                 datapoint_count: total_dps
             }
-            if total_enc <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
-                data.encoding = .ArrowBase64
-                data.metric_frame = encode_arrow_base64(metric_bytes.view_of())
-                if !agg_bytes.is_empty() {
-                    data.aggregate_frame = encode_arrow_base64(agg_bytes.view_of())
+            let raw_slots: Vec<Vec<u8>> = [move metric_bytes, move agg_bytes, move agg_summary_bytes]
+            match ctx.pack_frames(raw_slots.view_of()) {
+                .Err(err) => {
+                    return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "${detail.name}: error (${err})")
                 }
-                if !agg_summary_bytes.is_empty() {
-                    data.aggregate_summary_frame = encode_arrow_base64(agg_summary_bytes.view_of())
-                }
-                if total_enc <= ctx.remaining_inline {
-                    ctx.remaining_inline -= total_enc
-                } else {
-                    ctx.remaining_inline = 0u64
-                }
-            } else {
-                data.encoding = .ArrowHandle
-                match ctx.spill_arrow(metric_bytes.view_of()) {
-                    .Ok(h) => { data.metric_handle_id = move h }
-                    .Err(err) => {
-                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "${detail.name}: error (${err})")
-                    }
-                }
-                if !agg_bytes.is_empty() {
-                    match ctx.spill_arrow(agg_bytes.view_of()) {
-                        .Ok(h) => { data.aggregate_handle_id = move h }
-                        .Err(err) => {
-                            return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "${detail.name}: error (${err})")
+                .Ok((enc, slots)) => {
+                    data.encoding = enc
+                    match enc {
+                        .ArrowBase64 => {
+                            data.metric_frame = slots[0u64].clone()
+                            data.aggregate_frame = slots[1u64].clone()
+                            data.aggregate_summary_frame = slots[2u64].clone()
                         }
-                    }
-                }
-                if !agg_summary_bytes.is_empty() {
-                    match ctx.spill_arrow(agg_summary_bytes.view_of()) {
-                        .Ok(h) => { data.aggregate_summary_handle_id = move h }
-                        .Err(err) => {
-                            return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "${detail.name}: error (${err})")
+                        .ArrowHandle => {
+                            data.metric_handle_id = slots[0u64].clone()
+                            data.aggregate_handle_id = slots[1u64].clone()
+                            data.aggregate_summary_handle_id = slots[2u64].clone()
                         }
                     }
                 }
@@ -2842,27 +2896,25 @@ priv fn resolve_eval_pareto_block(
             if sr.runs.is_empty() {
                 return ResolvedBlock.empty(block_id, blk, move ov_wrapped, "No evaluation runs matched the requested filters.", "Eval pareto: no runs found")
             }
-            let runs_bytes = encode_eval_run_summaries_arrow(sr.runs.view_of())
-            let enc_len = arrow_base64_len(runs_bytes.len())
+            let runs_bytes = match try { encode_eval_run_summaries_arrow(sr.runs.view_of())? } {
+                .Ok(b) => move b
+                .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "Eval pareto: error (arrow encode failed)")
+            }
             let data = ResolvedEvalParetoData {
                 run_count: sr.runs.len()
                 datasets: ref_data.datasets.clone()
                 run_ids: ref_data.run_ids.clone()
             }
-            if enc_len <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
-                data.encoding = .ArrowBase64
-                data.runs_frame = encode_arrow_base64(runs_bytes.view_of())
-                if enc_len <= ctx.remaining_inline {
-                    ctx.remaining_inline -= enc_len
-                } else {
-                    ctx.remaining_inline = 0u64
+            let raw_slots: Vec<Vec<u8>> = [move runs_bytes]
+            match ctx.pack_frames(raw_slots.view_of()) {
+                .Err(err) => {
+                    return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval pareto: error (${err})")
                 }
-            } else {
-                data.encoding = .ArrowHandle
-                match ctx.spill_arrow(runs_bytes.view_of()) {
-                    .Ok(h) => { data.runs_handle_id = move h }
-                    .Err(err) => {
-                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval pareto: error (${err})")
+                .Ok((enc, slots)) => {
+                    data.encoding = enc
+                    match enc {
+                        .ArrowBase64 => { data.runs_frame = slots[0u64].clone() }
+                        .ArrowHandle => { data.runs_handle_id = slots[0u64].clone() }
                     }
                 }
             }
@@ -2931,8 +2983,10 @@ priv fn resolve_eval_run_tree_block(
     }
 
     let loaded_ids: Vec<str> = [ref_data.base_run_id.clone()]
-    let base_bytes = encode_eval_run_view_arrow(base_detail)
-    let total_enc = arrow_base64_len(base_bytes.len())
+    let base_bytes = match try { encode_eval_run_view_arrow(base_detail)? } {
+        .Ok(b) => move b
+        .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "Eval run ${short_id(ref_data.base_run_id)}: error (arrow encode failed)")
+    }
     let loaded_bytes: Vec<Vec<u8>> = [move base_bytes]
 
     let resolved_cmp: Vec<str> = []
@@ -2951,8 +3005,10 @@ priv fn resolve_eval_run_tree_block(
                 } else {
                     resolved_cmp.push(cid_str.clone())
                     loaded_ids.push(cid_str.clone())
-                    let cbytes = encode_eval_run_view_arrow(cd)
-                    total_enc += arrow_base64_len(cbytes.len())
+                    let cbytes = match try { encode_eval_run_view_arrow(cd)? } {
+                        .Ok(b) => move b
+                        .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "Eval run ${short_id(ref_data.base_run_id)}: error (arrow encode failed)")
+                    }
                     loaded_bytes.push(move cbytes)
                 }
             }
@@ -2967,34 +3023,25 @@ priv fn resolve_eval_run_tree_block(
     }
 
     let run_frames: Vec<ResolvedEvalRunFrame> = Vec.with_capacity<ResolvedEvalRunFrame>(loaded_ids.len())
-    let encoding: FrameEncoding = if total_enc <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
-        for i in 0u64..loaded_ids.len() {
-            run_frames.push(ResolvedEvalRunFrame {
-                run_id: loaded_ids[i].clone()
-                frame: encode_arrow_base64(loaded_bytes[i].view_of())
-            })
+    let encoding = match ctx.pack_frames(loaded_bytes.view_of()) {
+        .Err(err) => {
+            return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval run ${short_id(ref_data.base_run_id)}: error (${err})")
         }
-        if total_enc <= ctx.remaining_inline {
-            ctx.remaining_inline -= total_enc
-        } else {
-            ctx.remaining_inline = 0u64
-        }
-        .ArrowBase64
-    } else {
-        for i in 0u64..loaded_ids.len() {
-            match ctx.spill_arrow(loaded_bytes[i].view_of()) {
-                .Ok(h) => {
-                    run_frames.push(ResolvedEvalRunFrame {
+        .Ok((enc, slots)) => {
+            for i in 0u64..loaded_ids.len() {
+                match enc {
+                    .ArrowBase64 => run_frames.push(ResolvedEvalRunFrame {
                         run_id: loaded_ids[i].clone()
-                        handle_id: move h
+                        frame: slots[i].clone()
+                    })
+                    .ArrowHandle => run_frames.push(ResolvedEvalRunFrame {
+                        run_id: loaded_ids[i].clone()
+                        handle_id: slots[i].clone()
                     })
                 }
-                .Err(err) => {
-                    return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval run ${short_id(ref_data.base_run_id)}: error (${err})")
-                }
             }
+            enc
         }
-        .ArrowHandle
     }
 
     let notice = if missing_cmp.is_empty() {
@@ -3100,26 +3147,24 @@ priv fn resolve_eval_step_chart_block(
                     "Eval case ${ref_data.case_id}: not found"
                 )
             }
-            let case_bytes = encode_eval_case_detail_arrow(detail, ref_data.case_id)
-            let enc_len = arrow_base64_len(case_bytes.len())
+            let case_bytes = match try { encode_eval_case_detail_arrow(detail, ref_data.case_id)? } {
+                .Ok(b) => move b
+                .Err(e) => return ResolvedBlock.error(block_id, blk, move ov_wrapped, "arrow encode failed: ${e}", "Eval case ${ref_data.case_id}: error (arrow encode failed)")
+            }
             let data = ResolvedEvalStepChartData {
                 run_ids: ref_data.run_ids.clone()
                 case_id: ref_data.case_id.clone()
             }
-            if enc_len <= ctx.remaining_inline || !ArrowSpillSink.can_spill() {
-                data.encoding = .ArrowBase64
-                data.case_frame = encode_arrow_base64(case_bytes.view_of())
-                if enc_len <= ctx.remaining_inline {
-                    ctx.remaining_inline -= enc_len
-                } else {
-                    ctx.remaining_inline = 0u64
+            let raw_slots: Vec<Vec<u8>> = [move case_bytes]
+            match ctx.pack_frames(raw_slots.view_of()) {
+                .Err(err) => {
+                    return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval case ${ref_data.case_id}: error (${err})")
                 }
-            } else {
-                data.encoding = .ArrowHandle
-                match ctx.spill_arrow(case_bytes.view_of()) {
-                    .Ok(h) => { data.case_handle_id = move h }
-                    .Err(err) => {
-                        return ResolvedBlock.error(block_id, blk, move ov_wrapped, err, "Eval case ${ref_data.case_id}: error (${err})")
+                .Ok((enc, slots)) => {
+                    data.encoding = enc
+                    match enc {
+                        .ArrowBase64 => { data.case_frame = slots[0u64].clone() }
+                        .ArrowHandle => { data.case_handle_id = slots[0u64].clone() }
                     }
                 }
             }
@@ -3162,10 +3207,11 @@ priv fn resolve_blocks_once(
     blocks
 }
 
-/// Epoch-fenced multi-block resolver: verifies `epoch_state()` before and after resolving
-/// all blocks (plus every per-block result epoch). If an active DB switch occurs mid-illustration,
-/// retries ONCE cleanly against the new epoch; if it switches again, aborts cleanly so blocks
-/// from DB A and DB B are never mixed in a single `"status":"ok"` illustration.
+/// Epoch- and CommitGen-fenced multi-block resolver: verifies `epoch_state()` before and after
+/// resolving all blocks (plus every per-block result epoch & commit_gen). If an active DB switch
+/// or concurrent ingest mutation occurs mid-illustration, retries ONCE cleanly against the new
+/// `(epoch, commit_gen)` so multi-block illustrations never mix snapshots or return `"status":"ok"`
+/// with spilled handles evicted by a mid-resolution generation bump.
 priv fn resolve_illustration_fenced(
     spec: ValidatedIllustrationSpec
     max_inline_bytes: u64
@@ -3200,21 +3246,25 @@ priv fn resolve_illustration_fenced(
         last_snap = .Some(before.clone())
         let ctx = ResolveCtx {
             expected_epoch: before.epoch.clone()
-            commit_gen: before.commit_gen
+            expected_gen: before.commit_gen
             remaining_inline: max_inline_bytes
             epoch_drifted: false
+            gen_drifted: false
         }
         let blocks = resolve_blocks_once(mut ctx, spec)
-        let after_ok = match try { query.Engine.epoch_state()? } {
+        let (epoch_ok, gen_ok): (bool, bool) = match try { query.Engine.epoch_state()? } {
             .Ok(after) => {
                 last_snap = .Some(after.clone())
-                !ctx.epoch_drifted
+                let e_ok = !ctx.epoch_drifted
                     && after.epoch.id() == before.epoch.id()
                     && after.epoch.db_name() == before.epoch.db_name()
+                let g_ok = !ctx.gen_drifted
+                    && after.commit_gen.value() == before.commit_gen.value()
+                (e_ok, g_ok)
             }
-            .Err(_) => false
+            .Err(_) => (false, false)
         }
-        if after_ok {
+        if epoch_ok && gen_ok {
             return (
                 ResolvedIllustration {
                     version: spec.version
@@ -3228,8 +3278,12 @@ priv fn resolve_illustration_fenced(
         if attempt == 0u64 {
             continue
         }
-        // Second epoch drift during the retry attempt: abort cleanly without mixing DBs.
-        let abort_msg = "active database switched during draw_telemetry resolution; retry request"
+        // Second drift during the retry attempt: abort cleanly without mixing DBs or stale handles.
+        let abort_msg = if !epoch_ok {
+            "active database switched during draw_telemetry resolution; retry request"
+        } else {
+            "telemetry updated during draw_telemetry resolution; retry request"
+        }
         let err_blocks: Vec<ResolvedBlock> = Vec.with_capacity<ResolvedBlock>(spec.blocks.len())
         for i in 0u64..spec.blocks.len() {
             let none_ov = ResolvedBlockOverlay.None

@@ -580,9 +580,27 @@ pub struct EvalRunSummary {
     pub cost_currency: str
     pub case_count: u64
     pub result_count: u64 = 0u64
+    pub repeat_count: Option<u64> = .None
+    pub min_repeats: Option<u64> = .None
+    pub max_repeats: Option<u64> = .None
+    pub repeat_scope: str = ""
     pub passed_count: u64
     pub failed_count: u64
     pub error_count: u64 = 0u64
+    pub graded_case_count: Option<u64> = .None
+    pub ungraded_case_count: Option<u64> = .None
+    pub unrun_case_count: Option<u64> = .None
+    pub graded_result_count: Option<u64> = .None
+    pub ungraded_result_count: Option<u64> = .None
+    pub error_result_count: Option<u64> = .None
+    pub passed_any_count: Option<u64> = .None
+    pub has_pass_rule: Option<bool> = .None
+    pub has_error: Option<bool> = .None
+    pub pass_rate: Option<f64> = .None
+    pub pass_at_1: Option<f64> = .None
+    pub pass_pow_k: Option<f64> = .None
+    pub pass_at_k: Option<f64> = .None
+    pub primary_metric_name: Option<str> = .None
     pub avg_score: Option<f64>
     pub tool_call_count: u64 = 0u64
     pub has_tool_error: bool = false
@@ -632,16 +650,24 @@ pub struct EvalGradeRecord {
     pub grade_id: Option<ids.EntityUuid> = .None
     pub source_grade_id: Option<str> = .None
     pub name: str
+    pub raw_name: Option<str> = .None
     pub grader: str
     pub passed: Option<bool>
     pub score: Option<f64>
     pub explanation: str
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
+    pub observed_timestamp: Option<ids.TimestampNs> = .None
+    pub extras: VariantBlob = VariantBlob.empty()
 }
 
 @derive(Eq, Show)
 pub struct EvalCaseResultRecord {
     pub run_id: ids.EntityUuid
     pub result_id: Option<ids.EntityUuid> = .None
+    pub source_result_id: Option<str> = .None
+    pub repeat_index: Option<i64> = .None
+    pub result_ordinal: Option<i64> = .None
     pub case_id: ids.EntityUuid
     pub source_case_id: Option<str> = .None
     pub ordinal: Option<i64> = .None
@@ -657,10 +683,13 @@ pub struct EvalCaseResultRecord {
     pub total_tokens: Option<u64>
     pub cost: Option<f64>
     pub cost_currency: str = ""
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
     pub input: VariantBlob
     pub target: VariantBlob
     pub metadata: VariantBlob = VariantBlob.empty()
     pub output: VariantBlob
+    pub extras: VariantBlob = VariantBlob.empty()
     pub grades: Vec<EvalGradeRecord>
 }
 
@@ -671,6 +700,7 @@ pub struct EvalStepRecord {
     pub result_id: Option<ids.EntityUuid> = .None
     pub case_id: ids.EntityUuid
     pub source_step_id: Option<str> = .None
+    pub ordinal: Option<i64> = .None
     pub step_order: u32
     pub kind: str
     pub name: str
