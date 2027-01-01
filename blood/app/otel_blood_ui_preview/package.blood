@@ -1,0 +1,14 @@
+Package {
+    name: "otel_blood_ui_preview"
+    entry: "otel_blood_ui_preview.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ingest" }
+        Dep { name: "read_state" }
+        Dep { name: "query_ast" }
+        Dep { name: "shell_state" }
+        Dep { name: "ui_kit", allow_ffi: true }
+    ]
+}

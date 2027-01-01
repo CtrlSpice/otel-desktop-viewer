@@ -1,0 +1,628 @@
+/// Pure MVU `.input-surface` rounded-pill search bar and calm data-only floating completion overlay
+/// wired directly to `query_ast` (`parse`, 3-state `FieldName | FieldValue | None`, `#822` ergonomics).
+namespace ui_kit
+
+pub const MAX_VISIBLE_COMPLETIONS: u64 = 8u64
+
+/// One rendered suggestion row in the calm data-only autocomplete overlay.
+@derive(Eq, Show)
+pub struct CompletionItem {
+    pub label: str
+    pub detail: str
+    pub apply: str
+    pub replace_span: query_ast.ByteSpan
+}
+
+/// Observed candidate values for a single field name (case-insensitively matched).
+@derive(Eq, Show)
+pub struct FieldValueSet {
+    pub field_name: str
+    pub values: Vec<str>
+}
+
+/// Static + observed field catalog feeding data-only `query_ast` completions (zero SQL keywords).
+/// `field_types` optionally supplies parallel viewer field types (`"string"`, `"int64"`, `"float64"`,
+/// `"enum"`, `"boolean"`, `"bytes"`, `"map"`, `"array"`, `"empty"`) for each entry in `fields`;
+/// omitted entries infer their type from trailing `::TYPE` SQL casts on `apply_text`.
+@derive(Eq, Show)
+pub struct SearchSchema {
+    pub fields: Vec<query_ast.FieldCandidate>
+    pub field_types: Vec<str> = []
+    pub value_sets: Vec<FieldValueSet> = []
+}
+
+pub fn SearchSchema.empty() -> SearchSchema {
+    SearchSchema { fields: [], field_types: [], value_sets: [] }
+}
+
+/// Messages driving `SearchState` through pure `SearchState.step`.
+pub enum SearchMsg {
+    FieldChanged { change: ui.FieldChange }
+    SetDraft { text: str, cursor: u64, explicit: bool }
+    MoveHighlight { delta: i32 }
+    AcceptCompletion
+    PickCompletion { index: u64 }
+    Submit
+    DismissDropdown
+    TriggerCompletions
+    Clear
+}
+
+/// Pure MVU state for the `.input-surface` search pill and data-only floating completion overlay.
+pub struct SearchState {
+    pub field: ui.TextField
+    pub parsed: query_ast.ParseResult
+    pub applied: str
+    pub context: query_ast.CompletionContext
+    pub items: Vec<CompletionItem>
+    pub highlighted: u64
+    pub dropdown_open: bool
+    pub error_text: str
+    pub submit_count: u64
+}
+
+pub fn SearchState.empty() -> SearchState {
+    SearchState {
+        field: ui.TextField {}
+        parsed: query_ast.ParseResult { expr: .None, limit: .None, diagnostics: [] }
+        applied: ""
+        context: .None
+        items: []
+        highlighted: 0u64
+        dropdown_open: false
+        error_text: ""
+        submit_count: 0u64
+    }
+}
+
+pub fn SearchState.with_draft(text: str, cursor: u64, explicit: bool, schema: SearchSchema) -> SearchState {
+    let s = SearchState.empty()
+    let _ = s.step(.SetDraft { text: text.clone(), cursor, explicit }, schema)
+    s
+}
+
+pub fn SearchState.is_valid(s: SearchState) -> bool {
+    s.parsed.is_ok()
+}
+
+pub fn SearchState.has_visible_error(s: SearchState) -> bool {
+    !s.error_text.is_empty() && !s.dropdown_open
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    for i in 0u64..ab.len {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ends_with_ascii_ci(haystack: str, suffix: str) -> bool {
+    let hb: [u8] = haystack
+    let sb: [u8] = suffix
+    if sb.len > hb.len {
+        return false
+    }
+    let off = hb.len - sb.len
+    for i in 0u64..sb.len {
+        if std.text.ascii_lower(hb[off + i]) != std.text.ascii_lower(sb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn push_title_ascii(mut out: str, s: str) {
+    if s.is_empty() {
+        return
+    }
+    let b0 = s.byte(0u64)
+    if b0 >= 'a' && b0 <= 'z' {
+        out.push_byte(b0 - 32u8)
+        if s.len() > 1u64 {
+            out.push(s[1u64..s.len()])
+        }
+    } else {
+        out.push(s)
+    }
+}
+
+/// Extracts a viewer field type name from a trailing `::SQLTYPE` cast on `apply_text`
+/// (matching `attribute-field-reference.ts` `KINDS_BY_SQL_TYPE`).
+priv fn infer_sql_cast_type(apply_text: str) -> str {
+    let bytes: [u8] = apply_text
+    let n = bytes.len
+    let ty_start = n
+    while ty_start > 0u64 && is_ascii_alnum(bytes[ty_start - 1u64]) {
+        ty_start -= 1u64
+    }
+    if ty_start < n && ty_start >= 2u64 && bytes[ty_start - 1u64] == ':' && bytes[ty_start - 2u64] == ':' {
+        let sql_ty = apply_text[ty_start..n]
+        if eq_ascii_ci(sql_ty, "VARCHAR") {
+            "string"
+        } else if eq_ascii_ci(sql_ty, "BIGINT") {
+            "int64"
+        } else if eq_ascii_ci(sql_ty, "DOUBLE") {
+            "float64"
+        } else if eq_ascii_ci(sql_ty, "BOOLEAN") {
+            "boolean"
+        } else if eq_ascii_ci(sql_ty, "BLOB") {
+            "bytes"
+        } else if eq_ascii_ci(sql_ty, "EMPTY") {
+            "empty"
+        } else if eq_ascii_ci(sql_ty, "MAP") {
+            "map"
+        } else if eq_ascii_ci(sql_ty, "ARRAY") {
+            "array"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// Formats a field owner label matching `attribute-field-reference.ts` `formatFieldOwnerLabel`.
+priv fn push_owner_label(mut out: str, owner: str, is_attribute: bool) {
+    if owner.is_empty() {
+        out.push("Any owner")
+    } else if eq_ascii_ci(owner, "scope") {
+        if is_attribute {
+            out.push("Instrumentation scope")
+        } else {
+            out.push("Scope")
+        }
+    } else {
+        push_title_ascii(mut out, owner)
+    }
+}
+
+/// Formats a field type label matching `attribute-field-reference.ts` `formatFieldTypeLabel`.
+priv fn push_type_label(mut out: str, raw_type: str) {
+    if eq_ascii_ci(raw_type, "int64") || eq_ascii_ci(raw_type, "integer") {
+        out.push("Integer")
+    } else if eq_ascii_ci(raw_type, "float64") || eq_ascii_ci(raw_type, "double") || eq_ascii_ci(raw_type, "float") {
+        out.push("Float")
+    } else if eq_ascii_ci(raw_type, "bool") || eq_ascii_ci(raw_type, "boolean") {
+        out.push("Boolean")
+    } else {
+        push_title_ascii(mut out, raw_type)
+    }
+}
+
+/// Formats right-hand completion metadata matching `#822` `attributeMetadata` /
+/// `formatNativeFieldMetadata` (`"Span · String"`, `"Span · Integer"`, `"Resource · String"`,
+/// `"Instrumentation scope · String · Nested"`).
+pub fn format_completion_metadata(c: query_ast.FieldCandidate, explicit_type: str) -> str {
+    let raw_type = if !explicit_type.is_empty() {
+        explicit_type
+    } else {
+        infer_sql_cast_type(c.apply_text)
+    }
+    let out = std.text.with_capacity(48u64)
+    push_owner_label(mut out, c.owner, c.is_attribute())
+    if !raw_type.is_empty() {
+        out.push(" · ")
+        push_type_label(mut out, raw_type)
+    }
+    if c.is_nested() {
+        out.push(" · Nested")
+    }
+    out
+}
+
+/// Maps a parsed `query_ast.FieldRef` to its lookup path for value completions, preserving full
+/// nested attribute and `body` paths instead of collapsing multi-segment references to their root.
+priv fn field_ref_lookup_name(f: query_ast.FieldRef) -> str {
+    match f {
+        .Simple { name, .. } => name.clone()
+        .Attribute { root, segments, .. } => {
+            if segments.is_empty() {
+                return root.clone()
+            }
+            let is_body = eq_ascii_ci(root, "body") || ends_with_ascii_ci(root, ".body")
+            if !is_body && segments.len() == 1u64 {
+                if segments[0u64] is .Key(k) {
+                    return k.clone()
+                }
+            }
+            let out = std.text.with_capacity(32u64)
+            let wrote = false
+            if is_body {
+                out.push("body")
+                wrote = true
+            }
+            for seg in segments {
+                if wrote {
+                    out.push_byte('.')
+                }
+                match seg {
+                    .Key(k) => out.push(k)
+                    .Index(ix) => std.text.push_u64(mut out, ix)
+                }
+                wrote = true
+            }
+            out
+        }
+    }
+}
+
+priv fn find_value_set(schema: SearchSchema, target_name: str) -> Option<u64> {
+    for i in 0u64..schema.value_sets.len() {
+        if eq_ascii_ci(schema.value_sets[i].field_name, target_name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ceil_char_boundary(src: str, at: u64) -> u64 {
+    let n = src.len()
+    if at >= n {
+        return n
+    }
+    let i = at
+    while i < n && !std.text.is_char_boundary(src, i) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn recompute_completions(mut s: SearchState, explicit: bool, schema: SearchSchema) {
+    let text = s.field.value
+    let caret = s.field.selection.caret
+    let ctx = query_ast.completion_context(text, caret, explicit)
+    s.items.clear()
+    s.highlighted = 0u64
+
+    match ctx {
+        .FieldName { replace_span, prefix, append_space } => {
+            let ranked = query_ast.rank_field_candidates(
+                schema.fields.view_of()
+                prefix
+                MAX_VISIBLE_COMPLETIONS
+            )
+            for idx in ranked {
+                let c = schema.fields[idx]
+                let label = if c.display_name.is_empty() { "\"\"" } else { c.display_name.clone() }
+                let apply = if append_space {
+                    let buf = std.text.with_capacity(c.apply_text.len() + 1u64)
+                    buf.push(c.apply_text)
+                    buf.push_byte(' ')
+                    buf
+                } else {
+                    c.apply_text.clone()
+                }
+                let explicit_ty = if idx < schema.field_types.len() {
+                    schema.field_types[idx]
+                } else {
+                    ""
+                }
+                let detail = format_completion_metadata(c, explicit_ty)
+                s.items.push(CompletionItem {
+                    label
+                    detail
+                    apply
+                    replace_span
+                })
+            }
+        }
+        .FieldValue { field, replace_span, prefix, quote, .. } => {
+            let name = field_ref_lookup_name(field)
+            if find_value_set(schema, name) is .Some(vs_idx) {
+                let vals = schema.value_sets[vs_idx].values.view_of()
+                let ranked = query_ast.filter_and_rank_values(vals, prefix, MAX_VISIBLE_COMPLETIONS)
+                for idx in ranked {
+                    let raw_val = vals[idx]
+                    let apply = query_ast.format_completion_value(raw_val, quote)
+                    s.items.push(CompletionItem {
+                        label: raw_val.clone()
+                        detail: ""
+                        apply
+                        replace_span
+                    })
+                }
+            }
+        }
+        .None => {}
+    }
+
+    s.context = move ctx
+    s.dropdown_open = !s.items.is_empty()
+}
+
+priv fn splice_str(src: str, span: query_ast.ByteSpan, replacement: str) -> (str, u64) {
+    let n = src.len()
+    let raw_lo = if span.start <= span.end { span.start } else { span.end }
+    let raw_hi = if span.start <= span.end { span.end } else { span.start }
+    let start = if raw_lo >= n { n } else { src.floor_char_boundary(raw_lo) }
+    let hi = if raw_hi >= n { n } else { ceil_char_boundary(src, raw_hi) }
+    let end = if hi >= start { hi } else { start }
+    let out = std.text.with_capacity(start + replacement.len() + (n - end))
+    out.push(src[0u64..start])
+    out.push(replacement)
+    out.push(src[end..n])
+    (out, start + replacement.len())
+}
+
+priv fn accept_completion_at(mut s: SearchState, index: u64, schema: SearchSchema) {
+    if !s.dropdown_open || index >= s.items.len() {
+        return
+    }
+    let span = s.items[index].replace_span
+    let apply = s.items[index].apply.clone()
+    let (next_text, next_caret) = splice_str(s.field.value, span, apply)
+    s.field.set(next_text)
+    s.field.select(next_caret, next_caret)
+    s.parsed = query_ast.parse(s.field.value)
+    s.error_text = ""
+    recompute_completions(mut s, false, schema)
+}
+
+/// Pure MVU transition advancing `s`. Returns `true` when `Submit` or `Clear` commits a valid query.
+pub fn SearchState.step(mut s: SearchState, move msg: SearchMsg, schema: SearchSchema) -> bool {
+    match move msg {
+        .FieldChanged { change } => {
+            let action = s.field.apply_change(change)
+            if action is .Changed || action is .Handled {
+                s.parsed = query_ast.parse(s.field.value)
+                s.error_text = ""
+                recompute_completions(mut s, false, schema)
+            }
+            false
+        }
+        .SetDraft { text, cursor, explicit } => {
+            s.field.set(text)
+            let clamped = if cursor > s.field.value.len() { s.field.value.len() } else { cursor }
+            let safe_cursor = s.field.value.floor_char_boundary(clamped)
+            s.field.select(safe_cursor, safe_cursor)
+            s.parsed = query_ast.parse(s.field.value)
+            s.error_text = ""
+            recompute_completions(mut s, explicit, schema)
+            false
+        }
+        .MoveHighlight { delta } => {
+            let n = s.items.len()
+            if !s.dropdown_open || n == 0u64 {
+                return false
+            }
+            if delta > 0 {
+                s.highlighted = (s.highlighted + 1u64) % n
+            } else if delta < 0 {
+                s.highlighted = if s.highlighted == 0u64 { n - 1u64 } else { s.highlighted - 1u64 }
+            }
+            false
+        }
+        .AcceptCompletion => {
+            accept_completion_at(mut s, s.highlighted, schema)
+            false
+        }
+        .PickCompletion { index } => {
+            accept_completion_at(mut s, index, schema)
+            false
+        }
+        .Submit => {
+            // #822 ergonomics: Enter ALWAYS closes autocomplete and submits directly.
+            s.dropdown_open = false
+            s.parsed = query_ast.parse(s.field.value)
+            if s.parsed.is_ok() {
+                s.applied = s.field.value.clone()
+                s.error_text = ""
+                s.submit_count += 1u64
+                true
+            } else {
+                s.error_text = if s.parsed.diagnostics.is_empty() {
+                    "Invalid query"
+                } else {
+                    s.parsed.diagnostics[0u64].message.clone()
+                }
+                false
+            }
+        }
+        .DismissDropdown => {
+            s.dropdown_open = false
+            false
+        }
+        .TriggerCompletions => {
+            recompute_completions(mut s, true, schema)
+            false
+        }
+        .Clear => {
+            s.field.set("")
+            s.parsed = query_ast.parse("")
+            s.applied = ""
+            s.context = .None
+            s.items.clear()
+            s.highlighted = 0u64
+            s.dropdown_open = false
+            s.error_text = ""
+            s.submit_count += 1u64
+            true
+        }
+    }
+}
+
+/// Renders the rounded-pill `.input-surface` search bar wired to `SearchState` (`0` warm-frame allocs).
+///
+/// Keyboard bindings attach directly via `v.on_key` right after `v.text_field`:
+/// - `Tab` accepts the highlighted suggestion when the dropdown is open.
+/// - `Enter` closes any open dropdown and submits the query directly.
+/// - `Up` / `Down` move highlight within the dropdown; `Escape` dismisses; `Ctrl+Space` opens suggestions.
+pub fn search_bar<Msg: std.Clone>(
+    mut v: ui.View<Msg>
+    key: str
+    placeholder: str
+    state: SearchState
+    palette: MadoromiPalette
+    fonts: FontSet
+    wrap: |move SearchMsg| -> Msg
+) {
+    let has_error = state.has_visible_error()
+    let border_color = if has_error { palette.error } else { palette.border }
+    let pill_style = v.style(ui.Style {
+        bg: .Some(palette.input_bg)
+        border_w: 1.0
+        border: .Some(border_color)
+        corners: .Capsule
+        pad: ui.Insets.xy(14.0, 0.0)
+        transition: .Snap
+    })
+    // Explicit transparent bg and zero border match `.input-surface__input` so `pkg/ui`
+    // does not paint a default system field box inside the Madoromi pill.
+    let field_style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.clear())
+        pressed_bg: .Some(ui.Color.clear())
+        border_w: 0.0
+        border: .Some(ui.Color.clear())
+        radius: 0.0
+        color: .Some(palette.text)
+        caret_ink: .Some(palette.primary)
+        font: fonts.body()
+        pad: ui.Insets.zero()
+        transition: .Snap
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("surface", ui.Box { w: .Fill, h: .Fixed { pt: INPUT_SURFACE_H }, align: .Center, gap: 6.0, style: pill_style }) { mut v =>
+            v.text_field(
+                "input"
+                placeholder
+                state.field
+                ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: CONTROL_H }
+                    font: .Some(fonts.body())
+                    style: field_style
+                }
+                |move ch| wrap(.FieldChanged { change: move ch })
+            )
+            if state.dropdown_open {
+                v.on_key(.Down, ui.Mods {}, wrap(.MoveHighlight { delta: 1 }))
+                v.on_key(.Up, ui.Mods {}, wrap(.MoveHighlight { delta: -1 }))
+                v.on_key(.Tab, ui.Mods {}, wrap(.AcceptCompletion))
+                v.on_key(.Escape, ui.Mods {}, wrap(.DismissDropdown))
+            }
+            v.on_key(.Enter, ui.Mods {}, wrap(.Submit))
+            v.on_key(.Space, ui.Mods { ctrl: true }, wrap(.TriggerCompletions))
+
+            if !state.field.value.is_empty() {
+                let clear_style = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(palette.hover_bg)
+                    pressed_bg: .Some(palette.pressed_bg)
+                    border_w: 0.0
+                    border: .Some(ui.Color.clear())
+                    color: .Some(palette.subtle)
+                    hover_color: .Some(palette.text)
+                    corners: .Capsule
+                    font: fonts.meta()
+                    text_trim: .Cap
+                    pad: ui.Insets.xy(8.0, 4.0)
+                    transition: .Snap
+                })
+                v.button_box("clear", "Clear", .Hug, .Fixed { pt: 24.0 }, clear_style, wrap(.Clear))
+            }
+        }
+        if has_error {
+            let err_style = v.style(ui.Style {
+                color: .Some(palette.error)
+                font: fonts.meta()
+                transition: .Snap
+            })
+            v.text("error", state.error_text, err_style)
+        }
+    }
+}
+
+/// Renders the calm Madoromi data-only completion dropdown as a floating overlay (`overlay: true`,
+/// `blocks_input: true`, `#822` concentric radii `12 = 8 + 4`, flat data-only rows with zero
+/// section headers, right-aligned `Owner · Type` metadata, zero warm-frame heap allocations).
+///
+/// Mount inside a `v.stack` alongside the results list directly beneath `search_bar` so opening
+/// the dropdown floats over signal rows without shifting layout flow.
+pub fn completion_dropdown<Msg: std.Clone>(
+    mut v: ui.View<Msg>
+    key: str
+    state: SearchState
+    palette: MadoromiPalette
+    fonts: FontSet
+    wrap: |move SearchMsg| -> Msg
+) {
+    if !state.dropdown_open || state.items.is_empty() {
+        return
+    }
+    let menu_style = v.style(ui.Style {
+        bg: .Some(palette.panel)
+        border_w: 1.0
+        border: .Some(palette.border)
+        radius: RADIUS_PANEL
+        corners: .Rounded
+        pad: ui.Insets.all(POPOVER_PAD)
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: palette.popover_shadow_alpha()
+        clip_children: true
+        overlay: true
+        blocks_input: true
+        transition: .Snap
+    })
+    let row_idle = v.style(ui.Style {
+        radius: RADIUS_ITEM
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 4.0)
+        hover_bg: .Some(palette.hover_bg)
+        pressed_bg: .Some(palette.pressed_bg)
+        transition: .Snap
+    })
+    let row_selected = v.style(ui.Style {
+        bg: .Some(palette.selected_bg)
+        hover_bg: .Some(palette.hover_bg)
+        pressed_bg: .Some(palette.pressed_bg)
+        radius: RADIUS_ITEM
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 4.0)
+        transition: .Snap
+    })
+    let label_style = v.style(ui.Style {
+        color: .Some(palette.text)
+        font: fonts.body()
+        text_trim: .Cap
+        transition: .Snap
+    })
+    let detail_subtle = v.style(ui.Style {
+        color: .Some(palette.subtle)
+        font: fonts.body_right()
+        text_trim: .Cap
+        transition: .Snap
+    })
+    let detail_selected = v.style(ui.Style {
+        color: .Some(palette.text)
+        font: fonts.body_right()
+        text_trim: .Cap
+        transition: .Snap
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, max_w: 440.0, gap: 2.0, style: menu_style }) { mut v =>
+        for i in 0u64..state.items.len() {
+            let selected = i == state.highlighted
+            let row_st = if selected { row_selected } else { row_idle }
+            let det_st = if selected { detail_selected } else { detail_subtle }
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: 12.0, style: row_st }) { mut v =>
+                v.on_click(wrap(.PickCompletion { index: i }))
+                v.text_box("label", state.items[i].label, .Fill, .Fixed { pt: 21.0 }, label_style)
+                if !state.items[i].detail.is_empty() {
+                    v.text_box("detail", state.items[i].detail, .Hug, .Fixed { pt: 21.0 }, det_st)
+                }
+            }
+        }
+    }
+}

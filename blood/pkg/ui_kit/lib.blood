@@ -1,0 +1,9 @@
+/// State 7a Madoromi Native `pkg/ui` Foundation for OpenTelemetry Desktop Viewer.
+///
+/// Pure `caps: []` package providing:
+/// - Exact Madoromi Dark and Light seasonal palettes with sRGB-correct blending (`theme.blood`)
+/// - Pure formatting kernels for `[count]`, `numeric (label)`, durations, and `TimeWindow` (`format.blood`)
+/// - `.input-surface` search pill and calm data-only completion dropdown over `query_ast` (`search.blood`)
+/// - Calm unbordered `pane_header`, `detail_bubble`, `detail_property`, hover-only `signal_row`,
+///   `shell_top_bar`, and `Displayed<T>`-bound action bar (`primitives.blood`)
+namespace ui_kit

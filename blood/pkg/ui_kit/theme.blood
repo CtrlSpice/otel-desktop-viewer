@@ -1,0 +1,532 @@
+/// Madoromi seasonal colour palettes, typography slots, and calm geometry tokens grounded in
+/// `desktopexporter/internal/frontend/src/themes/madoromi.json`, `tokens.ts`, and `styles/tokens.css`.
+///
+/// Every `ui.Color` stores linear RGBA; derived tints and surface blends always go through
+/// `ui.Color.over_srgb` and `ui.Color.mix_srgb` so dark and light surfaces never wash out.
+namespace ui_kit
+
+// --- Layout, Radius, and Typography Constants ---
+
+/// Working text floor matching `--text-xs` / `--text-sm` / `--text-base: 0.875rem` (14pt).
+pub const TEXT_BASE_PT: f32 = 14.0
+/// Pane header title size matching `--text-lg: 1rem` (16pt).
+pub const TEXT_TITLE_PT: f32 = 16.0
+/// Signal row card title size matching `--text-card-title: 1.0625rem` (17pt).
+pub const TEXT_CARD_TITLE_PT: f32 = 17.0
+/// Metadata / property key size enforcing the 14pt working text floor (`--text-xs: 0.875rem`).
+pub const TEXT_META_PT: f32 = 14.0
+/// Monospace identifier size enforcing the 14pt working text floor.
+pub const TEXT_MONO_PT: f32 = 14.0
+
+/// Outer card / header / popover radius (`rounded-xl`, 0.75rem).
+pub const RADIUS_PANEL: f32 = 12.0
+/// Inner item radius (`rounded-lg`, 0.5rem), concentric with `RADIUS_PANEL` at `POPOVER_PAD = 4.0`.
+pub const RADIUS_ITEM: f32 = 8.0
+/// Popover inner padding (`0.25rem`), satisfying `RADIUS_PANEL = RADIUS_ITEM + POPOVER_PAD`.
+pub const POPOVER_PAD: f32 = 4.0
+
+/// Shared control target height (`--control-target-size: 2rem`).
+pub const CONTROL_H: f32 = 32.0
+/// Single-line `.input-surface` height (`calc(var(--control-target-size) + 2px)`).
+pub const INPUT_SURFACE_H: f32 = 34.0
+/// Single-row `PaneHeader` / `DetailBubble` heading height (`32 + 2 * 8`).
+pub const PANE_HEADER_H: f32 = 48.0
+pub const PANE_INLINE_INSET: f32 = 16.0
+pub const HEADER_PAD_Y: f32 = 8.0
+pub const HEADER_GAP: f32 = 8.0
+pub const LAYOUT_GAP: f32 = 16.0
+/// Small semantic signal/status dot diameter (`size-2`, 0.5rem).
+pub const DOT_SIZE: f32 = 8.0
+/// Leading spine gutter (`DOT_SIZE + HEADER_GAP`) so secondary row lines align under titles.
+pub const ROW_SPINE_INDENT: f32 = 16.0
+
+/// Dedicated user font slots registered via `register_madoromi_fonts`.
+pub const FACE_UI_REGULAR: u8 = 16u8
+pub const FACE_MONO_REGULAR: u8 = 17u8
+
+/// Computes a concentric inner radius (`max(outer - pad, 0.0)`).
+pub fn concentric_inner_radius(outer: f32, pad: f32) -> f32 {
+    let o = ui.nonneg_f32(outer)
+    let p = ui.nonneg_f32(pad)
+    if o > p { o - p } else { 0.0 }
+}
+
+/// Computes a concentric outer radius (`inner + pad`).
+pub fn concentric_outer_radius(inner: f32, pad: f32) -> f32 {
+    ui.nonneg_f32(inner) + ui.nonneg_f32(pad)
+}
+
+// --- Madoromi Seasonal Palettes ---
+
+/// Madoromi seasonal variants (`Aki` / Autumn is the viewer default).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MadoromiSeason {
+    Aki
+    Haru
+    Natsu
+    Fuyu
+}
+
+/// Semantic signal dot categories matching OTel Desktop Viewer navigation signals.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SignalDotKind {
+    Traces
+    Logs
+    Metrics
+    Evals
+}
+
+/// Semantic status dot categories for span status, log severity, and refresh health.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StatusDotKind {
+    Ok
+    Error
+    Warning
+    Info
+    Unset
+}
+
+/// Packed sRGB `0xRRGGBB` tokens verbatim from `madoromi.json` for WCAG contrast checks and linear conversion.
+@derive(Eq, Hash, Show)
+pub struct MadoromiRgb {
+    pub canvas: u32
+    pub panel: u32
+    pub chrome: u32
+    pub text: u32
+    pub subtle: u32
+    pub muted: u32
+    pub primary: u32
+    pub secondary: u32
+    pub accent: u32
+    pub sakura: u32
+    pub warning: u32
+    pub error: u32
+    pub info: u32
+    pub success: u32
+    pub highlight_low: u32
+    pub highlight_med: u32
+    pub highlight_high: u32
+}
+
+pub fn MadoromiRgb.for_season(season: MadoromiSeason, theme: ui.tokens.Theme) -> MadoromiRgb {
+    match (season, theme) {
+        (.Aki, .Dark) => MadoromiRgb {
+            canvas: 0x211f1du32
+            panel: 0x1a1816u32
+            chrome: 0x131110u32
+            text: 0xe8d3c1u32
+            subtle: 0xd4c0aeu32
+            muted: 0x908072u32
+            primary: 0xcaace5u32
+            secondary: 0x68a5d5u32
+            accent: 0x8bd3b3u32
+            sakura: 0xffb6ccu32
+            warning: 0xedb667u32
+            error: 0xed7d93u32
+            info: 0x68a5d5u32
+            success: 0x8bd3b3u32
+            highlight_low: 0x353230u32
+            highlight_med: 0x383634u32
+            highlight_high: 0x4a4745u32
+        }
+        (.Aki, .Light) => MadoromiRgb {
+            canvas: 0xf3f1f0u32
+            panel: 0xe9e7e6u32
+            chrome: 0xdfdddcu32
+            text: 0x5d4c3cu32
+            subtle: 0x715f4fu32
+            muted: 0x9f8f81u32
+            primary: 0x694d80u32
+            secondary: 0x1e5d88u32
+            accent: 0x18644au32
+            sakura: 0xa26480u32
+            warning: 0x7a5000u32
+            error: 0x9b334eu32
+            info: 0x1e5d88u32
+            success: 0x18644au32
+            highlight_low: 0xd4d0cdu32
+            highlight_med: 0xd1ceccu32
+            highlight_high: 0xc3c0bdu32
+        }
+        (.Haru, .Dark) => MadoromiRgb {
+            canvas: 0x201f21u32
+            panel: 0x19181au32
+            chrome: 0x121113u32
+            text: 0xe1d1e7u32
+            subtle: 0xcdbed3u32
+            muted: 0x8a7e8fu32
+            primary: 0xcaace5u32
+            secondary: 0x68a5d5u32
+            accent: 0x8bd3b3u32
+            sakura: 0xffc5dau32
+            warning: 0xedb667u32
+            error: 0xed7d93u32
+            info: 0x68a5d5u32
+            success: 0x8bd3b3u32
+            highlight_low: 0x343235u32
+            highlight_med: 0x373638u32
+            highlight_high: 0x49474au32
+        }
+        (.Haru, .Light) => MadoromiRgb {
+            canvas: 0xf2f1f3u32
+            panel: 0xe9e7e9u32
+            chrome: 0xdfdddfu32
+            text: 0x584a5cu32
+            subtle: 0x6b5d70u32
+            muted: 0x998d9eu32
+            primary: 0x694d80u32
+            secondary: 0x1e5d88u32
+            accent: 0x18644au32
+            sakura: 0xaa6e89u32
+            warning: 0x7a5000u32
+            error: 0x9b334eu32
+            info: 0x1e5d88u32
+            success: 0x18644au32
+            highlight_low: 0xd2d0d3u32
+            highlight_med: 0xd0ced1u32
+            highlight_high: 0xc2c0c3u32
+        }
+        (.Natsu, .Dark) => MadoromiRgb {
+            canvas: 0x1d2021u32
+            panel: 0x16191au32
+            chrome: 0x101213u32
+            text: 0xc0dde8u32
+            subtle: 0xadcad4u32
+            muted: 0x728790u32
+            primary: 0xcaace5u32
+            secondary: 0x68a5d5u32
+            accent: 0x8bd3b3u32
+            sakura: 0xffbde2u32
+            warning: 0xedb667u32
+            error: 0xed7d93u32
+            info: 0x68a5d5u32
+            success: 0x8bd3b3u32
+            highlight_low: 0x303335u32
+            highlight_med: 0x343738u32
+            highlight_high: 0x45484au32
+        }
+        (.Natsu, .Light) => MadoromiRgb {
+            canvas: 0xf0f2f3u32
+            panel: 0xe6e8e9u32
+            chrome: 0xdcdedfu32
+            text: 0x3b545eu32
+            subtle: 0x4e6872u32
+            muted: 0x80969fu32
+            primary: 0x694d80u32
+            secondary: 0x1e5d88u32
+            accent: 0x18644au32
+            sakura: 0xaa6e89u32
+            warning: 0x7a5000u32
+            error: 0x9b334eu32
+            info: 0x1e5d88u32
+            success: 0x18644au32
+            highlight_low: 0xcdd2d4u32
+            highlight_med: 0xccd0d1u32
+            highlight_high: 0xbdc2c3u32
+        }
+        (.Fuyu, .Dark) => MadoromiRgb {
+            canvas: 0x1f1f21u32
+            panel: 0x18181au32
+            chrome: 0x111114u32
+            text: 0xd2d6ebu32
+            subtle: 0xbec3dbu32
+            muted: 0x7e8294u32
+            primary: 0xcaace5u32
+            secondary: 0x68a5d5u32
+            accent: 0x8bd3b3u32
+            sakura: 0xffbee1u32
+            warning: 0xedb667u32
+            error: 0xed7d93u32
+            info: 0x68a5d5u32
+            success: 0x8bd3b3u32
+            highlight_low: 0x323336u32
+            highlight_med: 0x363639u32
+            highlight_high: 0x47474bu32
+        }
+        (.Fuyu, .Light) => MadoromiRgb {
+            canvas: 0xf1f2f3u32
+            panel: 0xe7e8eau32
+            chrome: 0xdddee0u32
+            text: 0x4a4e63u32
+            subtle: 0x5e6277u32
+            muted: 0x8d91a4u32
+            primary: 0x694d80u32
+            secondary: 0x1e5d88u32
+            accent: 0x18644au32
+            sakura: 0xaa6e89u32
+            warning: 0x7a5000u32
+            error: 0x9b334eu32
+            info: 0x1e5d88u32
+            success: 0x18644au32
+            highlight_low: 0xd0d1d5u32
+            highlight_med: 0xcecfd2u32
+            highlight_high: 0xc0c1c5u32
+        }
+    }
+}
+
+/// Complete linear-RGBA Madoromi palette plus packed sRGB source tokens.
+pub struct MadoromiPalette {
+    pub theme: ui.tokens.Theme
+    pub season: MadoromiSeason
+    pub rgb: MadoromiRgb
+    /// Page / canvas surface (`--color-base-100`).
+    pub canvas: ui.Color
+    /// PaneHeader, DetailBubble heading, and Popover surface (`--color-base-200`).
+    pub panel: ui.Color
+    /// Recessed chrome surface (`--color-base-300`).
+    pub chrome: ui.Color
+    /// Composite `.input-surface` fill (`--color-input` == `--color-base-200`).
+    pub input_bg: ui.Color
+    /// Hover-only target fill (`--item-hover-bg` == `--color-highlight-low`).
+    pub hover_bg: ui.Color
+    /// Selected row / active tab fill (`--item-selected-bg` == `--color-highlight-med`).
+    pub selected_bg: ui.Color
+    /// Pressed target fill (`--color-highlight-high`).
+    pub pressed_bg: ui.Color
+    /// Subtle field / popover boundary (`--color-border` == `--color-highlight-low`).
+    pub border: ui.Color
+    /// Elevated subtle separator / checkbox stroke (`--color-highlight-high`).
+    pub border_strong: ui.Color
+    /// Primary text ink (`--color-base-content`).
+    pub text: ui.Color
+    /// Secondary labels, counts, timestamps, metadata (`--color-subtle`).
+    pub subtle: ui.Color
+    /// Disabled controls and unset dots (`--color-muted`).
+    pub muted: ui.Color
+    /// Focus ring, active nav icons, field keys, Traces dot (`--color-primary`).
+    pub primary: ui.Color
+    /// Metrics / info accent (`--color-secondary`).
+    pub secondary: ui.Color
+    /// Logs / success / ok accent (`--color-accent`).
+    pub accent: ui.Color
+    /// Evals accent (`--color-sakura`).
+    pub sakura: ui.Color
+    pub warning: ui.Color
+    pub error: ui.Color
+    pub info: ui.Color
+    pub success: ui.Color
+}
+
+pub fn MadoromiPalette.for_season(season: MadoromiSeason, theme: ui.tokens.Theme) -> MadoromiPalette {
+    let r = MadoromiRgb.for_season(season, theme)
+    let panel = ui.Color.from_rgb(r.panel, 1.0)
+    let highlight_low = ui.Color.from_rgb(r.highlight_low, 1.0)
+    let highlight_med = ui.Color.from_rgb(r.highlight_med, 1.0)
+    let highlight_high = ui.Color.from_rgb(r.highlight_high, 1.0)
+    MadoromiPalette {
+        theme
+        season
+        rgb: r
+        canvas: ui.Color.from_rgb(r.canvas, 1.0)
+        panel
+        chrome: ui.Color.from_rgb(r.chrome, 1.0)
+        input_bg: panel
+        hover_bg: highlight_low
+        selected_bg: highlight_med
+        pressed_bg: highlight_high
+        border: highlight_low
+        border_strong: highlight_high
+        text: ui.Color.from_rgb(r.text, 1.0)
+        subtle: ui.Color.from_rgb(r.subtle, 1.0)
+        muted: ui.Color.from_rgb(r.muted, 1.0)
+        primary: ui.Color.from_rgb(r.primary, 1.0)
+        secondary: ui.Color.from_rgb(r.secondary, 1.0)
+        accent: ui.Color.from_rgb(r.accent, 1.0)
+        sakura: ui.Color.from_rgb(r.sakura, 1.0)
+        warning: ui.Color.from_rgb(r.warning, 1.0)
+        error: ui.Color.from_rgb(r.error, 1.0)
+        info: ui.Color.from_rgb(r.info, 1.0)
+        success: ui.Color.from_rgb(r.success, 1.0)
+    }
+}
+
+/// Default Madoromi Dark palette (`madoromi-aki-yoru`, Autumn Night).
+pub fn MadoromiPalette.dark() -> MadoromiPalette {
+    MadoromiPalette.for_season(.Aki, .Dark)
+}
+
+/// Default Madoromi Light palette (`madoromi-aki-hiru`, Autumn Day).
+pub fn MadoromiPalette.light() -> MadoromiPalette {
+    MadoromiPalette.for_season(.Aki, .Light)
+}
+
+/// Default Madoromi seasonal palette for `theme` (`Aki`).
+pub fn MadoromiPalette.for_theme(theme: ui.tokens.Theme) -> MadoromiPalette {
+    MadoromiPalette.for_season(.Aki, theme)
+}
+
+/// Semantic signal dot colour (Traces, Logs, Metrics, Evals).
+pub fn MadoromiPalette.signal_color(p: MadoromiPalette, kind: SignalDotKind) -> ui.Color {
+    match kind {
+        .Traces => p.primary
+        .Logs => p.accent
+        .Metrics => p.secondary
+        .Evals => p.sakura
+    }
+}
+
+/// Semantic status dot colour (Ok, Error, Warning, Info, Unset).
+pub fn MadoromiPalette.status_color(p: MadoromiPalette, kind: StatusDotKind) -> ui.Color {
+    match kind {
+        .Ok => p.success
+        .Error => p.error
+        .Warning => p.warning
+        .Info => p.info
+        .Unset => p.muted
+    }
+}
+
+/// Encoded-sRGB blend of `fg` over `bg` at `alpha`, preserving `bg.a` without linear wash-out.
+pub fn blend_over_srgb(bg: ui.Color, fg: ui.Color, alpha: f32) -> ui.Color {
+    ui.Color.over_srgb(bg, fg, alpha)
+}
+
+/// Encoded-sRGB interpolation between `a` and `b` at `t`.
+pub fn blend_mix_srgb(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    ui.Color.mix_srgb(a, b, t)
+}
+
+/// Subtle encoded-sRGB surface tint used for active pills or calm inline accents.
+pub fn MadoromiPalette.soft_tint(p: MadoromiPalette, base: ui.Color, accent: ui.Color) -> ui.Color {
+    let alpha = if p.theme is .Dark { 0.14 } else { 0.10 }
+    ui.Color.over_srgb(base, accent, alpha)
+}
+
+/// Selected signal row fill: gently primary-tinted over `selected_bg` so active selection reads
+/// cleanly distinct from Autumn's near-adjacent `highlightLow` hover fill while staying WCAG AA.
+pub fn MadoromiPalette.selected_row_bg(p: MadoromiPalette) -> ui.Color {
+    let alpha = if p.theme is .Dark { 0.14 } else { 0.08 }
+    ui.Color.over_srgb(p.selected_bg, p.primary, alpha)
+}
+
+/// Quiet 1px boundary framing the active selected row without adding borders to resting or hovered rows.
+pub fn MadoromiPalette.selected_row_border(p: MadoromiPalette) -> ui.Color {
+    let alpha = if p.theme is .Dark { 0.34 } else { 0.28 }
+    ui.Color.over_srgb(p.selected_bg, p.primary, alpha)
+}
+
+/// Encoded-sRGB focus-visible ring border when an explicit focus cue is drawn.
+pub fn MadoromiPalette.focus_border(p: MadoromiPalette, has_error: bool) -> ui.Color {
+    if has_error { p.error } else { p.primary }
+}
+
+/// Quiet popover drop-shadow alpha calibrated for Madoromi Dark vs Light surfaces.
+pub fn MadoromiPalette.popover_shadow_alpha(p: MadoromiPalette) -> f32 {
+    if p.theme is .Dark { 0.30 } else { 0.14 }
+}
+
+/// WCAG 2.1 contrast ratio of primary text on canvas.
+pub fn MadoromiPalette.text_on_canvas_contrast(p: MadoromiPalette) -> f32 {
+    ui.tokens.contrast_ratio(p.rgb.text, p.rgb.canvas)
+}
+
+/// WCAG 2.1 contrast ratio of subtle text on canvas.
+pub fn MadoromiPalette.subtle_on_canvas_contrast(p: MadoromiPalette) -> f32 {
+    ui.tokens.contrast_ratio(p.rgb.subtle, p.rgb.canvas)
+}
+
+/// WCAG 2.1 contrast ratio of primary text on panel surfaces.
+pub fn MadoromiPalette.text_on_panel_contrast(p: MadoromiPalette) -> f32 {
+    ui.tokens.contrast_ratio(p.rgb.text, p.rgb.panel)
+}
+
+// --- Atkinson Typography & Font Registration ---
+
+/// Regular-weight UI and monospace face slot ids carried cleanly into pure `draw` functions.
+@derive(Copy, Eq, Hash, Show)
+pub struct FontSet {
+    pub ui_face: u8 = ui.FACE_REGULAR
+    pub mono_face: u8 = ui.FACE_TABULAR_MONO
+}
+
+pub fn FontSet.system() -> FontSet {
+    FontSet { ui_face: ui.FACE_REGULAR, mono_face: ui.FACE_TABULAR_MONO }
+}
+
+priv fn regular_font(size_pt: f32, face: u8, align: ui.TextAlign, line_height: f32) -> ui.Font {
+    ui.Font {
+        scale: size_pt / 13.0
+        face
+        size_pt
+        align
+        explicit_face: true
+        line_height
+        trim_line_height: true
+        tabular_digits: true
+    }
+}
+
+/// Regular-weight working text (`14pt`, tabular digits).
+pub fn FontSet.body(f: FontSet) -> ui.Font {
+    regular_font(TEXT_BASE_PT, f.ui_face, .Left, 21.0)
+}
+
+/// Right-aligned regular-weight working text (`14pt`, tabular digits).
+pub fn FontSet.body_right(f: FontSet) -> ui.Font {
+    regular_font(TEXT_BASE_PT, f.ui_face, .Right, 21.0)
+}
+
+/// Regular-weight pane heading (`16pt`, tabular digits, never bold).
+pub fn FontSet.title(f: FontSet) -> ui.Font {
+    regular_font(TEXT_TITLE_PT, f.ui_face, .Left, 24.0)
+}
+
+/// Regular-weight signal row title (`17pt` matching `--text-card-title: 1.0625rem`, never bold).
+pub fn FontSet.card_title(f: FontSet) -> ui.Font {
+    regular_font(TEXT_CARD_TITLE_PT, f.ui_face, .Left, 25.5)
+}
+
+/// Regular-weight metadata / property key (`14pt` floor, tabular digits).
+pub fn FontSet.meta(f: FontSet) -> ui.Font {
+    regular_font(TEXT_META_PT, f.ui_face, .Left, 21.0)
+}
+
+/// Right-aligned regular-weight metadata / count (`14pt` floor, tabular digits).
+pub fn FontSet.meta_right(f: FontSet) -> ui.Font {
+    regular_font(TEXT_META_PT, f.ui_face, .Right, 21.0)
+}
+
+/// Regular-weight Atkinson Hyperlegible Mono (`14pt` floor, tabular digits).
+pub fn FontSet.mono(f: FontSet) -> ui.Font {
+    regular_font(TEXT_MONO_PT, f.mono_face, .Left, 21.0)
+}
+
+/// Optional explicit TTF/OTF path overrides for `register_madoromi_fonts`.
+pub struct FontConfig {
+    pub ui_font_path: str = ""
+    pub mono_font_path: str = ""
+}
+
+/// Registers Atkinson Hyperlegible Next (UI) and Atkinson Hyperlegible Mono on a live or offscreen
+/// native `ui.Window`, enabling OpenType tabular numerals (`tnum`) and falling back cleanly to
+/// system regular/tabular-mono faces when Atkinson is not installed or the window is headless.
+pub fn register_madoromi_fonts(mut sh: ui.Window, config: FontConfig) -> FontSet needs { ui.WindowHost } {
+    if !sh.is_open() {
+        return FontSet.system()
+    }
+    let ui_ok = false
+    if !config.ui_font_path.is_empty() {
+        ui_ok = sh.font(FACE_UI_REGULAR, config.ui_font_path, 0u8)
+    }
+    if !ui_ok {
+        ui_ok = sh.font(FACE_UI_REGULAR, "Atkinson Hyperlegible Next", 0u8)
+    }
+    if !ui_ok {
+        ui_ok = sh.font(FACE_UI_REGULAR, "Atkinson Hyperlegible", 0u8)
+    }
+    let ui_face = if ui_ok { FACE_UI_REGULAR } else { ui.FACE_REGULAR }
+
+    let mono_ok = false
+    if !config.mono_font_path.is_empty() {
+        mono_ok = sh.font(FACE_MONO_REGULAR, config.mono_font_path, 0u8)
+    }
+    if !mono_ok {
+        mono_ok = sh.font(FACE_MONO_REGULAR, "Atkinson Hyperlegible Mono", 0u8)
+    }
+    let mono_face = if mono_ok { FACE_MONO_REGULAR } else { ui.FACE_TABULAR_MONO }
+
+    let _ = sh.font_features(ui_face, "tnum")
+    let _ = sh.font_features(mono_face, "tnum")
+    FontSet { ui_face, mono_face }
+}

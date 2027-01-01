@@ -1,0 +1,188 @@
+/// Pure, zero-allocation formatting helpers (`caps: []`) matching OTel Desktop Viewer data conventions:
+/// `[count]` bracketed counters, `numeric (label)` enum pairs, duration units, and `TimeWindow` labels.
+namespace ui_kit
+
+/// Appends `n` with ASCII thousands grouping (`1,420`) into `out` without allocating when `out` has capacity.
+pub fn push_u64_commas(mut out: str, n: u64) {
+    if n < 1000u64 {
+        std.text.push_u64(mut out, n)
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let v = n
+    while v > 0u64 {
+        digits[len] = '0' + (v % 10u64).to_u8()
+        v = v / 10u64
+        len += 1u64
+    }
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        let ch = digits[i]
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+        if i > 0u64 && (i % 3u64) == 0u64 {
+            out.push_byte(',')
+        }
+    }
+}
+
+/// Appends a bracketed counter (`[248]`, `[1,420]`) matching `PrimaryNavigation` / `DetailBubble`.
+pub fn push_bracket_count(mut out: str, count: u64) {
+    out.push_byte('[')
+    push_u64_commas(mut out, count)
+    out.push_byte(']')
+}
+
+/// Formats a bracketed counter (`[248]`, `[1,420]`).
+pub fn format_bracket_count(count: u64) -> str {
+    let out = std.text.with_capacity(16u64)
+    push_bracket_count(mut out, count)
+    out
+}
+
+/// Appends an enum / semantic `numeric (label)` pair (e.g. `2 (Error)`, `13 (WARN)`).
+/// Leaves bare `numeric` untouched if `label` is empty so no empty `()` is invented.
+pub fn push_value_pair(mut out: str, numeric: str, label: str) {
+    out.push(numeric)
+    if !label.is_empty() {
+        out.push(" (")
+        out.push(label)
+        out.push_byte(')')
+    }
+}
+
+/// Formats an enum / semantic `numeric (label)` pair (e.g. `2 (Error)`, `13 (WARN)`).
+pub fn format_value_pair(numeric: str, label: str) -> str {
+    let cap = numeric.len() + if label.is_empty() { 0u64 } else { label.len() + 3u64 }
+    let out = std.text.with_capacity(cap)
+    push_value_pair(mut out, numeric, label)
+    out
+}
+
+/// Appends a decimal number scaled with 1 fractional digit (`14.2`) using pure integer math.
+priv fn push_tenths(mut out: str, whole: u64, tenths: u64) {
+    std.text.push_u64(mut out, whole)
+    out.push_byte('.')
+    out.push_byte('0' + (tenths % 10u64).to_u8())
+}
+
+/// Appends a human-readable duration from nanoseconds (`840 ns`, `12.4 µs`, `14.2 ms`, `1.25 s`).
+pub fn push_duration_ns(mut out: str, nanos: u64) {
+    if nanos < 1_000u64 {
+        std.text.push_u64(mut out, nanos)
+        out.push(" ns")
+    } else if nanos < 1_000_000u64 {
+        // Round to nearest 0.1 us (100 ns) without overflowing u64.
+        let tenths = (nanos + 50u64) / 100u64
+        if tenths >= 10_000u64 {
+            out.push("1.0 ms")
+        } else {
+            push_tenths(mut out, tenths / 10u64, tenths % 10u64)
+            out.push(" µs")
+        }
+    } else if nanos < 1_000_000_000u64 {
+        let tenths = (nanos + 50_000u64) / 100_000u64
+        if tenths >= 10_000u64 {
+            out.push("1.0 s")
+        } else {
+            push_tenths(mut out, tenths / 10u64, tenths % 10u64)
+            out.push(" ms")
+        }
+    } else {
+        let hundredths = (nanos / 10_000_000u64) + if (nanos % 10_000_000u64) >= 5_000_000u64 { 1u64 } else { 0u64 }
+        let whole = hundredths / 100u64
+        let frac = hundredths % 100u64
+        std.text.push_u64(mut out, whole)
+        out.push_byte('.')
+        out.push_byte('0' + (frac / 10u64).to_u8())
+        out.push_byte('0' + (frac % 10u64).to_u8())
+        out.push(" s")
+    }
+}
+
+/// Formats a nanosecond duration (`14.2 ms`).
+pub fn format_duration_ns(nanos: u64) -> str {
+    let out = std.text.with_capacity(16u64)
+    push_duration_ns(mut out, nanos)
+    out
+}
+
+/// Appends a duration paired with an optional semantic qualifier (e.g. `14.2 ms (p95)`).
+pub fn push_duration_pair(mut out: str, nanos: u64, label: str) {
+    push_duration_ns(mut out, nanos)
+    if !label.is_empty() {
+        out.push(" (")
+        out.push(label)
+        out.push_byte(')')
+    }
+}
+
+/// Formats a duration paired with an optional semantic qualifier.
+pub fn format_duration_pair(nanos: u64, label: str) -> str {
+    let out = std.text.with_capacity(24u64 + label.len())
+    push_duration_pair(mut out, nanos, label)
+    out
+}
+
+/// Appends a trace badge summary matching `SignalBadges.svelte` (`[2 err | 14 spans]` or `[1 span]`).
+pub fn push_trace_summary(mut out: str, span_count: u64, error_count: u64) {
+    out.push_byte('[')
+    if error_count > 0u64 {
+        push_u64_commas(mut out, error_count)
+        out.push(" err | ")
+    }
+    push_u64_commas(mut out, span_count)
+    if span_count == 1u64 {
+        out.push(" span]")
+    } else {
+        out.push(" spans]")
+    }
+}
+
+/// Formats a trace badge summary (`[2 err | 14 spans]`).
+pub fn format_trace_summary(span_count: u64, error_count: u64) -> str {
+    let out = std.text.with_capacity(28u64)
+    push_trace_summary(mut out, span_count, error_count)
+    out
+}
+
+/// Appends a concise `shell_state.TimeWindow` readout matching `DateTimeFilter.svelte`.
+pub fn push_time_window_label(mut out: str, window: shell_state.TimeWindow) {
+    match window {
+        .All { .. } => out.push("All time")
+        .Relative { preset, .. } => {
+            out.push("Last ")
+            out.push(preset.label())
+        }
+        .Latest { preset } => {
+            out.push("Latest ")
+            out.push(preset.label())
+        }
+        .Frozen { .. } => out.push("Frozen range")
+    }
+}
+
+/// Formats a `shell_state.TimeWindow` readout (`Last 1 hr`, `All time`, `Latest 15 min`, `Frozen range`).
+pub fn format_time_window_label(window: shell_state.TimeWindow) -> str {
+    let out = std.text.with_capacity(20u64)
+    push_time_window_label(mut out, window)
+    out
+}
+
+/// Maps an OpenTelemetry log `severityNumber` to its semantic `StatusDotKind` (matching `log-severity.ts`).
+pub fn severity_status_dot(severity_number: u8) -> StatusDotKind {
+    if severity_number == 0u8 || severity_number <= 4u8 {
+        .Unset
+    } else if severity_number <= 8u8 {
+        .Ok
+    } else if severity_number <= 12u8 {
+        .Info
+    } else if severity_number <= 16u8 {
+        .Warning
+    } else {
+        .Error
+    }
+}
