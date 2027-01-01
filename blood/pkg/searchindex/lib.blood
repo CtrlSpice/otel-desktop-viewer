@@ -2193,7 +2193,12 @@ priv fn owner_code_of(owner: str) -> u8 {
     else if owner == "metric" { 6u8 }
     else if owner == "datapoint" { 7u8 }
     else if owner == "exemplar" { 8u8 }
-    else { 9u8 }
+    else if owner == "experiment" { 9u8 }
+    else if owner == "case" { 10u8 }
+    else if owner == "result" { 11u8 }
+    else if owner == "grade" { 12u8 }
+    else if owner == "step" { 13u8 }
+    else { 14u8 }
 }
 
 priv fn kind_code_of(kind: str) -> u8 {
@@ -2810,6 +2815,38 @@ pub fn PlanBuilder.add_exemplar(
         scope_ref: "",
         root_uuid: m_id,
         entries: move entries,
+    })
+}
+
+/// Adds an `EvalSearchObject` into a `PlanBuilder` for batch search catalogue persistence.
+pub fn PlanBuilder.add_eval_object(mut b: PlanBuilder, o: EvalSearchObject) {
+    if b.owner_ids.contains_str(o.ref_key) {
+        return
+    }
+    let entries: Vec<CatalogueEntry> = Vec.with_capacity<CatalogueEntry>(o.entries.len())
+    for i in 0u64..o.entries.len() {
+        let e: view EvalSearchEntry = o.entries.items.get(i)
+        let pid = intern_eval_path(mut b.path_arena, e.path)
+        entries.push(CatalogueEntry {
+            path_id: pid
+            kind: e.kind.clone()
+            text: e.text.clone()
+            identity: e.identity.clone()
+            is_container: e.is_container
+            is_attribute: e.is_attribute
+        })
+    }
+    b.add_object(CatalogueObject {
+        ref_key: o.ref_key.clone()
+        signal: o.signal.clone()
+        owner: o.owner.clone()
+        root_key: o.root_key.clone()
+        record_key: o.record_key.clone()
+        parent_ref: o.parent_ref.clone()
+        resource_ref: ""
+        scope_ref: ""
+        root_uuid: o.root_uuid
+        entries: move entries
     })
 }
 

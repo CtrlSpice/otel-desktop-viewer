@@ -1,0 +1,117 @@
+namespace eval_import_io
+
+/// Detects the container format of `raw_path`, streams bounded chunks through the matching
+/// pure mapper into `session.Coordinator.ingest_eval_batch`, and records upfront container
+/// failures into `ingest_rejections` (100% Go `evals.ImportPath` parity).
+pub fn import_path(
+    coord: session.Coordinator
+    raw_path: str
+    policy: redaction.Policy
+    options: ImportOptions
+) -> ImportSummary needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { IoImportError } {
+    if try { check_pre_detect_file_bounds(raw_path)? } is .Err(e) {
+        let _ = try { coord.record_eval_container_failure(1u64)? }
+        fail e
+    }
+    let format = match try { detect_path_format(raw_path)? } {
+        .Err(e) => {
+            let _ = try { coord.record_eval_container_failure(1u64)? }
+            fail e
+        }
+        .Ok(f) => f
+    }
+    if !format.is_evals_format() {
+        let _ = try { coord.record_eval_container_failure(1u64)? }
+        fail io_container_err("unsupported Evals input format \"${format.as_str()}\"")
+    }
+
+    let explicit_display = options.display_name.trim().clone()
+    let is_dir = format == .HarborDir
+    let stem = if !explicit_display.is_empty() {
+        eval_import.derive_display_stem_for_path(explicit_display, is_dir)
+    } else {
+        eval_import.derive_display_stem_for_path(raw_path, is_dir)
+    }
+
+    let em = new_eval_batch_emitter(coord.share(), policy, format)
+    let run_res: Result<(), IoImportError> = try {
+        dispatch_format_import(mut em, format, raw_path, stem, explicit_display, options.recorded_source_path)?
+    }
+    let (summary, ingested_any) = release_eval_batch_emitter(move em)
+    summary.experiments = summary.experiment_ids.len()
+    match run_res {
+        .Err(e) => {
+            if !ingested_any && e.is_container_error() && !e.is_already_recorded() {
+                let _ = try { coord.record_eval_container_failure(1u64)? }
+            }
+            fail e
+        }
+        .Ok(_) => move summary
+    }
+}
+
+priv fn dispatch_format_import(
+    mut em: EvalBatchEmitter
+    format: eval_import.SourceFormat
+    raw_path: str
+    stem: str
+    explicit_display: str
+    source_path: Option<str>
+) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { IoImportError } {
+    match format {
+        .HarborDir => stream_harbor_dir(mut em, raw_path, stem, explicit_display, source_path)?
+
+        .HarborFile => {
+            let (raw, info) = read_regular_file_bounded(raw_path, MAX_SINGLE_JSON_FILE_BYTES)?
+            let doc = eval_import.decode_json_eval_value(raw.view_of()) catch { e => fail from_eval_err(e) }
+            let batches = eval_import.map_harbor_single_document(doc, stem, source_path, mod_time_nanos(info.modified)) catch { e => fail from_eval_err(e) }
+            for i in 0u64..batches.len() {
+                emit_eval_batch(mut em, batches.items.get(i).clone())?
+            }
+        }
+
+        .PromptfooSQLite => stream_promptfoo_sqlite(mut em, raw_path, stem, source_path)?
+
+        .PromptfooJSON => {
+            let (raw, info) = read_regular_file_bounded(raw_path, MAX_SINGLE_JSON_FILE_BYTES)?
+            let doc = eval_import.decode_json_eval_value(raw.view_of()) catch { e => fail from_eval_err(e) }
+            let batches = eval_import.map_promptfoo_document(doc, stem, source_path, mod_time_nanos(info.modified)) catch { e => fail from_eval_err(e) }
+            for i in 0u64..batches.len() {
+                emit_eval_batch(mut em, batches.items.get(i).clone())?
+            }
+        }
+
+        .PromptfooJSONL => stream_promptfoo_jsonl(mut em, raw_path, stem, source_path)?
+
+        .InspectArchive => stream_inspect_archive(mut em, raw_path, stem, source_path)?
+
+        .InspectSQLite => stream_inspect_sqlite(mut em, raw_path, stem, source_path)?
+
+        .InspectJSON => {
+            let (raw, info) = read_regular_file_bounded(raw_path, MAX_SINGLE_JSON_FILE_BYTES)?
+            let doc = eval_import.decode_json_eval_value(raw.view_of()) catch { e => fail from_eval_err(e) }
+            let batch = eval_import.map_inspect_document(doc, stem, source_path, mod_time_nanos(info.modified)) catch { e => fail from_eval_err(e) }
+            emit_eval_batch(mut em, move batch)?
+        }
+
+        .Parquet => stream_generic_parquet(mut em, raw_path, stem, source_path)?
+
+        .GenericJSON => {
+            let (raw, info) = read_regular_file_bounded(raw_path, MAX_SINGLE_JSON_FILE_BYTES)?
+            let is_arr = eval_import.peek_json_root_is_array(raw.view_of()) catch { e => fail from_eval_err(e) }
+            if is_arr {
+                stream_generic_json_array(mut em, raw_path, stem, source_path)?
+            } else {
+                let doc = eval_import.decode_json_eval_value(raw.view_of()) catch { e => fail from_eval_err(e) }
+                let batches = eval_import.map_generic_json_document(doc, stem, source_path, mod_time_nanos(info.modified)) catch { e => fail from_eval_err(e) }
+                for i in 0u64..batches.len() {
+                    emit_eval_batch(mut em, batches.items.get(i).clone())?
+                }
+            }
+        }
+
+        .GenericJSONL => stream_generic_jsonl(mut em, raw_path, stem, source_path)?
+
+        _ => fail io_container_err("unsupported Evals format \"${format.as_str()}\"")
+    }
+}

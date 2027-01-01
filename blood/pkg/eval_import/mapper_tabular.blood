@@ -1,0 +1,611 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) Tabular / Generic JSON / JSONL / Parquet mapper.
+// Exact 100% parity with Go `desktopexporter/internal/store/evals/mapper_tabular.go`.
+
+@derive(Eq, Hash, Show)
+pub struct TabularExpGroupKey {
+    pub evaluation: str
+    pub name: str
+    pub source: str
+    pub source_eval_id: str
+    pub model: str
+    pub agent: str
+    pub prompt_variant: str
+}
+
+impl std.SipHash for TabularExpGroupKey {
+    fn sip_hash(x: TabularExpGroupKey, key: std.crypto.SipKey) -> u64 {
+        let h = std.crypto.Sha256.new()
+        let sep: [u8; 1] = [0u8]
+        h.update(x.evaluation)
+        h.update(sep)
+        h.update(x.name)
+        h.update(sep)
+        h.update(x.source)
+        h.update(sep)
+        h.update(x.source_eval_id)
+        h.update(sep)
+        h.update(x.model)
+        h.update(sep)
+        h.update(x.agent)
+        h.update(sep)
+        h.update(x.prompt_variant)
+        let d = h.finish()
+        key.hash13(d)
+    }
+}
+
+pub fn is_reserved_tabular_row_key(k: str) -> bool {
+    k == "evaluation" || k == "experiment" || k == "experiment_name" || k == "source"
+        || k == "source_eval_id" || k == "eval_id" || k == "run_id"
+        || k == "model" || k == "agent" || k == "prompt_variant"
+        || k == "case_id" || k == "source_case_id" || k == "task_id" || k == "sample_id" || k == "example_id"
+        || k == "case_name" || k == "case_metadata" || k == "case"
+        || k == "input" || k == "prompt" || k == "question" || k == "messages" || k == "query"
+        || k == "target" || k == "expected" || k == "ground_truth" || k == "reference" || k == "ideal"
+        || k == "result_id" || k == "source_result_id" || k == "repeat_index" || k == "repeat" || k == "attempt"
+        || k == "ordinal" || k == "row_index"
+        || k == "status" || k == "error" || k == "error_message"
+        || k == "output" || k == "response" || k == "completion" || k == "answer" || k == "prediction"
+        || k == "observed_timestamp" || k == "timestamp"
+        || k == "start_time" || k == "started_at" || k == "end_time" || k == "finished_at" || k == "completed_at"
+        || k == "duration_ns" || k == "duration_ms" || k == "latency_ms" || k == "duration_s" || k == "duration_sec" || k == "duration"
+        || k == "input_tokens" || k == "prompt_tokens" || k == "output_tokens" || k == "completion_tokens" || k == "total_tokens"
+        || k == "cost" || k == "cost_currency" || k == "currency"
+        || k == "trace_id" || k == "span_id"
+        || k == "score" || k == "passed" || k == "explanation" || k == "grader" || k == "grades" || k == "scores"
+        || k == "steps" || k == "tool_calls" || k == "extras"
+}
+
+pub fn extract_span_link(v: EvalValue) -> (Option<str>, Option<u64>) {
+    if !v.is_recorded() || v.is_null() {
+        return (.None, .None)
+    }
+    if opt_string(v) is .Some(s) {
+        return (.Some(move s), .None)
+    }
+    if opt_uint64(v) is .Some(u) {
+        return (.None, .Some(u))
+    }
+    (.None, .None)
+}
+
+pub fn first_non_empty_str_opt(a: Option<str>, b: str) -> str {
+    if a is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    b.trim()
+}
+
+pub fn parse_flexible_duration(v: EvalValue) -> Option<u64> {
+    if opt_uint64(v.field1("duration_ns")) is .Some(d) {
+        return .Some(d)
+    }
+    if parse_millis_to_nanos(v.field(["duration_ms", "latency_ms"])) is .Some(d) {
+        return .Some(d)
+    }
+    if parse_seconds_to_nanos(v.field(["duration_s", "duration_sec"])) is .Some(d) {
+        return .Some(d)
+    }
+    opt_uint64(v.field1("duration"))
+}
+
+pub fn sorted_eval_map_keys(entries: [EvalMapEntry]) -> Vec<u64> {
+    sorted_unique_eval_map_indices(entries)
+}
+
+pub fn copy_eval_map_without(entries: [EvalMapEntry], excluded: [str]) -> EvalValue {
+    if entries.len == 0u64 {
+        return .Unrecorded
+    }
+    let out: Vec<EvalMapEntry> = []
+    let indices = sorted_unique_eval_map_indices(entries)
+    for i in 0u64..indices.len() {
+        let e = entries[indices.items.get(i)]
+        if !e.value.is_recorded() {
+            continue
+        }
+        let skip = false
+        for j in 0u64..excluded.len {
+            if excluded[j] == e.key {
+                skip = true
+                break
+            }
+        }
+        if !skip {
+            out.push(EvalMapEntry { key: e.key.clone(), value: e.value.clone() })
+        }
+    }
+    if out.is_empty() { .Unrecorded } else { .Map(move out) }
+}
+
+pub fn map_generic_json_document(
+    doc: EvalValue
+    file_stem: str
+    source_path: Option<str>
+    observed_nanos: u64
+) -> Vec<RawEvalBatch> fails { ImportError } {
+    if !(doc is .Map(_)) {
+        fail ImportError.InvalidContainer { message: "expected JSON object" }
+    }
+    let eval_raw = first_non_empty_str_opt(
+        opt_string(doc.field(["evaluation", "suite", "benchmark", "dataset"])),
+        file_stem
+    )
+    let evaluation = if eval_raw.is_empty() { "json" } else { move eval_raw }
+    let exp_name = first_non_empty_str_opt(
+        opt_string(doc.field(["name", "experiment", "experiment_name"])),
+        evaluation
+    )
+    let src = first_non_empty_str_opt(opt_string(doc.field1("source")), "json")
+    let eval_id = clean_optional_id(opt_string(doc.field(["source_eval_id", "eval_id", "run_id"])))
+    let model = opt_string(doc.field1("model"))
+    let agent = opt_string(doc.field1("agent"))
+    let variant = opt_string(doc.field1("prompt_variant"))
+    let config = doc.non_null_field1("config")
+    let meta = doc.non_null_field1("metadata")
+
+    let start = parse_timestamp_nanos(doc.field(["start_time", "started_at"]))
+    let end = parse_timestamp_nanos(doc.field(["end_time", "finished_at", "completed_at"]))
+    let dur: Option<u64> = match parse_flexible_duration(doc) {
+        .Some(d) => .Some(d)
+        .None => compute_duration(start, end)
+    }
+    let obs: u64 = observed_nanos
+    if parse_timestamp_nanos(doc.field(["observed_timestamp", "timestamp"])) is .Some(eo) {
+        if eo > 0u64 { obs = eo }
+    } else if end is .Some(en) {
+        if en > 0u64 { obs = en }
+    }
+
+    let summary_grades = parse_tabular_grades_field(doc.field1("summary_grades"))
+    let planned_cases = parse_tabular_cases_field(doc.field1("cases"))
+
+    let rows_val = doc.field(["results", "rows", "data"])
+    let has_envelope = doc.field(["cases", "results", "rows", "data", "summary_grades", "config"]).is_recorded()
+    let (span_hex, span_num) = extract_span_link(doc.field1("span_id"))
+
+    if rows_val.as_array() is .Some(items) {
+        if items.is_empty() {
+            return [RawEvalBatch {
+                evaluation: move evaluation
+                name: move exp_name
+                source: move src
+                source_eval_id: move eval_id
+                source_path: source_path.clone()
+                model: move model
+                agent: move agent
+                prompt_variant: move variant
+                config: move config
+                metadata: move meta
+                observed_timestamp: obs
+                start_time: start
+                end_time: end
+                duration: dur
+                input_tokens: opt_uint64(doc.field(["input_tokens", "prompt_tokens"]))
+                output_tokens: opt_uint64(doc.field(["output_tokens", "completion_tokens"]))
+                total_tokens: opt_uint64(doc.field1("total_tokens"))
+                cost: opt_float64(doc.field1("cost"))
+                cost_currency: opt_string(doc.field(["cost_currency", "currency"]))
+                trace_id: opt_string(doc.field1("trace_id"))
+                span_id_hex: move span_hex
+                span_id: span_num
+                summary_grades: move summary_grades
+                cases: move planned_cases
+                results: []
+            }]
+        }
+        let defaults = TabularExpGroupKey {
+            evaluation: evaluation.clone()
+            name: exp_name.clone()
+            source: src.clone()
+            source_eval_id: deref_trim_opt(eval_id)
+            model: deref_trim_opt(model)
+            agent: deref_trim_opt(agent)
+            prompt_variant: deref_trim_opt(variant)
+        }
+        let batches = map_tabular_values_to_batches(items.view_of(), 0u64, defaults, source_path, obs)
+        for i in 0u64..batches.len() {
+            batches[i].config = config.clone()
+            batches[i].metadata = meta.clone()
+            batches[i].start_time = start
+            batches[i].end_time = end
+            batches[i].duration = dur
+            batches[i].cases = planned_cases.clone()
+        }
+        if batches.len() == 1u64 {
+            batches[0].summary_grades = move summary_grades
+            batches[0].input_tokens = opt_uint64(doc.field(["input_tokens", "prompt_tokens"]))
+            batches[0].output_tokens = opt_uint64(doc.field(["output_tokens", "completion_tokens"]))
+            batches[0].total_tokens = opt_uint64(doc.field1("total_tokens"))
+            batches[0].cost = opt_float64(doc.field1("cost"))
+            batches[0].cost_currency = opt_string(doc.field(["cost_currency", "currency"]))
+            batches[0].trace_id = opt_string(doc.field1("trace_id"))
+            batches[0].span_id_hex = move span_hex
+            batches[0].span_id = span_num
+        }
+        return batches
+    }
+
+    if has_envelope && !doc.field(["input", "prompt", "question", "output", "score", "passed"]).is_recorded() {
+        return [RawEvalBatch {
+            evaluation: move evaluation
+            name: move exp_name
+            source: move src
+            source_eval_id: move eval_id
+            source_path: source_path.clone()
+            model: move model
+            agent: move agent
+            prompt_variant: move variant
+            config: move config
+            metadata: move meta
+            observed_timestamp: obs
+            start_time: start
+            end_time: end
+            duration: dur
+            input_tokens: opt_uint64(doc.field(["input_tokens", "prompt_tokens"]))
+            output_tokens: opt_uint64(doc.field(["output_tokens", "completion_tokens"]))
+            total_tokens: opt_uint64(doc.field1("total_tokens"))
+            cost: opt_float64(doc.field1("cost"))
+            cost_currency: opt_string(doc.field(["cost_currency", "currency"]))
+            trace_id: opt_string(doc.field1("trace_id"))
+            span_id_hex: move span_hex
+            span_id: span_num
+            summary_grades: move summary_grades
+            cases: move planned_cases
+            results: []
+        }]
+    }
+
+    let defaults = TabularExpGroupKey {
+        evaluation: move evaluation
+        name: move exp_name
+        source: move src
+        source_eval_id: deref_trim_opt(eval_id)
+        model: deref_trim_opt(model)
+        agent: deref_trim_opt(agent)
+        prompt_variant: deref_trim_opt(variant)
+    }
+    map_tabular_values_to_batches([doc.clone()], 0u64, defaults, source_path, obs)
+}
+
+pub fn map_tabular_values_to_batches(
+    items: [EvalValue]
+    base_ord: u64
+    defaults: TabularExpGroupKey
+    source_path: Option<str>
+    obs: u64
+) -> Vec<RawEvalBatch> {
+    let order: Vec<TabularExpGroupKey> = []
+    let group_idx: std.SecureMap<TabularExpGroupKey, u64> = std.SecureMap.with_key<TabularExpGroupKey, u64>(eval_sip_key())
+    let groups: Vec<Vec<RawResultInput>> = []
+    for i in 0u64..items.len {
+        let ord = base_ord + i
+        let (key, res) = map_tabular_row(items[i], ord, defaults, obs)
+        match group_idx.get_cloned(key) {
+            .Some(gidx) => {
+                groups[gidx].push(move res)
+            }
+            .None => {
+                let gidx = groups.len()
+                group_idx.insert(key.clone(), gidx)
+                order.push(move key)
+                let v: Vec<RawResultInput> = [move res]
+                groups.push(move v)
+            }
+        }
+    }
+    let batches: Vec<RawEvalBatch> = Vec.with_capacity<RawEvalBatch>(order.len())
+    for i in 0u64..order.len() {
+        let k: view TabularExpGroupKey = order.items.get(i)
+        let res_list = std.mem.replace(mut groups[i], [])
+        batches.push(RawEvalBatch {
+            evaluation: k.evaluation.clone()
+            name: k.name.clone()
+            source: k.source.clone()
+            source_eval_id: opt_non_empty(k.source_eval_id)
+            source_path: source_path.clone()
+            model: opt_non_empty(k.model)
+            agent: opt_non_empty(k.agent)
+            prompt_variant: opt_non_empty(k.prompt_variant)
+            observed_timestamp: obs
+            results: move res_list
+        })
+    }
+    batches
+}
+
+pub fn map_tabular_row(
+    row: EvalValue
+    default_ord: u64
+    defaults: TabularExpGroupKey
+    default_obs: u64
+) -> (TabularExpGroupKey, RawResultInput) {
+    if !(row is .Map(_)) {
+        return (defaults.clone(), RawResultInput {
+            ordinal: .Some(default_ord)
+            row_error: .Some("tabular evaluation row must be an object")
+        })
+    }
+
+    let key = defaults.clone()
+    if opt_string(row.field1("evaluation")) is .Some(s) {
+        key.evaluation = move s
+    }
+    if opt_string(row.field(["experiment", "experiment_name"])) is .Some(s) {
+        key.name = move s
+    } else if key.evaluation != defaults.evaluation && defaults.name == defaults.evaluation {
+        key.name = key.evaluation.clone()
+    }
+    if opt_string(row.field1("source")) is .Some(s) {
+        key.source = move s
+    }
+    if opt_string(row.field(["source_eval_id", "eval_id", "run_id"])) is .Some(s) {
+        key.source_eval_id = move s
+    }
+    if opt_string(row.field1("model")) is .Some(s) {
+        key.model = move s
+    }
+    if opt_string(row.field1("agent")) is .Some(s) {
+        key.agent = move s
+    }
+    if opt_string(row.field1("prompt_variant")) is .Some(s) {
+        key.prompt_variant = move s
+    }
+    if key.name == defaults.name && !key.model.is_empty() && defaults.model.is_empty() && key.source_eval_id.is_empty() {
+        key.name = "${defaults.name} (${key.model})"
+    }
+
+    let nested_case = row.field1("case")
+    let id_val = first_recorded([
+        row.non_null_field(["source_case_id", "case_id", "task_id", "sample_id", "example_id"]),
+        nested_case.non_null_field(["source_case_id", "id", "case_id"]),
+    ])
+    let source_case_id: Option<str> = .None
+    let case_ord: Option<u64> = .None
+    match id_val {
+        .String(_) => source_case_id = clean_optional_id(opt_string(id_val))
+        .Int64(_) => case_ord = opt_uint64(id_val)
+        .Uint64(_) => case_ord = opt_uint64(id_val)
+        .Float64(_) => case_ord = opt_uint64(id_val)
+        _ => {}
+    }
+
+    let ord = opt_uint64(row.field(["ordinal", "row_index"])) ?? default_ord
+    if (source_case_id is .None) && (case_ord is .None) {
+        case_ord = .Some(ord)
+    }
+
+    let case_input = RawCaseInput {
+        source_case_id: move source_case_id
+        ordinal: case_ord
+        name: first_string([row.field1("case_name"), nested_case.field1("name")])
+        input: first_present([
+            row.field(["input", "prompt", "question", "messages", "query"]),
+            nested_case.field1("input"),
+        ])
+        target: first_present([
+            row.field(["target", "expected", "ground_truth", "reference", "ideal"]),
+            nested_case.field1("target"),
+        ])
+        metadata: first_recorded([
+            row.non_null_field1("case_metadata"),
+            nested_case.non_null_field1("metadata"),
+        ])
+    }
+
+    let start = parse_timestamp_nanos(row.field(["start_time", "started_at"]))
+    let end = parse_timestamp_nanos(row.field(["end_time", "finished_at", "completed_at"]))
+    let dur: Option<u64> = match parse_flexible_duration(row) {
+        .Some(d) => .Some(d)
+        .None => compute_duration(start, end)
+    }
+    let obs = parse_timestamp_nanos(row.field(["observed_timestamp", "timestamp"]))
+    if obs is .None {
+        obs = end
+    }
+    if (obs is .None) && default_obs > 0u64 {
+        obs = .Some(default_obs)
+    }
+
+    let err_msg = opt_string(row.field(["error_message", "error"]))
+    let status = opt_string(row.field1("status"))
+    if (status is .None) && (err_msg is .Some(_)) {
+        status = .Some("error")
+    }
+
+    let cost = opt_float64(row.non_null_field1("cost"))
+    let cost_curr = opt_string(row.field(["cost_currency", "currency"]))
+    let grades = extract_tabular_row_grades(row)
+    let steps = extract_tabular_row_steps(row.field(["steps", "tool_calls"]))
+    let (span_hex, span_num) = extract_span_link(row.non_null_field1("span_id"))
+
+    let extra_entries: Vec<EvalMapEntry> = []
+    if row.field1("extras").as_map() is .Some(exp_ex) {
+        for i in 0u64..exp_ex.len() {
+            let e: view EvalMapEntry = exp_ex.items.get(i)
+            eval_map_set(mut extra_entries, e.key, e.value.clone())
+        }
+    }
+    if row.as_map() is .Some(rmap) {
+        let indices = sorted_unique_eval_map_indices(rmap.view_of())
+        for i in 0u64..indices.len() {
+            let e: view EvalMapEntry = rmap.items.get(indices.items.get(i))
+            if is_reserved_tabular_row_key(e.key) || !e.value.is_recorded() || e.value.is_null() {
+                continue
+            }
+            eval_map_set(mut extra_entries, e.key, e.value.clone())
+        }
+    }
+    let extras: EvalValue = if extra_entries.is_empty() { .Unrecorded } else { .Map(move extra_entries) }
+
+    (
+        move key,
+        RawResultInput {
+            case_input: move case_input
+            source_result_id: clean_optional_id(opt_string(row.field(["source_result_id", "result_id"])))
+            repeat_index: opt_uint64(row.field(["repeat_index", "repeat", "attempt"]))
+            ordinal: .Some(ord)
+            status: move status
+            error_message: move err_msg
+            output: row.field(["output", "response", "completion", "answer", "prediction"])
+            observed_timestamp: obs
+            start_time: start
+            end_time: end
+            duration: dur
+            input_tokens: opt_uint64(row.field(["input_tokens", "prompt_tokens"]))
+            output_tokens: opt_uint64(row.field(["output_tokens", "completion_tokens"]))
+            total_tokens: opt_uint64(row.field1("total_tokens"))
+            cost: cost
+            cost_currency: move cost_curr
+            trace_id: opt_string(row.field1("trace_id"))
+            span_id_hex: move span_hex
+            span_id: span_num
+            extras: move extras
+            grades: move grades
+            steps: move steps
+        }
+    )
+}
+
+priv fn extract_tabular_row_grades(row: EvalValue) -> Vec<RawGradeInput> {
+    let grades = parse_tabular_grades_field(row.field1("grades"))
+    if row.field1("scores").as_map() is .Some(scores_map) {
+        let indices = sorted_unique_eval_map_indices(scores_map.view_of())
+        for i in 0u64..indices.len() {
+            let e: view EvalMapEntry = scores_map.items.get(indices.items.get(i))
+            if e.value is .Map(_) {
+                grades.push(RawGradeInput {
+                    name: .Some(e.key.clone())
+                    grader: opt_string(e.value.field1("grader"))
+                    passed: opt_bool(e.value.field(["passed", "pass"]))
+                    score: opt_float64(e.value.non_null_field(["score", "value"]))
+                    explanation: opt_string(e.value.field(["explanation", "reason"]))
+                })
+            } else if opt_float64(e.value) is .Some(s) {
+                grades.push(RawGradeInput { name: .Some(e.key.clone()), score: .Some(s) })
+            } else if opt_bool(e.value) is .Some(b) {
+                grades.push(RawGradeInput { name: .Some(e.key.clone()), passed: .Some(b) })
+            }
+        }
+    }
+    let score = opt_float64(row.non_null_field1("score"))
+    let passed = opt_bool(row.non_null_field1("passed"))
+    let explanation = opt_string(row.field1("explanation"))
+    let grader = opt_string(row.field1("grader"))
+    if grades.is_empty() && ((score is .Some(_)) || (passed is .Some(_)) || (explanation is .Some(_))) {
+        grades.push(RawGradeInput {
+            name: .Some("score")
+            grader: move grader
+            passed: passed
+            score: score
+            explanation: move explanation
+        })
+    }
+    grades
+}
+
+priv fn parse_tabular_grades_field(v: EvalValue) -> Vec<RawGradeInput> {
+    let .Some(arr) = v.as_array() else { return [] }
+    let out: Vec<RawGradeInput> = Vec.with_capacity<RawGradeInput>(arr.len())
+    for i in 0u64..arr.len() {
+        let g: view EvalValue = arr.items.get(i)
+        if !(g is .Map(_)) { continue }
+        let (span_hex, span_num) = extract_span_link(g.non_null_field1("span_id"))
+        out.push(RawGradeInput {
+            source_grade_id: clean_optional_id(opt_string(g.field(["source_grade_id", "id"])))
+            name: opt_string(g.field1("name"))
+            grader: opt_string(g.field1("grader"))
+            passed: opt_bool(g.field(["passed", "pass"]))
+            score: opt_float64(g.non_null_field(["score", "value"]))
+            explanation: opt_string(g.field(["explanation", "reason"]))
+            trace_id: opt_string(g.field1("trace_id"))
+            span_id_hex: move span_hex
+            span_id: span_num
+            observed_timestamp: parse_timestamp_nanos(g.field(["observed_timestamp", "timestamp"]))
+            extras: g.non_null_field1("extras")
+        })
+    }
+    out
+}
+
+priv fn parse_tabular_cases_field(v: EvalValue) -> Vec<RawCaseInput> {
+    let .Some(arr) = v.as_array() else { return [] }
+    let out: Vec<RawCaseInput> = Vec.with_capacity<RawCaseInput>(arr.len())
+    for i in 0u64..arr.len() {
+        let c: view EvalValue = arr.items.get(i)
+        if !(c is .Map(_)) { continue }
+        let id_val = c.non_null_field(["source_case_id", "id", "case_id"])
+        let src_id: Option<str> = .None
+        let ord: Option<u64> = .None
+        match id_val {
+            .String(_) => src_id = clean_optional_id(opt_string(id_val))
+            .Int64(_) => ord = opt_uint64(id_val)
+            .Uint64(_) => ord = opt_uint64(id_val)
+            .Float64(_) => ord = opt_uint64(id_val)
+            _ => {}
+        }
+        if ord is .None {
+            ord = opt_uint64(c.field1("ordinal"))
+        }
+        if (src_id is .None) && (ord is .None) {
+            ord = .Some(i)
+        }
+        out.push(RawCaseInput {
+            source_case_id: move src_id
+            ordinal: ord
+            name: opt_string(c.field1("name"))
+            input: c.field(["input", "prompt", "question"])
+            target: c.field(["target", "expected"])
+            metadata: c.non_null_field1("metadata")
+        })
+    }
+    out
+}
+
+priv fn extract_tabular_row_steps(v: EvalValue) -> Vec<RawStepInput> {
+    let .Some(arr) = v.as_array() else { return [] }
+    let out: Vec<RawStepInput> = Vec.with_capacity<RawStepInput>(arr.len())
+    for i in 0u64..arr.len() {
+        let s: view EvalValue = arr.items.get(i)
+        if !(s is .Map(_)) { continue }
+        let ord = opt_uint64(s.field1("ordinal")) ?? i
+        let (span_hex, span_num) = extract_span_link(s.non_null_field1("span_id"))
+        let start = parse_timestamp_nanos(s.field(["start_time", "started_at"]))
+        let end = parse_timestamp_nanos(s.field(["end_time", "finished_at"]))
+        let dur: Option<u64> = match parse_flexible_duration(s) {
+            .Some(d) => .Some(d)
+            .None => compute_duration(start, end)
+        }
+        out.push(RawStepInput {
+            source_step_id: clean_optional_id(opt_string(s.field(["source_step_id", "id", "tool_call_id"])))
+            parent_step_id: clean_optional_id(opt_string(s.field(["parent_step_id", "parentStepID", "parent_id", "parentId"])))
+            turn_step_id: clean_optional_id(opt_string(s.field(["turn_step_id", "turnStepID", "model_step_id", "modelStepID"])))
+            ordinal: .Some(ord)
+            kind: opt_string(s.field(["kind", "type"]))
+            name: opt_string(s.field(["name", "function", "tool"]))
+            status: opt_string(s.field1("status"))
+            error_message: opt_string(s.field(["error_message", "error"]))
+            input: s.field(["input", "arguments", "args"])
+            output: s.field(["output", "result"])
+            observed_timestamp: parse_timestamp_nanos(s.field(["observed_timestamp", "timestamp"]))
+            start_time: start
+            end_time: end
+            duration: dur
+            input_tokens: opt_uint64(s.field(["input_tokens", "prompt_tokens"]))
+            output_tokens: opt_uint64(s.field(["output_tokens", "completion_tokens"]))
+            total_tokens: opt_uint64(s.field1("total_tokens"))
+            cost: opt_float64(s.non_null_field1("cost"))
+            cost_currency: opt_string(s.field(["cost_currency", "currency"]))
+            trace_id: opt_string(s.field1("trace_id"))
+            span_id_hex: move span_hex
+            span_id: span_num
+            extras: s.non_null_field1("extras")
+        })
+    }
+    out
+}

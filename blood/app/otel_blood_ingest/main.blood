@@ -40,7 +40,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|import|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -734,6 +734,7 @@ priv fn is_read_or_session_subcommand(s: str) -> bool {
         || s == "logs"
         || s == "metrics"
         || s == "evals"
+        || s == "import"
         || s == "clear"
         || s == "db"
         || s == "retention"
@@ -760,7 +761,13 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     if first == "hostguard-eval" {
         return run_hostguard_eval_subcommand()
     }
-    let (code, out, err) = run_subcommand_capture(first, rest.view_of())
+    let (code, out, err) = if first == "import" {
+        run_import_subcommand_capture(rest.view_of())
+    } else if first == "evals" && is_evals_mutation_args(rest.view_of()) {
+        run_evals_mutation_capture(rest.view_of())
+    } else {
+        run_subcommand_capture(first, rest.view_of())
+    }
     if !out.is_empty() {
         std.sys.Stdio.write_out("${out}\n") catch {
             e => {

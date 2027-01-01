@@ -1,0 +1,598 @@
+namespace searchindex
+
+// Pure Parquet VARIANT v1 walker and mutable EvalSearchObject builder.
+// Matches Go `desktopexporter/internal/store/searchindex/{native.go,batch.go,write.go}` bit-for-bit.
+
+priv const EV_VAR_VERSION: u8 = 1u8
+priv const EV_VAR_BASIC_PRIMITIVE: u8 = 0u8
+priv const EV_VAR_BASIC_SHORT_STR: u8 = 1u8
+priv const EV_VAR_BASIC_OBJECT: u8 = 2u8
+priv const EV_VAR_BASIC_ARRAY: u8 = 3u8
+
+priv const EV_VAR_PRIM_NULL: u8 = 0u8
+priv const EV_VAR_PRIM_TRUE: u8 = 1u8
+priv const EV_VAR_PRIM_FALSE: u8 = 2u8
+priv const EV_VAR_PRIM_INT8: u8 = 3u8
+priv const EV_VAR_PRIM_INT16: u8 = 4u8
+priv const EV_VAR_PRIM_INT32: u8 = 5u8
+priv const EV_VAR_PRIM_INT64: u8 = 6u8
+priv const EV_VAR_PRIM_DOUBLE: u8 = 7u8
+priv const EV_VAR_PRIM_FLOAT: u8 = 14u8
+priv const EV_VAR_PRIM_BINARY: u8 = 15u8
+priv const EV_VAR_PRIM_STRING: u8 = 16u8
+
+priv const EV_VAR_MAX_DEPTH: u64 = 256u64
+
+@derive(Eq, Show)
+pub enum EvalPathSeg {
+    Str(str)
+    Idx(u64)
+}
+
+@derive(Eq, Show)
+pub struct EvalSearchEntry {
+    pub path: Vec<EvalPathSeg>
+    pub kind: str
+    pub text: str
+    pub identity: str
+    pub is_container: bool
+    pub is_attribute: bool
+}
+
+/// Deterministic search catalogue object for an evaluation entity
+/// (`experiment`, `case`, `result`, `grade`, or `step`).
+@derive(Eq, Show)
+pub struct EvalSearchObject {
+    pub ref_key: str
+    pub signal: str
+    pub owner: str
+    pub root_key: str
+    pub record_key: str
+    pub parent_ref: str
+    pub root_uuid: ids.EntityUuid
+    pub entries: Vec<EvalSearchEntry>
+}
+
+pub fn EvalSearchObject.new(
+    ref_key: str
+    owner: str
+    root_uuid: ids.EntityUuid
+    record_key: str
+    parent_ref: str
+) -> EvalSearchObject {
+    EvalSearchObject {
+        ref_key: ref_key.clone()
+        signal: "experiment"
+        owner: owner.clone()
+        root_key: root_uuid.to_uuid()
+        record_key: record_key.clone()
+        parent_ref: parent_ref.clone()
+        root_uuid: root_uuid
+        entries: []
+    }
+}
+
+pub fn EvalSearchObject.add_str(mut o: EvalSearchObject, key: str, value: str) {
+    let ident = ids.hash_le64_len_hex64(["string", value.clone()])
+    o.entries.push(EvalSearchEntry {
+        path: [EvalPathSeg.Str(key.clone())]
+        kind: "string"
+        text: value.clone()
+        identity: move ident
+        is_container: false
+        is_attribute: false
+    })
+}
+
+pub fn EvalSearchObject.add_u64(mut o: EvalSearchObject, key: str, value: u64) {
+    let text: str = ""
+    std.text.push_u64(mut text, value)
+    let ident = ids.hash_le64_len_hex64(["int64", text.clone()])
+    o.entries.push(EvalSearchEntry {
+        path: [EvalPathSeg.Str(key.clone())]
+        kind: "int64"
+        text: move text
+        identity: move ident
+        is_container: false
+        is_attribute: false
+    })
+}
+
+pub fn format_go_float_g(value: f64) -> str {
+    let text: str = ""
+    push_go_float_g(mut text, value)
+    text
+}
+
+pub fn EvalSearchObject.add_f64(mut o: EvalSearchObject, key: str, value: f64) {
+    let text: str = ""
+    push_go_float_g(mut text, value)
+    let c: f64 = canonical_double(value)
+    let bits_hex: str = ""
+    push_u64_hex_min(mut bits_hex, std.f64.to_bits(c))
+    let ident = ids.hash_le64_len_hex64(["double", move bits_hex])
+    o.entries.push(EvalSearchEntry {
+        path: [EvalPathSeg.Str(key.clone())]
+        kind: "double"
+        text: move text
+        identity: move ident
+        is_container: false
+        is_attribute: false
+    })
+}
+
+pub fn EvalSearchObject.add_bool(mut o: EvalSearchObject, key: str, value: bool) {
+    let text: str = if value { "true" } else { "false" }
+    let ident = ids.hash_le64_len_hex64(["bool", text.clone()])
+    o.entries.push(EvalSearchEntry {
+        path: [EvalPathSeg.Str(key.clone())]
+        kind: "bool"
+        text: move text
+        identity: move ident
+        is_container: false
+        is_attribute: false
+    })
+}
+
+// --- Pure Parquet VARIANT v1 parser for AddNativeDocument ---
+
+@derive(Copy)
+priv struct EvVariantMeta {
+    offset_size: u64
+    dict_size: u64
+    offsets_start: u64
+    strings_start: u64
+    size_bytes: u64
+}
+
+priv fn ev_read_le_uint(buf: [u8], pos: u64, width: u64) -> Result<u64, str> {
+    if pos > buf.len || width > buf.len - pos {
+        return .Err("variant: truncated integer")
+    }
+    let out: u64 = 0u64
+    for i in 0u64..width {
+        out = out | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    .Ok(out)
+}
+
+priv fn ev_parse_meta(raw: [u8]) -> Result<EvVariantMeta, str> {
+    if raw.len < 3u64 {
+        return .Err("variant: metadata too short")
+    }
+    let header: u8 = raw[0]
+    if (header & 0x0Fu8) != EV_VAR_VERSION {
+        return .Err("variant: unsupported metadata version")
+    }
+    let offset_size: u64 = ((header >> 6u8) & 3u8).to_u64() + 1u64
+    let dict_size: u64 = match ev_read_le_uint(raw, 1u64, offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if dict_size > 16_777_216u64 {
+        return .Err("variant: dictionary size exceeds limit")
+    }
+    let offsets_start: u64 = 1u64 + offset_size
+    let offsets_bytes: u64 = (dict_size + 1u64) * offset_size
+    if offsets_start > raw.len || offsets_bytes > raw.len - offsets_start {
+        return .Err("variant: metadata offsets truncated")
+    }
+    let strings_start: u64 = offsets_start + offsets_bytes
+    let last_off: u64 = match ev_read_le_uint(raw, offsets_start + dict_size * offset_size, offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if last_off > raw.len - strings_start {
+        return .Err("variant: metadata string table out of bounds")
+    }
+    .Ok(EvVariantMeta {
+        offset_size: offset_size
+        dict_size: dict_size
+        offsets_start: offsets_start
+        strings_start: strings_start
+        size_bytes: strings_start + last_off
+    })
+}
+
+priv fn ev_meta_key(meta: [u8], vm: EvVariantMeta, id: u64) -> Result<str, str> {
+    if id >= vm.dict_size {
+        return .Err("variant: dictionary field ID out of range")
+    }
+    let o0: u64 = match ev_read_le_uint(meta, vm.offsets_start + id * vm.offset_size, vm.offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let o1: u64 = match ev_read_le_uint(meta, vm.offsets_start + (id + 1u64) * vm.offset_size, vm.offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if o1 < o0 || o1 > meta.len - vm.strings_start {
+        return .Err("variant: dictionary key offsets invalid")
+    }
+    let s = std.text.from_utf8_slice(meta[(vm.strings_start + o0)..(vm.strings_start + o1)]) catch {
+        std.Malformed { .. } => return .Err("variant: non-UTF8 dictionary key")
+    }
+    .Ok(move s)
+}
+
+priv struct EvObjField {
+    key: str
+    val_pos: u64
+}
+
+priv fn clone_eval_path(p: Vec<EvalPathSeg>) -> Vec<EvalPathSeg> {
+    let out: Vec<EvalPathSeg> = Vec.with_capacity<EvalPathSeg>(p.len() + 1u64)
+    for i in 0u64..p.len() {
+        out.push(p.items.get(i).clone())
+    }
+    out
+}
+
+priv fn walk_native_variant(
+    meta: [u8]
+    vm: EvVariantMeta
+    val: [u8]
+    pos: u64
+    move path: Vec<EvalPathSeg>
+    include_root: bool
+    depth: u64
+    mut entries: Vec<EvalSearchEntry>
+) -> Result<str, str> {
+    if depth > EV_VAR_MAX_DEPTH {
+        return .Err("variant: max nesting depth exceeded")
+    }
+    if pos >= val.len {
+        return .Err("variant: truncated value")
+    }
+    let header: u8 = val[pos]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    let kind: str = ""
+    let text: str = ""
+    let identity: str = ""
+    let is_container: bool = false
+
+    if basic == EV_VAR_BASIC_SHORT_STR {
+        let slen: u64 = vh.to_u64()
+        let start: u64 = pos + 1u64
+        if slen > val.len - start {
+            return .Err("variant: truncated short string")
+        }
+        let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
+            std.Malformed { .. } => return .Err("variant: invalid UTF-8 short string")
+        }
+        kind = "string"
+        identity = ids.hash_le64_len_hex64(["string", s.clone()])
+        text = move s
+    } else if basic == EV_VAR_BASIC_PRIMITIVE {
+        if vh == EV_VAR_PRIM_NULL {
+            kind = "empty"
+            text = "null"
+            identity = ids.hash_le64_len_hex64(["empty"])
+        } else if vh == EV_VAR_PRIM_TRUE {
+            kind = "bool"
+            text = "true"
+            identity = ids.hash_le64_len_hex64(["bool", "true"])
+        } else if vh == EV_VAR_PRIM_FALSE {
+            kind = "bool"
+            text = "false"
+            identity = ids.hash_le64_len_hex64(["bool", "false"])
+        } else if vh == EV_VAR_PRIM_INT8 {
+            if pos + 1u64 >= val.len {
+                return .Err("variant: truncated int8")
+            }
+            let v: i64 = val[pos + 1u64].to_i8().to_i64()
+            kind = "int64"
+            std.text.push_i64(mut text, v)
+            identity = ids.hash_le64_len_hex64(["int64", text.clone()])
+        } else if vh == EV_VAR_PRIM_INT16 {
+            let raw = match ev_read_le_uint(val, pos + 1u64, 2u64) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let v: i64 = raw.to_u16().to_i16().to_i64()
+            kind = "int64"
+            std.text.push_i64(mut text, v)
+            identity = ids.hash_le64_len_hex64(["int64", text.clone()])
+        } else if vh == EV_VAR_PRIM_INT32 {
+            let raw = match ev_read_le_uint(val, pos + 1u64, 4u64) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let v: i64 = raw.to_u32().to_i32().to_i64()
+            kind = "int64"
+            std.text.push_i64(mut text, v)
+            identity = ids.hash_le64_len_hex64(["int64", text.clone()])
+        } else if vh == EV_VAR_PRIM_INT64 {
+            let raw = match ev_read_le_uint(val, pos + 1u64, 8u64) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let v: i64 = raw.to_i64()
+            kind = "int64"
+            std.text.push_i64(mut text, v)
+            identity = ids.hash_le64_len_hex64(["int64", text.clone()])
+        } else if vh == EV_VAR_PRIM_DOUBLE {
+            let raw = match ev_read_le_uint(val, pos + 1u64, 8u64) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let d: f64 = std.f64.from_bits(raw)
+            kind = "double"
+            push_go_float_g(mut text, d)
+            let c: f64 = canonical_double(d)
+            let bits_hex: str = ""
+            push_u64_hex_min(mut bits_hex, std.f64.to_bits(c))
+            identity = ids.hash_le64_len_hex64(["double", move bits_hex])
+        } else if vh == EV_VAR_PRIM_FLOAT {
+            let raw = match ev_read_le_uint(val, pos + 1u64, 4u64) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let d: f64 = std.f32.from_bits(raw.to_u32()).to_f64()
+            kind = "double"
+            push_go_float_g(mut text, d)
+            let c: f64 = canonical_double(d)
+            let bits_hex: str = ""
+            push_u64_hex_min(mut bits_hex, std.f64.to_bits(c))
+            identity = ids.hash_le64_len_hex64(["double", move bits_hex])
+        } else if vh == EV_VAR_PRIM_BINARY {
+            let blen = match ev_read_le_uint(val, pos + 1u64, 4u64) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let start: u64 = pos + 5u64
+            if start > val.len || blen > val.len - start {
+                return .Err("variant: truncated binary")
+            }
+            kind = "bytes"
+            let slice: [u8] = val[start..(start + blen)]
+            std.enc.push_base64(mut text, slice, slice.len, std.enc.Base64.Standard)
+            identity = ids.hash_le64_len_hex64(["bytes", text.clone()])
+        } else if vh == EV_VAR_PRIM_STRING {
+            let slen = match ev_read_le_uint(val, pos + 1u64, 4u64) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let start: u64 = pos + 5u64
+            if start > val.len || slen > val.len - start {
+                return .Err("variant: truncated string")
+            }
+            let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
+                std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+            }
+            kind = "string"
+            identity = ids.hash_le64_len_hex64(["string", s.clone()])
+            text = move s
+        } else {
+            return .Err("variant: unsupported primitive type ${vh}")
+        }
+    } else if basic == EV_VAR_BASIC_ARRAY {
+        kind = "array"
+        is_container = true
+        let offset_size: u64 = (vh & 0x03u8).to_u64() + 1u64
+        let is_large: bool = ((vh >> 2u8) & 0x01u8) != 0u8
+        let count_width: u64 = if is_large { 4u64 } else { 1u64 }
+        let num_elements = match ev_read_le_uint(val, pos + 1u64, count_width) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        let offset_start: u64 = pos + 1u64 + count_width
+        if num_elements > 16_777_216u64 {
+            return .Err("variant: array length exceeds limit")
+        }
+        let offsets_bytes: u64 = (num_elements + 1u64) * offset_size
+        if offset_start > val.len || offsets_bytes > val.len - offset_start {
+            return .Err("variant: array offsets truncated")
+        }
+        let data_start: u64 = offset_start + offsets_bytes
+        let payload_size = match ev_read_le_uint(val, offset_start + num_elements * offset_size, offset_size) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        if data_start > val.len || payload_size > val.len - data_start {
+            return .Err("variant: array data out of bounds")
+        }
+        let parts: Vec<str> = Vec.with_capacity<str>(num_elements + 1u64)
+        parts.push("array")
+        for i in 0u64..num_elements {
+            let elem_off = match ev_read_le_uint(val, offset_start + i * offset_size, offset_size) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            if elem_off >= payload_size {
+                return .Err("variant: array element offset out of bounds")
+            }
+            let cpath = clone_eval_path(path)
+            cpath.push(EvalPathSeg.Idx(i))
+            let cid = match walk_native_variant(meta, vm, val, data_start + elem_off, move cpath, false, depth + 1u64, mut entries) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            parts.push(move cid)
+        }
+        identity = ids.hash_le64_len_hex64(parts)
+    } else if basic == EV_VAR_BASIC_OBJECT {
+        kind = "map"
+        is_container = true
+        let offset_size: u64 = (vh & 0x03u8).to_u64() + 1u64
+        let id_size: u64 = ((vh >> 2u8) & 0x03u8).to_u64() + 1u64
+        let is_large: bool = ((vh >> 4u8) & 0x01u8) != 0u8
+        let count_width: u64 = if is_large { 4u64 } else { 1u64 }
+        let num_elements = match ev_read_le_uint(val, pos + 1u64, count_width) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        if num_elements > 16_777_216u64 {
+            return .Err("variant: object field count exceeds limit")
+        }
+        let id_start: u64 = pos + 1u64 + count_width
+        let ids_bytes: u64 = num_elements * id_size
+        if id_start > val.len || ids_bytes > val.len - id_start {
+            return .Err("variant: object field IDs truncated")
+        }
+        let offset_start: u64 = id_start + ids_bytes
+        let offsets_bytes: u64 = (num_elements + 1u64) * offset_size
+        if offset_start > val.len || offsets_bytes > val.len - offset_start {
+            return .Err("variant: object field offsets truncated")
+        }
+        let data_start: u64 = offset_start + offsets_bytes
+        let payload_size = match ev_read_le_uint(val, offset_start + num_elements * offset_size, offset_size) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        if data_start > val.len || payload_size > val.len - data_start {
+            return .Err("variant: object data out of bounds")
+        }
+        let fields: Vec<EvObjField> = Vec.with_capacity<EvObjField>(num_elements)
+        for i in 0u64..num_elements {
+            let fid = match ev_read_le_uint(val, id_start + i * id_size, id_size) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            let foff = match ev_read_le_uint(val, offset_start + i * offset_size, offset_size) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            if foff >= payload_size {
+                return .Err("variant: object field offset out of bounds")
+            }
+            let fkey = match ev_meta_key(meta, vm, fid) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            fields.push(EvObjField { key: move fkey, val_pos: data_start + foff })
+        }
+        fields.sort_by(|a: EvObjField, b: EvObjField| -> std.Ordering {
+            cmp_str_bytes(a.key, b.key)
+        })
+        let parts: Vec<str> = Vec.with_capacity<str>(num_elements * 2u64 + 1u64)
+        parts.push("map")
+        for i in 0u64..fields.len() {
+            let f: view EvObjField = fields.items.get(i)
+            let cpath = clone_eval_path(path)
+            cpath.push(EvalPathSeg.Str(f.key.clone()))
+            let cid = match walk_native_variant(meta, vm, val, f.val_pos, move cpath, false, depth + 1u64, mut entries) {
+                .Ok(x) => x
+                .Err(e) => return .Err(e)
+            }
+            parts.push(f.key.clone())
+            parts.push(move cid)
+        }
+        identity = ids.hash_le64_len_hex64(parts)
+    } else {
+        return .Err("variant: invalid basic type ${basic}")
+    }
+
+    let is_root_doc: bool = if !path.is_empty() {
+        match path.items.get(0u64) {
+            .Str(s) => is_root_document(s)
+            .Idx(_) => false
+        }
+    } else {
+        false
+    }
+    if path.len() > 1u64 || include_root || is_root_doc {
+        let is_attr: bool = path.len() > 1u64
+        entries.push(EvalSearchEntry {
+            path: move path
+            kind: move kind
+            text: move text
+            identity: identity.clone()
+            is_container: is_container
+            is_attribute: is_attr
+        })
+    }
+    .Ok(move identity)
+}
+
+/// Indexes a Parquet VARIANT v1 blob (`metadata || value`) under `root` with `include_root: true`,
+/// matching Go `searchindex.Object.AddNativeDocument`.
+pub fn EvalSearchObject.add_native_document(
+    mut o: EvalSearchObject
+    root: str
+    raw: [u8]
+) -> Result<(), str> {
+    if raw.len == 0u64 {
+        return .Ok(())
+    }
+    let vm = match ev_parse_meta(raw) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    if vm.size_bytes >= raw.len {
+        return .Err("variant: missing value payload")
+    }
+    let meta: [u8] = raw[0..vm.size_bytes]
+    let val: [u8] = raw[vm.size_bytes..raw.len]
+    let root_path: Vec<EvalPathSeg> = [EvalPathSeg.Str(root.clone())]
+    match walk_native_variant(meta, vm, val, 0u64, move root_path, true, 0u64, mut o.entries) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn format_eval_path_json(path: Vec<EvalPathSeg>) -> str {
+    let out: str = "["
+    for i in 0u64..path.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        match path.items.get(i) {
+            .Str(s) => push_go_json_str(mut out, s)
+            .Idx(idx) => std.text.push_u64(mut out, idx)
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// Computes the deterministic SHA-256 owner fingerprint matching Go `searchindex.Object.Fingerprint()`.
+pub fn EvalSearchObject.fingerprint(o: EvalSearchObject) -> str {
+    let identities: Vec<str> = Vec.with_capacity<str>(o.entries.len())
+    for i in 0u64..o.entries.len() {
+        let e: view EvalSearchEntry = o.entries.items.get(i)
+        let pjson: str = format_eval_path_json(e.path)
+        let pkey: str = ids.hash_le64_len_hex64_3(o.owner, pjson, e.kind)
+        let pair: str = ""
+        pair.push(pkey)
+        pair.push(e.identity)
+        identities.push(move pair)
+    }
+    identities.sort_by(cmp_str_bytes)
+    let joined: str = ""
+    for i in 0u64..identities.len() {
+        joined.push(identities.items.get(i))
+    }
+    ids.hash_le64_len_hex64([
+        o.signal.clone(),
+        o.owner.clone(),
+        o.root_key.clone(),
+        o.record_key.clone(),
+        o.parent_ref.clone(),
+        "",
+        "",
+        move joined,
+    ])
+}
+
+priv fn intern_eval_path(mut arena: PathArena, path: Vec<EvalPathSeg>) -> PathId {
+    if path.is_empty() {
+        return arena.root_str("")
+    }
+    let cur: PathId = match path.items.get(0u64) {
+        .Str(s) => arena.root_str(s)
+        .Idx(idx) => {
+            let s: str = ""
+            std.text.push_u64(mut s, idx)
+            arena.root_str(s)
+        }
+    }
+    for i in 1u64..path.len() {
+        cur = match path.items.get(i) {
+            .Str(s) => arena.child_str(cur, s)
+            .Idx(idx) => arena.child_idx(cur, idx)
+        }
+    }
+    cur
+}

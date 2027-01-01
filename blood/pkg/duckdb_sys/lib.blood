@@ -1086,6 +1086,15 @@ pub shareable service DuckDb {
     fn exec(conn: Connection, sql: str) fails { DbError }
     fn query(conn: Connection, sql: str) -> ResultSet fails { DbError }
     fn query_readonly(conn: Connection, sql: str, max_rows: u64) -> (ResultSet, bool) fails { DbError }
+    fn query_stream(conn: Connection, sql: str) -> ChunkStream fails { DbError }
+    fn stream_col_count(stream: ChunkStream) -> u64
+    fn stream_col_name(stream: ChunkStream, col: u64) -> str
+    fn stream_next_chunk_nested(
+        mut stream: ChunkStream
+        mut used_bytes: u64
+        max_bytes: u64
+    ) -> Option<Vec<Vec<NestedValue>>> fails { DbError }
+    fn stream_destroy(move stream: ChunkStream)
 
     fn res_destroy(move res: ResultSet)
     fn res_row_count(res: ResultSet) -> u64
@@ -1252,6 +1261,47 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
             fail DbError { message: msg }
         }
         materialize_result(mut res)?
+    }
+
+    fn query_stream(conn: Connection, sql: str) -> ChunkStream fails { DbError } {
+        if raw_conn_is_null(conn.raw) {
+            fail DbError { message: "invalid connection handle" }
+        }
+        let res: RawResult = raw_result_zeroed()
+        let rc: i32 = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.query(conn.raw, c_sql, mut res)
+        }
+        if rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut res), "duckdb_query failed")
+            RawDuckDb.destroy_result(mut res)
+            fail DbError { message: msg }
+        }
+        stream_init_from_raw(mut res)?
+    }
+
+    fn stream_col_count(stream: ChunkStream) -> u64 {
+        stream.col_count
+    }
+
+    fn stream_col_name(stream: ChunkStream, col: u64) -> str {
+        if col >= stream.col_count {
+            return ""
+        }
+        stream.col_names.items.get(col).clone()
+    }
+
+    fn stream_next_chunk_nested(
+        mut stream: ChunkStream
+        mut used_bytes: u64
+        max_bytes: u64
+    ) -> Option<Vec<Vec<NestedValue>>> fails { DbError } {
+        stream_read_next_chunk(mut stream, mut used_bytes, max_bytes)?
+    }
+
+    fn stream_destroy(move stream: ChunkStream) {
+        let ChunkStream { raw, .. } = stream
+        RawDuckDb.destroy_result(mut raw)
     }
 
     fn query_readonly(conn: Connection, sql: str, max_rows: u64) -> (ResultSet, bool) fails { DbError } {

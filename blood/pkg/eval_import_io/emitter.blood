@@ -1,0 +1,163 @@
+namespace eval_import_io
+
+/// Optional display metadata for spooled or uploaded evaluation files.
+@derive(Eq, Show)
+pub struct ImportOptions {
+    pub display_name: str = ""
+    pub recorded_source_path: Option<str> = .None
+}
+
+/// Aggregated summary of an evaluation path import (matching Go `ImportSummary`).
+@derive(Eq, Show)
+pub struct ImportSummary {
+    pub format: eval_import.SourceFormat
+    pub experiment_ids: Vec<ids.EntityUuid>
+    pub experiments: u64
+    pub written_records: u64
+    pub written_results: u64
+    pub skipped_unchanged: u64
+    pub rejected_results: u64
+}
+
+/// Stateful streaming sink passed through every format importer to ingest bounded 512-result
+/// chunks through `eval_import.prepare_eval_batch` -> `session.Coordinator.ingest_eval_batch`.
+priv linear struct EvalBatchEmitter {
+    coord: session.Coordinator
+    policy: redaction.Policy
+    budget: redaction.IngestBudget
+    summary: ImportSummary
+    seen_exp: std.SecureMap<ids.EntityUuid, bool>
+    ingested_any: bool
+}
+
+priv fn new_eval_batch_emitter(
+    move coord: session.Coordinator
+    policy: redaction.Policy
+    format: eval_import.SourceFormat
+) -> EvalBatchEmitter {
+    EvalBatchEmitter {
+        coord: move coord
+        policy: policy.clone()
+        budget: redaction.IngestBudget.default()
+        summary: ImportSummary {
+            format: format
+            experiment_ids: []
+            experiments: 0u64
+            written_records: 0u64
+            written_results: 0u64
+            skipped_unchanged: 0u64
+            rejected_results: 0u64
+        }
+        seen_exp: std.SecureMap.with_key<ids.EntityUuid, bool>(eval_io_sip_key())
+        ingested_any: false
+    }
+}
+
+priv fn release_eval_batch_emitter(
+    move em: EvalBatchEmitter
+) -> (ImportSummary, bool) needs { duckdb_sys.DuckDb } {
+    let EvalBatchEmitter { coord, summary, ingested_any, .. } = em
+    session.Coordinator.release(move coord)
+    (move summary, ingested_any)
+}
+
+priv fn ingest_one_eval_batch(
+    mut em: EvalBatchEmitter
+    move batch: eval_import.RawEvalBatch
+) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let now_i = std.time.wall_ns()
+    let now_ns: u64 = if now_i > 0i64 { now_i.to_u64() } else { 0u64 }
+    let prep = eval_import.prepare_eval_batch(
+        em.policy
+        eval_import.UnredactedEvalBatch.wrap(move batch)
+        now_ns
+        em.budget
+    ) catch {
+        e => {
+            if !(e is .BudgetExceeded { .. }) {
+                let _ = try { em.coord.record_eval_container_failure(1u64)? }
+                fail IoImportError.InvalidContainer { message: e.message(), already_recorded: true }
+            }
+            fail from_eval_err(e)
+        }
+    }
+    let (outcome, _gen) = em.coord.ingest_eval_batch(move prep) catch {
+        e => fail IoImportError.Storage { message: "${e}" }
+    }
+    em.ingested_any = true
+    if (outcome.written_records > 0u64 || outcome.skipped_unchanged > 0u64) && !em.seen_exp.contains(outcome.experiment_id) {
+        em.seen_exp.insert(outcome.experiment_id, true)
+        em.summary.experiment_ids.push(outcome.experiment_id)
+    }
+    em.summary.written_records += outcome.written_records
+    em.summary.written_results += outcome.written_results
+    em.summary.skipped_unchanged += outcome.skipped_unchanged
+    em.summary.rejected_results += outcome.rejected_results
+}
+
+/// Emits one `RawEvalBatch` in bounded chunks of `store.MAX_EVAL_RESULTS_PER_RECORD` (512).
+priv fn emit_eval_batch(
+    mut em: EvalBatchEmitter
+    move batch: eval_import.RawEvalBatch
+) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let total = batch.results.len()
+    if total <= store.MAX_EVAL_RESULTS_PER_RECORD {
+        ingest_one_eval_batch(mut em, move batch)?
+        return
+    }
+    let start: u64 = 0u64
+    while start < total {
+        let end = if start + store.MAX_EVAL_RESULTS_PER_RECORD < total {
+            start + store.MAX_EVAL_RESULTS_PER_RECORD
+        } else {
+            total
+        }
+        let chunk_res: Vec<eval_import.RawResultInput> = Vec.with_capacity<eval_import.RawResultInput>(end - start)
+        for i in start..end {
+            chunk_res.push(batch.results.items.get(i).clone())
+        }
+        let chunk = if start == 0u64 {
+            eval_import.RawEvalBatch {
+                evaluation: batch.evaluation.clone()
+                name: batch.name.clone()
+                source: batch.source.clone()
+                source_eval_id: batch.source_eval_id.clone()
+                source_path: batch.source_path.clone()
+                model: batch.model.clone()
+                agent: batch.agent.clone()
+                prompt_variant: batch.prompt_variant.clone()
+                config: batch.config.clone()
+                metadata: batch.metadata.clone()
+                observed_timestamp: batch.observed_timestamp
+                start_time: batch.start_time
+                end_time: batch.end_time
+                duration: batch.duration
+                input_tokens: batch.input_tokens
+                output_tokens: batch.output_tokens
+                total_tokens: batch.total_tokens
+                cost: batch.cost
+                cost_currency: batch.cost_currency.clone()
+                trace_id: batch.trace_id.clone()
+                span_id: batch.span_id
+                span_id_hex: batch.span_id_hex.clone()
+                summary_grades: batch.summary_grades.clone()
+                cases: batch.cases.clone()
+                results: move chunk_res
+            }
+        } else {
+            eval_import.RawEvalBatch {
+                evaluation: batch.evaluation.clone()
+                name: batch.name.clone()
+                source: batch.source.clone()
+                source_eval_id: batch.source_eval_id.clone()
+                model: batch.model.clone()
+                agent: batch.agent.clone()
+                prompt_variant: batch.prompt_variant.clone()
+                observed_timestamp: batch.observed_timestamp
+                results: move chunk_res
+            }
+        }
+        ingest_one_eval_batch(mut em, move chunk)?
+        start = end
+    }
+}

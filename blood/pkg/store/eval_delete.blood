@@ -1,0 +1,125 @@
+namespace store
+
+priv fn collect_eval_owner_ids_for_experiments(
+    conn: duckdb_sys.Connection
+    canonical_ids: [str]
+) -> Vec<i64> needs { duckdb_sys.DuckDb } fails { Error } {
+    if canonical_ids.len == 0u64 {
+        return []
+    }
+    stage_target_roots(conn, "_eval_del_exp_ids", canonical_ids)?
+    let rs = conn_query(conn, "select id from search_owners where signal = 'experiment' and try_cast(root_key as uuid) in (select id from _eval_del_exp_ids)")?
+    let out: Vec<i64> = []
+    for r in 0u64..rs.row_count() {
+        if !rs.is_null(0u64, r) {
+            out.push(rs.get_i64(0u64, r))
+        }
+    }
+    duckdb_sys.ResultSet.destroy(move rs)
+    let _ = cleanup_exec(conn, "drop table if exists _eval_del_exp_ids")
+    out
+}
+
+/// Deletes one Run (`experiment_id`) from `eval_records`, flat step tables, experiment annotations,
+/// `search_owners`/`search_postings`/`search_paths`/`search_values`, and `search_token_postings`/`search_tokens`
+/// atomically. Returns `true` when at least one `eval_records` row was removed.
+pub fn Store.delete_eval_run(
+    s: Store
+    run_id: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let .Some(parsed) = eval_import.parse_flexible_uuid(run_id) else {
+        fail Error { message: "invalid evaluation run ID \"${run_id}\"" }
+    }
+    let canonical = parsed.to_uuid()
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let owner_ids = collect_eval_owner_ids_for_experiments(conn, [canonical.clone()])?
+            let before = query_exists_str1(conn, "select 1 from eval_records where id = ?::uuid limit 1", canonical)?
+
+            let d1 = conn.prepare("delete from eval_records where id = ?::uuid") catch { e => fail map_db_err(e) }
+            let r1 = try { d1.bind_str(1u64, canonical) catch { e => fail map_db_err(e) }; d1.exec() catch { e => fail map_db_err(e) } }
+            duckdb_sys.Statement.destroy(move d1)
+            match r1 { .Err(e) => fail e, .Ok(_) => {} }
+
+            let d2 = conn.prepare("delete from eval_step_payloads where experiment_id = ?::uuid") catch { e => fail map_db_err(e) }
+            let r2 = try { d2.bind_str(1u64, canonical) catch { e => fail map_db_err(e) }; d2.exec() catch { e => fail map_db_err(e) } }
+            duckdb_sys.Statement.destroy(move d2)
+            match r2 { .Err(e) => fail e, .Ok(_) => {} }
+
+            let d3 = conn.prepare("delete from eval_step_rows where experiment_id = ?::uuid") catch { e => fail map_db_err(e) }
+            let r3 = try { d3.bind_str(1u64, canonical) catch { e => fail map_db_err(e) }; d3.exec() catch { e => fail map_db_err(e) } }
+            duckdb_sys.Statement.destroy(move d3)
+            match r3 { .Err(e) => fail e, .Ok(_) => {} }
+
+            let d4 = conn.prepare("delete from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key = ?") catch { e => fail map_db_err(e) }
+            let r4 = try { d4.bind_str(1u64, canonical) catch { e => fail map_db_err(e) }; d4.exec() catch { e => fail map_db_err(e) } }
+            duckdb_sys.Statement.destroy(move d4)
+            match r4 { .Err(e) => fail e, .Ok(_) => {} }
+
+            let d5 = conn.prepare("delete from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key = ?") catch { e => fail map_db_err(e) }
+            let r5 = try { d5.bind_str(1u64, canonical) catch { e => fail map_db_err(e) }; d5.exec() catch { e => fail map_db_err(e) } }
+            duckdb_sys.Statement.destroy(move d5)
+            match r5 { .Err(e) => fail e, .Ok(_) => {} }
+
+            if !owner_ids.is_empty() {
+                delete_search_owners_by_ids(conn, owner_ids.view_of())?
+            }
+            delete_root_token_postings(conn, searchindex.SIGNAL_EXPERIMENT, [canonical])?
+            conn_exec(conn, "commit")?
+            before
+        }
+        match inner {
+            .Err(e) => { let _ = cleanup_exec(conn, "rollback"); fail e }
+            .Ok(v) => v
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res { .Err(e) => fail e, .Ok(v) => v }
+}
+
+/// Deletes the specified Experiments and cleans up all owned Case, Result, Grade, Step,
+/// experiment annotation, and orphaned search catalogue/token rows atomically.
+pub fn Store.delete_eval_experiments(
+    s: Store
+    experiment_ids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if experiment_ids.len == 0u64 {
+        return
+    }
+    let cleaned: Vec<str> = Vec.with_capacity<str>(experiment_ids.len)
+    for i in 0u64..experiment_ids.len {
+        let raw = experiment_ids[i]
+        let .Some(parsed) = eval_import.parse_flexible_uuid(raw) else {
+            fail Error { message: "invalid experiment ID \"${raw}\"" }
+        }
+        cleaned.push(parsed.to_uuid())
+    }
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let owner_ids = collect_eval_owner_ids_for_experiments(conn, cleaned.view_of())?
+            stage_target_roots(conn, "_eval_del_batch_ids", cleaned.view_of())?
+            conn_exec(conn, "delete from eval_records where id in (select id from _eval_del_batch_ids)")?
+            conn_exec(conn, "delete from eval_step_payloads where experiment_id in (select id from _eval_del_batch_ids)")?
+            conn_exec(conn, "delete from eval_step_rows where experiment_id in (select id from _eval_del_batch_ids)")?
+            conn_exec(conn, "delete from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key in (select id::varchar from _eval_del_batch_ids)")?
+            conn_exec(conn, "delete from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key in (select id::varchar from _eval_del_batch_ids)")?
+            conn_exec(conn, "drop table if exists _eval_del_batch_ids")?
+
+            if !owner_ids.is_empty() {
+                delete_search_owners_by_ids(conn, owner_ids.view_of())?
+            }
+            delete_root_token_postings(conn, searchindex.SIGNAL_EXPERIMENT, cleaned.view_of())?
+            conn_exec(conn, "commit")?
+        }
+        match inner {
+            .Err(e) => { let _ = cleanup_exec(conn, "rollback"); fail e }
+            .Ok(_) => {}
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res { .Err(e) => fail e, .Ok(_) => {} }
+}

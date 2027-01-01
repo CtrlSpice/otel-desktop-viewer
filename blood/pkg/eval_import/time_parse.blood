@@ -1,0 +1,411 @@
+namespace eval_import
+
+// Pure timestamp, duration, W3C traceparent, and scalar extraction helpers.
+// Matches Go `desktopexporter/internal/store/evals/value_helpers.go` and mappers bit-for-bit.
+
+pub fn opt_string(v: EvalValue) -> Option<str> {
+    let .Some(s) = v.as_str() else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+pub fn opt_non_empty(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+pub fn opt_bool(v: EvalValue) -> Option<bool> {
+    v.as_bool()
+}
+
+pub fn opt_uint64(v: EvalValue) -> Option<u64> {
+    v.as_uint64()
+}
+
+/// Extracts an optional float64 from `v`, preserving string `"nan"` / `"inf"` / `"-inf"`
+/// as non-finite floats so row validation catches and rejects them (matching Go `OptFloat64`).
+pub fn opt_float64(v: EvalValue) -> Option<f64> {
+    if v.as_float64() is .Some(f) {
+        return .Some(f)
+    }
+    if v.as_str() is .Some(s) {
+        let t = s.trim()
+        let tb: [u8] = t
+        if std.bytes.eq_ignore_ascii_case(tb, 0u64, tb.len, "nan") {
+            return .Some(make_nan_f64())
+        }
+        if std.bytes.eq_ignore_ascii_case(tb, 0u64, tb.len, "inf")
+            || std.bytes.eq_ignore_ascii_case(tb, 0u64, tb.len, "+inf")
+            || std.bytes.eq_ignore_ascii_case(tb, 0u64, tb.len, "infinity")
+        {
+            return .Some(make_pos_inf_f64())
+        }
+        if std.bytes.eq_ignore_ascii_case(tb, 0u64, tb.len, "-inf")
+            || std.bytes.eq_ignore_ascii_case(tb, 0u64, tb.len, "-infinity")
+        {
+            return .Some(make_neg_inf_f64())
+        }
+    }
+    .None
+}
+
+pub fn first_present(vals: [EvalValue]) -> EvalValue {
+    for i in 0u64..vals.len {
+        if vals[i].is_recorded() {
+            return vals[i].clone()
+        }
+    }
+    .Unrecorded
+}
+
+pub fn first_recorded(vals: [EvalValue]) -> EvalValue {
+    for i in 0u64..vals.len {
+        if vals[i].is_recorded() && !vals[i].is_null() {
+            return vals[i].clone()
+        }
+    }
+    .Unrecorded
+}
+
+pub fn first_string(vals: [EvalValue]) -> Option<str> {
+    for i in 0u64..vals.len {
+        if opt_string(vals[i]) is .Some(s) {
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+pub fn scalar_to_opt_string(v: EvalValue) -> Option<str> {
+    match v {
+        .String(s) => opt_non_empty(s)
+        .Int64(n) => {
+            let out: str = ""
+            std.text.push_i64(mut out, n)
+            .Some(move out)
+        }
+        .Uint64(u) => {
+            let out: str = ""
+            std.text.push_u64(mut out, u)
+            .Some(move out)
+        }
+        .Float64(f) => {
+            if !is_finite_f64(f) {
+                return .None
+            }
+            let out: str = ""
+            std.text.push_f64_shortest(mut out, f)
+            .Some(move out)
+        }
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Pure ISO-8601 / RFC3339 & Epoch Timestamp Parser -> Unix Nanoseconds
+// ============================================================================
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn days_in_month(y: i64, m: u64) -> u64 {
+    match m {
+        1u64 => 31u64
+        2u64 => if is_leap_year(y) { 29u64 } else { 28u64 }
+        3u64 => 31u64
+        4u64 => 30u64
+        5u64 => 31u64
+        6u64 => 30u64
+        7u64 => 31u64
+        8u64 => 31u64
+        9u64 => 30u64
+        10u64 => 31u64
+        11u64 => 30u64
+        12u64 => 31u64
+        _ => 0u64
+    }
+}
+
+// Howard Hinnant's days_from_civil (exact days since 1970-01-01).
+pub fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    let y: i64 = if month <= 2u64 { year - 1i64 } else { year }
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: u64 = (y - era * 400i64).to_u64()
+    let m_adj: u64 = if month > 2u64 { month - 3u64 } else { month + 9u64 }
+    let doy: u64 = (153u64 * m_adj + 2u64) / 5u64 + day - 1u64
+    let doe: u64 = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    era * 146_097i64 + doe.to_i64() - 719_468i64
+}
+
+priv fn parse_ascii_digits(b: [u8], start: u64, len: u64) -> Option<u64> {
+    if start + len > b.len {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..len {
+        let c = b[start + i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parses ISO-8601 / RFC3339 date-times matching all layouts in Go `ParseTimestampNanos`:
+/// `YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|z|±HH:MM|±HHMM]`.
+pub fn parse_iso_timestamp_nanos(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len < 19u64 {
+        return .None
+    }
+    if b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != 't' && b[10] != ' ')
+        || b[13] != ':' || b[16] != ':'
+    {
+        return .None
+    }
+    let .Some(year_u) = parse_ascii_digits(b, 0u64, 4u64) else { return .None }
+    let .Some(month) = parse_ascii_digits(b, 5u64, 2u64) else { return .None }
+    let .Some(day) = parse_ascii_digits(b, 8u64, 2u64) else { return .None }
+    let .Some(hour) = parse_ascii_digits(b, 11u64, 2u64) else { return .None }
+    let .Some(minute) = parse_ascii_digits(b, 14u64, 2u64) else { return .None }
+    let .Some(second) = parse_ascii_digits(b, 17u64, 2u64) else { return .None }
+
+    if month < 1u64 || month > 12u64 { return .None }
+    let dim = days_in_month(year_u.to_i64(), month)
+    if day < 1u64 || day > dim { return .None }
+    if hour > 23u64 || minute > 59u64 || second > 59u64 { return .None }
+
+    let pos: u64 = 19u64
+    let frac_ns: u64 = 0u64
+    if pos < b.len && b[pos] == '.' {
+        pos += 1u64
+        let fstart = pos
+        let scale: u64 = 100_000_000u64
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+            let d = (b[pos] - '0').to_u64()
+            if scale > 0u64 {
+                frac_ns += d * scale
+                scale /= 10u64
+            }
+            pos += 1u64
+        }
+        if pos == fstart || (pos - fstart) > 9u64 {
+            return .None
+        }
+    }
+
+    let tz_offset_secs: i64 = 0i64
+    if pos < b.len {
+        let c = b[pos]
+        if c == 'Z' || c == 'z' {
+            if pos + 1u64 != b.len {
+                return .None
+            }
+        } else if c == '+' || c == '-' {
+            let sign: i64 = if c == '-' { -1i64 } else { 1i64 }
+            let rem = b.len - pos
+            if rem == 6u64 && b[pos + 3u64] == ':' {
+                let .Some(th) = parse_ascii_digits(b, pos + 1u64, 2u64) else { return .None }
+                let .Some(tm) = parse_ascii_digits(b, pos + 4u64, 2u64) else { return .None }
+                if th > 23u64 || tm > 59u64 { return .None }
+                tz_offset_secs = sign * (th.to_i64() * 3600i64 + tm.to_i64() * 60i64)
+            } else if rem == 5u64 {
+                let .Some(th) = parse_ascii_digits(b, pos + 1u64, 2u64) else { return .None }
+                let .Some(tm) = parse_ascii_digits(b, pos + 3u64, 2u64) else { return .None }
+                if th > 23u64 || tm > 59u64 { return .None }
+                tz_offset_secs = sign * (th.to_i64() * 3600i64 + tm.to_i64() * 60i64)
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+
+    let days = days_from_civil(year_u.to_i64(), month, day)
+    let unix_secs = days * 86_400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64() - tz_offset_secs
+    if unix_secs < 0i64 {
+        return .None
+    }
+    // Match Go `time.Time.UnixNano() > 0` (fits signed int64 nanoseconds, up to ~2262-04-11).
+    let max_secs: i64 = 9_223_372_036i64
+    if unix_secs > max_secs {
+        return .None
+    }
+    let ns_u64 = unix_secs.to_u64() * 1_000_000_000u64 + frac_ns
+    if ns_u64 == 0u64 || ns_u64 > 9_223_372_036_854_775_807u64 {
+        return .None
+    }
+    .Some(ns_u64)
+}
+
+pub fn epoch_int_to_nanos(u: u64) -> Option<u64> {
+    if u == 0u64 {
+        return .None
+    }
+    let scale: u64 = if u < 100_000_000_000u64 {
+        1_000_000_000u64
+    } else if u < 100_000_000_000_000u64 {
+        1_000_000u64
+    } else if u < 100_000_000_000_000_000u64 {
+        1_000u64
+    } else {
+        1u64
+    }
+    if u > std.u64.MAX / scale {
+        return .None
+    }
+    .Some(u * scale)
+}
+
+priv fn round_half_away_from_zero(x: f64) -> f64 {
+    if !is_finite_f64(x) {
+        return x
+    }
+    // Exact match to Go `math.Round` (half away from zero).
+    if x >= 0.0 {
+        let fl = std.f64.floor(x)
+        if x - fl >= 0.5 { fl + 1.0 } else { fl }
+    } else {
+        let ce = std.f64.ceil(x)
+        if ce - x >= 0.5 { ce - 1.0 } else { ce }
+    }
+}
+
+pub fn epoch_float_to_nanos(f: f64) -> Option<u64> {
+    if !is_finite_f64(f) || f <= 0.0 {
+        return .None
+    }
+    let ns: f64 = if f < 1e11 {
+        f * 1e9
+    } else if f < 1e14 {
+        f * 1e6
+    } else if f < 1e17 {
+        f * 1e3
+    } else {
+        f
+    }
+    let rounded = round_half_away_from_zero(ns)
+    if !is_finite_f64(rounded) || rounded <= 0.0 || rounded >= FLOAT_TWO_POW_64 {
+        return .None
+    }
+    .Some(rounded.to_u64())
+}
+
+/// Parses an ISO-8601 string or epoch int/float `EvalValue` into Unix nanoseconds.
+pub fn parse_timestamp_nanos(v: EvalValue) -> Option<u64> {
+    if !v.is_recorded() || v.is_null() {
+        return .None
+    }
+    match v {
+        .String(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                return .None
+            }
+            if parse_iso_timestamp_nanos(trimmed) is .Some(ns) {
+                return .Some(ns)
+            }
+            let tb: [u8] = trimmed
+            let at_u: u64 = 0u64
+            let parsed_u: Option<u64> = try { std.bytes.parse_u64(tb, 10u8, mut at_u)? }
+            if parsed_u is .Some(u) {
+                if at_u == tb.len && u > 0u64 {
+                    return epoch_int_to_nanos(u)
+                }
+            }
+            if try { std.num.parse_f64_bytes(tb)? } is .Ok(f) {
+                return epoch_float_to_nanos(f)
+            }
+            .None
+        }
+        .Uint64(u) => epoch_int_to_nanos(u)
+        .Int64(n) => if n <= 0i64 { .None } else { epoch_int_to_nanos(n.to_u64()) }
+        .Float64(f) => epoch_float_to_nanos(f)
+        _ => .None
+    }
+}
+
+pub fn parse_seconds_to_nanos(v: EvalValue) -> Option<u64> {
+    let .Some(f) = v.as_float64() else { return .None }
+    if !is_finite_f64(f) || f < 0.0 {
+        return .None
+    }
+    let rounded = round_half_away_from_zero(f * 1e9)
+    if !is_finite_f64(rounded) || rounded < 0.0 || rounded >= FLOAT_TWO_POW_64 {
+        return .None
+    }
+    .Some(rounded.to_u64())
+}
+
+pub fn parse_millis_to_nanos(v: EvalValue) -> Option<u64> {
+    let .Some(f) = v.as_float64() else { return .None }
+    if !is_finite_f64(f) || f < 0.0 {
+        return .None
+    }
+    let rounded = round_half_away_from_zero(f * 1e6)
+    if !is_finite_f64(rounded) || rounded < 0.0 || rounded >= FLOAT_TWO_POW_64 {
+        return .None
+    }
+    .Some(rounded.to_u64())
+}
+
+pub fn compute_duration(start: Option<u64>, end: Option<u64>) -> Option<u64> {
+    let .Some(s) = start else { return .None }
+    let .Some(e) = end else { return .None }
+    if e < s { return .None }
+    .Some(e - s)
+}
+
+/// Parses a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) into `(trace_id, span_id_hex)`.
+pub fn parse_w3c_traceparent(raw: str) -> (Option<str>, Option<str>) {
+    let s = raw.trim()
+    let b: [u8] = s
+    // Expected: 2 + 1 + 32 + 1 + 16 + 1 + 2 = 55 bytes, or 4 hyphen-separated parts.
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..b.len {
+        if b[i] == '-' {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(s[start..b.len].clone())
+    if parts.len() != 4u64 {
+        return (.None, .None)
+    }
+    let tid = parts.items.get(1u64)
+    let sid = parts.items.get(2u64)
+    if tid.len() != 32u64 || sid.len() != 16u64 {
+        return (.None, .None)
+    }
+    let tid_ok = is_all_hex(tid)
+    let sid_ok = is_all_hex(sid)
+    if !tid_ok || !sid_ok {
+        return (.None, .None)
+    }
+    (.Some(ascii_lower(tid)), .Some(ascii_lower(sid)))
+}
+
+priv fn is_all_hex(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if std.enc.hex_nibble(b[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Saturating addition of optional u64 token counts matching Inspect/Promptfoo usage totals.
+pub fn saturating_add_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.None, .None) => .None
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.Some(x), .Some(y)) => .Some(x.saturating_add(y))
+    }
+}

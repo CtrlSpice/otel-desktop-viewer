@@ -1,0 +1,1457 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) types, linear unredacted witnesses, sealed redacted values,
+// and Parquet VARIANT v1 encoder for the 13 Evals importers and annotation pipeline.
+
+// Shared container and streaming limits matching Go `desktopexporter/internal/store/evals/containers.go`.
+pub const MAX_SINGLE_JSON_FILE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_JSONL_LINE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000u64
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const MAX_PARQUET_COLUMNS: u64 = 2048u64
+pub const MAX_PARQUET_UNCOMPRESSED_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+pub const MAX_HARBOR_VISITED_NODES: u64 = 50_000u64
+pub const MAX_HARBOR_TRAJECTORY_DEPTH: u64 = 8u64
+pub const MAX_HARBOR_REWARD_DETAILS_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_INSPECT_ARCHIVE_ATTACHMENT_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const MAX_SQLITE_ATTACHMENT_ROWS: u64 = 50_000u64
+pub const MAX_SQLITE_ATTACHMENT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_SQLITE_EVENT_ROWS: u64 = 200_000u64
+pub const MAX_SQLITE_EVENT_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const IMPORT_BATCH_CHUNK_SIZE: u64 = 512u64
+
+pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
+priv const POS_INF_BITS: u64 = 0x7ff0_0000_0000_0000u64
+priv const NEG_INF_BITS: u64 = 0xfff0_0000_0000_0000u64
+priv const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000u64
+priv const ABS_BITS_MASK: u64 = 0x7fff_ffff_ffff_ffffu64
+
+/// The 13 container and schema formats classified by Go `evals.DetectPathFormat`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceFormat {
+    Otlp
+    HarborDir
+    HarborFile
+    PromptfooSQLite
+    PromptfooJSON
+    PromptfooJSONL
+    InspectArchive
+    InspectSQLite
+    InspectJSON
+    Parquet
+    GenericJSON
+    GenericJSONL
+    UnknownJSON
+}
+
+pub fn SourceFormat.as_str(f: SourceFormat) -> str {
+    match f {
+        .Otlp => "otlp"
+        .HarborDir => "harbor_dir"
+        .HarborFile => "harbor_file"
+        .PromptfooSQLite => "promptfoo_sqlite"
+        .PromptfooJSON => "promptfoo_json"
+        .PromptfooJSONL => "promptfoo_jsonl"
+        .InspectArchive => "inspect_archive"
+        .InspectSQLite => "inspect_sqlite"
+        .InspectJSON => "inspect_json"
+        .Parquet => "parquet"
+        .GenericJSON => "generic_json"
+        .GenericJSONL => "generic_jsonl"
+        .UnknownJSON => "unknown_json"
+    }
+}
+
+pub fn SourceFormat.is_evals_format(f: SourceFormat) -> bool {
+    match f {
+        .Otlp => false
+        .UnknownJSON => false
+        _ => true
+    }
+}
+
+/// Typed domain failure across detection, container decoding, mapping, preparation, and annotations.
+@derive(Eq, Show)
+pub enum ImportError {
+    InvalidContainer { message: str }
+    UnsupportedFormat { format: str, message: str }
+    NonFiniteFloat { message: str }
+    InvalidUtf8 { message: str }
+    UnrecordedContainerItem { message: str }
+    BudgetExceeded { message: str }
+    InvalidAnnotation { message: str }
+    RowInvalid { message: str }
+}
+
+pub fn ImportError.message(e: ImportError) -> str {
+    match e {
+        .InvalidContainer { message } => message.clone()
+        .UnsupportedFormat { message, .. } => message.clone()
+        .NonFiniteFloat { message } => message.clone()
+        .InvalidUtf8 { message } => message.clone()
+        .UnrecordedContainerItem { message } => message.clone()
+        .BudgetExceeded { message } => message.clone()
+        .InvalidAnnotation { message } => message.clone()
+        .RowInvalid { message } => message.clone()
+    }
+}
+
+pub fn is_finite_f64(v: f64) -> bool {
+    let bits: u64 = std.f64.to_bits(v)
+    (bits & ABS_BITS_MASK) < POS_INF_BITS
+}
+
+pub fn is_nan_f64(v: f64) -> bool {
+    let bits: u64 = std.f64.to_bits(v)
+    (bits & ABS_BITS_MASK) > POS_INF_BITS
+}
+
+pub fn make_nan_f64() -> f64 {
+    std.f64.from_bits(CANONICAL_NAN_BITS)
+}
+
+pub fn make_pos_inf_f64() -> f64 {
+    std.f64.from_bits(POS_INF_BITS)
+}
+
+pub fn make_neg_inf_f64() -> f64 {
+    std.f64.from_bits(NEG_INF_BITS)
+}
+
+// ============================================================================
+// EvalValue — typed Evals Variant payload matching Go `evals.Value`
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct EvalMapEntry {
+    pub key: str
+    pub value: EvalValue
+}
+
+@derive(Eq, Show)
+pub enum EvalValue {
+    Unrecorded
+    Null
+    String(str)
+    Bool(bool)
+    Int64(i64)
+    Uint64(u64)
+    Float64(f64)
+    Bytes(Vec<u8>)
+    Array(Vec<EvalValue>)
+    Map(Vec<EvalMapEntry>)
+}
+
+pub fn EvalValue.unrecorded() -> EvalValue { .Unrecorded }
+pub fn EvalValue.null() -> EvalValue { .Null }
+pub fn EvalValue.string(s: str) -> EvalValue { .String(s.clone()) }
+pub fn EvalValue.string_owned(move s: str) -> EvalValue { .String(move s) }
+pub fn EvalValue.bool_val(b: bool) -> EvalValue { .Bool(b) }
+pub fn EvalValue.int64(n: i64) -> EvalValue { .Int64(n) }
+pub fn EvalValue.float64(f: f64) -> EvalValue { .Float64(f) }
+pub fn EvalValue.bytes_val(move b: Vec<u8>) -> EvalValue { .Bytes(move b) }
+pub fn EvalValue.array(move items: Vec<EvalValue>) -> EvalValue { .Array(move items) }
+pub fn EvalValue.map(move entries: Vec<EvalMapEntry>) -> EvalValue { .Map(move entries) }
+
+/// Matches Go `Uint64Value(u)`: values `<= i64::MAX` store as `Int64`, larger values as `Uint64`.
+pub fn EvalValue.uint64(u: u64) -> EvalValue {
+    if u <= 9_223_372_036_854_775_807u64 {
+        .Int64(u.to_i64())
+    } else {
+        .Uint64(u)
+    }
+}
+
+pub fn EvalValue.is_recorded(v: EvalValue) -> bool {
+    !(v is .Unrecorded)
+}
+
+pub fn EvalValue.is_null(v: EvalValue) -> bool {
+    v is .Null
+}
+
+pub fn EvalValue.as_str(v: EvalValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_bool(v: EvalValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_int64(v: EvalValue) -> Option<i64> {
+    match v {
+        .Int64(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_float64(v: EvalValue) -> Option<f64> {
+    match v {
+        .Float64(f) => .Some(f)
+        .Int64(n) => .Some(n.to_f64())
+        .Uint64(u) => .Some(u.to_f64())
+        _ => .None
+    }
+}
+
+pub const FLOAT_TWO_POW_64: f64 = 18446744073709551616.0
+
+pub fn EvalValue.as_uint64(v: EvalValue) -> Option<u64> {
+    match v {
+        .Int64(n) => if n < 0i64 { .None } else { .Some(n.to_u64()) }
+        .Uint64(u) => .Some(u)
+        .Float64(f) => {
+            if !is_finite_f64(f) || f < 0.0 || f >= FLOAT_TWO_POW_64 {
+                return .None
+            }
+            let u: u64 = f.to_u64()
+            if u.to_f64() != f {
+                return .None
+            }
+            .Some(u)
+        }
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_array(v: EvalValue) -> Option<Vec<EvalValue>> {
+    match v {
+        .Array(items) => {
+            let out: Vec<EvalValue> = Vec.with_capacity<EvalValue>(items.len())
+            for i in 0u64..items.len() {
+                out.push(items.items.get(i).clone())
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_map(v: EvalValue) -> Option<Vec<EvalMapEntry>> {
+    match v {
+        .Map(entries) => {
+            let out: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(entries.len())
+            for i in 0u64..entries.len() {
+                out.push(entries.items.get(i).clone())
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// Inserts or replaces `key` in a `Vec<EvalMapEntry>` (last-write-wins, matching Go `map[string]Value`).
+pub fn eval_map_set(mut entries: Vec<EvalMapEntry>, key: str, move val: EvalValue) {
+    for i in 0u64..entries.len() {
+        if entries.items.get(i).key == key {
+            entries[i] = EvalMapEntry { key: key.clone(), value: move val }
+            return
+        }
+    }
+    entries.push(EvalMapEntry { key: key.clone(), value: move val })
+}
+
+pub fn eval_map_get(entries: [EvalMapEntry], key: str) -> EvalValue {
+    let i: u64 = entries.len
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return entries[i].value.clone()
+        }
+    }
+    .Unrecorded
+}
+
+pub fn EvalValue.field1(v: EvalValue, k0: str) -> EvalValue {
+    match v {
+        .Map(entries) => {
+            let child = eval_map_get(entries.view_of(), k0)
+            if child.is_recorded() { child } else { .Unrecorded }
+        }
+        _ => .Unrecorded
+    }
+}
+
+pub fn EvalValue.field(v: EvalValue, keys: [str]) -> EvalValue {
+    match v {
+        .Map(entries) => {
+            for i in 0u64..keys.len {
+                let child = eval_map_get(entries.view_of(), keys[i])
+                if child.is_recorded() {
+                    return child
+                }
+            }
+            .Unrecorded
+        }
+        _ => .Unrecorded
+    }
+}
+
+pub fn EvalValue.non_null_field1(v: EvalValue, k0: str) -> EvalValue {
+    let child = v.field1(k0)
+    if child.is_recorded() && !child.is_null() { child } else { .Unrecorded }
+}
+
+pub fn EvalValue.non_null_field(v: EvalValue, keys: [str]) -> EvalValue {
+    match v {
+        .Map(entries) => {
+            for i in 0u64..keys.len {
+                let child = eval_map_get(entries.view_of(), keys[i])
+                if child.is_recorded() && !child.is_null() {
+                    return child
+                }
+            }
+            .Unrecorded
+        }
+        _ => .Unrecorded
+    }
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] { return std.Ordering.Less }
+        if ab[i] > bb[i] { return std.Ordering.Greater }
+    }
+    if ab.len < bb.len { std.Ordering.Less }
+    else if ab.len > bb.len { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn eval_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x45u8, 0x76u8, 0x61u8, 0x6cu8, 0x49u8, 0x6du8, 0x70u8, 0x6fu8,
+        0x72u8, 0x74u8, 0x53u8, 0x69u8, 0x70u8, 0x4bu8, 0x31u8, 0x21u8,
+    ])
+}
+
+/// Deduplicates map entries (last-write-wins) and returns sorted `(key, last_idx)` indices.
+priv fn sorted_unique_eval_map_indices(entries: [EvalMapEntry]) -> Vec<u64> {
+    if entries.len == 0u64 {
+        return []
+    }
+    let last_pos: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(eval_sip_key(), entries.len)
+    let keys: Vec<str> = Vec.with_capacity<str>(entries.len)
+    for i in 0u64..entries.len {
+        let k = entries[i].key
+        if !last_pos.contains_str(k) {
+            keys.push(k.clone())
+        }
+        last_pos.insert(k.clone(), i)
+    }
+    keys.sort_by(cmp_str_bytes)
+    let out: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    for i in 0u64..keys.len() {
+        let k: view str = keys.items.get(i)
+        if last_pos.get_cloned_str(k) is .Some(idx) {
+            out.push(idx)
+        }
+    }
+    out
+}
+
+pub fn EvalValue.validate(v: EvalValue) fails { ImportError } {
+    validate_eval_value_at(v, 0u64)?
+}
+
+priv const MAX_EVAL_VALUE_DEPTH: u64 = 256u64
+
+priv fn validate_eval_value_at(v: EvalValue, depth: u64) fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "value exceeds maximum nesting depth" }
+    }
+    match v {
+        .Unrecorded => {}
+        .Null => {}
+        .Bool(_) => {}
+        .Int64(_) => {}
+        .Uint64(_) => {}
+        .Bytes(_) => {}
+        .String(s) => {
+            if !is_valid_utf8_str(s) {
+                fail ImportError.InvalidUtf8 { message: "invalid UTF-8 in string value" }
+            }
+        }
+        .Float64(f) => {
+            if !is_finite_f64(f) {
+                fail ImportError.NonFiniteFloat { message: "non-finite floating-point value is not supported" }
+            }
+        }
+        .Array(items) => {
+            for i in 0u64..items.len() {
+                let child: view EvalValue = items.items.get(i)
+                if !child.is_recorded() {
+                    fail ImportError.UnrecordedContainerItem { message: "[${i}]: nested Variant array or map item cannot be unrecorded" }
+                }
+                validate_eval_value_at(child, depth + 1u64)?
+            }
+        }
+        .Map(entries) => {
+            for i in 0u64..entries.len() {
+                let e: view EvalMapEntry = entries.items.get(i)
+                if !is_valid_utf8_str(e.key) {
+                    fail ImportError.InvalidUtf8 { message: "map key: invalid UTF-8" }
+                }
+                if !e.value.is_recorded() {
+                    fail ImportError.UnrecordedContainerItem { message: "map entry: nested Variant array or map item cannot be unrecorded" }
+                }
+                validate_eval_value_at(e.value, depth + 1u64)?
+            }
+        }
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn is_valid_utf8_str(s: str) -> bool {
+    let b: [u8] = s
+    try {
+        std.bytes.validate_utf8(b)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn push_u64_hex_min(mut out: str, v: u64) {
+    if v == 0u64 {
+        out.push("0")
+        return
+    }
+    let tmp: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let x: u64 = v
+    while x > 0u64 {
+        tmp[n] = std.enc.hex_digit_lower(x & 15u64)
+        n += 1u64
+        x = x >> 4u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        let d: u8 = tmp[n]
+        if d < 128u8 {
+            out.push_byte(d)
+        }
+    }
+}
+
+priv fn sha256_bytes_eval_parts(parts: [[u8]]) -> [u8; 32] {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let len_buf: [u8; 8] = [0u8; 8]
+    for i in 0u64..parts.len {
+        let p = parts[i]
+        std.bytes.store_u64_le_slice(mut len_buf, 0u64, p.len)
+        h.update(len_buf)
+        h.update(p)
+    }
+    h.finish()
+}
+
+/// Deterministic SHA-256 hex digest matching Go `evals.Value.CanonicalDigest()` bit-for-bit.
+pub fn EvalValue.canonical_digest(v: EvalValue) -> str fails { ImportError } {
+    v.validate()?
+    canonical_digest_valid(v, 0u64)?
+}
+
+priv fn canonical_digest_valid(v: EvalValue, depth: u64) -> str fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "value exceeds maximum nesting depth" }
+    }
+    match v {
+        .Unrecorded => ids.hash_le64_len_hex64(["unrecorded"])
+        .Null => ids.hash_le64_len_hex64(["null"])
+        .String(s) => ids.hash_le64_len_hex64(["string", s.clone()])
+        .Bool(b) => ids.hash_le64_len_hex64(["bool", if b { "true" } else { "false" }])
+        .Int64(n) => {
+            let dec: str = ""
+            std.text.push_i64(mut dec, n)
+            ids.hash_le64_len_hex64(["int64", move dec])
+        }
+        .Uint64(u) => {
+            let dec: str = ""
+            std.text.push_u64(mut dec, u)
+            ids.hash_le64_len_hex64(["uint64", move dec])
+        }
+        .Float64(f) => {
+            let bits: u64 = std.f64.to_bits(f)
+            let norm_bits: u64 = if bits == NEG_ZERO_BITS { 0u64 } else if (bits & ABS_BITS_MASK) > POS_INF_BITS { CANONICAL_NAN_BITS } else { bits }
+            let hex: str = ""
+            push_u64_hex_min(mut hex, norm_bits)
+            ids.hash_le64_len_hex64(["float64", move hex])
+        }
+        .Bytes(bs) => {
+            let tag: [u8] = "bytes"
+            std.enc.hex_32(sha256_bytes_eval_parts([tag, bs.view_of()]))
+        }
+        .Array(items) => {
+            let parts: Vec<str> = Vec.with_capacity<str>(items.len() + 1u64)
+            parts.push("array")
+            for i in 0u64..items.len() {
+                parts.push(canonical_digest_valid(items.items.get(i), depth + 1u64)?)
+            }
+            ids.hash_le64_len_hex64(parts)
+        }
+        .Map(entries) => {
+            let indices = sorted_unique_eval_map_indices(entries.view_of())
+            let parts: Vec<str> = Vec.with_capacity<str>(indices.len() * 2u64 + 1u64)
+            parts.push("map")
+            for i in 0u64..indices.len() {
+                let idx = indices.items.get(i)
+                let e: view EvalMapEntry = entries.items.get(idx)
+                parts.push(e.key.clone())
+                parts.push(canonical_digest_valid(e.value, depth + 1u64)?)
+            }
+            ids.hash_le64_len_hex64(parts)
+        }
+    }
+}
+
+/// Estimates decoded byte footprint for container/streaming budget enforcement.
+pub fn EvalValue.approx_decoded_bytes(v: EvalValue) -> u64 {
+    approx_bytes_at(v, 0u64)
+}
+
+priv fn approx_bytes_at(v: EvalValue, depth: u64) -> u64 {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        return 8u64
+    }
+    match v {
+        .Unrecorded => 0u64
+        .Null => 4u64
+        .Bool(_) => 1u64
+        .Int64(_) => 8u64
+        .Uint64(_) => 8u64
+        .Float64(_) => 8u64
+        .String(s) => s.len() + 1u64
+        .Bytes(b) => b.len() + 1u64
+        .Array(items) => {
+            let total: u64 = 8u64
+            for i in 0u64..items.len() {
+                total = total.saturating_add(approx_bytes_at(items.items.get(i), depth + 1u64))
+            }
+            total
+        }
+        .Map(entries) => {
+            let total: u64 = 8u64
+            for i in 0u64..entries.len() {
+                let e: view EvalMapEntry = entries.items.get(i)
+                total = total.saturating_add(e.key.len()).saturating_add(approx_bytes_at(e.value, depth + 1u64))
+            }
+            total
+        }
+    }
+}
+
+// ============================================================================
+// Linear Unredacted & Sealed Redacted Eval Types (compile-time privacy!)
+// ============================================================================
+
+/// Linear unredacted value witness. Cannot be dropped, copied, printed, or inspected;
+/// MUST be consumed by `redact_eval_value(policy, move raw)`.
+pub linear struct UnredactedEvalValue {
+    priv val: EvalValue
+}
+
+pub fn UnredactedEvalValue.wrap(move v: EvalValue) -> UnredactedEvalValue {
+    UnredactedEvalValue { val: move v }
+}
+
+/// Sealed redacted evaluation value minted EXCLUSIVELY by `redact_eval_value`.
+/// Private fields prevent external forgery; `Show` never leaks payload contents.
+pub struct RedactedEvalValue {
+    priv val: EvalValue
+}
+
+impl std.Show for RedactedEvalValue {
+    fn show(_x: RedactedEvalValue, mut s: str) {
+        s.push("[redacted-eval-value]")
+    }
+}
+
+pub fn RedactedEvalValue.is_recorded(rv: RedactedEvalValue) -> bool {
+    rv.val.is_recorded()
+}
+
+/// Sealed stored string minted ONLY from `redaction.RedactedText` or from DuckDB storage.
+/// `Show` never leaks contents.
+@derive(Eq)
+pub struct StoredString {
+    priv text: str
+}
+
+impl std.Show for StoredString {
+    fn show(_x: StoredString, mut s: str) {
+        s.push("[redacted-stored-string]")
+    }
+}
+
+pub fn StoredString.from_redacted(rt: redaction.RedactedText) -> StoredString {
+    StoredString { text: rt.as_str().to_owned() }
+}
+
+pub fn StoredString.from_stored_db(s: str) -> StoredString {
+    StoredString { text: s.clone() }
+}
+
+pub fn StoredString.as_str(s: StoredString) -> view str {
+    s.text
+}
+
+pub fn StoredString.trimmed(s: StoredString) -> Option<StoredString> {
+    let t = s.text.trim()
+    if t.is_empty() { .None } else { .Some(StoredString { text: t.clone() }) }
+}
+
+/// Sealed step reference (`parent_step_id` or `turn_step_id`) preserving canonical UUIDs
+/// even under aggressive custom redactors while keeping non-UUID links sealed.
+@derive(Eq)
+pub enum StepLink {
+    Uuid(ids.EntityUuid)
+    Redacted(StoredString)
+}
+
+impl std.Show for StepLink {
+    fn show(_x: StepLink, mut s: str) {
+        s.push("[redacted-step-link]")
+    }
+}
+
+pub fn StepLink.to_str(l: StepLink) -> str {
+    match l {
+        .Uuid(u) => u.to_uuid()
+        .Redacted(s) => s.text.clone()
+    }
+}
+
+// --- Linear redaction of EvalValue using redaction.Policy (100% Go parity) ---
+
+priv fn redact_str_via_policy(p: redaction.Policy, move s: str) -> str {
+    let rt = p.redact_text(redaction.UnredactedText.from_owned(move s))
+    rt.as_str().to_owned()
+}
+
+priv fn redact_bytes_via_policy(p: redaction.Policy, move bs: Vec<u8>) -> Vec<u8> {
+    let rv = p.redact_value(redaction.RawValue.bytes_val(move bs).into_unredacted())
+    match rv.as_bytes() {
+        .Some(out) => {
+            let v: Vec<u8> = Vec.with_capacity<u8>(out.len)
+            v.push_bytes(out)
+            v
+        }
+        .None => []
+    }
+}
+
+priv fn redact_eval_value_inner(p: redaction.Policy, move v: EvalValue, depth: u64) -> EvalValue {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        return .String(redaction.MASK)
+    }
+    match v {
+        .Unrecorded => .Unrecorded
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int64(n) => .Int64(n)
+        .Uint64(u) => .Uint64(u)
+        .Float64(f) => .Float64(f)
+        .String(s) => .String(redact_str_via_policy(p, move s))
+        .Bytes(bs) => .Bytes(redact_bytes_via_policy(p, move bs))
+        .Array(items) => {
+            let out: Vec<EvalValue> = Vec.with_capacity<EvalValue>(items.len())
+            items.drain_with(|move item: EvalValue| {
+                out.push(redact_eval_value_inner(p, move item, depth + 1u64))
+            })
+            .Array(move out)
+        }
+        .Map(entries) => {
+            if entries.is_empty() {
+                return .Map([])
+            }
+            // Deduplicate and sort keys identically to Go `sort.Strings(keys)` before calling
+            // `policy.redact_map`, so blocked keys mask to `"****"` and renamed keys receive
+            // exact Go `RedactMapKeys` collision disambiguation (`**** (1)`, `**** (2)`).
+            let indices = sorted_unique_eval_map_indices(entries.view_of())
+            let ordered_vals: Vec<EvalValue> = Vec.with_capacity<EvalValue>(indices.len())
+            let mb = redaction.RawMapBuilder.with_capacity(indices.len())
+            for i in 0u64..indices.len() {
+                let idx = indices.items.get(i)
+                let e: view EvalMapEntry = entries.items.get(idx)
+                mb.put_int(e.key.clone(), i.to_i64())
+                ordered_vals.push(e.value.clone())
+            }
+            let rmap = p.redact_map(mb.build())
+            let out: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(rmap.len())
+            for i in 0u64..rmap.len() {
+                let rk: str = rmap.key_at(i).to_owned()
+                let rv: view redaction.RedactedValue = rmap.value_at(i)
+                let child: EvalValue = match rv.kind() {
+                    redaction.ValueKind.Int => {
+                        match rv.as_int() {
+                            .Some(orig_idx) => {
+                                if orig_idx >= 0i64 && orig_idx.to_u64() < ordered_vals.len() {
+                                    redact_eval_value_inner(p, ordered_vals.items.get(orig_idx.to_u64()).clone(), depth + 1u64)
+                                } else {
+                                    .String(redaction.MASK)
+                                }
+                            }
+                            .None => .String(redaction.MASK)
+                        }
+                    }
+                    _ => .String(redaction.MASK)
+                }
+                out.push(EvalMapEntry { key: move rk, value: move child })
+            }
+            .Map(move out)
+        }
+    }
+}
+
+/// Consumes an `UnredactedEvalValue` through `policy` to mint a sealed `RedactedEvalValue`.
+pub fn redact_eval_value(p: redaction.Policy, move raw: UnredactedEvalValue) -> RedactedEvalValue {
+    let UnredactedEvalValue { val } = move raw
+    RedactedEvalValue { val: redact_eval_value_inner(p, move val, 0u64) }
+}
+
+// ============================================================================
+// Pure Parquet VARIANT v1 Encoder for Sealed RedactedEvalValue
+// ============================================================================
+
+priv const EV_VAR_VERSION: u8 = 1u8
+priv const EV_MAX_SHORT_STR: u64 = 63u64
+priv const EV_META_MAX_SIZE: u64 = 134_217_728u64
+priv const EV_PRIM_NULL: u8 = 0x00u8
+priv const EV_PRIM_TRUE: u8 = 0x04u8
+priv const EV_PRIM_FALSE: u8 = 0x08u8
+priv const EV_PRIM_INT8: u8 = 0x0Cu8
+priv const EV_PRIM_INT16: u8 = 0x10u8
+priv const EV_PRIM_INT32: u8 = 0x14u8
+priv const EV_PRIM_INT64: u8 = 0x18u8
+priv const EV_PRIM_DOUBLE: u8 = 0x1Cu8
+priv const EV_PRIM_BINARY: u8 = 0x3Cu8
+priv const EV_PRIM_LONG_STR: u8 = 0x40u8
+priv const EV_OBJ_EMPTY: u8 = 0x02u8
+priv const EV_ARR_EMPTY: u8 = 0x03u8
+
+@derive(Copy)
+priv struct EvDictSpan {
+    start: u32
+    len: u32
+}
+
+@derive(Copy)
+priv struct EvFieldRef {
+    id: u32
+    offset: u64
+}
+
+priv struct EvalVariantEnc {
+    dict_bytes: std.bytes.Bytes
+    dict_spans: Vec<EvDictSpan>
+    dict_index: std.SecureMap<str, u32>
+    val_buf: std.bytes.Bytes
+}
+
+priv fn ev_int_size(max_val: u64) -> u8 {
+    if max_val <= 255u64 { 1u8 }
+    else if max_val <= 65_535u64 { 2u8 }
+    else if max_val <= 16_777_215u64 { 3u8 }
+    else { 4u8 }
+}
+
+priv fn ev_push_le_n(mut dst: std.bytes.Bytes, v: u64, n: u8) {
+    dst.push_byte((v & 0xFFu64).to_u8())
+    if n >= 2u8 { dst.push_byte(((v >> 8u64) & 0xFFu64).to_u8()) }
+    if n >= 3u8 { dst.push_byte(((v >> 16u64) & 0xFFu64).to_u8()) }
+    if n >= 4u8 { dst.push_byte(((v >> 24u64) & 0xFFu64).to_u8()) }
+}
+
+priv fn ev_enc_intern_key(mut enc: EvalVariantEnc, key: str) -> u32 fails { ImportError } {
+    if enc.dict_index.get_cloned_str(key) is .Some(id) {
+        return id
+    }
+    let kb: [u8] = key
+    if enc.dict_bytes.len() > EV_META_MAX_SIZE || kb.len > EV_META_MAX_SIZE - enc.dict_bytes.len() {
+        fail ImportError.BudgetExceeded { message: "variant metadata dictionary exceeds maximum size" }
+    }
+    let id: u32 = enc.dict_spans.len().to_u32()
+    let start: u32 = enc.dict_bytes.len().to_u32()
+    enc.dict_bytes.push_bytes(kb)
+    enc.dict_spans.push(EvDictSpan { start: start, len: kb.len.to_u32() })
+    enc.dict_index.insert(key.clone(), id)
+    id
+}
+
+priv fn ev_enc_append_str(mut enc: EvalVariantEnc, s: str) fails { ImportError } {
+    let sb: [u8] = s
+    if sb.len <= EV_MAX_SHORT_STR {
+        enc.val_buf.push_byte(((sb.len.to_u8()) << 2u8) | 1u8)
+        enc.val_buf.push_bytes(sb)
+    } else {
+        if sb.len > 4_294_967_295u64 {
+            fail ImportError.BudgetExceeded { message: "variant string exceeds u32 length" }
+        }
+        enc.val_buf.push_byte(EV_PRIM_LONG_STR)
+        ev_push_le_n(mut enc.val_buf, sb.len, 4u8)
+        enc.val_buf.push_bytes(sb)
+    }
+}
+
+priv fn ev_enc_append_int(mut enc: EvalVariantEnc, n: i64) {
+    if n >= -128i64 && n <= 127i64 {
+        enc.val_buf.push_byte(EV_PRIM_INT8)
+        enc.val_buf.push_byte((n & 0xFFi64).to_u8())
+    } else if n >= -32_768i64 && n <= 32_767i64 {
+        enc.val_buf.push_byte(EV_PRIM_INT16)
+        ev_push_le_n(mut enc.val_buf, n.to_u64(), 2u8)
+    } else if n >= -2_147_483_648i64 && n <= 2_147_483_647i64 {
+        enc.val_buf.push_byte(EV_PRIM_INT32)
+        ev_push_le_n(mut enc.val_buf, n.to_u64(), 4u8)
+    } else {
+        enc.val_buf.push_byte(EV_PRIM_INT64)
+        let u = n.to_u64()
+        ev_push_le_n(mut enc.val_buf, u & 0xFFFF_FFFFu64, 4u8)
+        ev_push_le_n(mut enc.val_buf, u >> 32u64, 4u8)
+    }
+}
+
+priv fn ev_enc_append_value(mut enc: EvalVariantEnc, v: EvalValue, depth: u64) fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "variant nesting depth exceeded" }
+    }
+    match v {
+        .Unrecorded => fail ImportError.UnrecordedContainerItem { message: "cannot encode unrecorded value" }
+        .Null => enc.val_buf.push_byte(EV_PRIM_NULL)
+        .Bool(b) => enc.val_buf.push_byte(if b { EV_PRIM_TRUE } else { EV_PRIM_FALSE })
+        .Int64(n) => ev_enc_append_int(mut enc, n)
+        .Uint64(u) => {
+            // Exact Go `evals/value.go`: uint64 > i64::MAX encodes as decimal string in VARIANT.
+            let dec: str = ""
+            std.text.push_u64(mut dec, u)
+            ev_enc_append_str(mut enc, dec)?
+        }
+        .Float64(f) => {
+            enc.val_buf.push_byte(EV_PRIM_DOUBLE)
+            let bits = std.f64.to_bits(f)
+            ev_push_le_n(mut enc.val_buf, bits & 0xFFFF_FFFFu64, 4u8)
+            ev_push_le_n(mut enc.val_buf, bits >> 32u64, 4u8)
+        }
+        .String(s) => ev_enc_append_str(mut enc, s)?
+        .Bytes(bs) => {
+            if bs.len() > 4_294_967_295u64 {
+                fail ImportError.BudgetExceeded { message: "variant binary exceeds u32 length" }
+            }
+            enc.val_buf.push_byte(EV_PRIM_BINARY)
+            ev_push_le_n(mut enc.val_buf, bs.len(), 4u8)
+            enc.val_buf.push_bytes(bs.view_of())
+        }
+        .Array(items) => {
+            let n = items.len()
+            if n == 0u64 {
+                enc.val_buf.push_byte(EV_ARR_EMPTY)
+                enc.val_buf.push_byte(0u8)
+                enc.val_buf.push_byte(0u8)
+                return
+            }
+            let payload = std.bytes.Bytes.new()
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+            let saved = std.mem.replace(mut enc.val_buf, move payload)
+            let encode_res = try {
+                for i in 0u64..n {
+                    offsets.push(enc.val_buf.len())
+                    ev_enc_append_value(mut enc, items.items.get(i), depth + 1u64)?
+                }
+                offsets.push(enc.val_buf.len())
+            }
+            let elem_buf = std.mem.replace(mut enc.val_buf, move saved)
+            if encode_res is .Err(e) {
+                fail e
+            }
+            let total_size = elem_buf.len()
+            let off_sz = ev_int_size(total_size)
+            let is_large: u8 = if n > 255u64 { 1u8 } else { 0u8 }
+            let hdr: u8 = 3u8 | (((off_sz - 1u8) | (is_large << 2u8)) << 2u8)
+            enc.val_buf.push_byte(hdr)
+            if is_large != 0u8 {
+                ev_push_le_n(mut enc.val_buf, n, 4u8)
+            } else {
+                enc.val_buf.push_byte(n.to_u8())
+            }
+            for i in 0u64..offsets.len() {
+                ev_push_le_n(mut enc.val_buf, offsets.items.get(i), off_sz)
+            }
+            enc.val_buf.push_bytes(elem_buf.view_of())
+        }
+        .Map(entries) => {
+            let indices = sorted_unique_eval_map_indices(entries.view_of())
+            let n = indices.len()
+            if n == 0u64 {
+                enc.val_buf.push_byte(EV_OBJ_EMPTY)
+                enc.val_buf.push_byte(0u8)
+                enc.val_buf.push_byte(0u8)
+                return
+            }
+            let payload = std.bytes.Bytes.new()
+            let refs: Vec<EvFieldRef> = Vec.with_capacity<EvFieldRef>(n)
+            let max_id: u64 = 0u64
+            let saved = std.mem.replace(mut enc.val_buf, move payload)
+            let encode_res = try {
+                for i in 0u64..n {
+                    let idx = indices.items.get(i)
+                    let e: view EvalMapEntry = entries.items.get(idx)
+                    let fid = ev_enc_intern_key(mut enc, e.key)?
+                    if fid.to_u64() > max_id {
+                        max_id = fid.to_u64()
+                    }
+                    let off = enc.val_buf.len()
+                    ev_enc_append_value(mut enc, e.value, depth + 1u64)?
+                    refs.push(EvFieldRef { id: fid, offset: off })
+                }
+            }
+            let field_buf = std.mem.replace(mut enc.val_buf, move saved)
+            if encode_res is .Err(e) {
+                fail e
+            }
+            let total_size = field_buf.len()
+            let off_sz = ev_int_size(total_size)
+            let id_sz = ev_int_size(max_id)
+            let is_large: u8 = if n > 255u64 { 1u8 } else { 0u8 }
+            let hdr: u8 = 2u8 | (((off_sz - 1u8) | ((id_sz - 1u8) << 2u8) | (is_large << 4u8)) << 2u8)
+            enc.val_buf.push_byte(hdr)
+            if is_large != 0u8 {
+                ev_push_le_n(mut enc.val_buf, n, 4u8)
+            } else {
+                enc.val_buf.push_byte(n.to_u8())
+            }
+            for i in 0u64..refs.len() {
+                ev_push_le_n(mut enc.val_buf, refs.items.get(i).id.to_u64(), id_sz)
+            }
+            for i in 0u64..refs.len() {
+                ev_push_le_n(mut enc.val_buf, refs.items.get(i).offset, off_sz)
+            }
+            ev_push_le_n(mut enc.val_buf, total_size, off_sz)
+            enc.val_buf.push_bytes(field_buf.view_of())
+        }
+    }
+}
+
+/// Encodes a sealed `RedactedEvalValue` into Parquet VARIANT v1 (`metadata || value`) bytes.
+/// Returns `.None` for `Unrecorded` so DuckDB writes SQL `NULL`.
+pub fn encode_eval_variant(rv: RedactedEvalValue) -> Option<Vec<u8>> fails { ImportError } {
+    rv.val.validate()?
+    if !rv.val.is_recorded() {
+        return .None
+    }
+    let enc = EvalVariantEnc {
+        dict_bytes: std.bytes.Bytes.new()
+        dict_spans: []
+        dict_index: std.SecureMap.with_key<str, u32>(eval_sip_key())
+        val_buf: std.bytes.Bytes.new()
+    }
+    ev_enc_append_value(mut enc, rv.val, 0u64)?
+    let nkeys = enc.dict_spans.len()
+    let total_dict = enc.dict_bytes.len()
+    let max_meta = if total_dict > nkeys { total_dict } else { nkeys }
+    let off_sz = ev_int_size(max_meta)
+    let out = std.bytes.Bytes.with_capacity(1u64 + (nkeys + 2u64) * off_sz.to_u64() + total_dict + enc.val_buf.len())
+    // Note: sorted_strings bit = 0 because keys across nested objects may be interned in encounter order.
+    out.push_byte(EV_VAR_VERSION | ((off_sz - 1u8) << 6u8))
+    ev_push_le_n(mut out, nkeys, off_sz)
+    for i in 0u64..nkeys {
+        ev_push_le_n(mut out, enc.dict_spans.items.get(i).start.to_u64(), off_sz)
+    }
+    ev_push_le_n(mut out, total_dict, off_sz)
+    out.push_bytes(enc.dict_bytes.view_of())
+    out.push_bytes(enc.val_buf.view_of())
+    .Some(out.into_vec())
+}
+
+// ============================================================================
+// Raw Unredacted Eval Batch Input Types & Linear Witness
+// ============================================================================
+
+pub struct RawCaseInput {
+    pub source_case_id: Option<str> = .None
+    pub ordinal: Option<u64> = .None
+    pub name: Option<str> = .None
+    pub input: EvalValue = .Unrecorded
+    pub target: EvalValue = .Unrecorded
+    pub metadata: EvalValue = .Unrecorded
+}
+
+pub struct RawGradeInput {
+    pub source_grade_id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub grader: Option<str> = .None
+    pub passed: Option<bool> = .None
+    pub score: Option<f64> = .None
+    pub explanation: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub observed_timestamp: Option<u64> = .None
+    pub extras: EvalValue = .Unrecorded
+}
+
+pub struct RawStepInput {
+    pub source_step_id: Option<str> = .None
+    pub parent_step_id: Option<str> = .None
+    pub turn_step_id: Option<str> = .None
+    pub local_key: str = ""
+    pub parent_local_key: str = ""
+    pub turn_local_key: str = ""
+    pub ordinal: Option<u64> = .None
+    pub kind: Option<str> = .None
+    pub name: Option<str> = .None
+    pub status: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub input: EvalValue = .Unrecorded
+    pub output: EvalValue = .Unrecorded
+    pub observed_timestamp: Option<u64> = .None
+    pub start_time: Option<u64> = .None
+    pub end_time: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub total_tokens: Option<u64> = .None
+    pub cost: Option<f64> = .None
+    pub cost_currency: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub extras: EvalValue = .Unrecorded
+}
+
+pub struct RawResultInput {
+    pub case_input: RawCaseInput = RawCaseInput {}
+    pub source_result_id: Option<str> = .None
+    pub repeat_index: Option<u64> = .None
+    pub ordinal: Option<u64> = .None
+    pub status: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub output: EvalValue = .Unrecorded
+    pub observed_timestamp: Option<u64> = .None
+    pub start_time: Option<u64> = .None
+    pub end_time: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub total_tokens: Option<u64> = .None
+    pub cost: Option<f64> = .None
+    pub cost_currency: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub extras: EvalValue = .Unrecorded
+    pub grades: Vec<RawGradeInput> = []
+    pub steps: Vec<RawStepInput> = []
+    pub row_error: Option<str> = .None
+}
+
+pub struct RawEvalBatch {
+    pub evaluation: str = ""
+    pub name: str = ""
+    pub source: str = ""
+    pub source_eval_id: Option<str> = .None
+    pub source_path: Option<str> = .None
+    pub model: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub prompt_variant: Option<str> = .None
+    pub config: EvalValue = .Unrecorded
+    pub metadata: EvalValue = .Unrecorded
+    pub observed_timestamp: u64 = 0u64
+    pub start_time: Option<u64> = .None
+    pub end_time: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub total_tokens: Option<u64> = .None
+    pub cost: Option<f64> = .None
+    pub cost_currency: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub summary_grades: Vec<RawGradeInput> = []
+    pub cases: Vec<RawCaseInput> = []
+    pub results: Vec<RawResultInput> = []
+}
+
+/// Linear unredacted evaluation batch witness. Cannot be dropped, copied, cloned, printed,
+/// or written to DuckDB; MUST be consumed by `prepare_eval_batch(policy, move raw, ...)`.
+pub linear struct UnredactedEvalBatch {
+    priv inner: RawEvalBatch
+}
+
+pub fn UnredactedEvalBatch.wrap(move batch: RawEvalBatch) -> UnredactedEvalBatch {
+    UnredactedEvalBatch { inner: move batch }
+}
+
+// ============================================================================
+// Sealed Prepared Types (minted ONLY by `prepare_eval_batch` / DB hydration)
+// ============================================================================
+
+pub struct PreparedGrade {
+    priv id: ids.EntityUuid
+    priv source_grade_id: Option<StoredString>
+    priv name: Option<StoredString>
+    priv grader: Option<StoredString>
+    priv passed: Option<bool>
+    priv score: Option<f64>
+    priv explanation: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv observed_timestamp: Option<u64>
+    priv extras_bytes: Option<Vec<u8>>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedGrade {
+    fn show(_x: PreparedGrade, mut s: str) { s.push("[redacted-prepared-grade]") }
+}
+
+pub struct PreparedCase {
+    priv id: ids.EntityUuid
+    priv source_case_id: Option<StoredString>
+    priv ordinal: Option<u64>
+    priv name: Option<StoredString>
+    priv input_bytes: Option<Vec<u8>>
+    priv target_bytes: Option<Vec<u8>>
+    priv metadata_bytes: Option<Vec<u8>>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedCase {
+    fn show(_x: PreparedCase, mut s: str) { s.push("[redacted-prepared-case]") }
+}
+
+pub struct PreparedStep {
+    priv id: ids.EntityUuid
+    priv source_step_id: Option<StoredString>
+    priv parent_step_id: Option<StepLink>
+    priv turn_step_id: Option<StepLink>
+    priv source_key: str
+    priv local_key: str
+    priv parent_local_key: str
+    priv turn_local_key: str
+    priv ordinal: Option<u64>
+    priv kind: Option<StoredString>
+    priv name: Option<StoredString>
+    priv status: Option<StoredString>
+    priv error_message: Option<StoredString>
+    priv input_bytes: Option<Vec<u8>>
+    priv output_bytes: Option<Vec<u8>>
+    priv observed_timestamp: Option<u64>
+    priv start_time: Option<u64>
+    priv end_time: Option<u64>
+    priv duration: Option<u64>
+    priv input_tokens: Option<u64>
+    priv output_tokens: Option<u64>
+    priv cache_tokens: Option<u64>
+    priv reasoning_tokens: Option<u64>
+    priv total_tokens: Option<u64>
+    priv cost: Option<f64>
+    priv cost_currency: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv extras_bytes: Option<Vec<u8>>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedStep {
+    fn show(_x: PreparedStep, mut s: str) { s.push("[redacted-prepared-step]") }
+}
+
+pub struct PreparedResult {
+    priv id: ids.EntityUuid
+    priv case_id: ids.EntityUuid
+    priv case_item: PreparedCase
+    priv source_result_id: Option<StoredString>
+    priv repeat_index: Option<u64>
+    priv ordinal: Option<u64>
+    priv status: Option<StoredString>
+    priv error_message: Option<StoredString>
+    priv output_bytes: Option<Vec<u8>>
+    priv observed_timestamp: u64
+    priv explicit_observed: bool
+    priv start_time: Option<u64>
+    priv end_time: Option<u64>
+    priv duration: Option<u64>
+    priv input_tokens: Option<u64>
+    priv output_tokens: Option<u64>
+    priv total_tokens: Option<u64>
+    priv cost: Option<f64>
+    priv cost_currency: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv extras_bytes: Option<Vec<u8>>
+    priv grades: Vec<PreparedGrade>
+    priv steps: Vec<PreparedStep>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedResult {
+    fn show(_x: PreparedResult, mut s: str) { s.push("[redacted-prepared-result]") }
+}
+
+pub struct PreparedExperiment {
+    priv id: ids.EntityUuid
+    priv evaluation: StoredString
+    priv name: StoredString
+    priv source: StoredString
+    priv source_eval_id: Option<StoredString>
+    priv source_path: Option<StoredString>
+    priv model: Option<StoredString>
+    priv agent: Option<StoredString>
+    priv prompt_variant: Option<StoredString>
+    priv config_bytes: Option<Vec<u8>>
+    priv metadata_bytes: Option<Vec<u8>>
+    priv observed_timestamp: u64
+    priv explicit_observed: bool
+    priv start_time: Option<u64>
+    priv end_time: Option<u64>
+    priv duration: Option<u64>
+    priv input_tokens: Option<u64>
+    priv output_tokens: Option<u64>
+    priv total_tokens: Option<u64>
+    priv cost: Option<f64>
+    priv cost_currency: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv summary_grades: Vec<PreparedGrade>
+    priv planned_cases: Vec<PreparedCase>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedExperiment {
+    fn show(_x: PreparedExperiment, mut s: str) { s.push("[redacted-prepared-experiment]") }
+}
+
+@derive(Eq, Show)
+pub struct SkippedRow {
+    pub ordinal: u64
+    pub reason: str
+}
+
+/// Sealed, redacted, deduplicated evaluation batch ready for DuckDB persistence in `store`.
+/// Only `prepare_eval_batch` can construct this type.
+pub struct PreparedEvalBatch {
+    priv experiment: PreparedExperiment
+    priv results: Vec<PreparedResult>
+    priv skipped: Vec<SkippedRow>
+}
+
+impl std.Show for PreparedEvalBatch {
+    fn show(_x: PreparedEvalBatch, mut s: str) { s.push("[redacted-prepared-eval-batch]") }
+}
+
+// --- Read-only accessors for `pkg/store` persistence (no raw constructors exposed!) ---
+
+pub fn PreparedEvalBatch.experiment(b: PreparedEvalBatch) -> view PreparedExperiment { b.experiment }
+pub fn PreparedEvalBatch.results(b: PreparedEvalBatch) -> [PreparedResult] { b.results.view_of() }
+pub fn PreparedEvalBatch.skipped(b: PreparedEvalBatch) -> [SkippedRow] { b.skipped.view_of() }
+
+pub fn PreparedExperiment.id(e: PreparedExperiment) -> ids.EntityUuid { e.id }
+pub fn PreparedExperiment.evaluation(e: PreparedExperiment) -> view str { e.evaluation.as_str() }
+pub fn PreparedExperiment.name(e: PreparedExperiment) -> view str { e.name.as_str() }
+pub fn PreparedExperiment.source(e: PreparedExperiment) -> view str { e.source.as_str() }
+pub fn PreparedExperiment.source_eval_id(e: PreparedExperiment) -> Option<str> {
+    match e.source_eval_id { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedExperiment.source_path(e: PreparedExperiment) -> Option<str> {
+    match e.source_path { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedExperiment.model(e: PreparedExperiment) -> Option<str> {
+    match e.model { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedExperiment.agent(e: PreparedExperiment) -> Option<str> {
+    match e.agent { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedExperiment.prompt_variant(e: PreparedExperiment) -> Option<str> {
+    match e.prompt_variant { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedExperiment.config_bytes(e: PreparedExperiment) -> Option<[u8]> {
+    match e.config_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedExperiment.metadata_bytes(e: PreparedExperiment) -> Option<[u8]> {
+    match e.metadata_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedExperiment.observed_timestamp(e: PreparedExperiment) -> u64 { e.observed_timestamp }
+pub fn PreparedExperiment.explicit_observed(e: PreparedExperiment) -> bool { e.explicit_observed }
+pub fn PreparedExperiment.start_time(e: PreparedExperiment) -> Option<u64> { e.start_time }
+pub fn PreparedExperiment.end_time(e: PreparedExperiment) -> Option<u64> { e.end_time }
+pub fn PreparedExperiment.duration(e: PreparedExperiment) -> Option<u64> { e.duration }
+pub fn PreparedExperiment.input_tokens(e: PreparedExperiment) -> Option<u64> { e.input_tokens }
+pub fn PreparedExperiment.output_tokens(e: PreparedExperiment) -> Option<u64> { e.output_tokens }
+pub fn PreparedExperiment.total_tokens(e: PreparedExperiment) -> Option<u64> { e.total_tokens }
+pub fn PreparedExperiment.cost(e: PreparedExperiment) -> Option<f64> { e.cost }
+pub fn PreparedExperiment.cost_currency(e: PreparedExperiment) -> Option<str> {
+    match e.cost_currency { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedExperiment.trace_id(e: PreparedExperiment) -> Option<ids.EntityUuid> { e.trace_id }
+pub fn PreparedExperiment.span_id(e: PreparedExperiment) -> Option<u64> { e.span_id }
+pub fn PreparedExperiment.summary_grades(e: PreparedExperiment) -> [PreparedGrade] { e.summary_grades.view_of() }
+pub fn PreparedExperiment.planned_cases(e: PreparedExperiment) -> [PreparedCase] { e.planned_cases.view_of() }
+pub fn PreparedExperiment.search_obj(e: PreparedExperiment) -> view searchindex.EvalSearchObject { e.search_obj }
+
+pub fn PreparedGrade.id(g: PreparedGrade) -> ids.EntityUuid { g.id }
+pub fn PreparedGrade.source_grade_id(g: PreparedGrade) -> Option<str> {
+    match g.source_grade_id { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedGrade.name(g: PreparedGrade) -> Option<str> {
+    match g.name { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedGrade.grader(g: PreparedGrade) -> Option<str> {
+    match g.grader { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedGrade.passed(g: PreparedGrade) -> Option<bool> { g.passed }
+pub fn PreparedGrade.score(g: PreparedGrade) -> Option<f64> { g.score }
+pub fn PreparedGrade.explanation(g: PreparedGrade) -> Option<str> {
+    match g.explanation { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedGrade.trace_id(g: PreparedGrade) -> Option<ids.EntityUuid> { g.trace_id }
+pub fn PreparedGrade.span_id(g: PreparedGrade) -> Option<u64> { g.span_id }
+pub fn PreparedGrade.observed_timestamp(g: PreparedGrade) -> Option<u64> { g.observed_timestamp }
+pub fn PreparedGrade.extras_bytes(g: PreparedGrade) -> Option<[u8]> {
+    match g.extras_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedGrade.search_obj(g: PreparedGrade) -> view searchindex.EvalSearchObject { g.search_obj }
+
+pub fn PreparedCase.id(c: PreparedCase) -> ids.EntityUuid { c.id }
+pub fn PreparedCase.source_case_id(c: PreparedCase) -> Option<str> {
+    match c.source_case_id { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedCase.ordinal(c: PreparedCase) -> Option<u64> { c.ordinal }
+pub fn PreparedCase.name(c: PreparedCase) -> Option<str> {
+    match c.name { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedCase.input_bytes(c: PreparedCase) -> Option<[u8]> {
+    match c.input_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedCase.target_bytes(c: PreparedCase) -> Option<[u8]> {
+    match c.target_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedCase.metadata_bytes(c: PreparedCase) -> Option<[u8]> {
+    match c.metadata_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedCase.search_obj(c: PreparedCase) -> view searchindex.EvalSearchObject { c.search_obj }
+
+pub fn PreparedResult.id(r: PreparedResult) -> ids.EntityUuid { r.id }
+pub fn PreparedResult.case_id(r: PreparedResult) -> ids.EntityUuid { r.case_id }
+pub fn PreparedResult.case_item(r: PreparedResult) -> view PreparedCase { r.case_item }
+pub fn PreparedResult.source_result_id(r: PreparedResult) -> Option<str> {
+    match r.source_result_id { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedResult.repeat_index(r: PreparedResult) -> Option<u64> { r.repeat_index }
+pub fn PreparedResult.ordinal(r: PreparedResult) -> Option<u64> { r.ordinal }
+pub fn PreparedResult.status(r: PreparedResult) -> Option<str> {
+    match r.status { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedResult.error_message(r: PreparedResult) -> Option<str> {
+    match r.error_message { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedResult.output_bytes(r: PreparedResult) -> Option<[u8]> {
+    match r.output_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedResult.observed_timestamp(r: PreparedResult) -> u64 { r.observed_timestamp }
+pub fn PreparedResult.explicit_observed(r: PreparedResult) -> bool { r.explicit_observed }
+pub fn PreparedResult.start_time(r: PreparedResult) -> Option<u64> { r.start_time }
+pub fn PreparedResult.end_time(r: PreparedResult) -> Option<u64> { r.end_time }
+pub fn PreparedResult.duration(r: PreparedResult) -> Option<u64> { r.duration }
+pub fn PreparedResult.input_tokens(r: PreparedResult) -> Option<u64> { r.input_tokens }
+pub fn PreparedResult.output_tokens(r: PreparedResult) -> Option<u64> { r.output_tokens }
+pub fn PreparedResult.total_tokens(r: PreparedResult) -> Option<u64> { r.total_tokens }
+pub fn PreparedResult.cost(r: PreparedResult) -> Option<f64> { r.cost }
+pub fn PreparedResult.cost_currency(r: PreparedResult) -> Option<str> {
+    match r.cost_currency { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedResult.trace_id(r: PreparedResult) -> Option<ids.EntityUuid> { r.trace_id }
+pub fn PreparedResult.span_id(r: PreparedResult) -> Option<u64> { r.span_id }
+pub fn PreparedResult.extras_bytes(r: PreparedResult) -> Option<[u8]> {
+    match r.extras_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedResult.grades(r: PreparedResult) -> [PreparedGrade] { r.grades.view_of() }
+pub fn PreparedResult.steps(r: PreparedResult) -> [PreparedStep] { r.steps.view_of() }
+pub fn PreparedResult.search_obj(r: PreparedResult) -> view searchindex.EvalSearchObject { r.search_obj }
+
+pub fn PreparedStep.id(s: PreparedStep) -> ids.EntityUuid { s.id }
+pub fn PreparedStep.source_step_id(s: PreparedStep) -> Option<str> {
+    match s.source_step_id { .Some(v) => .Some(v.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedStep.parent_step_id(s: PreparedStep) -> Option<str> {
+    match s.parent_step_id { .Some(l) => .Some(l.to_str()), .None => .None }
+}
+pub fn PreparedStep.turn_step_id(s: PreparedStep) -> Option<str> {
+    match s.turn_step_id { .Some(l) => .Some(l.to_str()), .None => .None }
+}
+pub fn PreparedStep.ordinal(s: PreparedStep) -> Option<u64> { s.ordinal }
+pub fn PreparedStep.kind(s: PreparedStep) -> Option<str> {
+    match s.kind { .Some(v) => .Some(v.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedStep.name(s: PreparedStep) -> Option<str> {
+    match s.name { .Some(v) => .Some(v.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedStep.status(s: PreparedStep) -> Option<str> {
+    match s.status { .Some(v) => .Some(v.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedStep.error_message(s: PreparedStep) -> Option<str> {
+    match s.error_message { .Some(v) => .Some(v.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedStep.input_bytes(s: PreparedStep) -> Option<[u8]> {
+    match s.input_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedStep.output_bytes(s: PreparedStep) -> Option<[u8]> {
+    match s.output_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedStep.observed_timestamp(s: PreparedStep) -> Option<u64> { s.observed_timestamp }
+pub fn PreparedStep.start_time(s: PreparedStep) -> Option<u64> { s.start_time }
+pub fn PreparedStep.end_time(s: PreparedStep) -> Option<u64> { s.end_time }
+pub fn PreparedStep.duration(s: PreparedStep) -> Option<u64> { s.duration }
+pub fn PreparedStep.input_tokens(s: PreparedStep) -> Option<u64> { s.input_tokens }
+pub fn PreparedStep.output_tokens(s: PreparedStep) -> Option<u64> { s.output_tokens }
+pub fn PreparedStep.cache_tokens(s: PreparedStep) -> Option<u64> { s.cache_tokens }
+pub fn PreparedStep.reasoning_tokens(s: PreparedStep) -> Option<u64> { s.reasoning_tokens }
+pub fn PreparedStep.total_tokens(s: PreparedStep) -> Option<u64> { s.total_tokens }
+pub fn PreparedStep.cost(s: PreparedStep) -> Option<f64> { s.cost }
+pub fn PreparedStep.cost_currency(s: PreparedStep) -> Option<str> {
+    match s.cost_currency { .Some(v) => .Some(v.as_str().to_owned()), .None => .None }
+}
+pub fn PreparedStep.trace_id(s: PreparedStep) -> Option<ids.EntityUuid> { s.trace_id }
+pub fn PreparedStep.span_id(s: PreparedStep) -> Option<u64> { s.span_id }
+pub fn PreparedStep.extras_bytes(s: PreparedStep) -> Option<[u8]> {
+    match s.extras_bytes { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+pub fn PreparedStep.search_obj(s: PreparedStep) -> view searchindex.EvalSearchObject { s.search_obj }

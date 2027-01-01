@@ -1,0 +1,1569 @@
+namespace store
+
+/// Maximum Result rows packed into one `eval_records` batch row (matching Go `MaxResultsPerRecord`).
+pub const MAX_EVAL_RESULTS_PER_RECORD: u64 = 512u64
+
+/// Step staging chunk size (matching Go `stepInsertChunkSize`).
+priv const EVAL_STEP_INSERT_CHUNK_SIZE: u64 = 16_384u64
+
+/// Outcome of persisting one `eval_import.PreparedEvalBatch`.
+@derive(Copy, Eq, Show)
+pub struct EvalIngestOutcome {
+    pub experiment_id: ids.EntityUuid
+    pub written_records: u64
+    pub written_results: u64
+    pub skipped_unchanged: u64
+    pub rejected_results: u64
+}
+
+priv const STRIP_SUPERSEDED_ELEMENTS_SQL: str = "with latest_exp as (\n    select max(received_order) as max_order\n    from eval_records\n    where id = ?::uuid\n),\nwinning_cases as (\n    select record_id, list(case_id) as case_ids\n    from (\n        select record_id, case_id\n        from (\n            select record_id, received_order, (unnest(cases)).id as case_id\n            from eval_records\n            where id = ?::uuid\n        ) raw_cases\n        qualify row_number() over(partition by case_id order by received_order desc) = 1\n    ) latest_cases\n    group by record_id\n),\nwinning_results as (\n    select record_id, list(result_id) as result_ids\n    from (\n        select record_id, result_id\n        from (\n            select record_id, received_order, (unnest(results)).id as result_id\n            from eval_records\n            where id = ?::uuid\n        ) raw_results\n        qualify row_number() over(partition by result_id order by received_order desc) = 1\n    ) latest_results\n    group by record_id\n),\nstale_rows as (\n    select old_er.record_id,\n           coalesce(wc.case_ids, []::uuid[]) as keep_case_ids,\n           coalesce(wr.result_ids, []::uuid[]) as keep_result_ids\n    from eval_records old_er\n    join latest_exp le on old_er.received_order < le.max_order\n    left join winning_cases wc on wc.record_id = old_er.record_id\n    left join winning_results wr on wr.record_id = old_er.record_id\n    where old_er.id = ?::uuid\n)\nupdate eval_records as er\nset summary_grades = list_filter(er.summary_grades, lambda _: false),\n    cases = list_filter(er.cases, lambda c: list_contains(sr.keep_case_ids, c.id)),\n    results = list_filter(er.results, lambda r: list_contains(sr.keep_result_ids, r.id)),\n    grades = list_filter(er.grades, lambda g: list_contains(sr.keep_result_ids, g.result_id))\nfrom stale_rows sr\nwhere er.record_id = sr.record_id"
+
+priv const PRUNE_SUPERSEDED_RECORDS_SQL: str = "delete from eval_records\nwhere id = ?::uuid\n  and record_id not in (\n      select record_id from (\n          select record_id\n          from eval_records\n          where id = ?::uuid\n          qualify row_number() over(partition by id order by received_order desc) = 1\n      ) latest_exp\n      union\n      select record_id from (\n          select record_id\n          from (\n              select record_id, received_order, unnest(cases) as c\n              from eval_records\n              where id = ?::uuid\n          ) raw_cases\n          qualify row_number() over(partition by c.id order by received_order desc) = 1\n      ) latest_cases\n      union\n      select record_id from (\n          select record_id\n          from (\n              select record_id, received_order, unnest(results) as r\n              from eval_records\n              where id = ?::uuid\n          ) raw_results\n          qualify row_number() over(partition by r.id order by received_order desc) = 1\n      ) latest_results\n  )"
+
+// --- Appender option helpers ---
+
+priv fn app_opt_str(app: duckdb_sys.Appender, v: Option<str>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(s) => app.append_str(s) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_uuid(app: duckdb_sys.Appender, v: Option<ids.EntityUuid>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(u) => app.append_str(u.to_uuid()) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_u64(app: duckdb_sys.Appender, v: Option<u64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(n) => app.append_u64(n) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_f64(app: duckdb_sys.Appender, v: Option<f64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(f) => app.append_f64(f) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_bool(app: duckdb_sys.Appender, v: Option<bool>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(b) => app.append_bool(b) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_blob(app: duckdb_sys.Appender, v: Option<[u8]>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(b) => app.append_blob(b) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+// --- Rejection recording (zero purged SQL macros; exact Go ingest_rejections parity) ---
+
+priv fn record_eval_rejection_conn(
+    conn: duckdb_sys.Connection
+    kind: str
+    count: u64
+) needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    if count == 0u64 {
+        return
+    }
+    let row_id = eval_import.rejection_row_id("evals", kind).to_uuid()
+    let now_ns: i64 = std.time.wall_ns()
+    let sql = "insert into ingest_rejections (id, signal, kind, samples, first_seen, last_seen, occurrences) values (?::uuid, 'evals', ?, []::struct(\"traceID\" varchar, \"spanID\" varchar)[], ?, ?, ?) on conflict (id) do update set last_seen = excluded.last_seen, occurrences = ingest_rejections.occurrences + excluded.occurrences"
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, row_id) catch { e => fail map_db_err(e) }
+        stmt.bind_str(2u64, kind) catch { e => fail map_db_err(e) }
+        stmt.bind_i64(3u64, now_ns) catch { e => fail map_db_err(e) }
+        stmt.bind_i64(4u64, now_ns) catch { e => fail map_db_err(e) }
+        stmt.bind_u64(5u64, count) catch { e => fail map_db_err(e) }
+        stmt.exec() catch { e => fail map_db_err(e) }
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+}
+
+/// Tallies an upfront container or header failure into `ingest_rejections` under signal `"evals"`.
+pub fn Store.record_eval_container_failure(
+    s: Store
+    count: u64
+) needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    if count == 0u64 {
+        return
+    }
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try { record_eval_rejection_conn(conn, "eval_container_invalid", count)? }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+}
+
+// --- Existing catalogue & stored state queries ---
+
+priv struct ExistingEvalCatalogue {
+    fingerprints: std.SecureMap<str, str>
+    child_counts: std.SecureMap<str, u64>
+    owner_ids: std.SecureMap<str, i64>
+    had_prior: bool
+}
+
+priv fn eval_refs_for_experiment_sql() -> str {
+    "with target_exp as materialized (select ?::uuid as id), refs as (\n    select 'experiment:experiment:' || id::varchar as ref\n    from eval_records where id = (select id from target_exp)\n    group by id\n    union\n    select 'experiment:grade:' || sg.id::varchar as ref\n    from (select unnest(summary_grades) as sg from eval_records where id = (select id from target_exp))\n    where sg.id is not null\n    union\n    select 'experiment:case:' || id::varchar || ':' || c.id::varchar as ref\n    from (select id, unnest(cases) as c from eval_records where id = (select id from target_exp))\n    where c.id is not null\n    union\n    select 'experiment:result:' || r.id::varchar as ref\n    from (select unnest(results) as r from eval_records where id = (select id from target_exp))\n    where r.id is not null\n    union\n    select 'experiment:grade:' || g.id::varchar as ref\n    from (select unnest(grades) as g from eval_records where id = (select id from target_exp))\n    where g.id is not null\n    union\n    select 'experiment:step:' || s.step_id::varchar as ref\n    from (select step_id from (select experiment_id as id, id as step_id from eval_step_rows) where id = (select id from target_exp)) s\n    where s.step_id is not null\n)"
+}
+
+priv fn query_exists_str1(
+    conn: duckdb_sys.Connection
+    sql: str
+    arg1: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, arg1) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let found = rs.row_count() > 0u64
+        duckdb_sys.ResultSet.destroy(move rs)
+        found
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv fn load_existing_eval_catalogue(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    sip_key: std.crypto.SipKey
+) -> ExistingEvalCatalogue needs { duckdb_sys.DuckDb } fails { Error } {
+    let fps: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    let counts: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let oids: std.SecureMap<str, i64> = std.SecureMap.with_key<str, i64>(sip_key)
+    let exp_uuid = exp_id.to_uuid()
+
+    let has_rec = query_exists_str1(conn, "select 1 from eval_records where id = ?::uuid limit 1", exp_uuid)?
+    let had_prior = has_rec
+    if !had_prior {
+        had_prior = query_exists_str1(conn, "select 1 from search_owners where ref = ? limit 1", "experiment:experiment:${exp_uuid}")?
+    }
+    if !had_prior {
+        return ExistingEvalCatalogue {
+            fingerprints: move fps
+            child_counts: move counts
+            owner_ids: move oids
+            had_prior: false
+        }
+    }
+
+    let q = "${eval_refs_for_experiment_sql()} select o.id, o.ref, o.owner, coalesce(o.parent_ref, ''), o.fingerprint from refs r join search_owners o using(ref)"
+    let stmt = conn.prepare(q) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let scan_res = try {
+            for r in 0u64..rs.row_count() {
+                let oid = rs.get_i64(0u64, r)
+                let ref_s = rs.get_str(1u64, r) catch { e => fail map_db_err(e) }
+                let owner_s = rs.get_str(2u64, r) catch { e => fail map_db_err(e) }
+                let parent_s = rs.get_str(3u64, r) catch { e => fail map_db_err(e) }
+                let fp_s = rs.get_str(4u64, r) catch { e => fail map_db_err(e) }
+                oids.insert(ref_s.clone(), oid)
+                fps.insert(ref_s, move fp_s)
+                if (owner_s == "grade" || owner_s == "step") && !parent_s.is_empty() {
+                    let cur = counts.get_cloned_str(parent_s) ?? 0u64
+                    counts.insert(move parent_s, cur + 1u64)
+                }
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match scan_res {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+
+    ExistingEvalCatalogue {
+        fingerprints: move fps
+        child_counts: move counts
+        owner_ids: move oids
+        had_prior: true
+    }
+}
+
+priv fn variant_bytes_sql_expr(col: str) -> str {
+    let parts = "variant_to_parquet_variant(variant_normalize(${col}))::struct(metadata blob, value blob)"
+    "case when ${col} is null then null::blob else (${parts}).metadata || (${parts}).value end"
+}
+
+priv fn scan_opt_stored_str(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<eval_import.StoredString> needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(col, row) {
+        return .None
+    }
+    let s = rs.get_str(col, row) catch { e => fail map_db_err(e) }
+    .Some(eval_import.StoredString.from_stored_db(s))
+}
+
+priv fn scan_opt_blob(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<Vec<u8>> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) {
+        return .None
+    }
+    let b = rs.get_blob(col, row)
+    if b.is_empty() { .None } else { .Some(move b) }
+}
+
+priv fn scan_opt_u64_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<u64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_u64(col, row)) }
+}
+
+priv fn scan_opt_f64_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<f64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_f64(col, row)) }
+}
+
+priv fn scan_opt_bool_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<bool> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_bool(col, row)) }
+}
+
+priv fn scan_opt_uuid_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<ids.EntityUuid> needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(col, row) {
+        return .None
+    }
+    let s = rs.get_str(col, row) catch { e => fail map_db_err(e) }
+    if s.is_empty() {
+        return .None
+    }
+    let u = ids.EntityUuid.from_uuid(s) catch {
+        e => fail Error { message: "invalid stored UUID '${s}': ${e}" }
+    }
+    .Some(u)
+}
+
+priv fn load_stored_experiment_state(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    sip_key: std.crypto.SipKey
+) -> Option<(eval_import.StoredExperimentFields, std.SecureMap<ids.EntityUuid, eval_import.StoredCaseFields>)> needs { duckdb_sys.DuckDb } fails { Error } {
+    let exp_uuid = exp_id.to_uuid()
+    let q_exp = "select source_path, ${variant_bytes_sql_expr("config")}, ${variant_bytes_sql_expr("metadata")}, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id::varchar, span_id from eval_experiments where id = ?::uuid"
+    let stmt = conn.prepare(q_exp) catch { e => fail map_db_err(e) }
+    let exp_opt_res = try {
+        stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let inner: Result<Option<eval_import.StoredExperimentFields>, Error> = try {
+            if rs.row_count() == 0u64 {
+                .None
+            } else {
+                .Some(eval_import.StoredExperimentFields {
+                    source_path: scan_opt_stored_str(rs, 0u64, 0u64)?
+                    config_bytes: scan_opt_blob(rs, 1u64, 0u64)
+                    metadata_bytes: scan_opt_blob(rs, 2u64, 0u64)
+                    observed_timestamp: rs.get_u64(3u64, 0u64)
+                    start_time: scan_opt_u64_col(rs, 4u64, 0u64)
+                    end_time: scan_opt_u64_col(rs, 5u64, 0u64)
+                    duration: scan_opt_u64_col(rs, 6u64, 0u64)
+                    input_tokens: scan_opt_u64_col(rs, 7u64, 0u64)
+                    output_tokens: scan_opt_u64_col(rs, 8u64, 0u64)
+                    total_tokens: scan_opt_u64_col(rs, 9u64, 0u64)
+                    cost: scan_opt_f64_col(rs, 10u64, 0u64)
+                    cost_currency: scan_opt_stored_str(rs, 11u64, 0u64)?
+                    trace_id: scan_opt_uuid_col(rs, 12u64, 0u64)?
+                    span_id: scan_opt_u64_col(rs, 13u64, 0u64)
+                    summary_grades: []
+                })
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner {
+            .Err(e) => fail e
+            .Ok(v) => v
+        }
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    let state_opt = match exp_opt_res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+    let .Some(state) = state_opt else {
+        return .None
+    }
+
+    // Load stored summary grades
+    let q_sg = "select g.id::varchar, g.source_grade_id, g.name, g.grader, g.passed, g.score, g.explanation, g.trace_id::varchar, g.span_id, g.observed_timestamp, ${variant_bytes_sql_expr("g.extras")} from (select unnest(summary_grades) as g from eval_experiments where id = ?::uuid) summary"
+    let sg_stmt = conn.prepare(q_sg) catch { e => fail map_db_err(e) }
+    let sg_res = try {
+        sg_stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = sg_stmt.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            for r in 0u64..rs.row_count() {
+                let gid_s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+                let gid = ids.EntityUuid.from_uuid(gid_s) catch {
+                    e => fail Error { message: "invalid stored summary grade UUID: ${e}" }
+                }
+                let sg_src = scan_opt_stored_str(rs, 1u64, r)?
+                let sg_name = scan_opt_stored_str(rs, 2u64, r)?
+                let sg_grader = scan_opt_stored_str(rs, 3u64, r)?
+                let sg_passed = scan_opt_bool_col(rs, 4u64, r)
+                let sg_score = scan_opt_f64_col(rs, 5u64, r)
+                let sg_exp = scan_opt_stored_str(rs, 6u64, r)?
+                let sg_trace = scan_opt_uuid_col(rs, 7u64, r)?
+                let sg_span = scan_opt_u64_col(rs, 8u64, r)
+                let sg_obs = scan_opt_u64_col(rs, 9u64, r)
+                let sg_ext = scan_opt_blob(rs, 10u64, r)
+                let pg = eval_import.hydrate_stored_summary_grade(
+                    exp_id
+                    gid
+                    sg_src
+                    sg_name
+                    sg_grader
+                    sg_passed
+                    sg_score
+                    sg_exp
+                    sg_trace
+                    sg_span
+                    sg_obs
+                    sg_ext
+                ) catch { e => fail Error { message: e.message() } }
+                state.summary_grades.push(move pg)
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+    }
+    duckdb_sys.Statement.destroy(move sg_stmt)
+    match sg_res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+
+    // Load stored cases
+    let cases_map: std.SecureMap<ids.EntityUuid, eval_import.StoredCaseFields> = std.SecureMap.with_key<ids.EntityUuid, eval_import.StoredCaseFields>(sip_key)
+    let q_cases = "select id::varchar, source_case_id, ordinal, name, ${variant_bytes_sql_expr("metadata")} from eval_cases where experiment_id = ?::uuid"
+    let c_stmt = conn.prepare(q_cases) catch { e => fail map_db_err(e) }
+    let c_res = try {
+        c_stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = c_stmt.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            for r in 0u64..rs.row_count() {
+                let cid_s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+                let cid = ids.EntityUuid.from_uuid(cid_s) catch {
+                    e => fail Error { message: "invalid stored case UUID: ${e}" }
+                }
+                cases_map.insert(cid, eval_import.StoredCaseFields {
+                    source_case_id: scan_opt_stored_str(rs, 1u64, r)?
+                    ordinal: scan_opt_u64_col(rs, 2u64, r)
+                    name: scan_opt_stored_str(rs, 3u64, r)?
+                    metadata_bytes: scan_opt_blob(rs, 4u64, r)
+                })
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+    }
+    duckdb_sys.Statement.destroy(move c_stmt)
+    match c_res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+
+    .Some((move state, move cases_map))
+}
+
+// --- Fingerprint change detection ---
+
+priv fn fp_matches(existing: ExistingEvalCatalogue, obj: searchindex.EvalSearchObject) -> bool {
+    match existing.fingerprints.get_cloned_str(obj.ref_key) {
+        .Some(prev) => prev == obj.fingerprint()
+        .None => false
+    }
+}
+
+priv fn is_eval_header_changed(
+    exp: eval_import.PreparedExperiment
+    existing: ExistingEvalCatalogue
+) -> bool {
+    let exp_obj = exp.search_obj()
+    if !fp_matches(existing, exp_obj) {
+        return true
+    }
+    let sgrades = exp.summary_grades()
+    let prev_children = existing.child_counts.get_cloned_str(exp_obj.ref_key) ?? 0u64
+    if prev_children != sgrades.len {
+        return true
+    }
+    for i in 0u64..sgrades.len {
+        if !fp_matches(existing, sgrades[i].search_obj()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_eval_case_changed(
+    c: eval_import.PreparedCase
+    existing: ExistingEvalCatalogue
+) -> bool {
+    !fp_matches(existing, c.search_obj())
+}
+
+priv fn is_eval_result_changed(
+    r: eval_import.PreparedResult
+    existing: ExistingEvalCatalogue
+) -> bool {
+    let robj = r.search_obj()
+    if !fp_matches(existing, robj) {
+        return true
+    }
+    let grades = r.grades()
+    let steps = r.steps()
+    let prev_children = existing.child_counts.get_cloned_str(robj.ref_key) ?? 0u64
+    if prev_children != grades.len + steps.len {
+        return true
+    }
+    for i in 0u64..grades.len {
+        if !fp_matches(existing, grades[i].search_obj()) {
+            return true
+        }
+    }
+    for i in 0u64..steps.len {
+        if !fp_matches(existing, steps[i].search_obj()) {
+            return true
+        }
+    }
+    false
+}
+
+// --- Eval record & step staging inserts ---
+
+priv fn insert_eval_record(
+    conn: duckdb_sys.Connection
+    exp: eval_import.PreparedExperiment
+    record_id: ids.EntityUuid
+    cases: [eval_import.PreparedCase]
+    results: [eval_import.PreparedResult]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_exec(conn, "create or replace temp table _eval_stage_rec (id varchar, record_id varchar, evaluation varchar, name varchar, source varchar, source_eval_id varchar, source_path varchar, model varchar, agent varchar, prompt_variant varchar, config blob, metadata blob, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id varchar, span_id ubigint)")?
+    let rapp = conn_appender_create(conn, "temp", "_eval_stage_rec")?
+    let rfill = try {
+        rapp.begin_row() catch { e => fail map_db_err(e) }
+        rapp.append_str(exp.id().to_uuid()) catch { e => fail map_db_err(e) }
+        rapp.append_str(record_id.to_uuid()) catch { e => fail map_db_err(e) }
+        rapp.append_str(exp.evaluation().to_owned()) catch { e => fail map_db_err(e) }
+        rapp.append_str(exp.name().to_owned()) catch { e => fail map_db_err(e) }
+        rapp.append_str(exp.source().to_owned()) catch { e => fail map_db_err(e) }
+        app_opt_str(rapp, exp.source_eval_id())?
+        app_opt_str(rapp, exp.source_path())?
+        app_opt_str(rapp, exp.model())?
+        app_opt_str(rapp, exp.agent())?
+        app_opt_str(rapp, exp.prompt_variant())?
+        app_opt_blob(rapp, exp.config_bytes())?
+        app_opt_blob(rapp, exp.metadata_bytes())?
+        rapp.append_u64(exp.observed_timestamp()) catch { e => fail map_db_err(e) }
+        app_opt_u64(rapp, exp.start_time())?
+        app_opt_u64(rapp, exp.end_time())?
+        app_opt_u64(rapp, exp.duration())?
+        app_opt_u64(rapp, exp.input_tokens())?
+        app_opt_u64(rapp, exp.output_tokens())?
+        app_opt_u64(rapp, exp.total_tokens())?
+        app_opt_f64(rapp, exp.cost())?
+        app_opt_str(rapp, exp.cost_currency())?
+        app_opt_uuid(rapp, exp.trace_id())?
+        app_opt_u64(rapp, exp.span_id())?
+        rapp.end_row() catch { e => fail map_db_err(e) }
+    }
+    match rfill {
+        .Err(e) => { app_close_quiet(move rapp); fail e }
+        .Ok(_) => app_close(move rapp)?
+    }
+
+    conn_exec(conn, "create or replace temp table _eval_stage_sgrades (seq_idx ubigint, id varchar, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id varchar, span_id ubigint, observed_timestamp ubigint, extras blob)")?
+    let sgrades = exp.summary_grades()
+    if sgrades.len > 0u64 {
+        let sgapp = conn_appender_create(conn, "temp", "_eval_stage_sgrades")?
+        let sgfill = try {
+            for i in 0u64..sgrades.len {
+                let g = sgrades[i]
+                sgapp.begin_row() catch { e => fail map_db_err(e) }
+                sgapp.append_u64(i) catch { e => fail map_db_err(e) }
+                sgapp.append_str(g.id().to_uuid()) catch { e => fail map_db_err(e) }
+                app_opt_str(sgapp, g.source_grade_id())?
+                app_opt_str(sgapp, g.name())?
+                app_opt_str(sgapp, g.grader())?
+                app_opt_bool(sgapp, g.passed())?
+                app_opt_f64(sgapp, g.score())?
+                app_opt_str(sgapp, g.explanation())?
+                app_opt_uuid(sgapp, g.trace_id())?
+                app_opt_u64(sgapp, g.span_id())?
+                app_opt_u64(sgapp, g.observed_timestamp())?
+                app_opt_blob(sgapp, g.extras_bytes())?
+                sgapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match sgfill {
+            .Err(e) => { app_close_quiet(move sgapp); fail e }
+            .Ok(_) => app_close(move sgapp)?
+        }
+    }
+
+    conn_exec(conn, "create or replace temp table _eval_stage_cases (seq_idx ubigint, id varchar, source_case_id varchar, ordinal ubigint, name varchar, input blob, target blob, metadata blob)")?
+    if cases.len > 0u64 {
+        let capp = conn_appender_create(conn, "temp", "_eval_stage_cases")?
+        let cfill = try {
+            for i in 0u64..cases.len {
+                let c = cases[i]
+                capp.begin_row() catch { e => fail map_db_err(e) }
+                capp.append_u64(i) catch { e => fail map_db_err(e) }
+                capp.append_str(c.id().to_uuid()) catch { e => fail map_db_err(e) }
+                app_opt_str(capp, c.source_case_id())?
+                app_opt_u64(capp, c.ordinal())?
+                app_opt_str(capp, c.name())?
+                app_opt_blob(capp, c.input_bytes())?
+                app_opt_blob(capp, c.target_bytes())?
+                app_opt_blob(capp, c.metadata_bytes())?
+                capp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match cfill {
+            .Err(e) => { app_close_quiet(move capp); fail e }
+            .Ok(_) => app_close(move capp)?
+        }
+    }
+
+    conn_exec(conn, "create or replace temp table _eval_stage_results (seq_idx ubigint, id varchar, case_id varchar, source_result_id varchar, repeat_index ubigint, ordinal ubigint, status varchar, error_message varchar, output blob, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id varchar, span_id ubigint, extras blob)")?
+    conn_exec(conn, "create or replace temp table _eval_stage_grades (seq_idx ubigint, id varchar, result_id varchar, case_id varchar, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id varchar, span_id ubigint, observed_timestamp ubigint, extras blob)")?
+    if results.len > 0u64 {
+        let resapp = conn_appender_create(conn, "temp", "_eval_stage_results")?
+        let rfill2 = try {
+            for i in 0u64..results.len {
+                let r = results[i]
+                resapp.begin_row() catch { e => fail map_db_err(e) }
+                resapp.append_u64(i) catch { e => fail map_db_err(e) }
+                resapp.append_str(r.id().to_uuid()) catch { e => fail map_db_err(e) }
+                resapp.append_str(r.case_id().to_uuid()) catch { e => fail map_db_err(e) }
+                app_opt_str(resapp, r.source_result_id())?
+                app_opt_u64(resapp, r.repeat_index())?
+                app_opt_u64(resapp, r.ordinal())?
+                app_opt_str(resapp, r.status())?
+                app_opt_str(resapp, r.error_message())?
+                app_opt_blob(resapp, r.output_bytes())?
+                resapp.append_u64(r.observed_timestamp()) catch { e => fail map_db_err(e) }
+                app_opt_u64(resapp, r.start_time())?
+                app_opt_u64(resapp, r.end_time())?
+                app_opt_u64(resapp, r.duration())?
+                app_opt_u64(resapp, r.input_tokens())?
+                app_opt_u64(resapp, r.output_tokens())?
+                app_opt_u64(resapp, r.total_tokens())?
+                app_opt_f64(resapp, r.cost())?
+                app_opt_str(resapp, r.cost_currency())?
+                app_opt_uuid(resapp, r.trace_id())?
+                app_opt_u64(resapp, r.span_id())?
+                app_opt_blob(resapp, r.extras_bytes())?
+                resapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match rfill2 {
+            .Err(e) => { app_close_quiet(move resapp); fail e }
+            .Ok(_) => app_close(move resapp)?
+        }
+
+        let gapp = conn_appender_create(conn, "temp", "_eval_stage_grades")?
+        let gseq: u64 = 0u64
+        let gfill = try {
+            for i in 0u64..results.len {
+                let r = results[i]
+                let rid_s = r.id().to_uuid()
+                let cid_s = r.case_id().to_uuid()
+                let grades = r.grades()
+                for gi in 0u64..grades.len {
+                    let g = grades[gi]
+                    gapp.begin_row() catch { e => fail map_db_err(e) }
+                    gapp.append_u64(gseq) catch { e => fail map_db_err(e) }
+                    gseq += 1u64
+                    gapp.append_str(g.id().to_uuid()) catch { e => fail map_db_err(e) }
+                    gapp.append_str(rid_s) catch { e => fail map_db_err(e) }
+                    gapp.append_str(cid_s) catch { e => fail map_db_err(e) }
+                    app_opt_str(gapp, g.source_grade_id())?
+                    app_opt_str(gapp, g.name())?
+                    app_opt_str(gapp, g.grader())?
+                    app_opt_bool(gapp, g.passed())?
+                    app_opt_f64(gapp, g.score())?
+                    app_opt_str(gapp, g.explanation())?
+                    app_opt_uuid(gapp, g.trace_id())?
+                    app_opt_u64(gapp, g.span_id())?
+                    app_opt_u64(gapp, g.observed_timestamp())?
+                    app_opt_blob(gapp, g.extras_bytes())?
+                    gapp.end_row() catch { e => fail map_db_err(e) }
+                }
+            }
+        }
+        match gfill {
+            .Err(e) => { app_close_quiet(move gapp); fail e }
+            .Ok(_) => app_close(move gapp)?
+        }
+    }
+
+    conn_exec(
+        conn
+        "insert into eval_records(id, record_id, evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant, config, metadata, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id, span_id, summary_grades, cases, results, grades)\nselect\n    r.id::uuid,\n    r.record_id::uuid,\n    r.evaluation,\n    r.name,\n    r.source,\n    r.source_eval_id,\n    r.source_path,\n    r.model,\n    r.agent,\n    r.prompt_variant,\n    variant_bytes_to_variant(r.config),\n    variant_bytes_to_variant(r.metadata),\n    r.observed_timestamp,\n    r.start_time,\n    r.end_time,\n    r.duration,\n    r.input_tokens,\n    r.output_tokens,\n    r.total_tokens,\n    r.cost,\n    r.cost_currency,\n    r.trace_id::uuid,\n    r.span_id,\n    coalesce((select list(struct_pack(id := g.id::uuid, source_grade_id := g.source_grade_id, name := g.name, grader := g.grader, passed := g.passed, score := g.score, explanation := g.explanation, trace_id := g.trace_id::uuid, span_id := g.span_id, observed_timestamp := g.observed_timestamp, extras := variant_bytes_to_variant(g.extras)) order by g.seq_idx) from _eval_stage_sgrades g), []::struct(id uuid, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id uuid, span_id ubigint, observed_timestamp ubigint, extras variant)[]),\n    coalesce((select list(struct_pack(id := c.id::uuid, source_case_id := c.source_case_id, ordinal := c.ordinal, name := c.name, input := variant_bytes_to_variant(c.input), target := variant_bytes_to_variant(c.target), metadata := variant_bytes_to_variant(c.metadata)) order by c.seq_idx) from _eval_stage_cases c), []::struct(id uuid, source_case_id varchar, ordinal ubigint, name varchar, input variant, target variant, metadata variant)[]),\n    coalesce((select list(struct_pack(id := x.id::uuid, case_id := x.case_id::uuid, source_result_id := x.source_result_id, repeat_index := x.repeat_index, ordinal := x.ordinal, status := x.status, error_message := x.error_message, output := variant_bytes_to_variant(x.output), observed_timestamp := x.observed_timestamp, start_time := x.start_time, end_time := x.end_time, duration := x.duration, input_tokens := x.input_tokens, output_tokens := x.output_tokens, total_tokens := x.total_tokens, cost := x.cost, cost_currency := x.cost_currency, trace_id := x.trace_id::uuid, span_id := x.span_id, extras := variant_bytes_to_variant(x.extras)) order by x.seq_idx) from _eval_stage_results x), []::struct(id uuid, case_id uuid, source_result_id varchar, repeat_index ubigint, ordinal ubigint, status varchar, error_message varchar, output variant, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id uuid, span_id ubigint, extras variant)[]),\n    coalesce((select list(struct_pack(id := g.id::uuid, result_id := g.result_id::uuid, case_id := g.case_id::uuid, source_grade_id := g.source_grade_id, name := g.name, grader := g.grader, passed := g.passed, score := g.score, explanation := g.explanation, trace_id := g.trace_id::uuid, span_id := g.span_id, observed_timestamp := g.observed_timestamp, extras := variant_bytes_to_variant(g.extras)) order by g.seq_idx) from _eval_stage_grades g), []::struct(id uuid, result_id uuid, case_id uuid, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id uuid, span_id ubigint, observed_timestamp ubigint, extras variant)[])\nfrom _eval_stage_rec r"
+    )?
+
+    conn_exec(conn, "drop table if exists _eval_stage_grades; drop table if exists _eval_stage_results; drop table if exists _eval_stage_cases; drop table if exists _eval_stage_sgrades; drop table if exists _eval_stage_rec")?
+}
+
+priv fn insert_eval_steps(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    results: [eval_import.PreparedResult]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let any_steps = false
+    let any_payloads = false
+    for i in 0u64..results.len {
+        let steps = results[i].steps()
+        if steps.len > 0u64 {
+            any_steps = true
+            for si in 0u64..steps.len {
+                let s = steps[si]
+                if (s.input_bytes() is .Some(_)) || (s.output_bytes() is .Some(_)) || (s.extras_bytes() is .Some(_)) {
+                    any_payloads = true
+                }
+            }
+        }
+    }
+    if !any_steps {
+        return
+    }
+
+    let exp_str = exp_id.to_uuid()
+    conn_exec(conn, "create or replace temp table _eval_stage_step_rows (id varchar, experiment_id varchar, result_id varchar, case_id varchar, source_step_id varchar, parent_step_id varchar, turn_step_id varchar, ordinal ubigint, step_order uinteger, kind varchar, name varchar, status varchar, error_message varchar, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, cache_tokens ubigint, reasoning_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id varchar, span_id ubigint)")?
+    let sapp = conn_appender_create(conn, "temp", "_eval_stage_step_rows")?
+    let sfill = try {
+        for i in 0u64..results.len {
+            let r = results[i]
+            let steps = r.steps()
+            if steps.len == 0u64 { continue }
+            let res_str = r.id().to_uuid()
+            let case_str = r.case_id().to_uuid()
+            for si in 0u64..steps.len {
+                let s = steps[si]
+                sapp.begin_row() catch { e => fail map_db_err(e) }
+                sapp.append_str(s.id().to_uuid()) catch { e => fail map_db_err(e) }
+                sapp.append_str(exp_str) catch { e => fail map_db_err(e) }
+                sapp.append_str(res_str) catch { e => fail map_db_err(e) }
+                sapp.append_str(case_str) catch { e => fail map_db_err(e) }
+                app_opt_str(sapp, s.source_step_id())?
+                app_opt_str(sapp, s.parent_step_id())?
+                app_opt_str(sapp, s.turn_step_id())?
+                app_opt_u64(sapp, s.ordinal())?
+                sapp.append_u32(si.to_u32()) catch { e => fail map_db_err(e) }
+                app_opt_str(sapp, s.kind())?
+                app_opt_str(sapp, s.name())?
+                app_opt_str(sapp, s.status())?
+                app_opt_str(sapp, s.error_message())?
+                app_opt_u64(sapp, s.observed_timestamp())?
+                app_opt_u64(sapp, s.start_time())?
+                app_opt_u64(sapp, s.end_time())?
+                app_opt_u64(sapp, s.duration())?
+                app_opt_u64(sapp, s.input_tokens())?
+                app_opt_u64(sapp, s.output_tokens())?
+                app_opt_u64(sapp, s.cache_tokens())?
+                app_opt_u64(sapp, s.reasoning_tokens())?
+                app_opt_u64(sapp, s.total_tokens())?
+                app_opt_f64(sapp, s.cost())?
+                app_opt_str(sapp, s.cost_currency())?
+                app_opt_uuid(sapp, s.trace_id())?
+                app_opt_u64(sapp, s.span_id())?
+                sapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+    }
+    match sfill {
+        .Err(e) => { app_close_quiet(move sapp); fail e }
+        .Ok(_) => app_close(move sapp)?
+    }
+    conn_exec(conn, "insert into eval_step_rows(id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id, ordinal, step_order, kind, name, status, error_message, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency, trace_id, span_id) select id::uuid, experiment_id::uuid, result_id::uuid, case_id::uuid, source_step_id, parent_step_id, turn_step_id, ordinal, step_order, kind, name, status, error_message, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency, trace_id::uuid, span_id from _eval_stage_step_rows")?
+    conn_exec(conn, "drop table if exists _eval_stage_step_rows")?
+
+    if any_payloads {
+        conn_exec(conn, "create or replace temp table _eval_stage_step_payloads (experiment_id varchar, step_id varchar, input blob, output blob, extras blob)")?
+        let papp = conn_appender_create(conn, "temp", "_eval_stage_step_payloads")?
+        let pfill = try {
+            for i in 0u64..results.len {
+                let steps = results[i].steps()
+                for si in 0u64..steps.len {
+                    let s = steps[si]
+                    let in_b = s.input_bytes()
+                    let out_b = s.output_bytes()
+                    let ex_b = s.extras_bytes()
+                    if (in_b is .Some(_)) || (out_b is .Some(_)) || (ex_b is .Some(_)) {
+                        papp.begin_row() catch { e => fail map_db_err(e) }
+                        papp.append_str(exp_str) catch { e => fail map_db_err(e) }
+                        papp.append_str(s.id().to_uuid()) catch { e => fail map_db_err(e) }
+                        app_opt_blob(papp, in_b)?
+                        app_opt_blob(papp, out_b)?
+                        app_opt_blob(papp, ex_b)?
+                        papp.end_row() catch { e => fail map_db_err(e) }
+                    }
+                }
+            }
+        }
+        match pfill {
+            .Err(e) => { app_close_quiet(move papp); fail e }
+            .Ok(_) => app_close(move papp)?
+        }
+        conn_exec(conn, "insert into eval_step_payloads(experiment_id, step_id, input, output, extras) select experiment_id::uuid, step_id::uuid, variant_bytes_to_variant(input), variant_bytes_to_variant(output), variant_bytes_to_variant(extras) from _eval_stage_step_payloads")?
+        conn_exec(conn, "drop table if exists _eval_stage_step_payloads")?
+    }
+}
+
+// --- Mutable search catalogue write & stale owner cleanup (exact Go searchindex parity) ---
+
+priv fn push_eval_search_obj(
+    mut dedup: std.SecureMap<str, searchindex.EvalSearchObject>
+    mut order: Vec<str>
+    move o: searchindex.EvalSearchObject
+) {
+    if !dedup.contains_str(o.ref_key) {
+        order.push(o.ref_key.clone())
+    }
+    dedup.insert(o.ref_key.clone(), move o)
+}
+
+priv fn collect_eval_catalogue_plan(
+    exp: eval_import.PreparedExperiment
+    cases: [eval_import.PreparedCase]
+    results: [eval_import.PreparedResult]
+    existing: ExistingEvalCatalogue
+    sip_key: std.crypto.SipKey
+) -> (searchindex.BatchPlan, std.SecureMap<str, str>, bool) {
+    let dedup: std.SecureMap<str, searchindex.EvalSearchObject> = std.SecureMap.with_key<str, searchindex.EvalSearchObject>(sip_key)
+    let order: Vec<str> = []
+
+    push_eval_search_obj(mut dedup, mut order, exp.search_obj().to_owned())
+    let sgrades = exp.summary_grades()
+    for i in 0u64..sgrades.len {
+        push_eval_search_obj(mut dedup, mut order, sgrades[i].search_obj().to_owned())
+    }
+    for i in 0u64..cases.len {
+        push_eval_search_obj(mut dedup, mut order, cases[i].search_obj().to_owned())
+    }
+    for i in 0u64..results.len {
+        let r = results[i]
+        push_eval_search_obj(mut dedup, mut order, r.case_item().search_obj().to_owned())
+        push_eval_search_obj(mut dedup, mut order, r.search_obj().to_owned())
+        let grades = r.grades()
+        for gi in 0u64..grades.len {
+            push_eval_search_obj(mut dedup, mut order, grades[gi].search_obj().to_owned())
+        }
+        let steps = r.steps()
+        for si in 0u64..steps.len {
+            push_eval_search_obj(mut dedup, mut order, steps[si].search_obj().to_owned())
+        }
+    }
+
+    let pb = searchindex.PlanBuilder.with_options(false, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
+    let written: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    let has_updated = false
+    for i in 0u64..order.len() {
+        let ref_s = order.items.get(i)
+        let .Some(o) = dedup.get_cloned_str(ref_s) else { continue }
+        let fp = o.fingerprint()
+        if existing.fingerprints.get_cloned_str(ref_s) is .Some(prev_fp) {
+            if prev_fp == fp {
+                continue
+            }
+            has_updated = true
+        }
+        written.insert(ref_s.clone(), move fp)
+        pb.add_eval_object(o)
+    }
+    (pb.finish(), move written, has_updated)
+}
+
+priv fn write_eval_search_plan(
+    conn: duckdb_sys.Connection
+    plan: searchindex.BatchPlan
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if plan.owners.is_empty() {
+        return
+    }
+    conn_exec(conn, "create or replace temp table _eval_so_raw (ref varchar, signal varchar, owner varchar, root_key varchar, record_key varchar, parent_ref varchar, resource_ref varchar, scope_ref varchar, fingerprint varchar, local_id uinteger)")?
+    let oapp = conn_appender_create(conn, "temp", "_eval_so_raw")?
+    let ofill = try {
+        for i in 0u64..plan.owners.len() {
+            let o: view searchindex.OwnerRow = plan.owners.items.get(i)
+            oapp.begin_row() catch { e => fail map_db_err(e) }
+            oapp.append_str(o.ref_key) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.signal) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.owner) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.root_key) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.record_key) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.parent_ref) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.resource_ref) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.scope_ref) catch { e => fail map_db_err(e) }
+            oapp.append_str(o.fingerprint) catch { e => fail map_db_err(e) }
+            oapp.append_u32(o.local_id) catch { e => fail map_db_err(e) }
+            oapp.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match ofill {
+        .Err(e) => { app_close_quiet(move oapp); fail e }
+        .Ok(_) => app_close(move oapp)?
+    }
+
+    conn_exec(conn, "create or replace temp table _eval_so_incoming as select i.*, old.id as old_owner_id from _eval_so_raw i left join search_owners old using(ref) where old.ref is null or old.fingerprint <> i.fingerprint")?
+    conn_exec(conn, "create or replace temp table _eval_so_cand_pairs as select distinct p.path_id, p.value_id from search_postings p join _eval_so_incoming i on i.old_owner_id = p.owner_id where i.old_owner_id is not null")?
+    let old_cand_count = conn_query_u64(conn, "select count(*)::ubigint from _eval_so_cand_pairs")? ?? 0u64
+    if old_cand_count > 0u64 {
+        conn_exec(conn, "delete from search_postings where owner_id in (select old_owner_id from _eval_so_incoming where old_owner_id is not null)")?
+    }
+
+    conn_exec(conn, "insert into search_owners (ref, signal, owner, root_key, record_key, parent_ref, resource_ref, scope_ref, fingerprint) select ref, signal, owner, root_key, record_key, nullif(parent_ref, ''), nullif(resource_ref, ''), nullif(scope_ref, ''), fingerprint from _eval_so_incoming on conflict(ref) do update set signal = excluded.signal, owner = excluded.owner, root_key = excluded.root_key, record_key = excluded.record_key, parent_ref = excluded.parent_ref, resource_ref = excluded.resource_ref, scope_ref = excluded.scope_ref, fingerprint = excluded.fingerprint")?
+    conn_exec(conn, "create or replace temp table _eval_so_added as select o.id, o.ref, o.signal, o.owner, o.record_key, i.local_id from search_owners o join _eval_so_incoming i using(ref)")?
+
+    if !plan.postings.is_empty() {
+        conn_exec(conn, "create or replace temp table _eval_so_paths (identity varchar, owner varchar, path varchar, kind varchar, key varchar, key_text varchar, attribute_scope varchar, is_attribute boolean, local_id uinteger)")?
+        let papp = conn_appender_create(conn, "temp", "_eval_so_paths")?
+        let pfill = try {
+            for i in 0u64..plan.paths.len() {
+                let p: view searchindex.PathRow = plan.paths.items.get(i)
+                papp.begin_row() catch { e => fail map_db_err(e) }
+                papp.append_str(p.identity) catch { e => fail map_db_err(e) }
+                papp.append_str(p.owner) catch { e => fail map_db_err(e) }
+                papp.append_str(p.path_json) catch { e => fail map_db_err(e) }
+                papp.append_str(p.kind) catch { e => fail map_db_err(e) }
+                papp.append_str(p.key) catch { e => fail map_db_err(e) }
+                papp.append_str(p.key_text) catch { e => fail map_db_err(e) }
+                papp.append_str(p.attribute_scope) catch { e => fail map_db_err(e) }
+                papp.append_bool(p.is_attribute) catch { e => fail map_db_err(e) }
+                papp.append_u32(p.local_id) catch { e => fail map_db_err(e) }
+                papp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match pfill {
+            .Err(e) => { app_close_quiet(move papp); fail e }
+            .Ok(_) => app_close(move papp)?
+        }
+
+        conn_exec(conn, "create or replace temp table _eval_so_values (identity varchar, kind varchar, value varchar, local_id uinteger)")?
+        let vapp = conn_appender_create(conn, "temp", "_eval_so_values")?
+        let vfill = try {
+            for i in 0u64..plan.values.len() {
+                let v: view searchindex.ValueRow = plan.values.items.get(i)
+                vapp.begin_row() catch { e => fail map_db_err(e) }
+                vapp.append_str(v.identity) catch { e => fail map_db_err(e) }
+                vapp.append_str(v.kind) catch { e => fail map_db_err(e) }
+                match v.value {
+                    .Some(s) => vapp.append_str(s) catch { e => fail map_db_err(e) }
+                    .None => vapp.append_null() catch { e => fail map_db_err(e) }
+                }
+                vapp.append_u32(v.local_id) catch { e => fail map_db_err(e) }
+                vapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match vfill {
+            .Err(e) => { app_close_quiet(move vapp); fail e }
+            .Ok(_) => app_close(move vapp)?
+        }
+
+        conn_exec(conn, "create or replace temp table _eval_so_links (owner_id uinteger, path_id uinteger, value_id uinteger)")?
+        let lapp = conn_appender_create(conn, "temp", "_eval_so_links")?
+        let lfill = try {
+            for i in 0u64..plan.postings.len() {
+                let l = plan.postings.items.get(i)
+                lapp.begin_row() catch { e => fail map_db_err(e) }
+                lapp.append_u32(l.owner_local_id) catch { e => fail map_db_err(e) }
+                lapp.append_u32(l.path_local_id) catch { e => fail map_db_err(e) }
+                lapp.append_u32(l.value_local_id) catch { e => fail map_db_err(e) }
+                lapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match lfill {
+            .Err(e) => { app_close_quiet(move lapp); fail e }
+            .Ok(_) => app_close(move lapp)?
+        }
+
+        conn_exec(conn, "with added_paths as materialized (insert into search_paths (identity, owner, path, kind, key, key_text, attribute_scope, is_attribute) select identity, owner, path::json, kind, key, key_text, attribute_scope, is_attribute from _eval_so_paths i where not exists (select 1 from search_paths p where p.identity = i.identity) returning id), path_ids as materialized (select p.id, i.local_id from search_paths p join _eval_so_paths i using(identity) cross join (select count(*) n from added_paths) done where done.n >= 0), added_values as materialized (insert into search_values (identity, kind, value) select identity, kind, value from _eval_so_values i where not exists (select 1 from search_values v where v.identity = i.identity) returning id), value_ids as materialized (select v.id, i.local_id from search_values v join _eval_so_values i using(identity) cross join (select count(*) n from added_values) done where done.n >= 0) insert into search_postings select distinct o.id, p.id, v.id from _eval_so_links l join _eval_so_added o on o.local_id = l.owner_id join path_ids p on p.local_id = l.path_id join value_ids v on v.local_id = l.value_id")?
+        conn_exec(conn, "drop table if exists _eval_so_links; drop table if exists _eval_so_values; drop table if exists _eval_so_paths")?
+    }
+
+    if !plan.root_tokens.is_empty() {
+        conn_exec(conn, "create or replace temp table _eval_so_tokens (token_hash ubigint not null, token_len uinteger not null, sig0 ubigint not null, sig1 ubigint not null, sig2 ubigint not null, sig3 ubigint not null, token varchar not null)")?
+        let tapp = conn_appender_create(conn, "temp", "_eval_so_tokens")?
+        let tfill = try {
+            for i in 0u64..plan.tokens.len() {
+                let t: view searchindex.TokenRow = plan.tokens.items.get(i)
+                tapp.begin_row() catch { e => fail map_db_err(e) }
+                tapp.append_u64(t.token_hash) catch { e => fail map_db_err(e) }
+                tapp.append_u32(t.token_len) catch { e => fail map_db_err(e) }
+                tapp.append_u64(t.sig0) catch { e => fail map_db_err(e) }
+                tapp.append_u64(t.sig1) catch { e => fail map_db_err(e) }
+                tapp.append_u64(t.sig2) catch { e => fail map_db_err(e) }
+                tapp.append_u64(t.sig3) catch { e => fail map_db_err(e) }
+                tapp.append_str(t.token) catch { e => fail map_db_err(e) }
+                tapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match tfill {
+            .Err(e) => { app_close_quiet(move tapp); fail e }
+            .Ok(_) => app_close(move tapp)?
+        }
+
+        conn_exec(conn, "create or replace temp table _eval_so_rt_raw (signal utinyint not null, root_id varchar not null, token_hash ubigint not null, token varchar not null)")?
+        let rtapp = conn_appender_create(conn, "temp", "_eval_so_rt_raw")?
+        let rtfill = try {
+            for i in 0u64..plan.root_tokens.len() {
+                let rt: view searchindex.RootTokenRow = plan.root_tokens.items.get(i)
+                rtapp.begin_row() catch { e => fail map_db_err(e) }
+                rtapp.append_u8(rt.signal) catch { e => fail map_db_err(e) }
+                rtapp.append_str(rt.root_id.to_uuid()) catch { e => fail map_db_err(e) }
+                rtapp.append_u64(rt.token_hash) catch { e => fail map_db_err(e) }
+                rtapp.append_str(rt.token) catch { e => fail map_db_err(e) }
+                rtapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match rtfill {
+            .Err(e) => { app_close_quiet(move rtapp); fail e }
+            .Ok(_) => app_close(move rtapp)?
+        }
+
+        conn_exec(conn, "insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) select i.token_hash, i.token_len, i.sig0, i.sig1, i.sig2, i.sig3, i.token from _eval_so_tokens i where not exists (select 1 from search_tokens t where t.token_hash = i.token_hash and t.token = i.token)")?
+        conn_exec(conn, "create or replace temp table _eval_so_rt as select distinct r.signal, r.root_id::uuid as root_id, t.id as token_id from _eval_so_rt_raw r join search_tokens t on t.token_hash = r.token_hash and t.token = r.token")?
+        conn_exec(conn, "insert into search_token_postings (signal, root_id, token_id) select s.signal, s.root_id, s.token_id from _eval_so_rt s where not exists (select 1 from search_token_postings e where e.signal = s.signal and e.root_id = s.root_id and e.token_id = s.token_id)")?
+        conn_exec(conn, "drop table if exists _eval_so_rt; drop table if exists _eval_so_rt_raw; drop table if exists _eval_so_tokens")?
+    }
+
+    if old_cand_count > 0u64 {
+        prune_dictionary_table(conn, DictPruneSpec {
+            cand_table: "_eval_so_cand_pairs"
+            cand_col: "path_id"
+            posting_table: "search_postings"
+            posting_col: "path_id"
+            dict_table: "search_paths"
+        })?
+        prune_dictionary_table(conn, DictPruneSpec {
+            cand_table: "_eval_so_cand_pairs"
+            cand_col: "value_id"
+            posting_table: "search_postings"
+            posting_col: "value_id"
+            dict_table: "search_values"
+        })?
+    }
+    conn_exec(conn, "drop table if exists _eval_so_added; drop table if exists _eval_so_cand_pairs; drop table if exists _eval_so_incoming; drop table if exists _eval_so_raw")?
+}
+
+priv fn delete_search_owners_by_ids(
+    conn: duckdb_sys.Connection
+    owner_ids: [i64]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if owner_ids.len == 0u64 {
+        return
+    }
+    conn_exec(conn, "create or replace temp table _eval_del_oids (id bigint)")?
+    let app = conn_appender_create(conn, "temp", "_eval_del_oids")?
+    let fill = try {
+        for i in 0u64..owner_ids.len {
+            app.begin_row() catch { e => fail map_db_err(e) }
+            app.append_i64(owner_ids[i]) catch { e => fail map_db_err(e) }
+            app.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match fill {
+        .Err(e) => { app_close_quiet(move app); fail e }
+        .Ok(_) => app_close(move app)?
+    }
+    conn_exec(conn, "create or replace temp table _eval_del_cand_pairs as select distinct p.path_id, p.value_id from search_postings p join _eval_del_oids d on d.id = p.owner_id")?
+    conn_exec(conn, "delete from search_postings where owner_id in (select id from _eval_del_oids)")?
+    conn_exec(conn, "delete from search_owners where id in (select id from _eval_del_oids)")?
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "_eval_del_cand_pairs"
+        cand_col: "path_id"
+        posting_table: "search_postings"
+        posting_col: "path_id"
+        dict_table: "search_paths"
+    })?
+    prune_dictionary_table(conn, DictPruneSpec {
+        cand_table: "_eval_del_cand_pairs"
+        cand_col: "value_id"
+        posting_table: "search_postings"
+        posting_col: "value_id"
+        dict_table: "search_values"
+    })?
+    conn_exec(conn, "drop table if exists _eval_del_cand_pairs; drop table if exists _eval_del_oids")?
+}
+
+priv fn find_stale_eval_owner_ids(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    prior_owner_ids: std.SecureMap<str, i64>
+    sip_key: std.crypto.SipKey
+) -> (Vec<i64>, Vec<str>) needs { duckdb_sys.DuckDb } fails { Error } {
+    if prior_owner_ids.is_empty() {
+        return ([], [])
+    }
+    let exp_uuid = exp_id.to_uuid()
+    let q = "${eval_refs_for_experiment_sql()} select ref from refs"
+    let surviving: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    let stmt = conn.prepare(q) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            for r in 0u64..rs.row_count() {
+                if !rs.is_null(0u64, r) {
+                    let s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+                    surviving.insert(move s, true)
+                }
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+
+    let stale_ids: Vec<i64> = []
+    let stale_refs: Vec<str> = []
+    let pkeys = prior_owner_ids.keys()
+    for i in 0u64..pkeys.len() {
+        let ref_s = pkeys.items.get(i)
+        if !surviving.contains_str(ref_s) {
+            if prior_owner_ids.get_cloned_str(ref_s) is .Some(oid) {
+                stale_ids.push(oid)
+                stale_refs.push(ref_s.clone())
+            }
+        }
+    }
+    (move stale_ids, move stale_refs)
+}
+
+priv fn non_empty_variant_parts_sql(col: str) -> str {
+    let empty_check = "${col} is null or (variant_type(${col}) = 'OBJECT' and len(variant_keys(${col})) = 0)"
+    let parts = "variant_to_parquet_variant(variant_normalize(${col}))::struct(metadata blob, value blob)"
+    "case when ${empty_check} then null::blob else (${parts}).metadata end, case when ${empty_check} then null::blob else (${parts}).value end"
+}
+
+priv fn add_eval_variant_tokens_for_root(
+    root_id: str
+    meta: [u8]
+    val: [u8]
+    mut unique_tokens: Map<str, u8>
+    mut pairs: Vec<RootTokenPair>
+) fails { Error } {
+    if meta.len == 0u64 && val.len == 0u64 {
+        return
+    }
+    let texts: Vec<str> = []
+    match duckdb_sys.variant_collect_texts(meta, val, true, mut texts) {
+        .Ok(_) => {}
+        .Err(e) => fail Error { message: "rebuild experiment variant tokens: ${e}" }
+    }
+    for i in 0u64..texts.len() {
+        add_text_tokens_for_root(root_id, texts.items.get(i), mut unique_tokens, mut pairs)
+    }
+}
+
+priv fn scan_opt_root_str_token(
+    rs: duckdb_sys.ResultSet
+    col: u64
+    row: u64
+    root_id: str
+    mut unique_tokens: Map<str, u8>
+    mut pairs: Vec<RootTokenPair>
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(col, row) { return }
+    let s = rs.get_str(col, row) catch { e => fail map_db_err(e) }
+    if !s.is_empty() {
+        add_text_tokens_for_root(root_id, s, mut unique_tokens, mut pairs)
+    }
+}
+
+priv fn scan_opt_root_f64_token(
+    rs: duckdb_sys.ResultSet
+    col: u64
+    row: u64
+    root_id: str
+    mut unique_tokens: Map<str, u8>
+    mut pairs: Vec<RootTokenPair>
+) needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { return }
+    let f = rs.get_f64(col, row)
+    add_text_tokens_for_root(root_id, searchindex.format_go_float_g(f), mut unique_tokens, mut pairs)
+}
+
+priv fn scan_opt_root_variant_token(
+    rs: duckdb_sys.ResultSet
+    meta_col: u64
+    val_col: u64
+    row: u64
+    root_id: str
+    mut unique_tokens: Map<str, u8>
+    mut pairs: Vec<RootTokenPair>
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(meta_col, row) && rs.is_null(val_col, row) { return }
+    let meta = if rs.is_null(meta_col, row) { [] } else { rs.get_blob(meta_col, row) }
+    let val = if rs.is_null(val_col, row) { [] } else { rs.get_blob(val_col, row) }
+    add_eval_variant_tokens_for_root(root_id, meta.view_of(), val.view_of(), mut unique_tokens, mut pairs)?
+}
+
+priv fn rebuild_experiment_root_tokens(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let exp_uuid = exp_id.to_uuid()
+    let unique_tokens: Map<str, u8> = Map.new<str, u8>()
+    let pairs: Vec<RootTokenPair> = []
+
+    // 1. eval_experiments
+    let q1 = "select evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant, observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar, input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency, trace_id::varchar, span_id::varchar, ${non_empty_variant_parts_sql("config")}, ${non_empty_variant_parts_sql("metadata")} from eval_experiments where id = ?::uuid"
+    let s1 = conn.prepare(q1) catch { e => fail map_db_err(e) }
+    let r1 = try {
+        s1.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s1.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            let str_cols: [u64; 18] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 16u64, 17u64, 18u64]
+            for r in 0u64..rs.row_count() {
+                for ci in 0u64..18u64 {
+                    scan_opt_root_str_token(rs, str_cols[ci], r, exp_uuid, mut unique_tokens, mut pairs)?
+                }
+                scan_opt_root_f64_token(rs, 15u64, r, exp_uuid, mut unique_tokens, mut pairs)
+                scan_opt_root_variant_token(rs, 19u64, 20u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_variant_token(rs, 21u64, 22u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner { .Err(e) => fail e, .Ok(_) => {} }
+    }
+    duckdb_sys.Statement.destroy(move s1)
+    match r1 { .Err(e) => fail e, .Ok(_) => {} }
+
+    // 2. eval_cases
+    let q2 = "select source_case_id, ordinal::varchar, name, ${non_empty_variant_parts_sql("input")}, ${non_empty_variant_parts_sql("target")}, ${non_empty_variant_parts_sql("metadata")} from eval_cases where experiment_id = ?::uuid"
+    let s2 = conn.prepare(q2) catch { e => fail map_db_err(e) }
+    let r2 = try {
+        s2.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s2.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            for r in 0u64..rs.row_count() {
+                scan_opt_root_str_token(rs, 0u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_str_token(rs, 1u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_str_token(rs, 2u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_variant_token(rs, 3u64, 4u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_variant_token(rs, 5u64, 6u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_variant_token(rs, 7u64, 8u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner { .Err(e) => fail e, .Ok(_) => {} }
+    }
+    duckdb_sys.Statement.destroy(move s2)
+    match r2 { .Err(e) => fail e, .Ok(_) => {} }
+
+    // 3. eval_results
+    let q3 = "select case_id::varchar, source_result_id, repeat_index::varchar, ordinal::varchar, status, error_message, observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar, input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency, trace_id::varchar, span_id::varchar, ${non_empty_variant_parts_sql("output")}, ${non_empty_variant_parts_sql("extras")} from eval_results where experiment_id = ?::uuid"
+    let s3 = conn.prepare(q3) catch { e => fail map_db_err(e) }
+    let r3 = try {
+        s3.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s3.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            let str_cols: [u64; 16] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 14u64, 15u64, 16u64]
+            for r in 0u64..rs.row_count() {
+                for ci in 0u64..16u64 {
+                    scan_opt_root_str_token(rs, str_cols[ci], r, exp_uuid, mut unique_tokens, mut pairs)?
+                }
+                scan_opt_root_f64_token(rs, 13u64, r, exp_uuid, mut unique_tokens, mut pairs)
+                scan_opt_root_variant_token(rs, 17u64, 18u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_variant_token(rs, 19u64, 20u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner { .Err(e) => fail e, .Ok(_) => {} }
+    }
+    duckdb_sys.Statement.destroy(move s3)
+    match r3 { .Err(e) => fail e, .Ok(_) => {} }
+
+    // 4. eval_grades
+    let q4 = "select source_grade_id, name, grader, passed::varchar, score, explanation, trace_id::varchar, span_id::varchar, observed_timestamp::varchar, ${non_empty_variant_parts_sql("extras")} from eval_grades where experiment_id = ?::uuid"
+    let s4 = conn.prepare(q4) catch { e => fail map_db_err(e) }
+    let r4 = try {
+        s4.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s4.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            let str_cols: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 7u64, 8u64]
+            for r in 0u64..rs.row_count() {
+                for ci in 0u64..8u64 {
+                    scan_opt_root_str_token(rs, str_cols[ci], r, exp_uuid, mut unique_tokens, mut pairs)?
+                }
+                scan_opt_root_f64_token(rs, 4u64, r, exp_uuid, mut unique_tokens, mut pairs)
+                scan_opt_root_variant_token(rs, 9u64, 10u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner { .Err(e) => fail e, .Ok(_) => {} }
+    }
+    duckdb_sys.Statement.destroy(move s4)
+    match r4 { .Err(e) => fail e, .Ok(_) => {} }
+
+    // 5. eval_step_rows + eval_step_payloads
+    let q5 = "select s.source_step_id, s.ordinal::varchar, s.kind, s.name, s.status, s.error_message, s.observed_timestamp::varchar, s.start_time::varchar, s.end_time::varchar, s.duration::varchar, s.input_tokens::varchar, s.output_tokens::varchar, s.total_tokens::varchar, s.cost, s.cost_currency, s.trace_id::varchar, s.span_id::varchar, ${non_empty_variant_parts_sql("p.input")}, ${non_empty_variant_parts_sql("p.output")}, ${non_empty_variant_parts_sql("p.extras")} from eval_step_rows s left join eval_step_payloads p on p.experiment_id = s.experiment_id and p.step_id = s.id where s.experiment_id = ?::uuid"
+    let s5 = conn.prepare(q5) catch { e => fail map_db_err(e) }
+    let r5 = try {
+        s5.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s5.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            let str_cols: [u64; 16] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 14u64, 15u64, 16u64]
+            for r in 0u64..rs.row_count() {
+                for ci in 0u64..16u64 {
+                    scan_opt_root_str_token(rs, str_cols[ci], r, exp_uuid, mut unique_tokens, mut pairs)?
+                }
+                scan_opt_root_f64_token(rs, 13u64, r, exp_uuid, mut unique_tokens, mut pairs)
+                scan_opt_root_variant_token(rs, 17u64, 18u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_variant_token(rs, 19u64, 20u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+                scan_opt_root_variant_token(rs, 21u64, 22u64, r, exp_uuid, mut unique_tokens, mut pairs)?
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner { .Err(e) => fail e, .Ok(_) => {} }
+    }
+    duckdb_sys.Statement.destroy(move s5)
+    match r5 { .Err(e) => fail e, .Ok(_) => {} }
+
+    replace_root_tokens(conn, searchindex.SIGNAL_EXPERIMENT, [exp_uuid], unique_tokens, pairs.view_of())?
+}
+
+priv fn exec_bound_uuid4(
+    conn: duckdb_sys.Connection
+    sql: str
+    u: str
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, u) catch { e => fail map_db_err(e) }
+        stmt.bind_str(2u64, u) catch { e => fail map_db_err(e) }
+        stmt.bind_str(3u64, u) catch { e => fail map_db_err(e) }
+        stmt.bind_str(4u64, u) catch { e => fail map_db_err(e) }
+        stmt.exec() catch { e => fail map_db_err(e) }
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(_) => {}
+    }
+}
+
+priv fn delete_steps_for_result_ids(
+    conn: duckdb_sys.Connection
+    exp_uuid: str
+    result_ids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if result_ids.len == 0u64 { return }
+    stage_target_roots(conn, "_eval_del_step_rids", result_ids)?
+    let st1 = conn.prepare("delete from eval_step_payloads where experiment_id = ?::uuid and step_id in (select id from eval_step_rows where experiment_id = ?::uuid and result_id in (select id from _eval_del_step_rids))") catch { e => fail map_db_err(e) }
+    let r1 = try {
+        st1.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        st1.bind_str(2u64, exp_uuid) catch { e => fail map_db_err(e) }
+        st1.exec() catch { e => fail map_db_err(e) }
+    }
+    duckdb_sys.Statement.destroy(move st1)
+    match r1 { .Err(e) => { let _ = cleanup_exec(conn, "drop table if exists _eval_del_step_rids"); fail e }, .Ok(_) => {} }
+
+    let st2 = conn.prepare("delete from eval_step_rows where experiment_id = ?::uuid and result_id in (select id from _eval_del_step_rids)") catch { e => fail map_db_err(e) }
+    let r2 = try {
+        st2.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        st2.exec() catch { e => fail map_db_err(e) }
+    }
+    duckdb_sys.Statement.destroy(move st2)
+    let _ = cleanup_exec(conn, "drop table if exists _eval_del_step_rids")
+    match r2 { .Err(e) => fail e, .Ok(_) => {} }
+}
+
+priv fn unique_cases_for_results(
+    results: [eval_import.PreparedResult]
+    sip_key: std.crypto.SipKey
+) -> Vec<eval_import.PreparedCase> {
+    let seen: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
+    let out: Vec<eval_import.PreparedCase> = Vec.with_capacity<eval_import.PreparedCase>(results.len)
+    for i in 0u64..results.len {
+        let cid = results[i].case_id()
+        if !seen.contains(cid) {
+            seen.insert(cid, true)
+            out.push(results[i].case_item().to_owned())
+        }
+    }
+    out
+}
+
+/// Persists a redacted, prepared evaluation batch into DuckDB with exact Go `IngestExperiment` parity:
+/// stored-state inheritance, fingerprint change skipping, chunked `eval_records`, flat step replacement,
+/// superseded element/record pruning, mutable `search_owners` upsert & stale GC, root token rebuild,
+/// and post-commit `ingest_rejections` tallying.
+pub fn Store.ingest_eval_batch(
+    s: Store
+    move batch: eval_import.PreparedEvalBatch
+) -> EvalIngestOutcome needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ugen = make_uuid_gen()
+    let sip_key = next_sip_key(mut ugen)?
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+
+    let res = try {
+        let exp_id = batch.experiment().id()
+        let exp_uuid = exp_id.to_uuid()
+        let exp_ref = "experiment:experiment:${exp_uuid}"
+        let existing = load_existing_eval_catalogue(conn, exp_id, sip_key)?
+        let had_prior = existing.had_prior
+
+        if existing.fingerprints.contains_str(exp_ref) {
+            if load_stored_experiment_state(conn, exp_id, sip_key)? is .Some((stored_exp, stored_cases)) {
+                eval_import.apply_stored_state_to_batch(mut batch, stored_exp, stored_cases) catch {
+                    e => fail Error { message: e.message() }
+                }
+            }
+        }
+
+        let outcome = EvalIngestOutcome {
+            experiment_id: exp_id
+            written_records: 0u64
+            written_results: 0u64
+            skipped_unchanged: 0u64
+            rejected_results: 0u64
+        }
+
+        let exp = batch.experiment().to_owned()
+        let all_results = batch.results()
+        let skipped = batch.skipped()
+        let had_any_raw_results = all_results.len > 0u64 || skipped.len > 0u64
+
+        let header_changed = is_eval_header_changed(exp, existing)
+        let planned_all = exp.planned_cases()
+        let changed_planned: Vec<eval_import.PreparedCase> = []
+        for i in 0u64..planned_all.len {
+            if is_eval_case_changed(planned_all[i], existing) {
+                changed_planned.push(planned_all[i].clone())
+            }
+        }
+
+        let slice: Vec<eval_import.PreparedResult> = []
+        for i in 0u64..all_results.len {
+            let r = all_results[i]
+            if !is_eval_result_changed(r, existing) && !is_eval_case_changed(r.case_item(), existing) {
+                outcome.skipped_unchanged += 1u64
+                continue
+            }
+            slice.push(r.clone())
+        }
+
+        let committed_cases: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
+
+        if !slice.is_empty() {
+            conn_exec(conn, "begin transaction")?
+            let tx_res = try {
+                let all_cases: Vec<eval_import.PreparedCase> = []
+                let seen_interval_case: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
+                let interval_cases: Vec<ids.EntityUuid> = []
+                let interval_records: u64 = 0u64
+                let planned_idx: u64 = 0u64
+
+                let start: u64 = 0u64
+                while start < slice.len() {
+                    let end = if start + MAX_EVAL_RESULTS_PER_RECORD < slice.len() {
+                        start + MAX_EVAL_RESULTS_PER_RECORD
+                    } else {
+                        slice.len()
+                    }
+                    let chunk: Vec<eval_import.PreparedResult> = []
+                    for ci in start..end {
+                        chunk.push(slice.items.get(ci).clone())
+                    }
+                    let chunk_cases = unique_cases_for_results(chunk.view_of(), sip_key)
+                    let chunk_case_set: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
+                    for ci in 0u64..chunk_cases.len() {
+                        chunk_case_set.insert(chunk_cases.items.get(ci).id(), true)
+                    }
+                    while planned_idx < changed_planned.len() && chunk_cases.len() < MAX_EVAL_RESULTS_PER_RECORD {
+                        let pc = changed_planned.items.get(planned_idx).clone()
+                        planned_idx += 1u64
+                        let pcid = pc.id()
+                        if committed_cases.contains(pcid) || seen_interval_case.contains(pcid) || chunk_case_set.contains(pcid) {
+                            continue
+                        }
+                        chunk_case_set.insert(pcid, true)
+                        chunk_cases.push(move pc)
+                    }
+                    for ci in 0u64..chunk_cases.len() {
+                        let c = chunk_cases.items.get(ci)
+                        let cid = c.id()
+                        if !seen_interval_case.contains(cid) {
+                            seen_interval_case.insert(cid, true)
+                            all_cases.push(c.clone())
+                            interval_cases.push(cid)
+                        }
+                    }
+                    let rec_id = next_uuid(mut ugen)?
+                    insert_eval_record(conn, exp, rec_id, chunk_cases.view_of(), chunk.view_of())?
+                    interval_records += 1u64
+                    start = end
+                }
+
+                if had_prior {
+                    let rids: Vec<str> = Vec.with_capacity<str>(slice.len())
+                    for i in 0u64..slice.len() {
+                        rids.push(slice.items.get(i).id().to_uuid())
+                    }
+                    delete_steps_for_result_ids(conn, exp_uuid, rids.view_of())?
+                }
+                insert_eval_steps(conn, exp_id, slice.view_of())?
+                exec_bound_uuid4(conn, STRIP_SUPERSEDED_ELEMENTS_SQL, exp_uuid)?
+                exec_bound_uuid4(conn, PRUNE_SUPERSEDED_RECORDS_SQL, exp_uuid)?
+
+                let (plan, written_map, has_updated) = collect_eval_catalogue_plan(exp, all_cases.view_of(), slice.view_of(), existing, sip_key)
+                write_eval_search_plan(conn, plan)?
+
+                let stale_ids: Vec<i64> = []
+                let removed_refs: Vec<str> = []
+                if had_prior && !existing.owner_ids.is_empty() {
+                    let (sids, srefs) = find_stale_eval_owner_ids(conn, exp_id, existing.owner_ids, sip_key)?
+                    stale_ids = move sids
+                    removed_refs = move srefs
+                    if !stale_ids.is_empty() {
+                        delete_search_owners_by_ids(conn, stale_ids.view_of())?
+                    }
+                }
+                if had_prior && (has_updated || !stale_ids.is_empty()) {
+                    rebuild_experiment_root_tokens(conn, exp_id)?
+                }
+                conn_exec(conn, "commit")?
+                (interval_records, move interval_cases, move written_map, move removed_refs)
+            }
+            match tx_res {
+                .Err(e) => {
+                    let _ = cleanup_exec(conn, "rollback")
+                    fail e
+                }
+                .Ok((irecs, icases, wmap, rrefs)) => {
+                    outcome.written_records += irecs
+                    outcome.written_results += slice.len()
+                    for i in 0u64..icases.len() {
+                        committed_cases.insert(icases.items.get(i), true)
+                    }
+                    for i in 0u64..rrefs.len() {
+                        let rr = rrefs.items.get(i)
+                        let _ = existing.owner_ids.remove(rr)
+                        let _ = existing.fingerprints.remove(rr)
+                    }
+                    let wkeys = wmap.keys()
+                    for i in 0u64..wkeys.len() {
+                        let wk = wkeys.items.get(i)
+                        if wmap.get_cloned_str(wk) is .Some(wfp) {
+                            existing.fingerprints.insert(wk.clone(), move wfp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remaining planned Cases or pure Experiment header update.
+        let remaining_cases: Vec<eval_import.PreparedCase> = []
+        for i in 0u64..changed_planned.len() {
+            let pc = changed_planned.items.get(i)
+            if !committed_cases.contains(pc.id()) {
+                remaining_cases.push(pc.clone())
+            }
+        }
+        let skip_empty_failed = !had_prior && had_any_raw_results && outcome.written_results == 0u64 && remaining_cases.is_empty() && exp.summary_grades().len == 0u64
+        if !skip_empty_failed && (!remaining_cases.is_empty() || (outcome.written_records == 0u64 && header_changed)) {
+            conn_exec(conn, "begin transaction")?
+            let tx2_res = try {
+                let extra_recs: u64 = 0u64
+                if remaining_cases.is_empty() {
+                    let rec_id = next_uuid(mut ugen)?
+                    insert_eval_record(conn, exp, rec_id, [], [])?
+                    extra_recs += 1u64
+                } else {
+                    let start: u64 = 0u64
+                    while start < remaining_cases.len() {
+                        let end = if start + MAX_EVAL_RESULTS_PER_RECORD < remaining_cases.len() {
+                            start + MAX_EVAL_RESULTS_PER_RECORD
+                        } else {
+                            remaining_cases.len()
+                        }
+                        let chunk_c: Vec<eval_import.PreparedCase> = []
+                        for ci in start..end {
+                            chunk_c.push(remaining_cases.items.get(ci).clone())
+                        }
+                        let rec_id = next_uuid(mut ugen)?
+                        insert_eval_record(conn, exp, rec_id, chunk_c.view_of(), [])?
+                        extra_recs += 1u64
+                        start = end
+                    }
+                }
+                exec_bound_uuid4(conn, STRIP_SUPERSEDED_ELEMENTS_SQL, exp_uuid)?
+                exec_bound_uuid4(conn, PRUNE_SUPERSEDED_RECORDS_SQL, exp_uuid)?
+
+                let (plan, _wmap, has_updated) = collect_eval_catalogue_plan(exp, remaining_cases.view_of(), [], existing, sip_key)
+                write_eval_search_plan(conn, plan)?
+
+                let stale_ids: Vec<i64> = []
+                if had_prior && !existing.owner_ids.is_empty() {
+                    let (sids, _srefs) = find_stale_eval_owner_ids(conn, exp_id, existing.owner_ids, sip_key)?
+                    stale_ids = move sids
+                    if !stale_ids.is_empty() {
+                        delete_search_owners_by_ids(conn, stale_ids.view_of())?
+                    }
+                }
+                if had_prior && (has_updated || !stale_ids.is_empty()) {
+                    rebuild_experiment_root_tokens(conn, exp_id)?
+                }
+                conn_exec(conn, "commit")?
+                extra_recs
+            }
+            match tx2_res {
+                .Err(e) => {
+                    let _ = cleanup_exec(conn, "rollback")
+                    fail e
+                }
+                .Ok(erecs) => {
+                    outcome.written_records += erecs
+                }
+            }
+        }
+
+        if skipped.len > 0u64 {
+            outcome.rejected_results = skipped.len
+            record_eval_rejection_conn(conn, "eval_refused", skipped.len)?
+        }
+
+        outcome
+    }
+
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}

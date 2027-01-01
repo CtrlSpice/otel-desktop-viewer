@@ -1,0 +1,465 @@
+namespace eval_import_io
+
+/// Buffered line reader over a `std.os.Fd` using explicit `read_at` offsets so it can
+/// enforce per-line byte caps without allocating for oversized lines and rewind cleanly.
+priv struct FdLineReader {
+    file_off: u64
+    buf: Vec<u8>
+    buf_pos: u64
+    eof: bool
+}
+
+priv fn new_fd_line_reader() -> FdLineReader {
+    FdLineReader {
+        file_off: 0u64
+        buf: []
+        buf_pos: 0u64
+        eof: false
+    }
+}
+
+priv fn fd_line_reader_reset(mut r: FdLineReader) {
+    r.file_off = 0u64
+    r.buf = []
+    r.buf_pos = 0u64
+    r.eof = false
+}
+
+priv fn fd_line_reader_fill(fd: std.os.Fd, mut r: FdLineReader) -> bool needs { std.sys.Fs } fails { IoImportError } {
+    if r.eof { return false }
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let n = std.sys.Fs.read_at(fd, r.file_off, 65_536u64, mut chunk) catch {
+        e => fail io_container_err("read_at failed: ${e}")
+    }
+    if n == 0u64 {
+        r.eof = true
+        r.buf = []
+        r.buf_pos = 0u64
+        return false
+    }
+    r.file_off += n
+    r.buf = chunk.view_of().to_vec()
+    r.buf_pos = 0u64
+    true
+}
+
+/// Reads one newline-delimited line up to `max_bytes`.
+/// Returns `(Option<line_bytes>, overflowed)`.
+/// When `abort_on_overflow` is true, returns immediately on overflow; otherwise discards
+/// the rest of the line without allocating.
+priv fn fd_line_reader_next(
+    fd: std.os.Fd
+    mut r: FdLineReader
+    max_bytes: u64
+    abort_on_overflow: bool
+) -> (Option<Vec<u8>>, bool) needs { std.sys.Fs } fails { IoImportError } {
+    let out = std.bytes.Bytes.new()
+    let has_any = false
+    let exceeded = false
+    loop {
+        if r.buf_pos >= r.buf.len() {
+            if !fd_line_reader_fill(fd, mut r)? {
+                if exceeded { return (.None, true) }
+                if !has_any { return (.None, false) }
+                return (.Some(out.view_of().to_vec()), false)
+            }
+        }
+        let slice = r.buf.view_of()
+        let nl_idx: Option<u64> = .None
+        for i in r.buf_pos..slice.len {
+            if slice[i] == '\n' {
+                nl_idx = .Some(i)
+                break
+            }
+        }
+        let end_idx = match nl_idx {
+            .Some(idx) => idx + 1u64
+            .None => slice.len
+        }
+        let seg = slice[r.buf_pos..end_idx]
+        r.buf_pos = end_idx
+        has_any = true
+        if !exceeded {
+            if out.len() + seg.len > max_bytes {
+                exceeded = true
+                out = std.bytes.Bytes.new()
+                if abort_on_overflow {
+                    return (.None, true)
+                }
+            } else {
+                out.push_bytes(seg)
+            }
+        }
+        if nl_idx is .Some(_) {
+            if exceeded { return (.None, true) }
+            return (.Some(out.view_of().to_vec()), false)
+        }
+    }
+}
+
+priv struct JsonlRow {
+    value: eval_import.EvalValue
+    row_fault: Option<str>
+}
+
+priv fn trim_ascii_slice(b: [u8]) -> [u8] from { b } {
+    let s: u64 = 0u64
+    let e: u64 = b.len
+    while s < e && (b[s] == ' ' || b[s] == '\t' || b[s] == '\r' || b[s] == '\n') { s += 1u64 }
+    while e > s && (b[e - 1u64] == ' ' || b[e - 1u64] == '\t' || b[e - 1u64] == '\r' || b[e - 1u64] == '\n') { e -= 1u64 }
+    b[s..e]
+}
+
+/// Streams a Promptfoo JSONL file with a 2-pass group pre-scan so Experiment naming stays
+/// stable across 512-row chunks (matching Go `streamPromptfooJSONL`).
+priv fn stream_promptfoo_jsonl(
+    mut em: EvalBatchEmitter
+    raw_path: str
+    file_stem: str
+    source_path: Option<str>
+) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let (fd, info, _abs) = open_regular_file(raw_path)?
+    let obs = mod_time_nanos(info.modified)
+    let run_res: Result<(), IoImportError> = try {
+        let reader = new_fd_line_reader()
+        let distinct_groups: std.SecureMap<eval_import.PromptfooGroupKey, bool> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, bool>(eval_io_sip_key())
+        let first_group: Option<eval_import.PromptfooGroupKey> = .None
+
+        // Pass 1: pre-scan distinct groups & validate line 1 upfront.
+        let first_line = true
+        let seen_valid = false
+        loop {
+            let (line_opt, overflowed) = fd_line_reader_next(fd, mut reader, MAX_JSONL_LINE_BYTES, !seen_valid)?
+            if overflowed {
+                if !seen_valid {
+                    fail io_container_err("JSONL line exceeds ${MAX_JSONL_LINE_BYTES} bytes")
+                }
+                continue
+            }
+            let .Some(raw_line) = line_opt else { break }
+            let slice = if first_line {
+                first_line = false
+                eval_import.strip_utf8_bom(raw_line.view_of())
+            } else {
+                raw_line.view_of()
+            }
+            let trimmed = trim_ascii_slice(slice)
+            if trimmed.len == 0u64 { continue }
+            match try { eval_import.decode_json_eval_value(trimmed)? } {
+                .Err(e) => {
+                    if !seen_valid { fail from_eval_err(e) }
+                }
+                .Ok(val) => {
+                    if !(val is .Map(_)) {
+                        if !seen_valid { fail io_container_err("JSONL line must be a JSON object") }
+                        continue
+                    }
+                    seen_valid = true
+                    if eval_import.looks_like_promptfoo_document(val) { continue }
+                    let key = eval_import.extract_promptfoo_row_group_key(val, [])
+                    if first_group is .None {
+                        first_group = .Some(key.clone())
+                    }
+                    distinct_groups.insert(move key, true)
+                }
+            }
+        }
+        if !seen_valid {
+            fail io_container_err("empty JSONL input")
+        }
+        let global_multi_group = distinct_groups.len() > 1u64
+
+        // Pass 2: stream 512-row chunks.
+        fd_line_reader_reset(mut reader)
+        first_line = true
+        let global_ord: u64 = 0u64
+        let buf: Vec<JsonlRow> = Vec.with_capacity<JsonlRow>(store.MAX_EVAL_RESULTS_PER_RECORD)
+        loop {
+            let (line_opt, overflowed) = fd_line_reader_next(fd, mut reader, MAX_JSONL_LINE_BYTES, false)?
+            if overflowed {
+                buf.push(JsonlRow {
+                    value: .Unrecorded
+                    row_fault: .Some("JSONL line exceeds ${MAX_JSONL_LINE_BYTES} bytes")
+                })
+            } else {
+                let .Some(raw_line) = line_opt else { break }
+                let slice = if first_line {
+                    first_line = false
+                    eval_import.strip_utf8_bom(raw_line.view_of())
+                } else {
+                    raw_line.view_of()
+                }
+                let trimmed = trim_ascii_slice(slice)
+                if trimmed.len == 0u64 { continue }
+                match try { eval_import.decode_json_eval_value(trimmed)? } {
+                    .Err(e) => buf.push(JsonlRow { value: .Unrecorded, row_fault: .Some(e.message()) })
+                    .Ok(val) => {
+                        if !(val is .Map(_)) {
+                            buf.push(JsonlRow { value: .Unrecorded, row_fault: .Some("JSONL line must be a JSON object") })
+                        } else {
+                            buf.push(JsonlRow { value: move val, row_fault: .None })
+                        }
+                    }
+                }
+            }
+            if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+                flush_promptfoo_jsonl_chunk(mut em, buf.view_of(), mut global_ord, first_group, global_multi_group, file_stem, source_path, obs)?
+                buf = Vec.with_capacity<JsonlRow>(store.MAX_EVAL_RESULTS_PER_RECORD)
+            }
+        }
+        if !buf.is_empty() {
+            flush_promptfoo_jsonl_chunk(mut em, buf.view_of(), mut global_ord, first_group, global_multi_group, file_stem, source_path, obs)?
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match run_res { .Err(e) => fail e, .Ok(_) => {} }
+}
+
+priv fn flush_promptfoo_jsonl_chunk(
+    mut em: EvalBatchEmitter
+    rows: [JsonlRow]
+    mut global_ord: u64
+    first_group: Option<eval_import.PromptfooGroupKey>
+    global_multi_group: bool
+    file_stem: str
+    source_path: Option<str>
+    obs: u64
+) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let order: Vec<eval_import.PromptfooGroupKey> = []
+    let grouped: std.SecureMap<eval_import.PromptfooGroupKey, Vec<eval_import.RawResultInput>> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, Vec<eval_import.RawResultInput>>(eval_io_sip_key())
+
+    for i in 0u64..rows.len {
+        let ord = global_ord
+        global_ord += 1u64
+        let item = rows[i]
+        if item.row_fault is .Some(rf) {
+            let def_key = if !order.is_empty() {
+                order.items.get(0u64).clone()
+            } else if first_group is .Some(fg) {
+                fg.clone()
+            } else {
+                eval_import.PromptfooGroupKey { model: "", prompt_variant: "" }
+            }
+            if !grouped.contains(def_key) {
+                order.push(def_key.clone())
+                grouped.insert(def_key.clone(), [])
+            }
+            let cur = grouped.get_cloned(def_key) ?? []
+            cur.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(rf.clone()) })
+            grouped.insert(move def_key, move cur)
+            continue
+        }
+        if eval_import.looks_like_promptfoo_document(item.value) {
+            let batches = eval_import.map_promptfoo_document(item.value, file_stem, source_path, obs) catch { e => fail from_eval_err(e) }
+            for bi in 0u64..batches.len() {
+                emit_eval_batch(mut em, batches.items.get(bi).clone())?
+            }
+            continue
+        }
+        let (key, res_input) = eval_import.map_promptfoo_result_row(item.value, ord, [], obs)
+        if !grouped.contains(key) {
+            order.push(key.clone())
+            grouped.insert(key.clone(), [])
+        }
+        let cur = grouped.get_cloned(key) ?? []
+        cur.push(move res_input)
+        grouped.insert(move key, move cur)
+    }
+
+    for i in 0u64..order.len() {
+        let key = order.items.get(i).clone()
+        let suffix = eval_import.format_promptfoo_group_suffix(key, global_multi_group)
+        let exp_name = if suffix.is_empty() { file_stem.clone() } else { "${file_stem} (${suffix})" }
+        let results = grouped.get_cloned(key) ?? []
+        emit_eval_batch(mut em, eval_import.RawEvalBatch {
+            evaluation: file_stem.clone()
+            name: move exp_name
+            source: "promptfoo"
+            source_path: source_path.clone()
+            model: eval_import.opt_non_empty(key.model)
+            prompt_variant: eval_import.opt_non_empty(key.prompt_variant)
+            observed_timestamp: obs
+            results: move results
+        })?
+    }
+}
+
+/// Streams a top-level generic JSON array file in bounded 512-row chunks.
+priv fn stream_generic_json_array(
+    mut em: EvalBatchEmitter
+    raw_path: str
+    file_stem: str
+    source_path: Option<str>
+) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let (raw, info) = read_regular_file_bounded(raw_path, MAX_SINGLE_JSON_FILE_BYTES)?
+    let obs = mod_time_nanos(info.modified)
+    let eval_name = file_stem.trim().clone()
+    if eval_name.is_empty() { eval_name = "json" }
+    let defaults = eval_import.TabularExpGroupKey {
+        evaluation: eval_name.clone()
+        name: eval_name.clone()
+        source: "json"
+        source_eval_id: ""
+        model: ""
+        agent: ""
+        prompt_variant: ""
+    }
+    let items = eval_import.decode_json_array_elements_bounded(raw.view_of(), MAX_SINGLE_JSON_FILE_BYTES * 4u64) catch {
+        e => fail from_eval_err(e)
+    }
+    if items.is_empty() {
+        emit_eval_batch(mut em, eval_import.RawEvalBatch {
+            evaluation: defaults.evaluation
+            name: defaults.name
+            source: defaults.source
+            source_path: source_path.clone()
+            observed_timestamp: obs
+        })?
+        return
+    }
+    let base_ord: u64 = 0u64
+    let start: u64 = 0u64
+    while start < items.len() {
+        let end = if start + store.MAX_EVAL_RESULTS_PER_RECORD < items.len() {
+            start + store.MAX_EVAL_RESULTS_PER_RECORD
+        } else {
+            items.len()
+        }
+        let chunk: Vec<eval_import.EvalValue> = Vec.with_capacity<eval_import.EvalValue>(end - start)
+        for i in start..end {
+            chunk.push(items.items.get(i).clone())
+        }
+        let batches = eval_import.map_tabular_values_to_batches(chunk.view_of(), base_ord, defaults, source_path, obs)
+        base_ord += chunk.len()
+        for bi in 0u64..batches.len() {
+            emit_eval_batch(mut em, batches.items.get(bi).clone())?
+        }
+        start = end
+    }
+}
+
+/// Streams a generic JSONL file in 512-row chunks with line-1 upfront failure and sibling row fault isolation.
+priv fn stream_generic_jsonl(
+    mut em: EvalBatchEmitter
+    raw_path: str
+    file_stem: str
+    source_path: Option<str>
+) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let (fd, info, _abs) = open_regular_file(raw_path)?
+    let obs = mod_time_nanos(info.modified)
+    let eval_name = file_stem.trim().clone()
+    if eval_name.is_empty() { eval_name = "jsonl" }
+    let defaults = eval_import.TabularExpGroupKey {
+        evaluation: eval_name.clone()
+        name: eval_name.clone()
+        source: "jsonl"
+        source_eval_id: ""
+        model: ""
+        agent: ""
+        prompt_variant: ""
+    }
+    let run_res: Result<(), IoImportError> = try {
+        let reader = new_fd_line_reader()
+        let first_line = true
+        let seen_valid = false
+        let base_ord: u64 = 0u64
+        let buf: Vec<JsonlRow> = Vec.with_capacity<JsonlRow>(store.MAX_EVAL_RESULTS_PER_RECORD)
+        loop {
+            let (line_opt, overflowed) = fd_line_reader_next(fd, mut reader, MAX_JSONL_LINE_BYTES, !seen_valid)?
+            if overflowed {
+                let msg = "JSONL line exceeds ${MAX_JSONL_LINE_BYTES} bytes"
+                if !seen_valid { fail io_container_err(msg) }
+                buf.push(JsonlRow { value: .Unrecorded, row_fault: .Some(move msg) })
+            } else {
+                let .Some(raw_line) = line_opt else { break }
+                let slice = if first_line {
+                    first_line = false
+                    eval_import.strip_utf8_bom(raw_line.view_of())
+                } else {
+                    raw_line.view_of()
+                }
+                let trimmed = trim_ascii_slice(slice)
+                if trimmed.len == 0u64 { continue }
+                match try { eval_import.decode_json_eval_value(trimmed)? } {
+                    .Err(e) => {
+                        if !seen_valid { fail from_eval_err(e) }
+                        buf.push(JsonlRow { value: .Unrecorded, row_fault: .Some(e.message()) })
+                    }
+                    .Ok(val) => {
+                        if !(val is .Map(_)) {
+                            if !seen_valid { fail io_container_err("JSONL line must be a JSON object") }
+                            buf.push(JsonlRow { value: .Unrecorded, row_fault: .Some("JSONL line must be a JSON object") })
+                        } else {
+                            seen_valid = true
+                            buf.push(JsonlRow { value: move val, row_fault: .None })
+                        }
+                    }
+                }
+            }
+            if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+                flush_generic_jsonl_chunk(mut em, buf.view_of(), mut base_ord, defaults, source_path, obs)?
+                buf = Vec.with_capacity<JsonlRow>(store.MAX_EVAL_RESULTS_PER_RECORD)
+            }
+        }
+        if !seen_valid {
+            fail io_container_err("empty JSONL input")
+        }
+        if !buf.is_empty() {
+            flush_generic_jsonl_chunk(mut em, buf.view_of(), mut base_ord, defaults, source_path, obs)?
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match run_res { .Err(e) => fail e, .Ok(_) => {} }
+}
+
+priv fn flush_generic_jsonl_chunk(
+    mut em: EvalBatchEmitter
+    rows: [JsonlRow]
+    mut base_ord: u64
+    defaults: eval_import.TabularExpGroupKey
+    source_path: Option<str>
+    obs: u64
+) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let order: Vec<eval_import.TabularExpGroupKey> = []
+    let grouped: std.SecureMap<eval_import.TabularExpGroupKey, Vec<eval_import.RawResultInput>> = std.SecureMap.with_key<eval_import.TabularExpGroupKey, Vec<eval_import.RawResultInput>>(eval_io_sip_key())
+    for i in 0u64..rows.len {
+        let ord = base_ord
+        base_ord += 1u64
+        let item = rows[i]
+        if item.row_fault is .Some(rf) {
+            let key = if !order.is_empty() { order.items.get(0u64).clone() } else { defaults.clone() }
+            if !grouped.contains(key) {
+                order.push(key.clone())
+                grouped.insert(key.clone(), [])
+            }
+            let cur = grouped.get_cloned(key) ?? []
+            cur.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(rf.clone()) })
+            grouped.insert(move key, move cur)
+            continue
+        }
+        let (key, res) = eval_import.map_tabular_row(item.value, ord, defaults, obs)
+        if !grouped.contains(key) {
+            order.push(key.clone())
+            grouped.insert(key.clone(), [])
+        }
+        let cur = grouped.get_cloned(key) ?? []
+        cur.push(move res)
+        grouped.insert(move key, move cur)
+    }
+    for i in 0u64..order.len() {
+        let key = order.items.get(i).clone()
+        let results = grouped.get_cloned(key) ?? []
+        emit_eval_batch(mut em, eval_import.RawEvalBatch {
+            evaluation: key.evaluation
+            name: key.name
+            source: key.source
+            source_eval_id: eval_import.opt_non_empty(key.source_eval_id)
+            source_path: source_path.clone()
+            model: eval_import.opt_non_empty(key.model)
+            agent: eval_import.opt_non_empty(key.agent)
+            prompt_variant: eval_import.opt_non_empty(key.prompt_variant)
+            observed_timestamp: obs
+            results: move results
+        })?
+    }
+}

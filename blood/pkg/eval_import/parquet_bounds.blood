@@ -1,0 +1,822 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) Parquet Thrift Compact Protocol bounds validator,
+// ARROW:schema FlatBuffer Duration/Variant metadata extractor, and Parquet VARIANT v1 decoder.
+// Enforces Go `containers_hardening_test.go` schema-width, negative-size, and uncompressed-byte limits.
+
+@derive(Copy, Eq, Show)
+pub enum ArrowDurationUnit {
+    None
+    Second
+    Millisecond
+    Microsecond
+    Nanosecond
+}
+
+@derive(Eq, Show)
+pub struct ParquetColumnMeta {
+    pub name: str
+    pub duration_unit: ArrowDurationUnit
+    pub is_variant_ext: bool
+}
+
+@derive(Eq, Show)
+pub struct ParquetBoundsReport {
+    pub num_rows: u64
+    pub leaf_columns: u64
+    pub declared_uncompressed_bytes: u64
+    pub column_metas: Vec<ParquetColumnMeta>
+}
+
+// --- Thrift Compact Protocol Reader (Parquet FileMetaData) ---
+
+@derive(Copy)
+priv struct CompactReader {
+    buf: [u8]
+    pos: u64
+}
+
+priv fn cr_read_byte(mut r: CompactReader) -> u8 fails { ImportError } {
+    if r.pos >= r.buf.len {
+        fail ImportError.InvalidContainer { message: "parquet footer truncated" }
+    }
+    let b = r.buf[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn cr_read_varint_u64(mut r: CompactReader) -> u64 fails { ImportError } {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    for _ in 0u64..10u64 {
+        let b = cr_read_byte(mut r)?
+        acc = acc | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return acc
+        }
+        shift += 7u64
+    }
+    fail ImportError.InvalidContainer { message: "parquet footer malformed varint" }
+}
+
+priv fn zigzag_to_i64(u: u64) -> i64 {
+    let half: i64 = (u >> 1u64).to_i64()
+    if (u & 1u64) != 0u64 { -half - 1i64 } else { half }
+}
+
+priv fn cr_read_i32(mut r: CompactReader) -> i32 fails { ImportError } {
+    zigzag_to_i64(cr_read_varint_u64(mut r)?).to_i32()
+}
+
+priv fn cr_read_i64(mut r: CompactReader) -> i64 fails { ImportError } {
+    zigzag_to_i64(cr_read_varint_u64(mut r)?)
+}
+
+priv fn cr_read_binary_slice(mut r: CompactReader) -> Vec<u8> fails { ImportError } {
+    let len_u = cr_read_varint_u64(mut r)?
+    if len_u > r.buf.len - r.pos {
+        fail ImportError.InvalidContainer { message: "parquet footer binary field out of bounds" }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len_u)
+    out.push_bytes(r.buf[r.pos..(r.pos + len_u)])
+    r.pos += len_u
+    out
+}
+
+priv fn cr_read_str(mut r: CompactReader) -> str fails { ImportError } {
+    let bs = cr_read_binary_slice(mut r)?
+    std.text.from_utf8_slice(bs.view_of()) catch {
+        std.Malformed { .. } => fail ImportError.InvalidContainer { message: "parquet footer string is not valid UTF-8" }
+    }
+}
+
+priv fn cr_read_list_header(mut r: CompactReader) -> (u8, u64) fails { ImportError } {
+    let b = cr_read_byte(mut r)?
+    let sz_nib = (b >> 4u8) & 0x0Fu8
+    let elem_ty = b & 0x0Fu8
+    let count: u64 = if sz_nib == 15u8 {
+        cr_read_varint_u64(mut r)?
+    } else {
+        sz_nib.to_u64()
+    }
+    (elem_ty, count)
+}
+
+priv fn cr_skip_value(mut r: CompactReader, ftype: u8, depth: u64) fails { ImportError } {
+    if depth > 64u64 {
+        fail ImportError.InvalidContainer { message: "parquet footer nesting too deep" }
+    }
+    match ftype {
+        1u8 => {} // BOOL TRUE
+        2u8 => {} // BOOL FALSE
+        3u8 => { let _ = cr_read_byte(mut r)? } // BYTE
+        4u8 => { let _ = cr_read_varint_u64(mut r)? } // I16
+        5u8 => { let _ = cr_read_varint_u64(mut r)? } // I32
+        6u8 => { let _ = cr_read_varint_u64(mut r)? } // I64
+        7u8 => {
+            if r.buf.len - r.pos < 8u64 {
+                fail ImportError.InvalidContainer { message: "parquet footer truncated double" }
+            }
+            r.pos += 8u64
+        }
+        8u8 => {
+            let len_u = cr_read_varint_u64(mut r)?
+            if len_u > r.buf.len - r.pos {
+                fail ImportError.InvalidContainer { message: "parquet footer truncated binary" }
+            }
+            r.pos += len_u
+        }
+        9u8 => { // LIST
+            let (elem_ty, count) = cr_read_list_header(mut r)?
+            if count > 10_000_000u64 {
+                fail ImportError.InvalidContainer { message: "parquet footer list too large" }
+            }
+            for _ in 0u64..count {
+                cr_skip_value(mut r, elem_ty, depth + 1u64)?
+            }
+        }
+        10u8 => { // SET
+            let (elem_ty, count) = cr_read_list_header(mut r)?
+            if count > 10_000_000u64 {
+                fail ImportError.InvalidContainer { message: "parquet footer set too large" }
+            }
+            for _ in 0u64..count {
+                cr_skip_value(mut r, elem_ty, depth + 1u64)?
+            }
+        }
+        11u8 => { // MAP
+            let count = cr_read_varint_u64(mut r)?
+            if count > 0u64 {
+                if count > 10_000_000u64 {
+                    fail ImportError.InvalidContainer { message: "parquet footer map too large" }
+                }
+                let kv = cr_read_byte(mut r)?
+                let kty = (kv >> 4u8) & 0x0Fu8
+                let vty = kv & 0x0Fu8
+                for _ in 0u64..count {
+                    cr_skip_value(mut r, kty, depth + 1u64)?
+                    cr_skip_value(mut r, vty, depth + 1u64)?
+                }
+            }
+        }
+        12u8 => { // STRUCT
+            let last_id: i16 = 0i16
+            loop {
+                let b = cr_read_byte(mut r)?
+                if b == 0u8 {
+                    break
+                }
+                let delta = (b >> 4u8) & 0x0Fu8
+                let ft = b & 0x0Fu8
+                if delta == 0u8 {
+                    last_id = zigzag_to_i64(cr_read_varint_u64(mut r)?).to_i16()
+                } else {
+                    last_id += delta.to_i16()
+                }
+                cr_skip_value(mut r, ft, depth + 1u64)?
+            }
+        }
+        13u8 => { // UUID
+            if r.buf.len - r.pos < 16u64 {
+                fail ImportError.InvalidContainer { message: "parquet footer truncated uuid" }
+            }
+            r.pos += 16u64
+        }
+        _ => fail ImportError.InvalidContainer { message: "parquet footer unknown compact type ${ftype}" }
+    }
+}
+
+priv fn cr_read_field_header(mut r: CompactReader, mut last_id: i16) -> Option<(i16, u8)> fails { ImportError } {
+    let b = cr_read_byte(mut r)?
+    if b == 0u8 {
+        return .None
+    }
+    let delta = (b >> 4u8) & 0x0Fu8
+    let ftype = b & 0x0Fu8
+    if delta == 0u8 {
+        last_id = zigzag_to_i64(cr_read_varint_u64(mut r)?).to_i16()
+    } else {
+        last_id += delta.to_i16()
+    }
+    .Some((last_id, ftype))
+}
+
+priv fn parse_schema_element_is_leaf(mut r: CompactReader) -> bool fails { ImportError } {
+    let last_id: i16 = 0i16
+    let num_children: i32 = 0i32
+    loop {
+        match cr_read_field_header(mut r, mut last_id)? {
+            .None => break
+            .Some((fid, ft)) => {
+                if fid == 5i16 && ft == 5u8 {
+                    num_children = cr_read_i32(mut r)?
+                } else {
+                    cr_skip_value(mut r, ft, 1u64)?
+                }
+            }
+        }
+    }
+    num_children <= 0i32
+}
+
+priv fn parse_col_meta_uncomp(mut r: CompactReader) -> u64 fails { ImportError } {
+    let last_id: i16 = 0i16
+    let total_uncomp: i64 = 0i64
+    loop {
+        match cr_read_field_header(mut r, mut last_id)? {
+            .None => break
+            .Some((fid, ft)) => {
+                if fid == 5i16 && ft == 6u8 {
+                    let nv = cr_read_i64(mut r)?
+                    if nv < 0i64 {
+                        fail ImportError.InvalidContainer { message: "parquet column has negative num_values" }
+                    }
+                } else if fid == 6i16 && ft == 6u8 {
+                    total_uncomp = cr_read_i64(mut r)?
+                    if total_uncomp < 0i64 {
+                        fail ImportError.InvalidContainer { message: "parquet column has negative total_uncompressed_size" }
+                    }
+                } else if fid == 7i16 && ft == 6u8 {
+                    let comp = cr_read_i64(mut r)?
+                    if comp < 0i64 {
+                        fail ImportError.InvalidContainer { message: "parquet column has negative total_compressed_size" }
+                    }
+                } else {
+                    cr_skip_value(mut r, ft, 2u64)?
+                }
+            }
+        }
+    }
+    total_uncomp.to_u64()
+}
+
+priv fn parse_column_chunk_uncomp(mut r: CompactReader) -> u64 fails { ImportError } {
+    let last_id: i16 = 0i16
+    let uncomp: u64 = 0u64
+    loop {
+        match cr_read_field_header(mut r, mut last_id)? {
+            .None => break
+            .Some((fid, ft)) => {
+                if fid == 3i16 && ft == 12u8 {
+                    uncomp = parse_col_meta_uncomp(mut r)?
+                } else {
+                    cr_skip_value(mut r, ft, 1u64)?
+                }
+            }
+        }
+    }
+    uncomp
+}
+
+priv fn parse_row_group_uncomp(mut r: CompactReader, max_uncomp: u64) -> u64 fails { ImportError } {
+    let last_id: i16 = 0i16
+    let total_byte_size: i64 = 0i64
+    let col_uncomp_sum: u64 = 0u64
+    loop {
+        match cr_read_field_header(mut r, mut last_id)? {
+            .None => break
+            .Some((fid, ft)) => {
+                if fid == 1i16 && ft == 9u8 {
+                    let (elem_ty, count) = cr_read_list_header(mut r)?
+                    if elem_ty != 12u8 {
+                        fail ImportError.InvalidContainer { message: "parquet row_group.columns is not struct list" }
+                    }
+                    if count > MAX_PARQUET_COLUMNS * 4u64 {
+                        fail ImportError.InvalidContainer { message: "parquet row_group column count exceeds limit" }
+                    }
+                    for _ in 0u64..count {
+                        let cu = parse_column_chunk_uncomp(mut r)?
+                        if max_uncomp > 0u64 && (cu > max_uncomp || col_uncomp_sum > max_uncomp - cu) {
+                            fail ImportError.InvalidContainer { message: "parquet declared uncompressed size exceeds limit" }
+                        }
+                        col_uncomp_sum += cu
+                    }
+                } else if fid == 2i16 && ft == 6u8 {
+                    total_byte_size = cr_read_i64(mut r)?
+                    if total_byte_size < 0i64 {
+                        fail ImportError.InvalidContainer { message: "parquet row group has negative total_byte_size" }
+                    }
+                } else if fid == 3i16 && ft == 6u8 {
+                    let nr = cr_read_i64(mut r)?
+                    if nr < 0i64 {
+                        fail ImportError.InvalidContainer { message: "parquet row group has negative num_rows" }
+                    }
+                } else {
+                    cr_skip_value(mut r, ft, 1u64)?
+                }
+            }
+        }
+    }
+    let rg_bytes = total_byte_size.to_u64()
+    if col_uncomp_sum > rg_bytes { col_uncomp_sum } else { rg_bytes }
+}
+
+priv fn parse_kv_entry(mut r: CompactReader) -> (str, Option<str>) fails { ImportError } {
+    let last_id: i16 = 0i16
+    let k: str = ""
+    let v: Option<str> = .None
+    loop {
+        match cr_read_field_header(mut r, mut last_id)? {
+            .None => break
+            .Some((fid, ft)) => {
+                if fid == 1i16 && ft == 8u8 {
+                    k = cr_read_str(mut r)?
+                } else if fid == 2i16 && ft == 8u8 {
+                    v = .Some(cr_read_str(mut r)?)
+                } else {
+                    cr_skip_value(mut r, ft, 1u64)?
+                }
+            }
+        }
+    }
+    (move k, move v)
+}
+
+// --- Arrow IPC FlatBuffer Schema Parser (extracts Duration units & arrow.parquet.variant) ---
+
+priv fn fb_u16(b: [u8], pos: u64) -> Option<u16> {
+    if pos > b.len || b.len - pos < 2u64 { return .None }
+    .Some(b[pos].to_u16() | (b[pos + 1u64].to_u16() << 8u16))
+}
+
+priv fn fb_u32(b: [u8], pos: u64) -> Option<u32> {
+    if pos > b.len || b.len - pos < 4u64 { return .None }
+    .Some(
+        b[pos].to_u32()
+            | (b[pos + 1u64].to_u32() << 8u32)
+            | (b[pos + 2u64].to_u32() << 16u32)
+            | (b[pos + 3u64].to_u32() << 24u32)
+    )
+}
+
+priv fn fb_i32(b: [u8], pos: u64) -> Option<i32> {
+    match fb_u32(b, pos) {
+        .Some(u) => .Some(u.to_i32())
+        .None => .None
+    }
+}
+
+priv fn fb_field_offset(b: [u8], table_pos: u64, slot: u64) -> Option<u64> {
+    let .Some(vtable_rel) = fb_i32(b, table_pos) else { return .None }
+    let vtable_pos_i = table_pos.to_i64() - vtable_rel.to_i64()
+    if vtable_pos_i < 0i64 { return .None }
+    let vtable_pos = vtable_pos_i.to_u64()
+    let .Some(vtable_len) = fb_u16(b, vtable_pos) else { return .None }
+    let entry_off = 4u64 + slot * 2u64
+    if entry_off + 2u64 > vtable_len.to_u64() {
+        return .None
+    }
+    let .Some(foff) = fb_u16(b, vtable_pos + entry_off) else { return .None }
+    if foff == 0u16 {
+        return .None
+    }
+    let target = table_pos + foff.to_u64()
+    if target >= b.len { return .None }
+    .Some(target)
+}
+
+priv fn fb_deref(b: [u8], ptr_pos: u64) -> Option<u64> {
+    let .Some(rel) = fb_u32(b, ptr_pos) else { return .None }
+    let target = ptr_pos + rel.to_u64()
+    if target >= b.len { return .None }
+    .Some(target)
+}
+
+priv fn fb_read_string(b: [u8], ptr_pos: u64) -> Option<str> {
+    let .Some(str_pos) = fb_deref(b, ptr_pos) else { return .None }
+    let .Some(slen) = fb_u32(b, str_pos) else { return .None }
+    let start = str_pos + 4u64
+    if start > b.len || slen.to_u64() > b.len - start { return .None }
+    let s: Option<str> = try { std.text.from_utf8_slice(b[start..(start + slen.to_u64())])? }
+    s
+}
+
+/// Parses an Arrow IPC `ARROW:schema` base64 string into per-column metadata
+/// (Duration unit + `arrow.parquet.variant` extension flag).
+pub fn parse_arrow_schema_metadata(b64_text: str) -> Vec<ParquetColumnMeta> {
+    let decoded = ids.decode_base64_bytes(b64_text.trim()) catch {
+        std.Malformed { .. } => return []
+    }
+    let raw = decoded.view_of()
+    if raw.len < 8u64 {
+        return []
+    }
+    // Arrow IPC encapsulated message may begin with 0xFFFFFFFF continuation + 4-byte metadata len,
+    // or directly with 4-byte metadata len, or directly with the FlatBuffer Schema table.
+    let fb: [u8] = if raw.len >= 8u64
+        && raw[0] == 0xFFu8 && raw[1] == 0xFFu8 && raw[2] == 0xFFu8 && raw[3] == 0xFFu8
+    {
+        raw[8..raw.len]
+    } else {
+        raw
+    }
+    // Root offset in FlatBuffer Message -> header_type (slot 1) == 1 (Schema), header (slot 2) -> Schema table.
+    let .Some(root_off) = fb_u32(fb, 0u64) else { return [] }
+    let msg_pos = root_off.to_u64()
+    if msg_pos >= fb.len {
+        return []
+    }
+    let schema_pos: u64 = match fb_field_offset(fb, msg_pos, 1u64) {
+        .Some(ht_pos) => {
+            if fb[ht_pos] == 1u8 {
+                match fb_field_offset(fb, msg_pos, 2u64) {
+                    .Some(h_ptr) => match fb_deref(fb, h_ptr) {
+                        .Some(sp) => sp
+                        .None => return []
+                    }
+                    .None => return []
+                }
+            } else {
+                // Might be a bare Schema table directly.
+                msg_pos
+            }
+        }
+        .None => msg_pos
+    }
+
+    // Schema table: slot 1 = fields: [Field]
+    let .Some(fields_ptr) = fb_field_offset(fb, schema_pos, 1u64) else { return [] }
+    let .Some(fields_vec) = fb_deref(fb, fields_ptr) else { return [] }
+    let .Some(nfields_u32) = fb_u32(fb, fields_vec) else { return [] }
+    let nfields = nfields_u32.to_u64()
+    if nfields > MAX_PARQUET_COLUMNS {
+        return []
+    }
+    let out: Vec<ParquetColumnMeta> = Vec.with_capacity<ParquetColumnMeta>(nfields)
+    for i in 0u64..nfields {
+        let elem_ptr = fields_vec + 4u64 + i * 4u64
+        let .Some(field_pos) = fb_deref(fb, elem_ptr) else { continue }
+        // Field table: slot 0 = name, slot 2 = type_type (u8), slot 3 = type (table), slot 6 = custom_metadata: [KeyValue]
+        let name = match fb_field_offset(fb, field_pos, 0u64) {
+            .Some(np) => fb_read_string(fb, np) ?? ""
+            .None => ""
+        }
+        let dur_unit: ArrowDurationUnit = .None
+        if fb_field_offset(fb, field_pos, 2u64) is .Some(tt_pos) {
+            // Arrow FlatBuffer Type::Duration == 18
+            if fb[tt_pos] == 18u8 {
+                if fb_field_offset(fb, field_pos, 3u64) is .Some(t_ptr) {
+                    if fb_deref(fb, t_ptr) is .Some(dur_tbl) {
+                        // Duration table: slot 0 = unit (int16, default 1=Millisecond; 0=S, 1=MS, 2=US, 3=NS)
+                        let unit_code: u16 = match fb_field_offset(fb, dur_tbl, 0u64) {
+                            .Some(up) => fb_u16(fb, up) ?? 1u16
+                            .None => 1u16
+                        }
+                        dur_unit = match unit_code {
+                            0u16 => .Second
+                            1u16 => .Millisecond
+                            2u16 => .Microsecond
+                            3u16 => .Nanosecond
+                            _ => .None
+                        }
+                    }
+                }
+            }
+        }
+        let is_var_ext = false
+        if fb_field_offset(fb, field_pos, 6u64) is .Some(cm_ptr) {
+            if fb_deref(fb, cm_ptr) is .Some(cm_vec) {
+                if fb_u32(fb, cm_vec) is .Some(nkv_u32) {
+                    let nkv = nkv_u32.to_u64()
+                    let cap_kv = if nkv > 64u64 { 64u64 } else { nkv }
+                    for k_idx in 0u64..cap_kv {
+                        if fb_deref(fb, cm_vec + 4u64 + k_idx * 4u64) is .Some(kv_tbl) {
+                            let kv_k = match fb_field_offset(fb, kv_tbl, 0u64) {
+                                .Some(kp) => fb_read_string(fb, kp) ?? ""
+                                .None => ""
+                            }
+                            if kv_k == "ARROW:extension:name" {
+                                let kv_v = match fb_field_offset(fb, kv_tbl, 1u64) {
+                                    .Some(vp) => fb_read_string(fb, vp) ?? ""
+                                    .None => ""
+                                }
+                                if kv_v == "arrow.parquet.variant" {
+                                    is_var_ext = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(ParquetColumnMeta {
+            name: move name
+            duration_unit: dur_unit
+            is_variant_ext: is_var_ext
+        })
+    }
+    out
+}
+
+/// Validates a Parquet file footer (`PAR1`, Thrift `FileMetaData`, leaf column count,
+/// non-negative counters, and cumulative uncompressed size) before DuckDB ever touches the file.
+pub fn validate_parquet_footer_bytes(
+    footer_and_tail: [u8]
+    has_leading_magic: bool
+    max_columns: u64
+    max_uncompressed_bytes: u64
+) -> ParquetBoundsReport fails { ImportError } {
+    if !has_leading_magic {
+        fail ImportError.InvalidContainer { message: "invalid parquet file: missing leading PAR1 magic" }
+    }
+    if footer_and_tail.len < 8u64 {
+        fail ImportError.InvalidContainer { message: "invalid parquet file: truncated footer" }
+    }
+    let tail_off = footer_and_tail.len - 4u64
+    if footer_and_tail[tail_off] != 'P'
+        || footer_and_tail[tail_off + 1u64] != 'A'
+        || footer_and_tail[tail_off + 2u64] != 'R'
+        || footer_and_tail[tail_off + 3u64] != '1'
+    {
+        fail ImportError.InvalidContainer { message: "invalid parquet file: missing trailing PAR1 magic" }
+    }
+    let flen = zip_le32(footer_and_tail, footer_and_tail.len - 8u64).to_u64()
+    if flen == 0u64 || flen + 8u64 > footer_and_tail.len {
+        fail ImportError.InvalidContainer { message: "invalid parquet file: footer length out of bounds" }
+    }
+    let fstart = footer_and_tail.len - 8u64 - flen
+    let r = CompactReader { buf: footer_and_tail[fstart..(fstart + flen)], pos: 0u64 }
+
+    let last_id: i16 = 0i16
+    let leaf_cols: u64 = 0u64
+    let num_rows: i64 = 0i64
+    let total_uncomp: u64 = 0u64
+    let arrow_schema_b64: Option<str> = .None
+
+    loop {
+        match cr_read_field_header(mut r, mut last_id)? {
+            .None => break
+            .Some((fid, ft)) => {
+                if fid == 2i16 && ft == 9u8 {
+                    let (elem_ty, count) = cr_read_list_header(mut r)?
+                    if elem_ty != 12u8 {
+                        fail ImportError.InvalidContainer { message: "parquet schema is not struct list" }
+                    }
+                    if max_columns > 0u64 && count > max_columns * 8u64 + 16u64 {
+                        fail ImportError.InvalidContainer { message: "parquet schema element count exceeds limit" }
+                    }
+                    for idx in 0u64..count {
+                        let is_leaf = parse_schema_element_is_leaf(mut r)?
+                        if idx > 0u64 && is_leaf {
+                            leaf_cols += 1u64
+                            if max_columns > 0u64 && leaf_cols > max_columns {
+                                fail ImportError.InvalidContainer { message: "parquet schema column count exceeds limit (${max_columns})" }
+                            }
+                        }
+                    }
+                } else if fid == 3i16 && ft == 6u8 {
+                    num_rows = cr_read_i64(mut r)?
+                    if num_rows < 0i64 {
+                        fail ImportError.InvalidContainer { message: "parquet metadata has negative num_rows" }
+                    }
+                } else if fid == 4i16 && ft == 9u8 {
+                    let (elem_ty, count) = cr_read_list_header(mut r)?
+                    if elem_ty != 12u8 {
+                        fail ImportError.InvalidContainer { message: "parquet row_groups is not struct list" }
+                    }
+                    if count > 1_000_000u64 {
+                        fail ImportError.InvalidContainer { message: "parquet row group count exceeds limit" }
+                    }
+                    for _ in 0u64..count {
+                        let rgu = parse_row_group_uncomp(mut r, max_uncompressed_bytes)?
+                        if max_uncompressed_bytes > 0u64 && (rgu > max_uncompressed_bytes || total_uncomp > max_uncompressed_bytes - rgu) {
+                            fail ImportError.InvalidContainer { message: "parquet declared uncompressed bytes exceed limit" }
+                        }
+                        total_uncomp += rgu
+                    }
+                } else if fid == 5i16 && ft == 9u8 {
+                    let (elem_ty, count) = cr_read_list_header(mut r)?
+                    if elem_ty != 12u8 {
+                        fail ImportError.InvalidContainer { message: "parquet key_value_metadata is not struct list" }
+                    }
+                    if count > 100_000u64 {
+                        fail ImportError.InvalidContainer { message: "parquet key_value_metadata too large" }
+                    }
+                    for _ in 0u64..count {
+                        let (k, v_opt) = parse_kv_entry(mut r)?
+                        if k == "ARROW:schema" {
+                            arrow_schema_b64 = move v_opt
+                        }
+                    }
+                } else {
+                    cr_skip_value(mut r, ft, 0u64)?
+                }
+            }
+        }
+    }
+
+    let col_metas: Vec<ParquetColumnMeta> = match arrow_schema_b64 {
+        .Some(b64) => parse_arrow_schema_metadata(b64)
+        .None => []
+    }
+
+    ParquetBoundsReport {
+        num_rows: num_rows.to_u64()
+        leaf_columns: leaf_cols
+        declared_uncompressed_bytes: total_uncomp
+        column_metas: move col_metas
+    }
+}
+
+/// Converts an Arrow Duration integer in `unit` to an `EvalValue` matching Go
+/// `arrowDurationToNanosValue` / `arrowDurationScaledValue`.
+pub fn arrow_duration_to_eval_value(raw: i64, unit: ArrowDurationUnit, is_duration_col: bool) -> EvalValue {
+    let scale: i64 = match unit {
+        .Second => 1_000_000_000i64
+        .Millisecond => 1_000_000i64
+        .Microsecond => 1_000i64
+        .Nanosecond => 1i64
+        .None => return .Int64(raw)
+    }
+    if is_duration_col {
+        // Duration column: scale to nanoseconds if non-negative and fits u64, else float64.
+        if raw >= 0i64 {
+            let u = raw.to_u64()
+            let s = scale.to_u64()
+            if u <= std.u64.MAX / s {
+                return EvalValue.uint64(u * s)
+            }
+        }
+        return .Float64(raw.to_f64() * scale.to_f64())
+    }
+    // Non-duration column (e.g., extras): preserve scaled int64 or float64.
+    let max_div = 9_223_372_036_854_775_807i64 / scale
+    let min_div = (-9_223_372_036_854_775_807i64 - 1i64) / scale
+    if raw >= min_div && raw <= max_div {
+        .Int64(raw * scale)
+    } else {
+        .Float64(raw.to_f64() * scale.to_f64())
+    }
+}
+
+/// Decodes a Parquet VARIANT v1 `(metadata, value)` pair into an `EvalValue`,
+/// matching Go `variantToEvalValue` for `arrow.parquet.variant` columns.
+pub fn decode_parquet_variant_to_eval_value(meta: [u8], val: [u8]) -> EvalValue fails { ImportError } {
+    if meta.len < 3u64 || val.len == 0u64 {
+        fail ImportError.InvalidContainer { message: "truncated parquet variant column value" }
+    }
+    let header = meta[0]
+    if (header & 0x0Fu8) != 1u8 {
+        fail ImportError.InvalidContainer { message: "unsupported parquet variant metadata version" }
+    }
+    let off_sz: u64 = ((header >> 6u8) & 3u8).to_u64() + 1u64
+    let dict_sz = pv_read_le_uint(meta, 1u64, off_sz)?
+    let offs_start = 1u64 + off_sz
+    let offs_bytes = (dict_sz + 1u64) * off_sz
+    if offs_start > meta.len || offs_bytes > meta.len - offs_start {
+        fail ImportError.InvalidContainer { message: "parquet variant metadata offsets truncated" }
+    }
+    let str_start = offs_start + offs_bytes
+    pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, 0u64, 0u64)?
+}
+
+priv fn pv_read_le_uint(buf: [u8], pos: u64, width: u64) -> u64 fails { ImportError } {
+    if pos > buf.len || width > buf.len - pos {
+        fail ImportError.InvalidContainer { message: "parquet variant truncated integer" }
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..width {
+        acc = acc | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn pv_meta_key(meta: [u8], off_sz: u64, dict_sz: u64, offs_start: u64, str_start: u64, id: u64) -> str fails { ImportError } {
+    if id >= dict_sz {
+        fail ImportError.InvalidContainer { message: "parquet variant field id out of range" }
+    }
+    let o0 = pv_read_le_uint(meta, offs_start + id * off_sz, off_sz)?
+    let o1 = pv_read_le_uint(meta, offs_start + (id + 1u64) * off_sz, off_sz)?
+    if o1 < o0 || o1 > meta.len - str_start {
+        fail ImportError.InvalidContainer { message: "parquet variant key offsets out of bounds" }
+    }
+    std.text.from_utf8_slice(meta[(str_start + o0)..(str_start + o1)]) catch {
+        std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "parquet variant key is not valid UTF-8" }
+    }
+}
+
+priv fn pv_decode_val(
+    meta: [u8]
+    off_sz: u64
+    dict_sz: u64
+    offs_start: u64
+    str_start: u64
+    val: [u8]
+    pos: u64
+    depth: u64
+) -> EvalValue fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "parquet variant nesting depth exceeded" }
+    }
+    if pos >= val.len {
+        fail ImportError.InvalidContainer { message: "parquet variant value truncated" }
+    }
+    let hdr = val[pos]
+    let basic = hdr & 0x03u8
+    let vh = hdr >> 2u8
+    if basic == 1u8 {
+        let slen = vh.to_u64()
+        let start = pos + 1u64
+        if slen > val.len - start {
+            fail ImportError.InvalidContainer { message: "parquet variant short string truncated" }
+        }
+        let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
+            std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "parquet variant short string invalid UTF-8" }
+        }
+        return .String(move s)
+    }
+    if basic == 0u8 {
+        match vh {
+            0u8 => return .Null
+            1u8 => return .Bool(true)
+            2u8 => return .Bool(false)
+            3u8 => {
+                if pos + 1u64 >= val.len { fail ImportError.InvalidContainer { message: "truncated int8" } }
+                return .Int64(val[pos + 1u64].to_i8().to_i64())
+            }
+            4u8 => return .Int64(pv_read_le_uint(val, pos + 1u64, 2u64)?.to_u16().to_i16().to_i64())
+            5u8 => return .Int64(pv_read_le_uint(val, pos + 1u64, 4u64)?.to_u32().to_i32().to_i64())
+            6u8 => return .Int64(pv_read_le_uint(val, pos + 1u64, 8u64)?.to_i64())
+            7u8 => return .Float64(std.f64.from_bits(pv_read_le_uint(val, pos + 1u64, 8u64)?))
+            14u8 => return .Float64(std.f32.from_bits(pv_read_le_uint(val, pos + 1u64, 4u64)?.to_u32()).to_f64())
+            15u8 => {
+                let blen = pv_read_le_uint(val, pos + 1u64, 4u64)?
+                let start = pos + 5u64
+                if start > val.len || blen > val.len - start {
+                    fail ImportError.InvalidContainer { message: "truncated parquet variant binary" }
+                }
+                let out: Vec<u8> = Vec.with_capacity<u8>(blen)
+                out.push_bytes(val[start..(start + blen)])
+                return .Bytes(move out)
+            }
+            16u8 => {
+                let slen = pv_read_le_uint(val, pos + 1u64, 4u64)?
+                let start = pos + 5u64
+                if start > val.len || slen > val.len - start {
+                    fail ImportError.InvalidContainer { message: "truncated parquet variant string" }
+                }
+                let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
+                    std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "parquet variant string invalid UTF-8" }
+                }
+                return .String(move s)
+            }
+            _ => fail ImportError.InvalidContainer { message: "unsupported parquet variant primitive ${vh}" }
+        }
+    }
+    if basic == 3u8 {
+        let eos: u64 = (vh & 0x03u8).to_u64() + 1u64
+        let is_large = ((vh >> 2u8) & 1u8) != 0u8
+        let cw: u64 = if is_large { 4u64 } else { 1u64 }
+        let n = pv_read_le_uint(val, pos + 1u64, cw)?
+        let ostart = pos + 1u64 + cw
+        let obytes = (n + 1u64) * eos
+        if ostart > val.len || obytes > val.len - ostart {
+            fail ImportError.InvalidContainer { message: "parquet variant array offsets truncated" }
+        }
+        let dstart = ostart + obytes
+        let psize = pv_read_le_uint(val, ostart + n * eos, eos)?
+        if dstart > val.len || psize > val.len - dstart {
+            fail ImportError.InvalidContainer { message: "parquet variant array data out of bounds" }
+        }
+        let items: Vec<EvalValue> = Vec.with_capacity<EvalValue>(n)
+        for i in 0u64..n {
+            let eo = pv_read_le_uint(val, ostart + i * eos, eos)?
+            if eo >= psize { fail ImportError.InvalidContainer { message: "parquet variant array element offset out of bounds" } }
+            items.push(pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, dstart + eo, depth + 1u64)?)
+        }
+        return .Array(move items)
+    }
+    if basic == 2u8 {
+        let eos: u64 = (vh & 0x03u8).to_u64() + 1u64
+        let id_sz: u64 = ((vh >> 2u8) & 0x03u8).to_u64() + 1u64
+        let is_large = ((vh >> 4u8) & 1u8) != 0u8
+        let cw: u64 = if is_large { 4u64 } else { 1u64 }
+        let n = pv_read_le_uint(val, pos + 1u64, cw)?
+        let id_start = pos + 1u64 + cw
+        let id_bytes = n * id_sz
+        if id_start > val.len || id_bytes > val.len - id_start {
+            fail ImportError.InvalidContainer { message: "parquet variant object ids truncated" }
+        }
+        let ostart = id_start + id_bytes
+        let obytes = (n + 1u64) * eos
+        if ostart > val.len || obytes > val.len - ostart {
+            fail ImportError.InvalidContainer { message: "parquet variant object offsets truncated" }
+        }
+        let dstart = ostart + obytes
+        let psize = pv_read_le_uint(val, ostart + n * eos, eos)?
+        if dstart > val.len || psize > val.len - dstart {
+            fail ImportError.InvalidContainer { message: "parquet variant object data out of bounds" }
+        }
+        let entries: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(n)
+        for i in 0u64..n {
+            let fid = pv_read_le_uint(val, id_start + i * id_sz, id_sz)?
+            let fo = pv_read_le_uint(val, ostart + i * eos, eos)?
+            if fo >= psize { fail ImportError.InvalidContainer { message: "parquet variant object field offset out of bounds" } }
+            let fkey = pv_meta_key(meta, off_sz, dict_sz, offs_start, str_start, fid)?
+            let fval = pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, dstart + fo, depth + 1u64)?
+            eval_map_set(mut entries, fkey, move fval)
+        }
+        return .Map(move entries)
+    }
+    fail ImportError.InvalidContainer { message: "invalid parquet variant basic type" }
+}

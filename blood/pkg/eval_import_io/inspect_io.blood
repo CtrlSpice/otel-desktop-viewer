@@ -1,0 +1,326 @@
+namespace eval_import_io
+
+priv fn ascii_ends_with_ci(s: str, suffix_lower: str) -> bool {
+    let sb: [u8] = s
+    let tb: [u8] = suffix_lower
+    if sb.len < tb.len { return false }
+    let off = sb.len - tb.len
+    for i in 0u64..tb.len {
+        let c = sb[off + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != tb[i] { return false }
+    }
+    true
+}
+
+priv fn sort_str_vec(mut items: Vec<str>) {
+    // Insertion sort (archive lists are short or already nearly sorted; deterministic ASCII byte order).
+    for i in 1u64..items.len() {
+        let key = items.items.get(i).clone()
+        let j = i
+        while j > 0u64 {
+            let prev_str = items.items.get(j - 1u64).clone()
+            let pb: [u8] = prev_str
+            let kb: [u8] = key
+            if std.bytes.cmp(pb, kb) != .Greater { break }
+            items[j] = move prev_str
+            j -= 1u64
+        }
+        items[j] = move key
+    }
+}
+
+priv fn zip_find_entry(idx: eval_import.ZipIndex, name: str) -> Option<eval_import.ZipEntryMeta> {
+    for i in 0u64..idx.entries.len() {
+        if idx.entries.items.get(i).path == name {
+            return .Some(idx.entries.items.get(i).clone())
+        }
+    }
+    .None
+}
+
+priv fn zip_list_prefix(idx: eval_import.ZipIndex, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..idx.entries.len() {
+        let n = idx.entries.items.get(i).path
+        if n.starts_with(prefix) {
+            out.push(n.clone())
+        }
+    }
+    sort_str_vec(mut out)
+    out
+}
+
+/// Exact 2-pass streaming `.eval` ZIP archive importer matching Go `streamInspectArchive`.
+/// Validates every sample & summary entry (decompression, CRC32, summary JSON, attachment budget)
+/// BEFORE emitting any chunks to DuckDB so late corrupt entries abort cleanly with zero partial writes.
+priv fn stream_inspect_archive(
+    mut em: EvalBatchEmitter
+    raw_path: str
+    file_stem: str
+    source_path: Option<str>
+) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let (zip_bytes, info) = read_regular_file_bounded(raw_path, MAX_ARCHIVE_TOTAL_BYTES)?
+    let obs = mod_time_nanos(info.modified)
+    let idx = eval_import.parse_zip_index(
+        zip_bytes.view_of()
+        MAX_ARCHIVE_ENTRIES
+        MAX_ARCHIVE_ENTRY_BYTES
+        MAX_ARCHIVE_TOTAL_BYTES
+    ) catch { e => fail from_eval_err(e) }
+
+    let total_read: u64 = 0u64
+    let header_entry = match zip_find_entry(idx, "header.json") {
+        .Some(e) => move e
+        .None => match zip_find_entry(idx, "_journal/start.json") {
+            .Some(e) => move e
+            .None => fail io_container_err("Inspect archive missing header.json and _journal/start.json")
+        }
+    }
+    let header_bytes = eval_import.read_zip_entry(
+        zip_bytes.view_of()
+        header_entry
+        MAX_ARCHIVE_ENTRY_BYTES
+        mut total_read
+        MAX_ARCHIVE_TOTAL_BYTES
+    ) catch { e => fail from_eval_err(e) }
+    let header_val = eval_import.decode_json_eval_value(header_bytes.view_of()) catch { e => fail from_eval_err(e) }
+    let base_header = eval_import.parse_inspect_header(header_val, file_stem, source_path, obs) catch { e => fail from_eval_err(e) }
+
+    if zip_find_entry(idx, "reductions.json") is .Some(red_entry) {
+        let red_bytes = eval_import.read_zip_entry(
+            zip_bytes.view_of()
+            red_entry
+            MAX_ARCHIVE_ENTRY_BYTES
+            mut total_read
+            MAX_ARCHIVE_TOTAL_BYTES
+        ) catch { e => fail from_eval_err(e) }
+        let red_val = eval_import.decode_json_eval_value(red_bytes.view_of()) catch { e => fail from_eval_err(e) }
+        eval_import.merge_inspect_reductions_metadata(mut base_header, move red_val)
+    }
+
+    let post_header_read = total_read
+    let sample_entries = zip_list_prefix(idx, "samples/")
+    let summary_entries = zip_list_prefix(idx, "_journal/summaries/")
+    let summaries_entry = zip_find_entry(idx, "summaries.json")
+    let empty_att: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_io_sip_key())
+
+    // Pass 1: Validate every sample and summary entry upfront before committing any chunks.
+    let val_budget: i64 = MAX_ARCHIVE_ATTACHMENT_EXP_BYTES
+    for i in 0u64..sample_entries.len() {
+        let ename = sample_entries.items.get(i)
+        if !ascii_ends_with_ci(ename, ".json") { continue }
+        let .Some(ent) = zip_find_entry(idx, ename) else { continue }
+        let raw_sample = eval_import.read_zip_entry(
+            zip_bytes.view_of()
+            ent
+            MAX_ARCHIVE_ENTRY_BYTES
+            mut total_read
+            MAX_ARCHIVE_TOTAL_BYTES
+        ) catch { e => fail from_eval_err(e) }
+        if try { eval_import.decode_json_eval_value(raw_sample.view_of())? } is .Ok(sv) {
+            if sv is .Map(_) {
+                let att_res = try { eval_import.resolve_inspect_sample_attachments(sv, empty_att, [], mut val_budget)? }
+                if att_res is .Err(e) {
+                    if val_budget < 0i64 { fail from_eval_err(e) }
+                }
+            }
+        }
+    }
+
+    if summaries_entry is .Some(se) {
+        let sum_bytes = eval_import.read_zip_entry(
+            zip_bytes.view_of()
+            se
+            MAX_ARCHIVE_ENTRY_BYTES
+            mut total_read
+            MAX_ARCHIVE_TOTAL_BYTES
+        ) catch { e => fail from_eval_err(e) }
+        if !sum_bytes.is_empty() {
+            validate_inspect_summary_bytes(sum_bytes.view_of(), "summaries.json", empty_att, mut val_budget)?
+        }
+    } else {
+        for i in 0u64..summary_entries.len() {
+            let jname = summary_entries.items.get(i)
+            if !ascii_ends_with_ci(jname, ".json") { continue }
+            let .Some(je) = zip_find_entry(idx, jname) else { continue }
+            let sum_bytes = eval_import.read_zip_entry(
+                zip_bytes.view_of()
+                je
+                MAX_ARCHIVE_ENTRY_BYTES
+                mut total_read
+                MAX_ARCHIVE_TOTAL_BYTES
+            ) catch { e => fail from_eval_err(e) }
+            validate_inspect_summary_bytes(sum_bytes.view_of(), jname, empty_att, mut val_budget)?
+        }
+    }
+
+    // Pass 2: Stream validated entries in 512-result chunks.
+    total_read = post_header_read
+    let seen_keys: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+    let sent_header = false
+    let buf: Vec<eval_import.RawResultInput> = Vec.with_capacity<eval_import.RawResultInput>(store.MAX_EVAL_RESULTS_PER_RECORD)
+    let next_ord: u64 = 0u64
+    let run_budget: i64 = MAX_ARCHIVE_ATTACHMENT_EXP_BYTES
+
+    for i in 0u64..sample_entries.len() {
+        let ename = sample_entries.items.get(i)
+        if !ascii_ends_with_ci(ename, ".json") { continue }
+        let .Some(ent) = zip_find_entry(idx, ename) else { continue }
+        let ord = next_ord
+        next_ord += 1u64
+        let raw_sample = eval_import.read_zip_entry(
+            zip_bytes.view_of()
+            ent
+            MAX_ARCHIVE_ENTRY_BYTES
+            mut total_read
+            MAX_ARCHIVE_TOTAL_BYTES
+        ) catch { e => fail from_eval_err(e) }
+        match try { eval_import.decode_json_eval_value(raw_sample.view_of())? } {
+            .Err(e) => buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some("${ename}: ${e.message()}") })
+            .Ok(sv) => {
+                if !(sv is .Map(_)) {
+                    buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some("${ename}: Inspect sample entry must be a JSON object") })
+                } else {
+                    match try { eval_import.resolve_inspect_sample_attachments(sv, empty_att, [], mut run_budget)? } {
+                        .Err(e) => {
+                            if run_budget < 0i64 { fail from_eval_err(e) }
+                            buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some("${ename}: ${e.message()}") })
+                        }
+                        .Ok((resolved, _)) => {
+                            let dk = eval_import.inspect_sample_dedup_key(resolved)
+                            if !dk.is_empty() { seen_keys.insert(move dk, true) }
+                            buf.push(eval_import.map_inspect_sample(resolved, [], ord, base_header.observed_timestamp))
+                        }
+                    }
+                }
+            }
+        }
+        if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+            flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, false)?
+        }
+    }
+
+    if summaries_entry is .Some(se) {
+        let sum_bytes = eval_import.read_zip_entry(
+            zip_bytes.view_of()
+            se
+            MAX_ARCHIVE_ENTRY_BYTES
+            mut total_read
+            MAX_ARCHIVE_TOTAL_BYTES
+        ) catch { e => fail from_eval_err(e) }
+        if !sum_bytes.is_empty() {
+            append_inspect_summary_items(mut em, base_header, mut sent_header, mut buf, mut next_ord, mut seen_keys, empty_att, mut run_budget, sum_bytes.view_of(), "summaries.json")?
+        }
+    } else {
+        for i in 0u64..summary_entries.len() {
+            let jname = summary_entries.items.get(i)
+            if !ascii_ends_with_ci(jname, ".json") { continue }
+            let .Some(je) = zip_find_entry(idx, jname) else { continue }
+            let sum_bytes = eval_import.read_zip_entry(
+                zip_bytes.view_of()
+                je
+                MAX_ARCHIVE_ENTRY_BYTES
+                mut total_read
+                MAX_ARCHIVE_TOTAL_BYTES
+            ) catch { e => fail from_eval_err(e) }
+            append_inspect_summary_items(mut em, base_header, mut sent_header, mut buf, mut next_ord, mut seen_keys, empty_att, mut run_budget, sum_bytes.view_of(), jname)?
+        }
+    }
+
+    flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, true)?
+}
+
+priv fn validate_inspect_summary_bytes(
+    raw: [u8]
+    label: str
+    empty_att: std.SecureMap<str, str>
+    mut val_budget: i64
+) fails { IoImportError } {
+    let val = eval_import.decode_json_eval_value(raw) catch {
+        e => fail io_container_err("invalid Inspect ${label}: ${e.message()}")
+    }
+    if val.as_array() is .Some(items) {
+        for i in 0u64..items.len() {
+            let item: view eval_import.EvalValue = items.items.get(i)
+            if !(item is .Map(_)) { continue }
+            let att_res = try { eval_import.resolve_inspect_sample_attachments(item.to_owned(), empty_att, [], mut val_budget)? }
+            if att_res is .Err(e) {
+                if val_budget < 0i64 { fail from_eval_err(e) }
+            }
+        }
+    }
+}
+
+priv fn append_inspect_summary_items(
+    mut em: EvalBatchEmitter
+    base_header: eval_import.RawEvalBatch
+    mut sent_header: bool
+    mut buf: Vec<eval_import.RawResultInput>
+    mut next_ord: u64
+    mut seen_keys: std.SecureMap<str, bool>
+    empty_att: std.SecureMap<str, str>
+    mut run_budget: i64
+    raw: [u8]
+    label: str
+) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let val = eval_import.decode_json_eval_value(raw) catch {
+        e => fail io_container_err("invalid Inspect ${label}: ${e.message()}")
+    }
+    let .Some(items) = val.as_array() else { return }
+    for i in 0u64..items.len() {
+        let item: view eval_import.EvalValue = items.items.get(i)
+        if !(item is .Map(_)) { continue }
+        match try { eval_import.resolve_inspect_sample_attachments(item.to_owned(), empty_att, [], mut run_budget)? } {
+            .Err(e) => {
+                if run_budget < 0i64 { fail from_eval_err(e) }
+                let ord = next_ord
+                next_ord += 1u64
+                buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(e.message()) })
+            }
+            .Ok((resolved, _)) => {
+                let dk = eval_import.inspect_sample_dedup_key(resolved)
+                if !dk.is_empty() && seen_keys.contains_str(dk) { continue }
+                if !dk.is_empty() { seen_keys.insert(move dk, true) }
+                let ord = next_ord
+                next_ord += 1u64
+                buf.push(eval_import.map_inspect_sample(resolved, [], ord, base_header.observed_timestamp))
+            }
+        }
+        if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+            flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, false)?
+        }
+    }
+}
+
+priv fn flush_inspect_archive_chunk(
+    mut em: EvalBatchEmitter
+    base_header: eval_import.RawEvalBatch
+    mut sent_header: bool
+    mut buf: Vec<eval_import.RawResultInput>
+    force_header: bool
+) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    if buf.is_empty() && (!force_header || sent_header) {
+        return
+    }
+    let batch = if !sent_header {
+        sent_header = true
+        let b = base_header.clone()
+        b.results = move buf
+        b
+    } else {
+        eval_import.RawEvalBatch {
+            evaluation: base_header.evaluation.clone()
+            name: base_header.name.clone()
+            source: base_header.source.clone()
+            source_eval_id: base_header.source_eval_id.clone()
+            model: base_header.model.clone()
+            agent: base_header.agent.clone()
+            prompt_variant: base_header.prompt_variant.clone()
+            observed_timestamp: base_header.observed_timestamp
+            results: move buf
+        }
+    }
+    buf = Vec.with_capacity<eval_import.RawResultInput>(store.MAX_EVAL_RESULTS_PER_RECORD)
+    emit_eval_batch(mut em, move batch)?
+}

@@ -1,0 +1,1206 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) evaluation preparation pipeline:
+// - UTF-8 & finite float validation
+// - Deterministic raw ID hashing BEFORE redaction (sealed_redaction_test.go parity!)
+// - Linear redaction of every string, value, and map key via `redaction.Policy`
+// - Parquet VARIANT v1 encoding of sealed values
+// - Last-valid-wins dedupe on summary grades, results, grades, and steps (preserving skipped RowErrors)
+// - Canonical Case merging across planned cases and surviving valid results
+// - 3-pass step link resolution (Pass 1 UUID/source/local, Pass 2 tool/obs->model turn lift, Pass 3 cycle break)
+// - Search catalogue `EvalSearchObject` construction and stored-state merging helpers for `pkg/store`
+
+priv fn validate_str_utf8(label: str, v: str) fails { ImportError } {
+    if !is_valid_utf8_str(v) {
+        fail ImportError.InvalidUtf8 { message: "${label}: invalid UTF-8" }
+    }
+}
+
+priv fn validate_opt_utf8(label: str, v: Option<str>) fails { ImportError } {
+    if v is .Some(s) {
+        validate_str_utf8(label, s)?
+    }
+}
+
+priv fn validate_opt_finite(label: str, v: Option<f64>) fails { ImportError } {
+    if v is .Some(f) {
+        if !is_finite_f64(f) {
+            fail ImportError.NonFiniteFloat { message: "${label}: non-finite floating-point value is not supported" }
+        }
+    }
+}
+
+priv fn seal_string(p: redaction.Policy, raw: str) -> StoredString {
+    let rt = p.redact_text(redaction.UnredactedText.from_str(raw))
+    StoredString.from_redacted(rt)
+}
+
+priv fn seal_opt_string(p: redaction.Policy, raw: Option<str>) -> Option<StoredString> {
+    match raw {
+        .None => .None
+        .Some(s) => .Some(seal_string(p, s))
+    }
+}
+
+priv fn seal_trimmed_string(p: redaction.Policy, raw: str) -> (StoredString, bool) {
+    let sealed = seal_string(p, raw)
+    match sealed.trimmed() {
+        .Some(t) => (move t, false)
+        .None => (StoredString { text: "" }, true)
+    }
+}
+
+priv fn seal_clean_optional_id(p: redaction.Policy, raw: Option<str>) -> Option<StoredString> {
+    let .Some(s) = raw else { return .None }
+    let (trimmed, empty) = seal_trimmed_string(p, s)
+    if empty { .None } else { .Some(move trimmed) }
+}
+
+// --- Search object builders (shared by prepare_eval_batch AND store stored-state merge) ---
+
+pub fn build_experiment_search_obj(exp: PreparedExperiment) -> searchindex.EvalSearchObject fails { ImportError } {
+    let root_key = exp.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new(
+        "experiment:experiment:${root_key}"
+        "experiment"
+        exp.id
+        root_key
+        ""
+    )
+    obj.add_str("evaluation", exp.evaluation.as_str().to_owned())
+    obj.add_str("name", exp.name.as_str().to_owned())
+    obj.add_str("source", exp.source.as_str().to_owned())
+    if exp.source_eval_id is .Some(s) { obj.add_str("source_eval_id", s.as_str().to_owned()) }
+    if exp.source_path is .Some(s) { obj.add_str("source_path", s.as_str().to_owned()) }
+    if exp.model is .Some(s) { obj.add_str("model", s.as_str().to_owned()) }
+    if exp.agent is .Some(s) { obj.add_str("agent", s.as_str().to_owned()) }
+    if exp.prompt_variant is .Some(s) { obj.add_str("prompt_variant", s.as_str().to_owned()) }
+    obj.add_u64("observed_timestamp", exp.observed_timestamp)
+    if exp.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if exp.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if exp.duration is .Some(v) { obj.add_u64("duration", v) }
+    if exp.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if exp.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if exp.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if exp.cost is .Some(v) { obj.add_f64("cost", v) }
+    if exp.cost_currency is .Some(s) { obj.add_str("cost_currency", s.as_str().to_owned()) }
+    if exp.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if exp.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if exp.config_bytes is .Some(bs) {
+        match obj.add_native_document("config", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index config: ${e}" }
+        }
+    }
+    if exp.metadata_bytes is .Some(bs) {
+        match obj.add_native_document("metadata", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index metadata: ${e}" }
+        }
+    }
+    obj
+}
+
+pub fn build_case_search_obj(exp_id: ids.EntityUuid, exp_ref: str, c: PreparedCase) -> searchindex.EvalSearchObject fails { ImportError } {
+    let root_key = exp_id.to_uuid()
+    let rec_key = "${root_key}:${c.id.to_uuid()}"
+    let obj = searchindex.EvalSearchObject.new(
+        "experiment:case:${rec_key}"
+        "case"
+        exp_id
+        rec_key
+        exp_ref
+    )
+    if c.source_case_id is .Some(s) { obj.add_str("source_case_id", s.as_str().to_owned()) }
+    if c.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if c.name is .Some(s) { obj.add_str("name", s.as_str().to_owned()) }
+    if c.input_bytes is .Some(bs) {
+        match obj.add_native_document("input", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index case input: ${e}" }
+        }
+    }
+    if c.target_bytes is .Some(bs) {
+        match obj.add_native_document("target", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index case target: ${e}" }
+        }
+    }
+    if c.metadata_bytes is .Some(bs) {
+        match obj.add_native_document("metadata", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index case metadata: ${e}" }
+        }
+    }
+    obj
+}
+
+pub fn build_grade_search_obj(exp_id: ids.EntityUuid, parent_ref: str, g: PreparedGrade) -> searchindex.EvalSearchObject fails { ImportError } {
+    let rec_key = g.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new(
+        "experiment:grade:${rec_key}"
+        "grade"
+        exp_id
+        rec_key
+        parent_ref
+    )
+    if g.source_grade_id is .Some(s) { obj.add_str("source_grade_id", s.as_str().to_owned()) }
+    if g.name is .Some(s) { obj.add_str("name", s.as_str().to_owned()) }
+    if g.grader is .Some(s) { obj.add_str("grader", s.as_str().to_owned()) }
+    if g.passed is .Some(b) { obj.add_bool("passed", b) }
+    if g.score is .Some(v) { obj.add_f64("score", v) }
+    if g.explanation is .Some(s) { obj.add_str("explanation", s.as_str().to_owned()) }
+    if g.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if g.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if g.observed_timestamp is .Some(v) { obj.add_u64("observed_timestamp", v) }
+    if g.extras_bytes is .Some(bs) {
+        match obj.add_native_document("extras", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index grade extras: ${e}" }
+        }
+    }
+    obj
+}
+
+pub fn build_result_search_obj(exp_id: ids.EntityUuid, case_ref: str, r: PreparedResult) -> searchindex.EvalSearchObject fails { ImportError } {
+    let res_key = r.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new(
+        "experiment:result:${res_key}"
+        "result"
+        exp_id
+        res_key
+        case_ref
+    )
+    obj.add_str("case_id", r.case_id.to_uuid())
+    if r.source_result_id is .Some(s) { obj.add_str("source_result_id", s.as_str().to_owned()) }
+    if r.repeat_index is .Some(v) { obj.add_u64("repeat_index", v) }
+    if r.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if r.status is .Some(s) { obj.add_str("status", s.as_str().to_owned()) }
+    if r.error_message is .Some(s) { obj.add_str("error_message", s.as_str().to_owned()) }
+    obj.add_u64("observed_timestamp", r.observed_timestamp)
+    if r.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if r.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if r.duration is .Some(v) { obj.add_u64("duration", v) }
+    if r.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if r.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if r.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if r.cost is .Some(v) { obj.add_f64("cost", v) }
+    if r.cost_currency is .Some(s) { obj.add_str("cost_currency", s.as_str().to_owned()) }
+    if r.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if r.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if r.output_bytes is .Some(bs) {
+        match obj.add_native_document("output", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index result output: ${e}" }
+        }
+    }
+    if r.extras_bytes is .Some(bs) {
+        match obj.add_native_document("extras", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.InvalidContainer { message: "index result extras: ${e}" }
+        }
+    }
+    obj
+}
+
+// --- Internal redacted case merge state ---
+
+priv struct RedactedCaseInput {
+    source_case_id: Option<StoredString>
+    ordinal: Option<u64>
+    name: Option<StoredString>
+    input: RedactedEvalValue
+    target: RedactedEvalValue
+    metadata: RedactedEvalValue
+}
+
+priv fn redact_and_identify_case(
+    p: redaction.Policy
+    c: RawCaseInput
+) -> (ids.EntityUuid, RedactedCaseInput) fails { ImportError } {
+    validate_opt_utf8("source_case_id", c.source_case_id)?
+    validate_opt_utf8("case name", c.name)?
+    c.metadata.validate()?
+    // Hash RAW case inputs BEFORE redaction (exact Go `sealed_redaction_test.go` parity).
+    let cid = case_id(c.source_case_id.clone(), c.input, c.target)?
+    let src_id = seal_clean_optional_id(p, c.source_case_id)
+    let name = seal_opt_string(p, c.name)
+    let in_val = redact_eval_value(p, UnredactedEvalValue.wrap(c.input.clone()))
+    let target_val = redact_eval_value(p, UnredactedEvalValue.wrap(c.target.clone()))
+    let meta_val = redact_eval_value(p, UnredactedEvalValue.wrap(c.metadata.clone()))
+    (
+        cid,
+        RedactedCaseInput {
+            source_case_id: move src_id
+            ordinal: c.ordinal
+            name: move name
+            input: move in_val
+            target: move target_val
+            metadata: move meta_val
+        }
+    )
+}
+
+priv fn merge_redacted_case_input(move base: RedactedCaseInput, move incoming: RedactedCaseInput) -> RedactedCaseInput {
+    let out = move incoming
+    if out.source_case_id is .None { out.source_case_id = move base.source_case_id }
+    if out.ordinal is .None { out.ordinal = base.ordinal }
+    if out.name is .None { out.name = move base.name }
+    if !out.metadata.is_recorded() && base.metadata.is_recorded() {
+        out.metadata = move base.metadata
+    }
+    out
+}
+
+priv fn build_prepared_case(
+    exp_id: ids.EntityUuid
+    exp_ref: str
+    cid: ids.EntityUuid
+    move c: RedactedCaseInput
+) -> PreparedCase fails { ImportError } {
+    let in_bytes = encode_eval_variant(c.input)?
+    let target_bytes = encode_eval_variant(c.target)?
+    let meta_bytes = encode_eval_variant(c.metadata)?
+    let dummy_obj = searchindex.EvalSearchObject.new("", "case", exp_id, "", exp_ref)
+    let pc = PreparedCase {
+        id: cid
+        source_case_id: move c.source_case_id
+        ordinal: c.ordinal
+        name: move c.name
+        input_bytes: move in_bytes
+        target_bytes: move target_bytes
+        metadata_bytes: move meta_bytes
+        search_obj: move dummy_obj
+    }
+    pc.search_obj = build_case_search_obj(exp_id, exp_ref, pc)?
+    pc
+}
+
+priv fn prepare_grade(
+    p: redaction.Policy
+    exp_id: ids.EntityUuid
+    parent_ref: str
+    gid: ids.EntityUuid
+    move g: RawGradeInput
+) -> PreparedGrade fails { ImportError } {
+    validate_opt_utf8("source_grade_id", g.source_grade_id)?
+    validate_opt_utf8("grade name", g.name)?
+    validate_opt_utf8("grader", g.grader)?
+    validate_opt_utf8("explanation", g.explanation)?
+    validate_opt_finite("grade score", g.score)?
+    let trace_id = normalize_trace_id(g.trace_id)?
+    let span_id = normalize_span_id(g.span_id_hex, g.span_id)?
+
+    let src = seal_opt_string(p, g.source_grade_id)
+    let name = seal_opt_string(p, g.name)
+    let grader = seal_opt_string(p, g.grader)
+    let explanation = seal_opt_string(p, g.explanation)
+    let extras_val = redact_eval_value(p, UnredactedEvalValue.wrap(move g.extras))
+    let extras_bytes = encode_eval_variant(extras_val)?
+
+    let dummy_obj = searchindex.EvalSearchObject.new("", "grade", exp_id, "", parent_ref)
+    let pg = PreparedGrade {
+        id: gid
+        source_grade_id: move src
+        name: move name
+        grader: move grader
+        passed: g.passed
+        score: g.score
+        explanation: move explanation
+        trace_id: trace_id
+        span_id: span_id
+        observed_timestamp: g.observed_timestamp
+        extras_bytes: move extras_bytes
+        search_obj: move dummy_obj
+    }
+    pg.search_obj = build_grade_search_obj(exp_id, parent_ref, pg)?
+    pg
+}
+
+priv fn extract_opt_u64_from_eval_map(entries: [EvalMapEntry], keys: [str]) -> Option<u64> {
+    for i in 0u64..keys.len {
+        let v = eval_map_get(entries, keys[i])
+        match v {
+            .Int64(n) => if n >= 0i64 { return .Some(n.to_u64()) }
+            .Uint64(u) => return .Some(u)
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn extract_step_link_from_extras(entries: [EvalMapEntry], keys: [str]) -> Option<StepLink> {
+    for i in 0u64..keys.len {
+        let v = eval_map_get(entries, keys[i])
+        if v.as_str() is .Some(s) {
+            if clean_optional_id(.Some(s)) is .Some(cleaned) {
+                return .Some(StepLink.Redacted(StoredString { text: move cleaned }))
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_step_scalar_extras(rv: RedactedEvalValue) -> (Option<StepLink>, Option<StepLink>, Option<u64>, Option<u64>) {
+    let .Some(entries) = rv.val.as_map() else { return (.None, .None, .None, .None) }
+    if entries.is_empty() { return (.None, .None, .None, .None) }
+    let parent_link = extract_step_link_from_extras(entries.view_of(), ["parent_step_id", "parentStepID", "parent_id", "parentId"])
+    let turn_link = extract_step_link_from_extras(entries.view_of(), ["turn_step_id", "turnStepID", "model_step_id", "modelStepID"])
+    let cache_tokens = extract_opt_u64_from_eval_map(entries.view_of(), ["cached_tokens", "cache_tokens", "cache_read_tokens"])
+    let reasoning_tokens = extract_opt_u64_from_eval_map(entries.view_of(), ["reasoning_tokens"])
+    (move parent_link, move turn_link, cache_tokens, reasoning_tokens)
+}
+
+priv fn prepare_step(
+    p: redaction.Policy
+    exp_id: ids.EntityUuid
+    parent_ref: str
+    res_id: ids.EntityUuid
+    slice_index: u64
+    move s: RawStepInput
+) -> PreparedStep fails { ImportError } {
+    validate_opt_utf8("source_step_id", s.source_step_id)?
+    validate_opt_utf8("parent_step_id", s.parent_step_id)?
+    validate_opt_utf8("turn_step_id", s.turn_step_id)?
+    validate_opt_utf8("step kind", s.kind)?
+    validate_opt_utf8("step name", s.name)?
+    validate_opt_utf8("step status", s.status)?
+    validate_opt_utf8("step error_message", s.error_message)?
+    validate_opt_utf8("step cost_currency", s.cost_currency)?
+    validate_opt_finite("step cost", s.cost)?
+    let trace_id = normalize_trace_id(s.trace_id)?
+    let span_id = normalize_span_id(s.span_id_hex, s.span_id)?
+
+    let sid = step_id(res_id, s.source_step_id.clone(), s.ordinal, slice_index, s.kind.clone(), s.name.clone())
+    let src = seal_opt_string(p, s.source_step_id)
+    let kind = seal_opt_string(p, s.kind)
+    let name = seal_opt_string(p, s.name)
+    let status = seal_opt_string(p, s.status)
+    let err_msg = seal_opt_string(p, s.error_message)
+    let cost_currency = seal_opt_string(p, s.cost_currency)
+
+    let in_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.input))
+    let in_bytes = encode_eval_variant(in_val)?
+    let out_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.output))
+    let out_bytes = encode_eval_variant(out_val)?
+    let extras_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.extras))
+    let extras_bytes = encode_eval_variant(extras_val)?
+    let (extra_parent, extra_turn, cache_tokens, reasoning_tokens) = extract_step_scalar_extras(extras_val)
+
+    let parent_link: Option<StepLink> = match seal_clean_optional_id(p, s.parent_step_id) {
+        .Some(ps) => .Some(StepLink.Redacted(move ps))
+        .None => move extra_parent
+    }
+    let turn_link: Option<StepLink> = match seal_clean_optional_id(p, s.turn_step_id) {
+        .Some(ts) => .Some(StepLink.Redacted(move ts))
+        .None => move extra_turn
+    }
+    let source_key: str = match src {
+        .Some(ss) => ss.as_str().trim().clone()
+        .None => ""
+    }
+
+    let rec_key = sid.to_uuid()
+    let obj = searchindex.EvalSearchObject.new(
+        "experiment:step:${rec_key}"
+        "step"
+        exp_id
+        rec_key
+        parent_ref
+    )
+    if src is .Some(v) { obj.add_str("source_step_id", v.as_str().to_owned()) }
+    if s.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if kind is .Some(v) { obj.add_str("kind", v.as_str().to_owned()) }
+    if name is .Some(v) { obj.add_str("name", v.as_str().to_owned()) }
+    if status is .Some(v) { obj.add_str("status", v.as_str().to_owned()) }
+    if err_msg is .Some(v) { obj.add_str("error_message", v.as_str().to_owned()) }
+    if s.observed_timestamp is .Some(v) { obj.add_u64("observed_timestamp", v) }
+    if s.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if s.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if s.duration is .Some(v) { obj.add_u64("duration", v) }
+    if s.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if s.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if s.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if s.cost is .Some(v) { obj.add_f64("cost", v) }
+    if cost_currency is .Some(v) { obj.add_str("cost_currency", v.as_str().to_owned()) }
+    if trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if in_bytes is .Some(bs) {
+        match obj.add_native_document("input", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.RowInvalid { message: "index step input: ${e}" }
+        }
+    }
+    if out_bytes is .Some(bs) {
+        match obj.add_native_document("output", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.RowInvalid { message: "index step output: ${e}" }
+        }
+    }
+    if extras_bytes is .Some(bs) {
+        match obj.add_native_document("extras", bs.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => fail ImportError.RowInvalid { message: "index step extras: ${e}" }
+        }
+    }
+
+    PreparedStep {
+        id: sid
+        source_step_id: move src
+        parent_step_id: move parent_link
+        turn_step_id: move turn_link
+        source_key: move source_key
+        local_key: s.local_key
+        parent_local_key: s.parent_local_key
+        turn_local_key: s.turn_local_key
+        ordinal: s.ordinal
+        kind: move kind
+        name: move name
+        status: move status
+        error_message: move err_msg
+        input_bytes: move in_bytes
+        output_bytes: move out_bytes
+        observed_timestamp: s.observed_timestamp
+        start_time: s.start_time
+        end_time: s.end_time
+        duration: s.duration
+        input_tokens: s.input_tokens
+        output_tokens: s.output_tokens
+        cache_tokens: cache_tokens
+        reasoning_tokens: reasoning_tokens
+        total_tokens: s.total_tokens
+        cost: s.cost
+        cost_currency: move cost_currency
+        trace_id: trace_id
+        span_id: span_id
+        extras_bytes: move extras_bytes
+        search_obj: move obj
+    }
+}
+
+priv fn dedup_grades_last_wins(move raw: Vec<PreparedGrade>) -> Vec<PreparedGrade> {
+    if raw.len() <= 1u64 { return raw }
+    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(eval_sip_key(), raw.len())
+    for i in 0u64..raw.len() {
+        last.insert(raw.items.get(i).id, i)
+    }
+    let out: Vec<PreparedGrade> = Vec.with_capacity<PreparedGrade>(raw.len())
+    let idx: u64 = 0u64
+    raw.drain_with(|move g: PreparedGrade| {
+        if last.get_cloned(g.id) is .Some(li) {
+            if li == idx {
+                out.push(move g)
+            }
+        }
+        idx += 1u64
+    })
+    out
+}
+
+priv fn dedup_steps_last_wins(move raw: Vec<PreparedStep>) -> Vec<PreparedStep> {
+    if raw.len() <= 1u64 { return raw }
+    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(eval_sip_key(), raw.len())
+    for i in 0u64..raw.len() {
+        last.insert(raw.items.get(i).id, i)
+    }
+    let out: Vec<PreparedStep> = Vec.with_capacity<PreparedStep>(raw.len())
+    let idx: u64 = 0u64
+    raw.drain_with(|move s: PreparedStep| {
+        if last.get_cloned(s.id) is .Some(li) {
+            if li == idx {
+                out.push(move s)
+            }
+        }
+        idx += 1u64
+    })
+    out
+}
+
+/// 3-pass step link resolution matching Go `evals/ingest.go` `resolveStepLinks` 100%.
+priv fn resolve_step_links(mut steps: Vec<PreparedStep>) {
+    if steps.is_empty() { return }
+    let k = eval_sip_key()
+    let by_uuid: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(k)
+    let idx_by_uuid: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(k)
+    let by_source: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(k)
+    let by_local: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(k)
+
+    for i in 0u64..steps.len() {
+        let st: view PreparedStep = steps.items.get(i)
+        let canon = st.id.to_uuid()
+        by_uuid.insert(canon.clone(), st.id)
+        idx_by_uuid.insert(move canon, i)
+        if !st.source_key.is_empty() && !by_source.contains_str(st.source_key) {
+            by_source.insert(st.source_key.clone(), st.id)
+        }
+        if !st.local_key.is_empty() && !by_local.contains_str(st.local_key) {
+            by_local.insert(st.local_key.clone(), st.id)
+        }
+    }
+
+    // Pass 1: resolve explicit or mapper-local parent and turn references.
+    for i in 0u64..steps.len() {
+        let self_id = steps.items.get(i).id.to_uuid()
+        let src_key = steps.items.get(i).source_key.clone()
+        let parent_local = steps.items.get(i).parent_local_key.clone()
+        let turn_local = steps.items.get(i).turn_local_key.clone()
+        let cur_parent = steps.items.get(i).parent_step_id.clone()
+        let cur_turn = steps.items.get(i).turn_step_id.clone()
+        steps[i].parent_step_id = resolve_one_step_ref(cur_parent, parent_local, self_id, src_key, by_uuid, by_source, by_local)
+        steps[i].turn_step_id = resolve_one_step_ref(cur_turn, turn_local, self_id, src_key, by_uuid, by_source, by_local)
+    }
+
+    // Pass 2: normalize tool/observation steps whose parent_step_id points to a model step.
+    for i in 0u64..steps.len() {
+        if (steps.items.get(i).turn_step_id is .Some(_)) || (steps.items.get(i).parent_step_id is .None) {
+            continue
+        }
+        let step_kind = match steps.items.get(i).kind {
+            .Some(ks) => ascii_lower(ks.as_str().trim().clone())
+            .None => ""
+        }
+        if step_kind != "tool" && step_kind != "observation" {
+            continue
+        }
+        let .Some(pl) = steps.items.get(i).parent_step_id.clone() else { continue }
+        let parent_val = pl.to_str()
+        let .Some(target_idx) = idx_by_uuid.get_cloned_str(parent_val) else { continue }
+        if target_idx == i { continue }
+        let target_kind = match steps.items.get(target_idx).kind {
+            .Some(ks) => ascii_lower(ks.as_str().trim().clone())
+            .None => ""
+        }
+        if target_kind != "model" { continue }
+        steps[i].turn_step_id = .Some(StepLink.Uuid(steps.items.get(target_idx).id))
+        let lifted = steps.items.get(target_idx).parent_step_id.clone()
+        if lifted is .Some(ll) {
+            if ll.to_str() == steps.items.get(i).id.to_uuid() {
+                lifted = .None
+            }
+        }
+        steps[i].parent_step_id = move lifted
+    }
+
+    // Pass 3: break any 2+ node turnStepID cycles by promoting earliest-index cycle member to root.
+    let visit_state: Vec<u8> = Vec.filled<u8>(steps.len(), 0u8)
+    let pos_in_path: Vec<u64> = Vec.filled<u64>(steps.len(), 0u64)
+    for i in 0u64..steps.len() {
+        if visit_state.items.get(i) != 0u8 { continue }
+        let path: Vec<u64> = []
+        let cursor = i
+        loop {
+            if visit_state.items.get(cursor) == 2u8 { break }
+            if visit_state.items.get(cursor) == 1u8 {
+                let cycle_start = pos_in_path.items.get(cursor)
+                let min_idx = path.items.get(cycle_start)
+                for p_i in (cycle_start + 1u64)..path.len() {
+                    let cand = path.items.get(p_i)
+                    if cand < min_idx { min_idx = cand }
+                }
+                steps[min_idx].turn_step_id = .None
+                break
+            }
+            visit_state[cursor] = 1u8
+            pos_in_path[cursor] = path.len()
+            path.push(cursor)
+            let .Some(tl) = steps.items.get(cursor).turn_step_id.clone() else { break }
+            let .Some(next_idx) = idx_by_uuid.get_cloned_str(tl.to_str()) else { break }
+            if next_idx == cursor { break }
+            cursor = next_idx
+        }
+        for p_i in 0u64..path.len() {
+            visit_state[path.items.get(p_i)] = 2u8
+        }
+    }
+}
+
+priv fn resolve_one_step_ref(
+    explicit: Option<StepLink>
+    local_key: str
+    self_id: str
+    source_key: str
+    by_uuid: std.SecureMap<str, ids.EntityUuid>
+    by_source: std.SecureMap<str, ids.EntityUuid>
+    by_local: std.SecureMap<str, ids.EntityUuid>
+) -> Option<StepLink> {
+    let resolved: Option<StepLink> = match explicit {
+        .Some(exp) => match exp {
+            .Uuid(u) => {
+                let cand = u.to_uuid()
+                match by_uuid.get_cloned_str(cand) {
+                    .Some(t) => .Some(StepLink.Uuid(t))
+                    .None => .Some(StepLink.Uuid(u))
+                }
+            }
+            .Redacted(ss) => {
+                let raw = ss.as_str().trim()
+                if raw.is_empty() {
+                    .None
+                } else if parse_flexible_uuid(raw) is .Some(parsed) {
+                    let cand = parsed.to_uuid()
+                    match by_uuid.get_cloned_str(cand) {
+                        .Some(t) => .Some(StepLink.Uuid(t))
+                        .None => .Some(StepLink.Uuid(parsed))
+                    }
+                } else if by_source.get_cloned_str(raw) is .Some(t) {
+                    .Some(StepLink.Uuid(t))
+                } else if by_local.get_cloned_str(raw) is .Some(t) {
+                    .Some(StepLink.Uuid(t))
+                } else {
+                    .Some(StepLink.Redacted(StoredString { text: raw.clone() }))
+                }
+            }
+        }
+        .None => {
+            if !local_key.is_empty() {
+                match by_local.get_cloned_str(local_key) {
+                    .Some(t) => .Some(StepLink.Uuid(t))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    if resolved is .Some(r) {
+        let val = r.to_str()
+        if val == self_id || (!source_key.is_empty() && val == source_key) {
+            return .None
+        }
+        return .Some(move r)
+    }
+    .None
+}
+
+priv fn prepare_result(
+    p: redaction.Policy
+    exp_id: ids.EntityUuid
+    default_observed: u64
+    cid: ids.EntityUuid
+    case_ref: str
+    move item: RawResultInput
+) -> PreparedResult fails { ImportError } {
+    validate_opt_utf8("source_result_id", item.source_result_id)?
+    validate_opt_utf8("status", item.status)?
+    validate_opt_utf8("error_message", item.error_message)?
+    validate_opt_utf8("cost_currency", item.cost_currency)?
+    validate_opt_finite("result cost", item.cost)?
+    let trace_id = normalize_trace_id(item.trace_id)?
+    let span_id = normalize_span_id(item.span_id_hex, item.span_id)?
+
+    let res_id = result_id(exp_id, item.source_result_id.clone(), cid, item.repeat_index)
+    let src_res_id = seal_opt_string(p, item.source_result_id)
+    let status = seal_opt_string(p, item.status)
+    let err_msg = seal_opt_string(p, item.error_message)
+    let cost_currency = seal_opt_string(p, item.cost_currency)
+
+    let out_val = redact_eval_value(p, UnredactedEvalValue.wrap(move item.output))
+    let out_bytes = encode_eval_variant(out_val)?
+    let extras_val = redact_eval_value(p, UnredactedEvalValue.wrap(move item.extras))
+    let extras_bytes = encode_eval_variant(extras_val)?
+
+    let res_ref = "experiment:result:${res_id.to_uuid()}"
+    let obs = default_observed
+    let explicit_observed = false
+    if item.observed_timestamp is .Some(ot) {
+        if ot != 0u64 {
+            obs = ot
+            explicit_observed = true
+        }
+    }
+
+    let raw_grades: Vec<PreparedGrade> = Vec.with_capacity<PreparedGrade>(item.grades.len())
+    for i in 0u64..item.grades.len() {
+        let g = item.grades.items.get(i).clone()
+        let gid = result_grade_id(res_id, g.source_grade_id.clone(), g.name.clone(), g.grader.clone(), i)
+        raw_grades.push(prepare_grade(p, exp_id, res_ref, gid, move g)?)
+    }
+    let grades = dedup_grades_last_wins(move raw_grades)
+
+    let raw_steps: Vec<PreparedStep> = Vec.with_capacity<PreparedStep>(item.steps.len())
+    for i in 0u64..item.steps.len() {
+        let st = item.steps.items.get(i).clone()
+        raw_steps.push(prepare_step(p, exp_id, res_ref, res_id, i, move st)?)
+    }
+    let steps = dedup_steps_last_wins(move raw_steps)
+    resolve_step_links(mut steps)
+
+    let placeholder_case = PreparedCase {
+        id: cid
+        source_case_id: .None
+        ordinal: .None
+        name: .None
+        input_bytes: .None
+        target_bytes: .None
+        metadata_bytes: .None
+        search_obj: searchindex.EvalSearchObject.new("", "case", exp_id, "", "")
+    }
+    let dummy_obj = searchindex.EvalSearchObject.new("", "result", exp_id, "", case_ref)
+    let pr = PreparedResult {
+        id: res_id
+        case_id: cid
+        case_item: move placeholder_case
+        source_result_id: move src_res_id
+        repeat_index: item.repeat_index
+        ordinal: item.ordinal
+        status: move status
+        error_message: move err_msg
+        output_bytes: move out_bytes
+        observed_timestamp: obs
+        explicit_observed: explicit_observed
+        start_time: item.start_time
+        end_time: item.end_time
+        duration: item.duration
+        input_tokens: item.input_tokens
+        output_tokens: item.output_tokens
+        total_tokens: item.total_tokens
+        cost: item.cost
+        cost_currency: move cost_currency
+        trace_id: trace_id
+        span_id: span_id
+        extras_bytes: move extras_bytes
+        grades: move grades
+        steps: move steps
+        search_obj: move dummy_obj
+    }
+    pr.search_obj = build_result_search_obj(exp_id, case_ref, pr)?
+    pr
+}
+
+/// Pure consuming preparation pipeline: takes a linear `UnredactedEvalBatch`, derives raw IDs
+/// BEFORE redaction, seals every string and Variant payload through `policy`, deduplicates
+/// last-valid-wins while preserving skipped row errors, reconciles canonical Cases, and returns
+/// a sealed `PreparedEvalBatch` ready for `store.ingest_eval_batch`.
+pub fn prepare_eval_batch(
+    policy: redaction.Policy
+    move raw: UnredactedEvalBatch
+    default_now_ns: u64
+    budget: redaction.IngestBudget
+) -> PreparedEvalBatch fails { ImportError } {
+    let UnredactedEvalBatch { inner: batch } = move raw
+    let tracker = redaction.BudgetTracker.new(budget)
+
+    validate_str_utf8("evaluation", batch.evaluation)?
+    validate_str_utf8("experiment name", batch.name)?
+    validate_str_utf8("source", batch.source)?
+    validate_opt_utf8("source_eval_id", batch.source_eval_id)?
+    validate_opt_utf8("source_path", batch.source_path)?
+    validate_opt_utf8("model", batch.model)?
+    validate_opt_utf8("agent", batch.agent)?
+    validate_opt_utf8("prompt_variant", batch.prompt_variant)?
+    validate_opt_utf8("cost_currency", batch.cost_currency)?
+
+    let (evaluation, eval_empty) = seal_trimmed_string(policy, batch.evaluation)
+    if eval_empty {
+        fail ImportError.InvalidContainer { message: "evaluation name is required" }
+    }
+    let (source, src_empty) = seal_trimmed_string(policy, batch.source)
+    if src_empty {
+        fail ImportError.InvalidContainer { message: "source is required" }
+    }
+    let (name_sealed, name_empty) = seal_trimmed_string(policy, batch.name)
+    let name = if name_empty { evaluation.clone() } else { move name_sealed }
+
+    let raw_evaluation = batch.evaluation.trim()
+    let raw_source = batch.source.trim()
+    let raw_name_tmp = batch.name.trim()
+    let raw_name = if raw_name_tmp.is_empty() { raw_evaluation.clone() } else { move raw_name_tmp }
+
+    let source_eval_id = seal_opt_string(policy, batch.source_eval_id.clone())
+    let source_path = seal_opt_string(policy, batch.source_path)
+    let model = seal_opt_string(policy, batch.model.clone())
+    let agent = seal_opt_string(policy, batch.agent.clone())
+    let prompt_variant = seal_opt_string(policy, batch.prompt_variant.clone())
+    let cost_currency = seal_opt_string(policy, batch.cost_currency)
+
+    validate_opt_finite("experiment cost", batch.cost)?
+    let trace_id = normalize_trace_id(batch.trace_id)?
+    let span_id = normalize_span_id(batch.span_id_hex, batch.span_id)?
+
+    let cfg_val = redact_eval_value(policy, UnredactedEvalValue.wrap(batch.config))
+    let cfg_bytes = encode_eval_variant(cfg_val)?
+    let meta_val = redact_eval_value(policy, UnredactedEvalValue.wrap(batch.metadata))
+    let meta_bytes = encode_eval_variant(meta_val)?
+
+    let explicit_obs = batch.observed_timestamp != 0u64
+    let observed = if explicit_obs { batch.observed_timestamp } else { default_now_ns }
+
+    // Derive deterministic ExperimentID from RAW fields BEFORE redaction!
+    let exp_id = experiment_id(
+        raw_source,
+        batch.source_eval_id,
+        raw_evaluation,
+        raw_name,
+        batch.model,
+        batch.agent,
+        batch.prompt_variant,
+    )
+    let root_key = exp_id.to_uuid()
+    let exp_ref = "experiment:experiment:${root_key}"
+
+    let raw_summary_grades: Vec<PreparedGrade> = Vec.with_capacity<PreparedGrade>(batch.summary_grades.len())
+    for i in 0u64..batch.summary_grades.len() {
+        let g = batch.summary_grades.items.get(i).clone()
+        let gid = summary_grade_id(exp_id, g.source_grade_id.clone(), g.name.clone(), g.grader.clone(), i)
+        raw_summary_grades.push(prepare_grade(policy, exp_id, exp_ref, gid, move g)?)
+    }
+    let summary_grades = dedup_grades_last_wins(move raw_summary_grades)
+
+    let k = eval_sip_key()
+    let canonical_inputs: std.SecureMap<ids.EntityUuid, RedactedCaseInput> = std.SecureMap.with_key<ids.EntityUuid, RedactedCaseInput>(k)
+    let planned_order: Vec<ids.EntityUuid> = Vec.with_capacity<ids.EntityUuid>(batch.cases.len())
+    let seen_planned: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(k)
+
+    for i in 0u64..batch.cases.len() {
+        tracker.charge_item() catch {
+            e => fail ImportError.BudgetExceeded { message: "eval ingest budget exceeded: ${e}" }
+        }
+        let (cid, red_case) = redact_and_identify_case(policy, batch.cases.items.get(i).clone())?
+        let merged = match canonical_inputs.get_cloned(cid) {
+            .Some(base) => merge_redacted_case_input(move base, move red_case)
+            .None => move red_case
+        }
+        canonical_inputs.insert(cid, move merged)
+        if !seen_planned.contains(cid) {
+            seen_planned.insert(cid, true)
+            planned_order.push(cid)
+        }
+    }
+
+    let raw_results: Vec<Option<PreparedResult>> = Vec.with_capacity<Option<PreparedResult>>(batch.results.len())
+    let raw_cases: Vec<Option<RedactedCaseInput>> = Vec.with_capacity<Option<RedactedCaseInput>>(batch.results.len())
+    let raw_skip: Vec<Option<str>> = Vec.with_capacity<Option<str>>(batch.results.len())
+
+    for i in 0u64..batch.results.len() {
+        tracker.charge_item() catch {
+            e => fail ImportError.BudgetExceeded { message: "eval ingest budget exceeded: ${e}" }
+        }
+        let item = batch.results.items.get(i).clone()
+        if item.row_error is .Some(re) {
+            raw_results.push(.None)
+            raw_cases.push(.None)
+            raw_skip.push(.Some(re.clone()))
+            continue
+        }
+        let case_res = try { redact_and_identify_case(policy, item.case_input.clone())? }
+        match case_res {
+            .Err(e) => {
+                raw_results.push(.None)
+                raw_cases.push(.None)
+                raw_skip.push(.Some(e.message()))
+                continue
+            }
+            .Ok((cid, red_case)) => {
+                let case_ref = "experiment:case:${root_key}:${cid.to_uuid()}"
+                let res_try = try { prepare_result(policy, exp_id, observed, cid, case_ref, move item)? }
+                match res_try {
+                    .Err(e) => {
+                        raw_results.push(.None)
+                        raw_cases.push(.None)
+                        raw_skip.push(.Some(e.message()))
+                    }
+                    .Ok(pr) => {
+                        raw_results.push(.Some(move pr))
+                        raw_cases.push(.Some(move red_case))
+                        raw_skip.push(.None)
+                    }
+                }
+            }
+        }
+    }
+
+    // Last-valid-wins dedupe by ResultID while preserving every skipped row error.
+    let last_valid: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key<ids.EntityUuid, u64>(k)
+    for i in 0u64..raw_results.len() {
+        if raw_skip.items.get(i) is .Some(_) { continue }
+        if raw_results.items.get(i) is .Some(pr) {
+            last_valid.insert(pr.id, i)
+        }
+    }
+
+    let kept_results: Vec<PreparedResult> = []
+    let skipped: Vec<SkippedRow> = []
+    for i in 0u64..raw_results.len() {
+        if raw_skip.items.get(i) is .Some(reason) {
+            skipped.push(SkippedRow { ordinal: i, reason: reason.clone() })
+            continue
+        }
+        if raw_results.items.get(i) is .Some(pr) {
+            if last_valid.get_cloned(pr.id) is .Some(li) {
+                if li != i { continue }
+            }
+            if raw_cases.items.get(i) is .Some(rc) {
+                let merged = match canonical_inputs.get_cloned(pr.case_id) {
+                    .Some(base) => merge_redacted_case_input(move base, rc.clone())
+                    .None => rc.clone()
+                }
+                canonical_inputs.insert(pr.case_id, move merged)
+            }
+            kept_results.push(pr.clone())
+        }
+    }
+
+    // Build canonical PreparedCases for all planned + surviving result CaseIDs.
+    let canonical_cases: std.SecureMap<ids.EntityUuid, PreparedCase> = std.SecureMap.with_key<ids.EntityUuid, PreparedCase>(k)
+    let all_case_ids: Vec<ids.EntityUuid> = []
+    let seen_cids: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(k)
+    for i in 0u64..planned_order.len() {
+        let cid = planned_order.items.get(i)
+        if !seen_cids.contains(cid) {
+            seen_cids.insert(cid, true)
+            all_case_ids.push(cid)
+        }
+    }
+    for i in 0u64..kept_results.len() {
+        let cid = kept_results.items.get(i).case_id
+        if !seen_cids.contains(cid) {
+            seen_cids.insert(cid, true)
+            all_case_ids.push(cid)
+        }
+    }
+    for i in 0u64..all_case_ids.len() {
+        let cid = all_case_ids.items.get(i)
+        if canonical_inputs.get_cloned(cid) is .Some(merged) {
+            let pc = build_prepared_case(exp_id, exp_ref, cid, move merged)?
+            canonical_cases.insert(cid, move pc)
+        }
+    }
+
+    let planned_cases: Vec<PreparedCase> = Vec.with_capacity<PreparedCase>(planned_order.len())
+    for i in 0u64..planned_order.len() {
+        let cid = planned_order.items.get(i)
+        if canonical_cases.get_cloned(cid) is .Some(pc) {
+            planned_cases.push(move pc)
+        }
+    }
+    for i in 0u64..kept_results.len() {
+        let cid = kept_results.items.get(i).case_id
+        if canonical_cases.get_cloned(cid) is .Some(pc) {
+            kept_results[i].case_item = move pc
+        }
+    }
+
+    let dummy_exp_obj = searchindex.EvalSearchObject.new("", "experiment", exp_id, "", "")
+    let exp = PreparedExperiment {
+        id: exp_id
+        evaluation: move evaluation
+        name: move name
+        source: move source
+        source_eval_id: move source_eval_id
+        source_path: move source_path
+        model: move model
+        agent: move agent
+        prompt_variant: move prompt_variant
+        config_bytes: move cfg_bytes
+        metadata_bytes: move meta_bytes
+        observed_timestamp: observed
+        explicit_observed: explicit_obs
+        start_time: batch.start_time
+        end_time: batch.end_time
+        duration: batch.duration
+        input_tokens: batch.input_tokens
+        output_tokens: batch.output_tokens
+        total_tokens: batch.total_tokens
+        cost: batch.cost
+        cost_currency: move cost_currency
+        trace_id: trace_id
+        span_id: span_id
+        summary_grades: move summary_grades
+        planned_cases: move planned_cases
+        search_obj: move dummy_exp_obj
+    }
+    exp.search_obj = build_experiment_search_obj(exp)?
+
+    PreparedEvalBatch {
+        experiment: move exp
+        results: move kept_results
+        skipped: move skipped
+    }
+}
+
+// ============================================================================
+// Stored-State Hydration & Partial-Revision Inheritance Helpers (for `pkg/store`)
+// ============================================================================
+
+/// Stored case metadata loaded from DuckDB for inheriting missing fields on partial revisions.
+pub struct StoredCaseFields {
+    pub source_case_id: Option<StoredString>
+    pub ordinal: Option<u64>
+    pub name: Option<StoredString>
+    pub metadata_bytes: Option<Vec<u8>>
+}
+
+/// Stored experiment state loaded from DuckDB for partial-revision inheritance.
+pub struct StoredExperimentFields {
+    pub source_path: Option<StoredString>
+    pub config_bytes: Option<Vec<u8>>
+    pub metadata_bytes: Option<Vec<u8>>
+    pub observed_timestamp: u64
+    pub start_time: Option<u64>
+    pub end_time: Option<u64>
+    pub duration: Option<u64>
+    pub input_tokens: Option<u64>
+    pub output_tokens: Option<u64>
+    pub total_tokens: Option<u64>
+    pub cost: Option<f64>
+    pub cost_currency: Option<StoredString>
+    pub trace_id: Option<ids.EntityUuid>
+    pub span_id: Option<u64>
+    pub summary_grades: Vec<PreparedGrade>
+}
+
+/// Reconstructs a `PreparedGrade` strictly from already-persisted DuckDB `eval_experiments.summary_grades` columns.
+pub fn hydrate_stored_summary_grade(
+    exp_id: ids.EntityUuid
+    gid: ids.EntityUuid
+    source_grade_id: Option<StoredString>
+    name: Option<StoredString>
+    grader: Option<StoredString>
+    passed: Option<bool>
+    score: Option<f64>
+    explanation: Option<StoredString>
+    trace_id: Option<ids.EntityUuid>
+    span_id: Option<u64>
+    observed_timestamp: Option<u64>
+    extras_bytes: Option<Vec<u8>>
+) -> PreparedGrade fails { ImportError } {
+    let exp_ref = "experiment:experiment:${exp_id.to_uuid()}"
+    let dummy_obj = searchindex.EvalSearchObject.new("", "grade", exp_id, "", exp_ref)
+    let pg = PreparedGrade {
+        id: gid
+        source_grade_id: source_grade_id.clone()
+        name: name.clone()
+        grader: grader.clone()
+        passed: passed
+        score: score
+        explanation: explanation.clone()
+        trace_id: trace_id
+        span_id: span_id
+        observed_timestamp: observed_timestamp
+        extras_bytes: extras_bytes.clone()
+        search_obj: move dummy_obj
+    }
+    pg.search_obj = build_grade_search_obj(exp_id, exp_ref, pg)?
+    pg
+}
+
+/// Applies Go `inheritStoredExperimentState` + `inheritStoredCaseState` onto a `PreparedEvalBatch`
+/// when updating an existing Experiment in DuckDB, rebuilding affected search objects deterministically.
+pub fn apply_stored_state_to_batch(
+    mut batch: PreparedEvalBatch
+    stored: StoredExperimentFields
+    stored_cases: std.SecureMap<ids.EntityUuid, StoredCaseFields>
+) fails { ImportError } {
+    let exp_id = batch.experiment.id
+    let exp_ref = "experiment:experiment:${exp_id.to_uuid()}"
+    let exp_changed = false
+
+    if !batch.experiment.explicit_observed && stored.observed_timestamp > 0u64 {
+        batch.experiment.observed_timestamp = stored.observed_timestamp
+        exp_changed = true
+    }
+    if (batch.experiment.source_path is .None) && (stored.source_path is .Some(_)) {
+        batch.experiment.source_path = stored.source_path.clone()
+        exp_changed = true
+    }
+    if (batch.experiment.config_bytes is .None) && (stored.config_bytes is .Some(_)) {
+        batch.experiment.config_bytes = stored.config_bytes.clone()
+        exp_changed = true
+    }
+    if (batch.experiment.metadata_bytes is .None) && (stored.metadata_bytes is .Some(_)) {
+        batch.experiment.metadata_bytes = stored.metadata_bytes.clone()
+        exp_changed = true
+    }
+    if (batch.experiment.start_time is .None) && (stored.start_time is .Some(_)) {
+        batch.experiment.start_time = stored.start_time
+        exp_changed = true
+    }
+    if (batch.experiment.end_time is .None) && (stored.end_time is .Some(_)) {
+        batch.experiment.end_time = stored.end_time
+        exp_changed = true
+    }
+    if (batch.experiment.duration is .None) && (stored.duration is .Some(_)) {
+        batch.experiment.duration = stored.duration
+        exp_changed = true
+    }
+    if (batch.experiment.input_tokens is .None) && (stored.input_tokens is .Some(_)) {
+        batch.experiment.input_tokens = stored.input_tokens
+        exp_changed = true
+    }
+    if (batch.experiment.output_tokens is .None) && (stored.output_tokens is .Some(_)) {
+        batch.experiment.output_tokens = stored.output_tokens
+        exp_changed = true
+    }
+    if (batch.experiment.total_tokens is .None) && (stored.total_tokens is .Some(_)) {
+        batch.experiment.total_tokens = stored.total_tokens
+        exp_changed = true
+    }
+    if (batch.experiment.cost is .None) && (stored.cost is .Some(_)) {
+        batch.experiment.cost = stored.cost
+        exp_changed = true
+    }
+    if (batch.experiment.cost_currency is .None) && (stored.cost_currency is .Some(_)) {
+        batch.experiment.cost_currency = stored.cost_currency.clone()
+        exp_changed = true
+    }
+    if (batch.experiment.trace_id is .None) && (stored.trace_id is .Some(_)) {
+        batch.experiment.trace_id = stored.trace_id
+        exp_changed = true
+    }
+    if (batch.experiment.span_id is .None) && (stored.span_id is .Some(_)) {
+        batch.experiment.span_id = stored.span_id
+        exp_changed = true
+    }
+    if batch.experiment.summary_grades.is_empty() && !stored.summary_grades.is_empty() {
+        batch.experiment.summary_grades = stored.summary_grades.clone()
+    }
+    if exp_changed {
+        batch.experiment.search_obj = build_experiment_search_obj(batch.experiment)?
+    }
+
+    for i in 0u64..batch.experiment.planned_cases.len() {
+        let cid = batch.experiment.planned_cases.items.get(i).id
+        if stored_cases.get_cloned(cid) is .Some(sc) {
+            inherit_stored_case(exp_id, exp_ref, mut batch.experiment.planned_cases[i], sc)?
+        }
+    }
+    for i in 0u64..batch.results.len() {
+        if !batch.results.items.get(i).explicit_observed && stored.observed_timestamp > 0u64 {
+            batch.results[i].observed_timestamp = batch.experiment.observed_timestamp
+            let case_ref = "experiment:case:${exp_id.to_uuid()}:${batch.results.items.get(i).case_id.to_uuid()}"
+            batch.results[i].search_obj = build_result_search_obj(exp_id, case_ref, batch.results.items.get(i))?
+        }
+        let cid = batch.results.items.get(i).case_id
+        if stored_cases.get_cloned(cid) is .Some(sc) {
+            inherit_stored_case(exp_id, exp_ref, mut batch.results[i].case_item, sc)?
+        }
+    }
+}
+
+priv fn inherit_stored_case(
+    exp_id: ids.EntityUuid
+    exp_ref: str
+    mut pc: PreparedCase
+    sc: StoredCaseFields
+) fails { ImportError } {
+    let changed = false
+    if (pc.source_case_id is .None) && (sc.source_case_id is .Some(_)) {
+        pc.source_case_id = sc.source_case_id.clone()
+        changed = true
+    }
+    if (pc.ordinal is .None) && (sc.ordinal is .Some(_)) {
+        pc.ordinal = sc.ordinal
+        changed = true
+    }
+    if (pc.name is .None) && (sc.name is .Some(_)) {
+        pc.name = sc.name.clone()
+        changed = true
+    }
+    if (pc.metadata_bytes is .None) && (sc.metadata_bytes is .Some(_)) {
+        pc.metadata_bytes = sc.metadata_bytes.clone()
+        changed = true
+    }
+    if changed {
+        pc.search_obj = build_case_search_obj(exp_id, exp_ref, pc)?
+    }
+}

@@ -1,0 +1,160 @@
+namespace eval_import
+
+priv fn check_sanitize_archive_invariants(raw: str) -> bool {
+    match try sanitize_archive_entry_path(raw) {
+        .Err(_) => true
+        .Ok(clean) => {
+            if clean.is_empty() { return false }
+            let b: [u8] = clean
+            if b[0u64] == '/' || b[0u64] == '\\' { return false }
+            for i in 0u64..b.len {
+                if b[i] == 0u8 || b[i] == '\\' { return false }
+            }
+            let parts = std.text.split_views(clean, "/")
+            for i in 0u64..parts.len() {
+                if parts.items.get(i) == ".." || parts.items.get(i) == "." { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn check_parsers_crash_free(raw: [u8], text: str) -> bool {
+    let _j = try decode_json_eval_value_bounded(raw, 4096u64)
+    let _z = try parse_zip_index(raw, 64u64, 4096u64, 4096u64)
+    let _p = try validate_parquet_footer_bytes(raw, true, 512u64, 4096u64)
+    let _fmt = try detect_json_bytes_format(raw, ".jsonl")
+    let _ts = parse_timestamp_nanos(.String(text.clone()))
+    let _tp = parse_w3c_traceparent(text)
+    true
+}
+
+priv fn check_tag_idempotent_and_redacted(policy: redaction.Policy, raw: str) -> bool {
+    match try seal_eval_tag(policy, UnredactedEvalTag.from_str(raw.clone())) {
+        .Err(_) => true
+        .Ok(sealed) => {
+            let s = sealed.as_str().to_owned()
+            if s.is_empty() || count_utf8_runes(s) > MAX_EVAL_TAG_RUNES { return false }
+            match try normalize_eval_tag(s.clone()) {
+                .Err(_) => false
+                .Ok(again) => again == s
+            }
+        }
+    }
+}
+
+priv fn gen_eval_value(mut t: std.Tape, depth: u64) -> EvalValue {
+    let kind = if depth == 0u64 { t.pick(5u64) } else { t.pick(7u64) }
+    match kind {
+        0u64 => .Null
+        1u64 => .Bool(t.bool())
+        2u64 => .Int64(t.int_span(-1000i64, 1000i64))
+        3u64 => .Float64(t.int_span(-500i64, 500i64).to_f64() / 4.0)
+        4u64 => {
+            let s = if t.bool() { "prefix Bearer secret_tok_123 suffix" } else { t.ascii(24u64) }
+            .String(move s)
+        }
+        5u64 => {
+            let n = t.uint_span(0u64, 3u64)
+            let items: Vec<EvalValue> = Vec.with_capacity<EvalValue>(n)
+            for _i in 0u64..n {
+                items.push(gen_eval_value(mut t, depth - 1u64))
+            }
+            .Array(move items)
+        }
+        _ => {
+            let n = t.uint_span(0u64, 3u64)
+            let entries: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(n)
+            for i in 0u64..n {
+                let k = "k_${i}"
+                entries.push(EvalMapEntry { key: move k, value: gen_eval_value(mut t, depth - 1u64) })
+            }
+            .Map(move entries)
+        }
+    }
+}
+
+priv fn bytes_contain_ascii(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if hay.len < nb.len { return false }
+    let limit = hay.len - nb.len + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nb.len {
+            if hay[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+// --- Property tests ---
+
+test "property: archive entry path sanitizer rejects all traversal and control hazards" {
+    verify.property(.{ name: "eval_import_archive_path_sanitize", seed: 201u64, trials: 256u64 }) { mut t =>
+        let s = match t.pick(5u64) {
+            0u64 => { let p = t.ascii(16u64); "../${p}" }
+            1u64 => { let p = t.ascii(16u64); "a/../${p}" }
+            2u64 => { let p = t.ascii(16u64); "/${p}" }
+            3u64 => t.ascii(32u64)
+            _ => t.utf8(32u64)
+        }
+        check_sanitize_archive_invariants(s)
+    }
+}
+
+test "property: JSON, ZIP, Parquet, and timestamp parsers never crash on arbitrary input" {
+    verify.property(.{ name: "eval_import_parsers_crash_free", seed: 202u64, trials: 256u64 }) { mut t =>
+        let raw = std.draw.bytes(mut t, 96u64)
+        let s = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+        check_parsers_crash_free(raw.view_of(), s)
+    }
+}
+
+test "property: identity derivation is deterministic and non-zero" {
+    verify.property(.{ name: "eval_import_identity_deterministic", seed: 203u64, trials: 256u64 }) { mut t =>
+        let src = t.ascii(16u64)
+        let ev = t.ascii(24u64)
+        let sid: Option<str> = if t.bool() { .Some(t.ascii(24u64)) } else { .None }
+        let sp: Option<str> = if t.bool() { .Some(t.ascii(24u64)) } else { .None }
+        let a = experiment_id(src, sid.clone(), ev, ev, sp.clone(), .None, .None)
+        let b = experiment_id(src, sid, ev, ev, sp, .None, .None)
+        a == b && a.to_uuid().len() == 36u64
+    }
+}
+
+test "property: EvalValue redaction removes matching secret across arbitrary nested trees" {
+    let policy = redaction.Policy.default()?
+    verify.property(.{ name: "eval_import_redaction_no_leak", seed: 204u64, trials: 128u64 }) { mut t =>
+        let v = gen_eval_value(mut t, 3u64)
+        let red = redact_eval_value(policy, UnredactedEvalValue.wrap(move v))
+        match try encode_eval_variant(red) {
+            .Err(_) => false
+            .Ok(.None) => true
+            .Ok(.Some(enc)) => !bytes_contain_ascii(enc.view_of(), "secret_tok_123")
+        }
+    }
+}
+
+test "property: eval tag sealing is idempotent and respects rune bounds" {
+    let policy = redaction.Policy.default()?
+    verify.property(.{ name: "eval_import_tag_idempotent", seed: 205u64, trials: 256u64 }) { mut t =>
+        let raw = if t.bool() { let rest = t.ascii(32u64); "Bearer secret_tag_123 ${rest}" } else { t.utf8(64u64) }
+        check_tag_idempotent_and_redacted(policy, raw)
+    }
+}
+
+// --- VM fuzz tests ---
+
+test "fuzz: eval_import archive path, JSON, ZIP, Parquet, and tag parsers" (_seed: u64, mut t: std.Tape) {
+    let policy = redaction.Policy.default()?
+    let raw = std.draw.bytes(mut t, 96u64)
+    let s = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+    assert check_sanitize_archive_invariants(s)
+    assert check_parsers_crash_free(raw.view_of(), s)
+    assert check_tag_idempotent_and_redacted(policy, s)
+}

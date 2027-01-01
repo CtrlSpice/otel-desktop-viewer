@@ -1,0 +1,12 @@
+Package {
+    name: "eval_import_io"
+    deps: [
+        Dep { name: "eval_import" }
+        Dep { name: "ids" }
+        Dep { name: "redaction" }
+        Dep { name: "duckdb_sys", allow_ffi: true }
+        Dep { name: "store", allow_ffi: true }
+        Dep { name: "session", allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

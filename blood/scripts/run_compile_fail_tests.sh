@@ -91,6 +91,12 @@ fi
 if [ -d "$ROOT/pkg/shell_state" ]; then
   copy_pkg "pkg/shell_state"
 fi
+if [ -d "$ROOT/pkg/eval_import" ]; then
+  copy_pkg "pkg/eval_import"
+fi
+if [ -d "$ROOT/pkg/eval_import_io" ]; then
+  copy_pkg "pkg/eval_import_io"
+fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
 fi
@@ -376,6 +382,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_c1.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_c1.sh"
+fi
+
+# Eval importers & annotations compile-fail proofs (linear redaction, sealed types, store/session boundaries, caps: []).
+if [ -f "$ROOT/scripts/compile_fail_eval_import.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_eval_import.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

@@ -1,0 +1,997 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) Promptfoo v2/v3 JSON, JSONL, and SQLite row mapper.
+// Exact 100% parity with Go `desktopexporter/internal/store/evals/mapper_promptfoo.go`.
+
+@derive(Eq, Hash, Show)
+pub struct PromptfooGroupKey {
+    pub model: str
+    pub prompt_variant: str
+}
+
+impl std.SipHash for PromptfooGroupKey {
+    fn sip_hash(x: PromptfooGroupKey, key: std.crypto.SipKey) -> u64 {
+        let h = std.crypto.Sha256.new()
+        let sep: [u8; 1] = [0u8]
+        h.update(x.model)
+        h.update(sep)
+        h.update(x.prompt_variant)
+        key.hash13(h.finish())
+    }
+}
+
+pub struct PromptfooPromptMeta {
+    pub raw: str
+    pub label: str
+    pub id: str
+    pub provider: str
+    pub summary_grades: Vec<RawGradeInput>
+    pub input_tokens: Option<u64>
+    pub output_tokens: Option<u64>
+    pub total_tokens: Option<u64>
+    pub cost: Option<f64>
+}
+
+pub fn map_promptfoo_document(
+    doc: EvalValue
+    file_stem: str
+    source_path: Option<str>
+    observed_nanos: u64
+) -> Vec<RawEvalBatch> fails { ImportError } {
+    if !(doc is .Map(_)) {
+        fail ImportError.InvalidContainer { message: "Promptfoo JSON root must be an object" }
+    }
+
+    let eval_id = clean_optional_id(opt_string(doc.field(["evalId", "id"])))
+    let config = doc.field1("config")
+    let prompts_val = doc.field1("prompts")
+    let results_container = doc.field1("results")
+
+    let summary_obj: EvalValue = .Unrecorded
+    let result_items: Vec<EvalValue> = []
+    let has_result_items: bool = false
+
+    if results_container is .Map(_) {
+        summary_obj = results_container.clone()
+        if !prompts_val.is_recorded() {
+            prompts_val = results_container.field1("prompts")
+        }
+        if results_container.field1("results").as_array() is .Some(arr) {
+            result_items = move arr
+            has_result_items = true
+        } else {
+            let trows = extract_promptfoo_legacy_table_rows(results_container.field1("table"))
+            if !trows.is_empty() {
+                result_items = move trows
+                has_result_items = true
+            }
+        }
+    } else if results_container.as_array() is .Some(arr) {
+        summary_obj = doc.clone()
+        result_items = move arr
+        has_result_items = true
+    } else {
+        let trows = extract_promptfoo_legacy_table_rows(doc.field1("table"))
+        if !trows.is_empty() {
+            summary_obj = doc.clone()
+            result_items = move trows
+            has_result_items = true
+        } else if results_container.is_null() {
+            summary_obj = doc.clone()
+        } else {
+            fail ImportError.InvalidContainer { message: "missing Promptfoo results payload" }
+        }
+    }
+
+    let evaluation = extract_promptfoo_evaluation(doc, config, summary_obj, file_stem, eval_id)
+    let created_nanos = parse_timestamp_nanos(first_recorded([
+        doc.non_null_field(["createdAt", "timestamp"]),
+        summary_obj.non_null_field(["timestamp", "createdAt"]),
+    ]))
+    let obs: u64 = observed_nanos
+    if created_nanos is .Some(cn) {
+        if cn > 0u64 { obs = cn }
+    }
+
+    let prompt_metas = parse_promptfoo_prompts(prompts_val)
+    let planned_cases = extract_promptfoo_planned_cases(config)
+    let meta_val = extract_promptfoo_metadata(doc, summary_obj)
+
+    if !has_result_items || result_items.is_empty() {
+        return build_promptfoo_header_only_batches(
+            evaluation, eval_id, source_path, config, meta_val, obs, created_nanos, prompt_metas.view_of(), planned_cases
+        )
+    }
+
+    let order: Vec<PromptfooGroupKey> = []
+    let group_idx: std.SecureMap<PromptfooGroupKey, u64> = std.SecureMap.with_key<PromptfooGroupKey, u64>(eval_sip_key())
+    let groups: Vec<Vec<RawResultInput>> = []
+
+    for idx in 0u64..result_items.len() {
+        let (key, res_input) = map_promptfoo_result_row(result_items.items.get(idx), idx, prompt_metas.view_of(), obs)
+        match group_idx.get_cloned(key) {
+            .Some(gidx) => groups[gidx].push(move res_input)
+            .None => {
+                let gidx = groups.len()
+                group_idx.insert(key.clone(), gidx)
+                order.push(move key)
+                let v: Vec<RawResultInput> = [move res_input]
+                groups.push(move v)
+            }
+        }
+    }
+
+    build_promptfoo_grouped_batches(
+        evaluation, eval_id, source_path, config, meta_val, obs, created_nanos, prompt_metas.view_of(), planned_cases, order, move groups
+    )
+}
+
+priv fn match_promptfoo_meta_idx(
+    row: EvalValue
+    prompt_idx: Option<u64>
+    prompt_metas: [PromptfooPromptMeta]
+) -> Option<u64> {
+    if prompt_idx is .Some(pi) {
+        if pi < prompt_metas.len {
+            return .Some(pi)
+        }
+    }
+    if opt_string(row.field(["promptId", "prompt_id"])) is .Some(pid) {
+        for i in 0u64..prompt_metas.len {
+            if prompt_metas[i].id == pid || prompt_metas[i].label == pid {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+pub fn extract_promptfoo_row_group_key(
+    row: EvalValue
+    prompt_metas: [PromptfooPromptMeta]
+) -> PromptfooGroupKey {
+    if !(row is .Map(_)) {
+        return PromptfooGroupKey { model: "", prompt_variant: "" }
+    }
+    let prompt_idx = opt_uint64(row.field(["promptIdx", "prompt_idx"]))
+    let matched_idx = match_promptfoo_meta_idx(row, prompt_idx, prompt_metas)
+    let model = extract_promptfoo_provider_label(row.field1("provider"))
+    if model.is_empty() {
+        if matched_idx is .Some(mi) {
+            model = prompt_metas[mi].provider.clone()
+        }
+    }
+    let prompt_variant = extract_promptfoo_variant_label(
+        row.field1("prompt"),
+        row.field(["promptId", "prompt_id"]),
+        prompt_idx,
+        matched_idx,
+        prompt_metas
+    )
+    PromptfooGroupKey { model: move model, prompt_variant: move prompt_variant }
+}
+
+pub fn map_promptfoo_result_row(
+    row: EvalValue
+    default_ordinal: u64
+    prompt_metas: [PromptfooPromptMeta]
+    default_obs: u64
+) -> (PromptfooGroupKey, RawResultInput) {
+    if !(row is .Map(_)) {
+        return (
+            PromptfooGroupKey { model: "", prompt_variant: "" },
+            RawResultInput {
+                ordinal: .Some(default_ordinal)
+                row_error: .Some("Promptfoo result row must be an object")
+            }
+        )
+    }
+
+    let prompt_idx = opt_uint64(row.field(["promptIdx", "prompt_idx"]))
+    let matched_idx = match_promptfoo_meta_idx(row, prompt_idx, prompt_metas)
+    let model = extract_promptfoo_provider_label(row.field1("provider"))
+    if model.is_empty() {
+        if matched_idx is .Some(mi) {
+            model = prompt_metas[mi].provider.clone()
+        }
+    }
+    let prompt_variant = extract_promptfoo_variant_label(
+        row.field1("prompt"),
+        row.field(["promptId", "prompt_id"]),
+        prompt_idx,
+        matched_idx,
+        prompt_metas
+    )
+    let group_key = PromptfooGroupKey { model: move model, prompt_variant: move prompt_variant }
+
+    let test_case = row.field(["testCase", "test", "test_case"])
+    let vars = first_recorded([row.non_null_field1("vars"), test_case.non_null_field1("vars")])
+    let prompt_field = row.field1("prompt")
+    let input_val = vars
+    if !input_val.is_recorded() {
+        if prompt_field is .Map(_) {
+            input_val = first_recorded([prompt_field.non_null_field(["raw", "label"])])
+        } else if prompt_field.is_recorded() && !prompt_field.is_null() {
+            input_val = prompt_field
+        }
+    }
+
+    let target_val = extract_promptfoo_expected_target(test_case)
+    let case_id_str = first_string([
+        test_case.field1("metadata").field(["id", "case_id", "task_id"]),
+        test_case.field1("id"),
+    ])
+    let test_ord = opt_uint64(row.field(["testIdx", "test_idx"])) ?? default_ordinal
+    let case_ordinal: Option<u64> = if case_id_str is .None { .Some(test_ord) } else { .None }
+    let case_name = opt_string(test_case.field(["description", "name"]))
+    let case_meta = test_case.non_null_field(["metadata", "options"])
+
+    let case_input = RawCaseInput {
+        source_case_id: clean_optional_id(case_id_str)
+        ordinal: case_ordinal
+        name: move case_name
+        input: move input_val
+        target: move target_val
+        metadata: move case_meta
+    }
+
+    let source_result_id = clean_optional_id(opt_string(row.field1("id")))
+    let resp = row.field1("response")
+    let output_val: EvalValue = if resp is .Map(_) {
+        resp.non_null_field(["output", "text", "content"])
+    } else if resp.is_recorded() && !resp.is_null() {
+        resp.clone()
+    } else {
+        .Unrecorded
+    }
+    if !output_val.is_recorded() {
+        output_val = row.non_null_field1("output")
+    }
+
+    let dur = parse_millis_to_nanos(first_recorded([
+        row.non_null_field(["latencyMs", "latency_ms"]),
+        resp.non_null_field(["latencyMs", "latency_ms"]),
+    ]))
+
+    let tok_usage = first_recorded([
+        resp.non_null_field(["tokenUsage", "token_usage"]),
+        row.non_null_field(["tokenUsage", "token_usage"]),
+    ])
+    let in_tok = opt_uint64(tok_usage.field(["prompt", "input", "promptTokens", "input_tokens"]))
+    let out_tok = opt_uint64(tok_usage.field(["completion", "output", "completionTokens", "output_tokens"]))
+    let tot_tok = opt_uint64(tok_usage.field(["total", "totalTokens", "total_tokens"]))
+
+    let cost = opt_float64(first_recorded([row.non_null_field1("cost"), resp.non_null_field1("cost")]))
+    let cost_currency: Option<str> = match cost {
+        .None => .None
+        .Some(_) => match opt_string(row.field(["costCurrency", "cost_currency", "currency"])) {
+            .Some(c) => .Some(move c)
+            .None => .Some("USD")
+        }
+    }
+
+    let err_msg = first_string([row.field1("error"), resp.field1("error")])
+    let success = opt_bool(row.field1("success"))
+    let failure_reason_opt = row.field(["failureReason", "failure_reason"]).as_int64()
+    let is_assertion_failure = match failure_reason_opt {
+        .Some(fr) => fr == 1i64
+        .None => false
+    }
+    let is_error_reason = match failure_reason_opt {
+        .Some(fr) => fr == 2i64
+        .None => false
+    }
+
+    let status: Option<str> = if is_error_reason {
+        .Some("error")
+    } else if is_assertion_failure {
+        .Some("failed")
+    } else if (err_msg is .Some(_)) && !(success is .Some(true)) {
+        .Some("error")
+    } else if success is .Some(ok) {
+        .Some(if ok { "passed" } else { "failed" })
+    } else {
+        .Some("completed")
+    }
+
+    let grades = extract_promptfoo_grades(row)
+    let steps = extract_promptfoo_steps(resp, row)
+
+    let row_meta = row.field1("metadata")
+    let resp_meta = resp.field1("metadata")
+    let trace_id = first_string([
+        row.field(["traceId", "trace_id"]),
+        row_meta.field(["traceId", "trace_id"]),
+        resp_meta.field(["traceId", "trace_id"]),
+    ])
+    let (span_hex, span_num) = extract_span_link(first_recorded([
+        row.non_null_field(["spanId", "span_id"]),
+        row_meta.non_null_field(["spanId", "span_id"]),
+        resp_meta.non_null_field(["spanId", "span_id"]),
+    ]))
+    if trace_id is .None {
+        if first_string([row_meta.field1("traceparent"), resp_meta.field1("traceparent")]) is .Some(tp) {
+            let (tid, sid) = parse_w3c_traceparent(tp)
+            trace_id = move tid
+            if (span_hex is .None) && (span_num is .None) {
+                span_hex = move sid
+            }
+        }
+    }
+
+    let obs_opt = parse_timestamp_nanos(row.field(["createdAt", "timestamp"]))
+    if (obs_opt is .None) && default_obs > 0u64 {
+        obs_opt = .Some(default_obs)
+    }
+
+    let extra_entries: Vec<EvalMapEntry> = []
+    if row_meta.is_recorded() && !row_meta.is_null() {
+        eval_map_set(mut extra_entries, "metadata", row_meta)
+    }
+    if tok_usage.non_null_field(["cached", "numRequests"]).is_recorded() {
+        eval_map_set(mut extra_entries, "token_usage_details", tok_usage)
+    }
+    if resp.non_null_field1("guardrails").is_recorded() {
+        eval_map_set(mut extra_entries, "guardrails", resp.non_null_field1("guardrails"))
+    }
+
+    if is_assertion_failure {
+        if err_msg is .Some(em) {
+            let placed = false
+            if !grades.is_empty() {
+                if grades[0].name is .Some(gn) {
+                    if gn == "overall" && (grades[0].explanation is .None) {
+                        grades[0].explanation = .Some(em.clone())
+                        placed = true
+                    }
+                }
+            }
+            let same_as_first = if !grades.is_empty() {
+                match grades[0].explanation {
+                    .Some(ge) => ge == em
+                    .None => false
+                }
+            } else {
+                false
+            }
+            if !placed && !same_as_first {
+                eval_map_set(mut extra_entries, "assertion_error", EvalValue.string(em))
+            }
+            err_msg = .None
+        }
+    }
+    let extras: EvalValue = if extra_entries.is_empty() { .Unrecorded } else { .Map(move extra_entries) }
+
+    (
+        move group_key,
+        RawResultInput {
+            case_input: move case_input
+            source_result_id: move source_result_id
+            ordinal: .Some(test_ord)
+            status: move status
+            error_message: move err_msg
+            output: move output_val
+            observed_timestamp: obs_opt
+            duration: dur
+            input_tokens: in_tok
+            output_tokens: out_tok
+            total_tokens: tot_tok
+            cost: cost
+            cost_currency: move cost_currency
+            trace_id: move trace_id
+            span_id_hex: move span_hex
+            span_id: span_num
+            extras: move extras
+            grades: move grades
+            steps: move steps
+        }
+    )
+}
+
+priv fn extract_promptfoo_grades(row: EvalValue) -> Vec<RawGradeInput> {
+    let grades: Vec<RawGradeInput> = []
+    let grading = row.field(["gradingResult", "grading_result"])
+    let top_score = opt_float64(first_recorded([grading.non_null_field1("score"), row.non_null_field1("score")]))
+    let top_pass = opt_bool(first_recorded([grading.non_null_field1("pass"), row.non_null_field1("success")]))
+    let top_reason = opt_string(grading.field1("reason"))
+
+    if (grading is .Map(_)) || (top_score is .Some(_)) || (top_pass is .Some(_)) {
+        let grader = opt_string(grading.field1("assertion").field1("type"))
+        let extras: EvalValue = if grading is .Map(_) {
+            let tok = grading.non_null_field1("tokensUsed")
+            if tok.is_recorded() {
+                EvalValue.map([EvalMapEntry { key: "tokensUsed", value: move tok }])
+            } else {
+                .Unrecorded
+            }
+        } else {
+            .Unrecorded
+        }
+        grades.push(RawGradeInput {
+            name: .Some("overall")
+            grader: move grader
+            passed: top_pass
+            score: top_score
+            explanation: move top_reason
+            extras: move extras
+        })
+    }
+
+    let emitted: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    if grading.field1("componentResults").as_array() is .Some(comps) {
+        for idx in 0u64..comps.len() {
+            let comp: view EvalValue = comps.items.get(idx)
+            let assertion = comp.field1("assertion")
+            let grader = opt_string(assertion.field1("type"))
+            let metric_name = opt_string(assertion.field1("metric"))
+            let resolved_name: Option<str> = match metric_name {
+                .Some(mn) => {
+                    emitted.insert(mn.clone(), true)
+                    .Some(move mn)
+                }
+                .None => match grader {
+                    .Some(g) => .Some(g.clone())
+                    .None => .Some("assertion_${idx + 1u64}")
+                }
+            }
+            grades.push(RawGradeInput {
+                name: move resolved_name
+                grader: move grader
+                passed: opt_bool(comp.field1("pass"))
+                score: opt_float64(comp.field1("score"))
+                explanation: opt_string(comp.field1("reason"))
+            })
+        }
+    }
+
+    let named_val = first_recorded([row.non_null_field(["namedScores", "named_scores"]), grading.non_null_field1("namedScores")])
+    if named_val.as_map() is .Some(named) {
+        let indices = sorted_unique_eval_map_indices(named.view_of())
+        for i in 0u64..indices.len() {
+            let e: view EvalMapEntry = named.items.get(indices.items.get(i))
+            if emitted.contains_str(e.key) {
+                continue
+            }
+            if opt_float64(e.value) is .Some(s) {
+                grades.push(RawGradeInput { name: .Some(e.key.clone()), score: .Some(s) })
+            }
+        }
+    }
+    grades
+}
+
+priv fn extract_promptfoo_steps(resp: EvalValue, row: EvalValue) -> Vec<RawStepInput> {
+    let raw_calls_val = first_recorded([
+        resp.field(["toolCalls", "tool_calls", "functionCall"]),
+        row.field(["toolCalls", "tool_calls"]),
+    ])
+    if raw_calls_val.as_array() is .Some(raw_calls) {
+        if !raw_calls.is_empty() {
+            let steps: Vec<RawStepInput> = Vec.with_capacity<RawStepInput>(raw_calls.len())
+            for i in 0u64..raw_calls.len() {
+                let tc: view EvalValue = raw_calls.items.get(i)
+                let fn_obj = tc.field1("function")
+                steps.push(RawStepInput {
+                    source_step_id: clean_optional_id(opt_string(tc.field(["id", "tool_call_id"])))
+                    parent_step_id: clean_optional_id(opt_string(tc.field(["parent_step_id", "parentStepID", "parent_id", "parentId"])))
+                    turn_step_id: clean_optional_id(opt_string(tc.field(["turn_step_id", "turnStepID", "model_step_id", "modelStepID"])))
+                    ordinal: .Some(i)
+                    kind: .Some("tool")
+                    name: first_string([tc.field1("name"), fn_obj.field1("name")])
+                    input: first_recorded([tc.non_null_field(["arguments", "args", "input"]), fn_obj.non_null_field1("arguments")])
+                    output: tc.non_null_field(["output", "result"])
+                })
+            }
+            return steps
+        }
+    }
+
+    let turns_val = first_recorded([
+        resp.non_null_field(["turns", "messages"]),
+        row.non_null_field(["turns", "messages"]),
+        row.field1("metadata").non_null_field(["turns", "messages"]),
+    ])
+    let .Some(turns) = turns_val.as_array() else { return [] }
+    if turns.is_empty() {
+        return []
+    }
+
+    let has_assistant_tool_calls = false
+    let tool_outputs: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(eval_sip_key())
+    let tool_errors: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_sip_key())
+    for i in 0u64..turns.len() {
+        let msg: view EvalValue = turns.items.get(i)
+        if !(msg is .Map(_)) { continue }
+        let role = ascii_lower(deref_trim_opt(opt_string(msg.field(["role", "source"]))))
+        if role == "tool" {
+            if clean_optional_id(opt_string(msg.field(["tool_call_id", "toolCallId", "id"]))) is .Some(cid) {
+                let out = msg.non_null_field(["content", "output", "result"])
+                if out.is_recorded() {
+                    tool_outputs.insert(cid.clone(), move out)
+                }
+                if opt_string(msg.field1("error")) is .Some(em) {
+                    tool_errors.insert(cid.clone(), move em)
+                }
+            }
+            continue
+        }
+        if role == "assistant" || role == "model" || (role.is_empty() && msg.field(["toolCalls", "tool_calls"]).is_recorded()) {
+            if msg.field(["toolCalls", "tool_calls"]).as_array() is .Some(tcs) {
+                if !tcs.is_empty() {
+                    has_assistant_tool_calls = true
+                }
+            }
+        }
+    }
+    if !has_assistant_tool_calls {
+        return []
+    }
+
+    let steps: Vec<RawStepInput> = []
+    let ord: u64 = 0u64
+    for turn_idx in 0u64..turns.len() {
+        let msg: view EvalValue = turns.items.get(turn_idx)
+        if !(msg is .Map(_)) { continue }
+        let role = ascii_lower(deref_trim_opt(opt_string(msg.field(["role", "source"]))))
+        if role == "user" || role == "system" || role == "tool" {
+            continue
+        }
+        let tcs_opt = msg.field(["toolCalls", "tool_calls"]).as_array()
+        let has_tc = match tcs_opt { .Some(t) => !t.is_empty(), .None => false }
+        let content = msg.non_null_field(["content", "output", "text", "message"])
+        if !content.is_recorded() && !has_tc {
+            continue
+        }
+
+        let model_ord = ord
+        ord += 1u64
+        let model_local_key = "promptfoo:turn:${turn_idx}"
+        let msg_parent = clean_optional_id(opt_string(msg.field(["parent_step_id", "parentStepID", "parent_id", "parentId"])))
+        let model_name = opt_string(msg.field1("model"))
+        if model_name is .None {
+            model_name = opt_non_empty(extract_promptfoo_provider_label(row.field1("provider")))
+        }
+        steps.push(RawStepInput {
+            source_step_id: clean_optional_id(opt_string(msg.field(["source_step_id", "step_id", "id"])))
+            parent_step_id: msg_parent.clone()
+            local_key: model_local_key.clone()
+            ordinal: .Some(model_ord)
+            kind: .Some("model")
+            name: move model_name
+            output: move content
+        })
+
+        if tcs_opt is .Some(tcs) {
+            for j in 0u64..tcs.len() {
+                let tc: view EvalValue = tcs.items.get(j)
+                let tool_ord = ord
+                ord += 1u64
+                let fn_obj = tc.field1("function")
+                let name = first_string([tc.field1("name"), fn_obj.field1("name")])
+                let args = first_recorded([tc.non_null_field(["arguments", "args", "input"]), fn_obj.non_null_field1("arguments")])
+                let out = tc.non_null_field(["output", "result"])
+                let call_id = clean_optional_id(opt_string(tc.field(["id", "tool_call_id"])))
+                let err_msg: Option<str> = .None
+                if call_id is .Some(cid) {
+                    if !out.is_recorded() {
+                        if tool_outputs.get_cloned_str(cid) is .Some(to) {
+                            out = move to
+                        }
+                    }
+                    err_msg = tool_errors.get_cloned_str(cid)
+                }
+                let status: Option<str> = if err_msg is .Some(_) {
+                    .Some("error")
+                } else if out.is_recorded() {
+                    .Some("ok")
+                } else {
+                    .None
+                }
+                let exp_parent = clean_optional_id(opt_string(tc.field(["parent_step_id", "parentStepID", "parent_id", "parentId"])))
+                if exp_parent is .None {
+                    exp_parent = msg_parent.clone()
+                }
+                let exp_turn = clean_optional_id(opt_string(tc.field(["turn_step_id", "turnStepID", "model_step_id", "modelStepID"])))
+                let turn_local_key: str = if exp_turn is .None { model_local_key.clone() } else { "" }
+                steps.push(RawStepInput {
+                    source_step_id: move call_id
+                    parent_step_id: move exp_parent
+                    turn_step_id: move exp_turn
+                    turn_local_key: move turn_local_key
+                    ordinal: .Some(tool_ord)
+                    kind: .Some("tool")
+                    name: move name
+                    status: move status
+                    error_message: move err_msg
+                    input: move args
+                    output: move out
+                })
+            }
+        }
+    }
+    steps
+}
+
+pub fn extract_promptfoo_evaluation(
+    doc: EvalValue
+    config: EvalValue
+    summary: EvalValue
+    file_stem: str
+    eval_id: Option<str>
+) -> str {
+    if opt_string(doc.field1("description")) is .Some(s) { return s }
+    if opt_string(config.field1("description")) is .Some(s) { return s }
+    if opt_string(summary.field1("description")) is .Some(s) { return s }
+    let trimmed = file_stem.trim()
+    if !trimmed.is_empty() { return trimmed }
+    if eval_id is .Some(eid) { return eid.clone() }
+    "promptfoo"
+}
+
+pub fn extract_promptfoo_provider_label(provider: EvalValue) -> str {
+    if opt_string(provider) is .Some(s) { return s }
+    if provider is .Map(_) {
+        if first_string([provider.field1("label"), provider.field1("id")]) is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn extract_promptfoo_variant_label(
+    prompt_val: EvalValue
+    prompt_id_val: EvalValue
+    prompt_idx: Option<u64>
+    matched_idx: Option<u64>
+    prompt_metas: [PromptfooPromptMeta]
+) -> str {
+    if prompt_val is .Map(_) {
+        if first_string([prompt_val.field1("label"), prompt_val.field1("id")]) is .Some(s) {
+            return s
+        }
+    }
+    if matched_idx is .Some(mi) {
+        if !prompt_metas[mi].label.is_empty() {
+            return prompt_metas[mi].label.clone()
+        }
+    }
+    if opt_string(prompt_id_val) is .Some(s) { return s }
+    if matched_idx is .Some(mi) {
+        if !prompt_metas[mi].id.is_empty() {
+            return prompt_metas[mi].id.clone()
+        }
+    }
+    if prompt_idx is .Some(pi) {
+        if pi > 0u64 {
+            return "prompt_${pi}"
+        }
+    }
+    ""
+}
+
+priv fn extract_promptfoo_expected_target(test_case: EvalValue) -> EvalValue {
+    if !(test_case is .Map(_)) {
+        return .Unrecorded
+    }
+    let exp = test_case.non_null_field(["expected", "target"])
+    if exp.is_recorded() {
+        return exp
+    }
+    let .Some(assert_arr) = test_case.field1("assert").as_array() else { return .Unrecorded }
+    if assert_arr.is_empty() {
+        return .Unrecorded
+    }
+    if assert_arr.len() == 1u64 {
+        let val = assert_arr.items.get(0u64).non_null_field1("value")
+        if val.is_recorded() {
+            return val
+        }
+    }
+    test_case.field1("assert")
+}
+
+pub fn parse_promptfoo_prompts(prompts_val: EvalValue) -> Vec<PromptfooPromptMeta> {
+    let .Some(arr) = prompts_val.as_array() else { return [] }
+    let out: Vec<PromptfooPromptMeta> = Vec.with_capacity<PromptfooPromptMeta>(arr.len())
+    for i in 0u64..arr.len() {
+        let p: view EvalValue = arr.items.get(i)
+        let metrics = p.field1("metrics")
+        let in_tok: Option<u64> = .None
+        let out_tok: Option<u64> = .None
+        let tot_tok: Option<u64> = .None
+        let cost: Option<f64> = .None
+        let summary_grades: Vec<RawGradeInput> = []
+        if metrics is .Map(_) {
+            let tok = metrics.field1("tokenUsage")
+            in_tok = opt_uint64(tok.field(["prompt", "input"]))
+            out_tok = opt_uint64(tok.field(["completion", "output"]))
+            tot_tok = opt_uint64(tok.field1("total"))
+            cost = opt_float64(metrics.field(["cost", "totalCost"]))
+            if opt_float64(metrics.field1("score")) is .Some(sc) {
+                if is_finite_f64(sc) {
+                    summary_grades.push(RawGradeInput { name: .Some("score"), score: .Some(sc) })
+                }
+            }
+            if metrics.field1("namedScores").as_map() is .Some(named) {
+                let indices = sorted_unique_eval_map_indices(named.view_of())
+                for j in 0u64..indices.len() {
+                    let e: view EvalMapEntry = named.items.get(indices.items.get(j))
+                    if opt_float64(e.value) is .Some(sc) {
+                        if is_finite_f64(sc) {
+                            summary_grades.push(RawGradeInput { name: .Some(e.key.clone()), score: .Some(sc) })
+                        }
+                    }
+                }
+            }
+        }
+        out.push(PromptfooPromptMeta {
+            raw: deref_trim_opt(opt_string(p.field1("raw")))
+            label: deref_trim_opt(opt_string(p.field(["label", "display"])))
+            id: deref_trim_opt(opt_string(p.field1("id")))
+            provider: deref_trim_opt(opt_string(p.field1("provider")))
+            summary_grades: move summary_grades
+            input_tokens: in_tok
+            output_tokens: out_tok
+            total_tokens: tot_tok
+            cost: cost
+        })
+    }
+    out
+}
+
+pub fn extract_promptfoo_planned_cases(config: EvalValue) -> Vec<RawCaseInput> {
+    let .Some(tests) = config.field1("tests").as_array() else { return [] }
+    let cases: Vec<RawCaseInput> = Vec.with_capacity<RawCaseInput>(tests.len())
+    for i in 0u64..tests.len() {
+        let tc: view EvalValue = tests.items.get(i)
+        if !(tc is .Map(_)) { continue }
+        let case_id = first_string([tc.field1("metadata").field(["id", "case_id"]), tc.field1("id")])
+        let case_ord: Option<u64> = if case_id is .None { .Some(i) } else { .None }
+        cases.push(RawCaseInput {
+            source_case_id: clean_optional_id(case_id)
+            ordinal: case_ord
+            name: opt_string(tc.field(["description", "name"]))
+            input: tc.non_null_field1("vars")
+            target: extract_promptfoo_expected_target(tc)
+            metadata: tc.non_null_field1("metadata")
+        })
+    }
+    cases
+}
+
+pub fn extract_promptfoo_metadata(doc: EvalValue, summary: EvalValue) -> EvalValue {
+    let entries: Vec<EvalMapEntry> = []
+    let d = doc.non_null_field(["metadata", "author", "version"])
+    if d.is_recorded() { eval_map_set(mut entries, "document", move d) }
+    let st = summary.non_null_field1("stats")
+    if st.is_recorded() { eval_map_set(mut entries, "stats", move st) }
+    let ver = summary.non_null_field1("version")
+    if ver.is_recorded() { eval_map_set(mut entries, "schema_version", move ver) }
+    if entries.is_empty() { .Unrecorded } else { .Map(move entries) }
+}
+
+priv fn extract_promptfoo_legacy_table_rows(table_val: EvalValue) -> Vec<EvalValue> {
+    if !(table_val is .Map(_)) { return [] }
+    let head = table_val.field1("head")
+    let prompts = head.field1("prompts").as_array() ?? []
+    let var_names = head.field1("vars").as_array() ?? []
+    let .Some(body) = table_val.field1("body").as_array() else { return [] }
+    let out: Vec<EvalValue> = []
+    for test_idx in 0u64..body.len() {
+        let body_row: view EvalValue = body.items.get(test_idx)
+        let .Some(outputs) = body_row.field1("outputs").as_array() else { continue }
+        let vars_entries: Vec<EvalMapEntry> = []
+        if body_row.field1("vars").as_array() is .Some(var_vals) {
+            for v_idx in 0u64..var_vals.len() {
+                let k: str = if v_idx < var_names.len() {
+                    opt_string(var_names.items.get(v_idx)) ?? "var_${v_idx}"
+                } else {
+                    "var_${v_idx}"
+                }
+                eval_map_set(mut vars_entries, k, var_vals.items.get(v_idx).clone())
+            }
+        }
+        for p_idx in 0u64..outputs.len() {
+            let cell: view EvalValue = outputs.items.get(p_idx)
+            let .Some(row_entries) = cell.as_map() else { continue }
+            eval_map_set(mut row_entries, "testIdx", EvalValue.int64(test_idx.to_i64()))
+            eval_map_set(mut row_entries, "promptIdx", EvalValue.int64(p_idx.to_i64()))
+            if !vars_entries.is_empty() && !cell.field1("vars").is_recorded() {
+                eval_map_set(mut row_entries, "vars", EvalValue.map(vars_entries.clone()))
+            }
+            let tc = body_row.non_null_field1("test")
+            if tc.is_recorded() && !cell.field1("testCase").is_recorded() {
+                eval_map_set(mut row_entries, "testCase", move tc)
+            }
+            if p_idx < prompts.len() {
+                let p: view EvalValue = prompts.items.get(p_idx)
+                if !cell.field1("provider").is_recorded() {
+                    let prov = p.non_null_field1("provider")
+                    if prov.is_recorded() {
+                        eval_map_set(mut row_entries, "provider", move prov)
+                    }
+                }
+                if !cell.field1("prompt").is_recorded() {
+                    eval_map_set(mut row_entries, "prompt", p.to_owned())
+                }
+            }
+            if !cell.field1("response").is_recorded() {
+                let text = cell.non_null_field1("text")
+                if text.is_recorded() {
+                    eval_map_set(mut row_entries, "response", EvalValue.map([EvalMapEntry { key: "output", value: move text }]))
+                }
+            }
+            if !cell.field1("success").is_recorded() {
+                let pass = cell.non_null_field1("pass")
+                if pass.is_recorded() {
+                    eval_map_set(mut row_entries, "success", move pass)
+                }
+            }
+            out.push(EvalValue.map(move row_entries))
+        }
+    }
+    out
+}
+
+pub fn build_promptfoo_header_only_batches(
+    evaluation: str
+    eval_id: Option<str>
+    source_path: Option<str>
+    config: EvalValue
+    meta: EvalValue
+    obs: u64
+    created_nanos: Option<u64>
+    prompt_metas: [PromptfooPromptMeta]
+    planned_cases: Vec<RawCaseInput>
+) -> Vec<RawEvalBatch> {
+    if prompt_metas.len == 0u64 {
+        return [RawEvalBatch {
+            evaluation: evaluation.clone()
+            name: evaluation.clone()
+            source: "promptfoo"
+            source_eval_id: eval_id.clone()
+            source_path: source_path.clone()
+            config: config.clone()
+            metadata: meta.clone()
+            observed_timestamp: obs
+            start_time: created_nanos
+            cases: planned_cases.clone()
+        }]
+    }
+    let multi = prompt_metas.len > 1u64
+    let batches: Vec<RawEvalBatch> = Vec.with_capacity<RawEvalBatch>(prompt_metas.len)
+    for i in 0u64..prompt_metas.len {
+        let pm = prompt_metas[i]
+        let variant = if !pm.label.is_empty() { pm.label.clone() } else { pm.id.clone() }
+        let key = PromptfooGroupKey { model: pm.provider.clone(), prompt_variant: variant.clone() }
+        let suffix = format_promptfoo_group_suffix(key, multi)
+        let exp_name = if suffix.is_empty() { evaluation.clone() } else { "${evaluation} (${suffix})" }
+        let cost_curr: Option<str> = if pm.cost is .Some(_) { .Some("USD") } else { .None }
+        batches.push(RawEvalBatch {
+            evaluation: evaluation.clone()
+            name: move exp_name
+            source: "promptfoo"
+            source_eval_id: eval_id.clone()
+            source_path: source_path.clone()
+            model: opt_non_empty(pm.provider)
+            prompt_variant: opt_non_empty(variant)
+            config: config.clone()
+            metadata: meta.clone()
+            observed_timestamp: obs
+            start_time: created_nanos
+            cases: planned_cases.clone()
+            summary_grades: pm.summary_grades.clone()
+            input_tokens: pm.input_tokens
+            output_tokens: pm.output_tokens
+            total_tokens: pm.total_tokens
+            cost: pm.cost
+            cost_currency: move cost_curr
+        })
+    }
+    batches
+}
+
+pub fn build_promptfoo_grouped_batches(
+    evaluation: str
+    eval_id: Option<str>
+    source_path: Option<str>
+    config: EvalValue
+    meta: EvalValue
+    obs: u64
+    created_nanos: Option<u64>
+    prompt_metas: [PromptfooPromptMeta]
+    planned_cases: Vec<RawCaseInput>
+    order: Vec<PromptfooGroupKey>
+    move groups: Vec<Vec<RawResultInput>>
+) -> Vec<RawEvalBatch> {
+    let providers: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    let distinct_providers: u64 = 0u64
+    for i in 0u64..order.len() {
+        let m: view str = order.items.get(i).model
+        if !m.is_empty() && !providers.contains_str(m) {
+            providers.insert(m.to_owned(), true)
+            distinct_providers += 1u64
+        }
+    }
+    let multi = order.len() > 1u64
+    let batches: Vec<RawEvalBatch> = Vec.with_capacity<RawEvalBatch>(order.len())
+    for i in 0u64..order.len() {
+        let key: view PromptfooGroupKey = order.items.get(i)
+        let suffix = format_promptfoo_group_suffix(key, multi)
+        let exp_name = if suffix.is_empty() { evaluation.clone() } else { "${evaluation} (${suffix})" }
+        let res_list = std.mem.replace(mut groups[i], [])
+        let batch = RawEvalBatch {
+            evaluation: evaluation.clone()
+            name: move exp_name
+            source: "promptfoo"
+            source_eval_id: eval_id.clone()
+            source_path: source_path.clone()
+            model: opt_non_empty(key.model)
+            prompt_variant: opt_non_empty(key.prompt_variant)
+            config: config.clone()
+            metadata: meta.clone()
+            observed_timestamp: obs
+            start_time: created_nanos
+            cases: planned_cases.clone()
+            results: move res_list
+        }
+        apply_promptfoo_meta_to_header(mut batch, key, prompt_metas, distinct_providers)
+        batches.push(move batch)
+    }
+    batches
+}
+
+priv fn promptfoo_variant_matches(pm: PromptfooPromptMeta, variant: str) -> bool {
+    if !pm.label.is_empty() && pm.label == variant { return true }
+    if !pm.id.is_empty() && pm.id == variant { return true }
+    pm.label.is_empty() && pm.id.is_empty() && variant.is_empty()
+}
+
+priv fn apply_matched_promptfoo_meta(mut batch: RawEvalBatch, pm: PromptfooPromptMeta) {
+    if !pm.summary_grades.is_empty() {
+        batch.summary_grades = pm.summary_grades.clone()
+    }
+    batch.input_tokens = pm.input_tokens
+    batch.output_tokens = pm.output_tokens
+    batch.total_tokens = pm.total_tokens
+    if pm.cost is .Some(c) {
+        if is_finite_f64(c) {
+            batch.cost = .Some(c)
+            batch.cost_currency = .Some("USD")
+        }
+    }
+}
+
+pub fn apply_promptfoo_meta_to_header(
+    mut batch: RawEvalBatch
+    key: PromptfooGroupKey
+    prompt_metas: [PromptfooPromptMeta]
+    distinct_providers: u64
+) {
+    for i in 0u64..prompt_metas.len {
+        let pm = prompt_metas[i]
+        if !pm.provider.is_empty() && pm.provider == key.model && promptfoo_variant_matches(pm, key.prompt_variant) {
+            apply_matched_promptfoo_meta(mut batch, pm)
+            return
+        }
+    }
+    if distinct_providers > 1u64 {
+        return
+    }
+    for i in 0u64..prompt_metas.len {
+        let pm = prompt_metas[i]
+        if pm.provider.is_empty() && promptfoo_variant_matches(pm, key.prompt_variant) {
+            apply_matched_promptfoo_meta(mut batch, pm)
+            return
+        }
+    }
+}
+
+pub fn format_promptfoo_group_suffix(key: PromptfooGroupKey, multi: bool) -> str {
+    if !multi { return "" }
+    if !key.model.is_empty() && !key.prompt_variant.is_empty() && key.model != key.prompt_variant {
+        return "${key.model} / ${key.prompt_variant}"
+    }
+    if !key.model.is_empty() { return key.model.clone() }
+    key.prompt_variant.clone()
+}

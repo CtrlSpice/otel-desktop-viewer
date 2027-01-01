@@ -1,0 +1,158 @@
+namespace store
+
+priv fn test_ddl_dir_eval() -> str {
+    "../desktopexporter/internal/store/queries/ddl"
+}
+
+test "evals store: ingest, idempotent re-ingest, partial update inheritance, annotations, and delete" {
+    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        let policy = redaction.Policy.default()?
+        let cfg_val = eval_import.decode_json_str_eval_value("{\"temp\":0.2}")?
+        let raw1 = eval_import.RawEvalBatch {
+            evaluation: "math-bench"
+            name: "run-1"
+            source: "generic"
+            source_eval_id: .Some("exp-1")
+            model: .Some("gpt-4")
+            observed_timestamp: 1_700_000_000_000_000_000u64
+            config: move cfg_val
+            summary_grades: [
+                eval_import.RawGradeInput {
+                    name: .Some("overall")
+                    grader: .Some("agg")
+                    score: .Some(0.9)
+                    passed: .Some(true)
+                }
+            ]
+            results: [
+                eval_import.RawResultInput {
+                    case_input: eval_import.RawCaseInput {
+                        source_case_id: .Some("case-1")
+                        input: .String("What is 2+2? Bearer secret-123")
+                        target: .String("4")
+                    }
+                    output: .String("4")
+                    status: .Some("passed")
+                    grades: [
+                        eval_import.RawGradeInput {
+                            name: .Some("exact")
+                            score: .Some(1.0)
+                            passed: .Some(true)
+                        }
+                    ]
+                    steps: [
+                        eval_import.RawStepInput {
+                            source_step_id: .Some("s1")
+                            ordinal: .Some(0u64)
+                            kind: .Some("model")
+                            name: .Some("gpt-4")
+                            input: .String("2+2")
+                            output: .String("4")
+                        },
+                        eval_import.RawStepInput {
+                            source_step_id: .Some("s2")
+                            parent_step_id: .Some("s1")
+                            ordinal: .Some(1u64)
+                            kind: .Some("tool")
+                            name: .Some("calc")
+                            output: .String("4")
+                        },
+                    ]
+                },
+                eval_import.RawResultInput {
+                    case_input: eval_import.RawCaseInput { source_case_id: .Some("bad"), input: .String("bad") }
+                    grades: [eval_import.RawGradeInput { name: .Some("g"), score: .Some(eval_import.make_nan_f64()) }]
+                },
+            ]
+        }
+        let prep1 = eval_import.prepare_eval_batch(
+            policy
+            eval_import.UnredactedEvalBatch.wrap(raw1.clone())
+            1_700_000_000_000_000_000u64
+            redaction.IngestBudget.default()
+        )?
+        let prep_dup = eval_import.prepare_eval_batch(
+            policy
+            eval_import.UnredactedEvalBatch.wrap(move raw1)
+            1_700_000_000_000_000_000u64
+            redaction.IngestBudget.default()
+        )?
+        let exp_uuid = prep1.experiment().id().to_uuid()
+        let exp_target = eval_import.AnnotationTarget.new(.Experiment, "", exp_uuid)?
+        let case_target = eval_import.AnnotationTarget.new(.Case, "math-bench", "case-1")?
+        let t1 = eval_import.seal_eval_tag(policy, eval_import.UnredactedEvalTag.from_str("Baseline Bearer secret-99"))?
+        let t2 = eval_import.seal_eval_tag(policy, eval_import.UnredactedEvalTag.from_str("Flaky"))?
+        let note = eval_import.seal_eval_note(policy, eval_import.UnredactedEvalNote.from_str("  Needs triage  "))?
+        let rem = eval_import.seal_eval_tag_removal(policy, eval_import.UnredactedEvalTag.from_str("Flaky"))?
+        let clr = eval_import.seal_eval_note(policy, eval_import.UnredactedEvalNote.from_str("   "))?
+
+        let s = Store.open_memory(test_ddl_dir_eval())?
+        let body_res: Result<(), Error> = try {
+            let out1 = s.ingest_eval_batch(move prep1)?
+            assert out1.written_records == 1u64
+            assert out1.written_results == 1u64
+            assert out1.rejected_results == 1u64
+            assert out1.skipped_unchanged == 0u64
+
+            assert store_query_u64(s, "select count(*) from eval_experiments")? == .Some(1u64)
+            assert store_query_u64(s, "select count(*) from eval_cases")? == .Some(1u64)
+            assert store_query_u64(s, "select count(*) from eval_results")? == .Some(1u64)
+            assert store_query_u64(s, "select count(*) from eval_grades")? == .Some(2u64)
+            assert store_query_u64(s, "select count(*) from eval_step_rows")? == .Some(2u64)
+            assert store_query_u64(s, "select count(*) from eval_step_payloads")? == .Some(2u64)
+            assert store_query_u64(s, "select occurrences from ingest_rejections where signal = 'evals' and kind = 'eval_refused'")? == .Some(1u64)
+            assert (store_query_u64(s, "select count(*) from search_owners where signal = 'experiment'")? ?? 0u64) >= 6u64
+            assert (store_query_u64(s, "select count(*) from search_token_postings where signal = 5")? ?? 0u64) > 0u64
+
+            // Re-ingest exact same batch: must skip unchanged and write 0 new records!
+            let out_dup = s.ingest_eval_batch(move prep_dup)?
+            assert out_dup.written_records == 0u64
+            assert out_dup.written_results == 0u64
+            assert out_dup.skipped_unchanged == 1u64
+
+            // Record container failure
+            s.record_eval_container_failure(2u64)?
+            assert store_query_u64(s, "select occurrences from ingest_rejections where signal = 'evals' and kind = 'eval_container_invalid'")? == .Some(2u64)
+
+            // Annotations
+            let add1 = s.add_eval_tag(exp_target, t1)?
+            assert add1.tags.len() == 1u64
+            assert add1.tags.items.get(0u64) == "baseline ****"
+
+            let add2 = s.add_eval_tag(case_target, t2)?
+            assert add2.tags.len() == 1u64
+            assert add2.tags.items.get(0u64) == "flaky"
+
+            let listed = s.list_eval_tags("math-bench")?
+            assert listed.len() == 2u64
+
+            let nres = s.set_eval_note(exp_target, note)?
+            assert nres.note == "Needs triage"
+            assert store_query_u64(s, "select count(*) from eval_notes")? == .Some(1u64)
+
+            let rem_res = s.remove_eval_tag(case_target, rem)?
+            assert rem_res.tags.is_empty()
+
+            let clr_res = s.set_eval_note(exp_target, clr)?
+            assert clr_res.note.is_empty()
+            assert store_query_u64(s, "select count(*) from eval_notes")? == .Some(0u64)
+
+            // Delete experiment run atomically cleans up records, steps, experiment tags, search_owners, token postings!
+            let deleted = s.delete_eval_run(exp_uuid)?
+            assert deleted
+            let deleted_again = s.delete_eval_run(exp_uuid)?
+            assert !deleted_again
+            assert store_query_u64(s, "select count(*) from eval_records")? == .Some(0u64)
+            assert store_query_u64(s, "select count(*) from eval_step_rows")? == .Some(0u64)
+            assert store_query_u64(s, "select count(*) from eval_step_payloads")? == .Some(0u64)
+            assert store_query_u64(s, "select count(*) from eval_tags where scope_kind = 'experiment'")? == .Some(0u64)
+            assert store_query_u64(s, "select count(*) from search_owners where signal = 'experiment'")? == .Some(0u64)
+            assert store_query_u64(s, "select count(*) from search_token_postings where signal = 5")? == .Some(0u64)
+        }
+        Store.close(move s)
+        match body_res {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+    }
+}

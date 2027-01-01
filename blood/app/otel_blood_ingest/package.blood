@@ -10,8 +10,10 @@ Package {
         Dep { name: "metrics_math" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
+        Dep { name: "eval_import" }
         Dep { name: "store", allow_ffi: true }
         Dep { name: "session", allow_ffi: true }
+        Dep { name: "eval_import_io", allow_ffi: true, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "query", allow_ffi: true }
         Dep { name: "coalescer", allow_ffi: true }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

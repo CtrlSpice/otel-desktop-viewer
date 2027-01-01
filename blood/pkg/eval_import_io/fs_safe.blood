@@ -1,0 +1,311 @@
+namespace eval_import_io
+
+pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000u64
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 134_217_728u64 // 128 MiB
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 536_870_912u64 // 512 MiB
+pub const MAX_HARBOR_VISITED_NODES: u64 = 50_000u64
+pub const MAX_HARBOR_ARTIFACT_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_HARBOR_REWARD_DETAILS_BYTES: u64 = 1_048_576u64 // 1 MiB
+pub const MAX_HARBOR_TOTAL_ARTIFACT_BYTES: u64 = 536_870_912u64 // 512 MiB
+pub const MAX_HARBOR_BATCH_RAW_BYTES: u64 = 16_777_216u64 // 16 MiB
+pub const MAX_HARBOR_BATCH_DECODED_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_HARBOR_TRIAL_DECODED_BYTES: u64 = 268_435_456u64 // 256 MiB
+pub const MAX_HARBOR_TRIAL_BATCH_COUNT: u64 = 64u64
+pub const MAX_SINGLE_JSON_FILE_BYTES: u64 = 268_435_456u64 // 256 MiB
+pub const MAX_JSONL_LINE_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_PARQUET_UNCOMPRESSED_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+pub const MAX_PARQUET_COLUMNS: u64 = 2_048u64
+pub const MAX_PARQUET_FOOTER_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_INSPECT_SQLITE_ATTACHMENT_ROWS: u64 = 50_000u64
+pub const MAX_INSPECT_SQLITE_ATTACHMENT_BYTES: u64 = 33_554_432u64 // 32 MiB
+pub const MAX_INSPECT_SQLITE_EVENT_ROWS: u64 = 200_000u64
+pub const MAX_INSPECT_SQLITE_EVENT_BYTES: u64 = 134_217_728u64 // 128 MiB
+pub const MAX_ARCHIVE_ATTACHMENT_EXP_BYTES: i64 = 268_435_456i64 // 256 MiB
+
+/// Error type for filesystem, archive, SQLite, Parquet, and storage failures during evaluation import.
+@derive(Eq, Show)
+pub enum IoImportError {
+    InvalidContainer { message: str, already_recorded: bool = false }
+    BudgetExceeded { message: str }
+    Storage { message: str }
+}
+
+pub fn IoImportError.message(e: IoImportError) -> str {
+    match e {
+        .InvalidContainer { message, .. } => message.clone()
+        .BudgetExceeded { message } => message.clone()
+        .Storage { message } => message.clone()
+    }
+}
+
+pub fn IoImportError.is_container_error(e: IoImportError) -> bool {
+    e is .InvalidContainer { .. }
+}
+
+pub fn IoImportError.is_already_recorded(e: IoImportError) -> bool {
+    match e {
+        .InvalidContainer { already_recorded, .. } => already_recorded
+        _ => false
+    }
+}
+
+priv fn from_eval_err(e: eval_import.ImportError) -> IoImportError {
+    match e {
+        .BudgetExceeded { message } => .BudgetExceeded { message: message.clone() }
+        other => .InvalidContainer { message: other.message(), already_recorded: false }
+    }
+}
+
+priv fn io_container_err(msg: str) -> IoImportError {
+    .InvalidContainer { message: msg.clone(), already_recorded: false }
+}
+
+priv fn mod_time_nanos(ts: std.time.Timestamp) -> u64 {
+    if ts.ns > 0i64 { ts.ns.to_u64() } else { 0u64 }
+}
+
+priv fn eval_io_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x61u8, 0x2du8, 0x9eu8, 0x47u8, 0x13u8, 0x8bu8, 0x5cu8, 0x04u8,
+        0xd2u8, 0x79u8, 0x3au8, 0xf1u8, 0x48u8, 0x62u8, 0xc5u8, 0xe7u8,
+    ])
+}
+
+/// Validates path, rejects symlinks and non-regular files via `lstat` + `open(ReadNonBlockNoFollow)`
+/// + `stat_fd` identity verification (matching Go `openRegularFile`).
+priv fn open_regular_file(
+    raw_path: str
+) -> (std.os.Fd, std.sys.Stat, str) needs { std.sys.Fs } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    let linfo = std.sys.Fs.lstat(cleaned) catch {
+        e => fail io_container_err("lstat ${cleaned}: ${e}")
+    }
+    if !(linfo.kind is .File) {
+        fail io_container_err("${cleaned} is not a regular file")
+    }
+    let abs_path = std.path.resolve(cleaned) catch { std.sys.IoError { .. } => cleaned.clone() }
+    let fd = std.sys.Fs.open(cleaned, .ReadNonBlockNoFollow) catch {
+        e => fail io_container_err("open ${cleaned}: ${e}")
+    }
+    let finfo_res = try { std.sys.Fs.stat_fd(fd)? }
+    let finfo = match finfo_res {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_container_err("stat ${cleaned}: ${e}")
+        }
+        .Ok(st) => st
+    }
+    if !(finfo.kind is .File) || linfo.file_id() != finfo.file_id() {
+        std.sys.Fs.close_quiet(move fd)
+        fail io_container_err("file changed during open: ${cleaned}")
+    }
+    (move fd, finfo, move abs_path)
+}
+
+/// Reads up to `max_len` bytes starting at `at` from an open descriptor.
+priv fn read_fd_slice_at(
+    fd: std.os.Fd
+    at: u64
+    max_len: u64
+) -> Vec<u8> needs { std.sys.Fs } fails { IoImportError } {
+    let out = std.bytes.Bytes.with_capacity(if max_len > 65_536u64 { 65_536u64 } else { max_len })
+    let off = at
+    let rem = max_len
+    while rem > 0u64 {
+        let step = if rem > 65_536u64 { 65_536u64 } else { rem }
+        let chunk = std.bytes.Bytes.with_capacity(step)
+        let n = std.sys.Fs.read_at(fd, off, step, mut chunk) catch {
+            e => fail io_container_err("read_at failed: ${e}")
+        }
+        if n == 0u64 {
+            break
+        }
+        out.push_bytes(chunk.view_of())
+        off += n
+        rem -= n
+    }
+    out.view_of().to_vec()
+}
+
+/// Reads an entire regular file bounded by `max_bytes`, rejecting symlinks and oversized files.
+pub fn read_regular_file_bounded(
+    raw_path: str
+    max_bytes: u64
+) -> (Vec<u8>, std.sys.Stat) needs { std.sys.Fs } fails { IoImportError } {
+    let (fd, info, _abs) = open_regular_file(raw_path)?
+    if info.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        fail io_container_err("${raw_path} exceeds ${max_bytes} bytes")
+    }
+    let data_res = try { read_fd_slice_at(fd, 0u64, max_bytes + 1u64)? }
+    std.sys.Fs.close_quiet(move fd)
+    let data = match data_res {
+        .Err(e) => fail e
+        .Ok(d) => move d
+    }
+    if data.len() > max_bytes {
+        fail io_container_err("${raw_path} exceeds ${max_bytes} bytes")
+    }
+    (move data, info)
+}
+
+/// Exact port of Go `checkPreDetectFileBounds`.
+pub fn check_pre_detect_file_bounds(
+    raw_path: str
+) needs { std.sys.Fs } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    let info = std.sys.Fs.lstat(cleaned) catch {
+        e => fail io_container_err("lstat ${cleaned}: ${e}")
+    }
+    if info.kind is .Symlink {
+        fail io_container_err("symlink ${cleaned} is not supported")
+    }
+    if info.kind is .Dir {
+        return
+    }
+    if !(info.kind is .File) {
+        fail io_container_err("${cleaned} is not a regular file or directory")
+    }
+    if info.len <= MAX_SINGLE_JSON_FILE_BYTES {
+        return
+    }
+    let ext = eval_import.lowercase_ext(cleaned)
+    if ext == ".eval" || ext == ".parquet" || ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" || ext == ".jsonl" || ext == ".ndjson" {
+        return
+    }
+    let (fd, _finfo, _abs) = open_regular_file(cleaned)?
+    let head_res = try { read_fd_slice_at(fd, 0u64, 32u64)? }
+    std.sys.Fs.close_quiet(move fd)
+    let head = match head_res {
+        .Err(e) => fail e
+        .Ok(h) => move h
+    }
+    if eval_import.has_sqlite_magic(head.view_of())
+        || eval_import.has_parquet_magic(head.view_of())
+        || eval_import.has_zip_magic(head.view_of())
+    {
+        return
+    }
+    fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
+}
+
+/// Exact port of Go `DetectPathFormat`.
+pub fn detect_path_format(
+    raw_path: str
+) -> eval_import.SourceFormat needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    let info = std.sys.Fs.lstat(cleaned) catch {
+        e => fail io_container_err("lstat ${cleaned}: ${e}")
+    }
+    if info.kind is .Symlink {
+        fail io_container_err("symlink ${cleaned} is not supported")
+    }
+    if info.kind is .Dir {
+        return .HarborDir
+    }
+    if !(info.kind is .File) {
+        fail io_container_err("${cleaned} is not a regular file or directory")
+    }
+
+    let ext = eval_import.lowercase_ext(cleaned)
+    let (fd, finfo, abs_path) = open_regular_file(cleaned)?
+    let head_res = try { read_fd_slice_at(fd, 0u64, 32u64)? }
+    let head = match head_res {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+        .Ok(h) => move h
+    }
+
+    // 1. SQLite magic or explicit SQLite extension.
+    if eval_import.has_sqlite_magic(head.view_of()) {
+        std.sys.Fs.close_quiet(move fd)
+        return detect_sqlite_format(abs_path)?
+    }
+    if ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" {
+        std.sys.Fs.close_quiet(move fd)
+        fail io_container_err("${cleaned} does not have a valid SQLite header")
+    }
+
+    // 2. Parquet magic or explicit .parquet extension.
+    if eval_import.has_parquet_magic(head.view_of()) || ext == ".parquet" {
+        std.sys.Fs.close_quiet(move fd)
+        return .Parquet
+    }
+
+    // 3. Inspect .eval archive or ZIP magic.
+    if ext == ".eval" || eval_import.has_zip_magic(head.view_of()) {
+        std.sys.Fs.close_quiet(move fd)
+        return .InspectArchive
+    }
+
+    // 4. Streaming JSON / JSONL inspection.
+    if ext != ".jsonl" && ext != ".ndjson" && finfo.len > MAX_SINGLE_JSON_FILE_BYTES {
+        std.sys.Fs.close_quiet(move fd)
+        fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
+    }
+
+    // For JSONL/NDJSON read the first line bounded (64 MiB) + check for second line;
+    // for single JSON files read bounded up to MAX_SINGLE_JSON_FILE_BYTES.
+    let cap: u64 = if ext == ".jsonl" || ext == ".ndjson" {
+        MAX_JSONL_LINE_BYTES
+    } else {
+        MAX_SINGLE_JSON_FILE_BYTES
+    }
+    let sniff_res: Result<eval_import.SourceFormat, IoImportError> = try {
+        if ext == ".jsonl" || ext == ".ndjson" {
+            let line = read_first_non_empty_jsonl_line(fd, MAX_JSONL_LINE_BYTES)?
+            eval_import.detect_json_bytes_format(line.view_of(), ext) catch { e => fail from_eval_err(e) }
+        } else {
+            let body = read_fd_slice_at(fd, 0u64, cap + 1u64)?
+            if body.len() > cap {
+                fail io_container_err("${raw_path} exceeds ${cap} bytes")
+            }
+            eval_import.detect_json_bytes_format(body.view_of(), ext) catch { e => fail from_eval_err(e) }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let fmt = match sniff_res {
+        .Err(e) => fail e
+        .Ok(f) => f
+    }
+    if (fmt == .PromptfooJSON || fmt == .InspectJSON || fmt == .HarborFile) && finfo.len > MAX_SINGLE_JSON_FILE_BYTES {
+        fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
+    }
+    fmt
+}
+
+priv fn read_first_non_empty_jsonl_line(
+    fd: std.os.Fd
+    max_line_bytes: u64
+) -> Vec<u8> needs { std.sys.Fs } fails { IoImportError } {
+    let reader = new_fd_line_reader()
+    let first = true
+    loop {
+        let (line_opt, overflowed) = fd_line_reader_next(fd, mut reader, max_line_bytes, true)?
+        if overflowed {
+            fail io_container_err("JSONL line exceeds ${max_line_bytes} bytes")
+        }
+        let .Some(raw_line) = line_opt else {
+            fail io_container_err("empty JSONL input")
+        }
+        let slice = if first {
+            first = false
+            eval_import.strip_utf8_bom(raw_line.view_of())
+        } else {
+            raw_line.view_of()
+        }
+        let has_non_ws = false
+        for i in 0u64..slice.len {
+            let c = slice[i]
+            if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+                has_non_ws = true
+                break
+            }
+        }
+        if has_non_ws {
+            return slice.to_vec()
+        }
+    }
+}

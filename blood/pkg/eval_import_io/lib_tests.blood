@@ -1,0 +1,281 @@
+namespace eval_import_io
+
+priv fn write_file_str(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: [u8] = text
+    std.sys.Fs.write(path, b.to_vec())?
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.time.wall_ns()
+    let dir = "/tmp/blood_eval_io_${tag}_${now}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+test "eval_import_io: generic json, jsonl, promptfoo sqlite, inspect sqlite, harbor dir, parquet, and symlink rejection" {
+    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        let dir = make_temp_dir("e2e")?
+        let policy = redaction.Policy.default()?
+        let coord = session.Coordinator.open_pinned(":memory:", "../desktopexporter/internal/store/queries/ddl")?
+
+        let body: Result<(), IoImportError> = try {
+            // 1. Generic JSONL with valid row + sibling malformed line
+            let jsonl_p = std.path.join(dir, "gen.jsonl")
+            write_file_str(jsonl_p, "{\"evaluation\":\"jl\",\"case_id\":\"c1\",\"input\":\"hi\",\"output\":\"yo\",\"score\":1.0}\n{not valid json\n") catch {
+                e => fail io_container_err("write gen.jsonl: ${e}")
+            }
+            let sum_jl = import_path(coord, jsonl_p, policy, ImportOptions {})?
+            assert sum_jl.format == .GenericJSONL
+            assert sum_jl.written_results == 1u64
+            assert sum_jl.rejected_results == 1u64
+
+            // 2. Promptfoo SQLite (created natively via bsqlite!)
+            let pf_db_p = std.path.join(dir, "promptfoo.db")
+            let pf_scratch = std.path.join(dir, "pf_scratch")
+            let pf_db = bsqlite.Database.open_writer(pf_db_p, pf_scratch) catch {
+                e => fail io_container_err("create promptfoo.db: ${bsqlite.error_text(e)}")
+            }
+            let pf_setup: Result<(), IoImportError> = try {
+                let _ = pf_db.exec("create table evals (id text primary key, created_at integer, description text, config text, prompts text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = pf_db.exec("create table eval_results (id text, eval_id text, prompt_idx integer, test_idx integer, prompt_id text, provider text, test_case text, response text, success integer, score real, latency_ms real)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = pf_db.exec("insert into evals values ('pf-sql-1', 1700000000000, 'pf-sqlite-bench', '{}', '[]')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = pf_db.exec("insert into eval_results values ('r1', 'pf-sql-1', 0, 0, 'p0', 'openai:gpt-4', '{\"vars\":{\"q\":\"1+1\"}}', '{\"output\":\"2\"}', 1, 1.0, 25.0)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+            }
+            bsqlite.Database.close(move pf_db)
+            match pf_setup { .Err(e) => fail e, .Ok(_) => {} }
+
+            let sum_pf = import_path(coord, pf_db_p, policy, ImportOptions {})?
+            assert sum_pf.format == .PromptfooSQLite
+            assert sum_pf.written_results == 1u64
+
+            // 3. Inspect SQLite (created natively via bsqlite!)
+            let insp_db_p = std.path.join(dir, "inspect.db")
+            let insp_scratch = std.path.join(dir, "insp_scratch")
+            let insp_db = bsqlite.Database.open_writer(insp_db_p, insp_scratch) catch {
+                e => fail io_container_err("create inspect.db: ${bsqlite.error_text(e)}")
+            }
+            let insp_setup: Result<(), IoImportError> = try {
+                let _ = insp_db.exec("create table eval (data text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = insp_db.exec("create table attachments (id text, content text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = insp_db.exec("create table samples (id text, epoch integer, input text, target text, output text, scores text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = insp_db.exec("insert into eval values ('{\"eval_id\":\"isql-1\",\"task\":\"inspect-sql-bench\",\"model\":\"claude\"}')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = insp_db.exec("insert into attachments values ('att1', 'Resolved prompt')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = insp_db.exec("insert into samples values ('s1', 1, 'attachment://att1', 'ok', '{\"completion\":\"ok\"}', '{\"exact\":{\"value\":\"C\"}}')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+            }
+            bsqlite.Database.close(move insp_db)
+            match insp_setup { .Err(e) => fail e, .Ok(_) => {} }
+
+            let sum_insp = import_path(coord, insp_db_p, policy, ImportOptions {})?
+            assert sum_insp.format == .InspectSQLite
+            assert sum_insp.written_results == 1u64
+
+            // 4. Harbor single-trial directory
+            let hdir = std.path.join(dir, "harbor_run")
+            let vdir = std.path.join(hdir, "verifier")
+            std.sys.Fs.make_dir_all(vdir) catch { e => fail io_container_err("mkdir harbor: ${e}") }
+            write_file_str(std.path.join(hdir, "result.json"), "{\"trial_name\":\"t1\",\"task_name\":\"fix\",\"agent_info\":{\"name\":\"swe\",\"model_info\":{\"name\":\"gpt-4\"}}}") catch { e => fail io_container_err("${e}") }
+            write_file_str(std.path.join(vdir, "reward.txt"), "1.0") catch { e => fail io_container_err("${e}") }
+            let sum_h = import_path(coord, hdir, policy, ImportOptions {})?
+            assert sum_h.format == .HarborDir
+            assert sum_h.written_results == 1u64
+
+            // 5. Parquet file with glob character '*' in filename (verifies file_globbing=false + Thrift footer!)
+            let pq_p = std.path.join(dir, "eval*glob.parquet")
+            let pq_db = duckdb_sys.Database.open_memory() catch { e => fail io_container_err(e.message) }
+            let pq_conn_res = try { duckdb_sys.Connection.connect(pq_db)? }
+            let pq_conn = match pq_conn_res {
+                .Err(e) => { duckdb_sys.Database.close(move pq_db); fail io_container_err(e.message) }
+                .Ok(c) => move c
+            }
+            let pq_esc = sql_escape_single_quotes(pq_p)
+            let pq_w = try {
+                pq_conn.exec("copy (select 'pq-bench' as evaluation, 'c1' as case_id, 'prompt' as input, 'ans' as output, 0.9::double as score, {'k': 'v'} as metadata) to '${pq_esc}' (format parquet)")?
+            }
+            duckdb_sys.Connection.disconnect(move pq_conn)
+            duckdb_sys.Database.close(move pq_db)
+            match pq_w { .Err(e) => fail io_container_err(e.message), .Ok(_) => {} }
+
+            let sum_pq = import_path(coord, pq_p, policy, ImportOptions {})?
+            assert sum_pq.format == .Parquet
+            assert sum_pq.written_results == 1u64
+
+            // 6. Symlink rejected upfront
+            let sym_p = std.path.join(dir, "link.jsonl")
+            std.sys.Fs.symlink(jsonl_p, sym_p) catch { e => fail io_container_err("symlink: ${e}") }
+            assert (try import_path(coord, sym_p, policy, ImportOptions {})) is .Err(_)
+
+            // 7. OTLP JSON rejected upfront
+            let otlp_p = std.path.join(dir, "otlp.json")
+            write_file_str(otlp_p, "{\"resourceSpans\": []}") catch { e => fail io_container_err("${e}") }
+            assert (try import_path(coord, otlp_p, policy, ImportOptions {})) is .Err(_)
+        }
+        session.Coordinator.close(move coord)
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        match body {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("eval_import_io failed: ${e.message()}")
+                assert false
+            }
+            .Ok(_) => {}
+        }
+    }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv struct TestZipSpec {
+    name: str
+    method: u16
+    raw: Vec<u8>
+}
+
+priv fn build_test_zip(specs: [TestZipSpec]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cd: Vec<u8> = []
+    for i in 0u64..specs.len {
+        let sp = specs[i]
+        let raw_view = sp.raw.view_of()
+        let crc = std.hash.crc32(raw_view)
+        let payload: Vec<u8> = if sp.method == 8u16 {
+            std.compress.deflate.deflate(raw_view)
+        } else if sp.method == 93u16 {
+            std.compress.zstd.compress(raw_view)
+        } else {
+            raw_view.to_vec()
+        }
+        let local_off = out.len().to_u32()
+        let name_b: [u8] = sp.name
+
+        // Local file header
+        push_u32_le(mut out, 0x0403_4b50u32)
+        push_u16_le(mut out, 20u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, sp.method)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, crc)
+        push_u32_le(mut out, payload.len().to_u32())
+        push_u32_le(mut out, raw_view.len.to_u32())
+        push_u16_le(mut out, name_b.len.to_u16())
+        push_u16_le(mut out, 0u16)
+        out.push_bytes(name_b)
+        out.push_bytes(payload.view_of())
+
+        // Central directory header
+        push_u32_le(mut cd, 0x0201_4b50u32)
+        push_u16_le(mut cd, 0x031Eu16)
+        push_u16_le(mut cd, 20u16)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, sp.method)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u32_le(mut cd, crc)
+        push_u32_le(mut cd, payload.len().to_u32())
+        push_u32_le(mut cd, raw_view.len.to_u32())
+        push_u16_le(mut cd, name_b.len.to_u16())
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u16_le(mut cd, 0u16)
+        push_u32_le(mut cd, 0x81A4_0000u32)
+        push_u32_le(mut cd, local_off)
+        cd.push_bytes(name_b)
+    }
+    let cd_off = out.len().to_u32()
+    let cd_len = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    push_u32_le(mut out, 0x0605_4b50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, specs.len.to_u16())
+    push_u16_le(mut out, specs.len.to_u16())
+    push_u32_le(mut out, cd_len)
+    push_u32_le(mut out, cd_off)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+test "eval_import_io: inspect .eval zip (stored+deflate+zstd), corrupt summaries rollback, and harbor multi-trial ATIF" {
+    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        let dir = make_temp_dir("zip_harbor")?
+        let policy = redaction.Policy.default()?
+        let coord = session.Coordinator.open_pinned(":memory:", "../desktopexporter/internal/store/queries/ddl")?
+
+        let body: Result<(), IoImportError> = try {
+            // 1. Valid Inspect .eval ZIP with Stored header.json, Deflate reductions.json, and Zstd sample!
+            let header_json = "{\"eval\":{\"eval_id\":\"izip-1\",\"task\":\"inspect-zip-bench\",\"model\":\"gpt-4\"},\"status\":\"success\"}"
+            let sample_json = "{\"id\":\"s1\",\"epoch\":1,\"input\":\"hello\",\"target\":\"world\",\"output\":{\"completion\":\"world\"},\"scores\":{\"match\":{\"value\":\"C\"}}}"
+            let red_json = "[{\"scorer\":\"match\",\"samples\":[{\"sample_id\":\"s1\",\"value\":\"C\",\"explanation\":\"reduced\"}]}]"
+            let good_zip = build_test_zip([
+                TestZipSpec { name: "header.json", method: 0u16, raw: str_bytes(header_json) }
+                TestZipSpec { name: "samples/s1_epoch_1.json", method: 93u16, raw: str_bytes(sample_json) }
+                TestZipSpec { name: "reductions.json", method: 8u16, raw: str_bytes(red_json) }
+            ])
+            let good_p = std.path.join(dir, "good.eval")
+            std.sys.Fs.write(good_p, good_zip) catch { e => fail io_container_err("write good.eval: ${e}") }
+            let sum_good = import_path(coord, good_p, policy, ImportOptions {})?
+            assert sum_good.format == .InspectArchive
+            assert sum_good.written_results == 1u64
+
+            // 2. Corrupt summaries.json in an Inspect .eval ZIP must roll back cleanly (0 rows written for izip-bad).
+            let bad_header = "{\"eval\":{\"eval_id\":\"izip-bad\",\"task\":\"inspect-bad\",\"model\":\"gpt-4\"}}"
+            let bad_zip = build_test_zip([
+                TestZipSpec { name: "header.json", method: 0u16, raw: str_bytes(bad_header) }
+                TestZipSpec { name: "samples/s1_epoch_1.json", method: 0u16, raw: str_bytes(sample_json) }
+                TestZipSpec { name: "summaries.json", method: 0u16, raw: str_bytes("{corrupt json") }
+            ])
+            let bad_p = std.path.join(dir, "bad.eval")
+            std.sys.Fs.write(bad_p, bad_zip) catch { e => fail io_container_err("write bad.eval: ${e}") }
+            let bad_res = try { import_path(coord, bad_p, policy, ImportOptions {})? }
+            assert bad_res is .Err(_)
+
+            // 3. Harbor multi-trial job with ATIF trajectory + subagent + reward-details + sibling broken trial.
+            let hjob = std.path.join(dir, "harbor_job")
+            let t1 = std.path.join(hjob, "trial_ok")
+            let t1_agent = std.path.join(t1, "agent")
+            let t1_ver = std.path.join(t1, "verifier")
+            let t2 = std.path.join(hjob, "trial_bad")
+            std.sys.Fs.make_dir_all(t1_agent) catch { e => fail io_container_err("${e}") }
+            std.sys.Fs.make_dir_all(t1_ver) catch { e => fail io_container_err("${e}") }
+            std.sys.Fs.make_dir_all(t2) catch { e => fail io_container_err("${e}") }
+
+            write_file_str(std.path.join(hjob, "result.json"), "{\"job_name\":\"job-1\",\"started_at\":\"2025-01-01T00:00:00Z\"}") catch { e => fail io_container_err("${e}") }
+            write_file_str(std.path.join(t1, "result.json"), "{\"trial_name\":\"trial_ok\",\"task_name\":\"solve_a\",\"task_checksum\":\"abc123\",\"agent_info\":{\"name\":\"codex\",\"model_info\":{\"name\":\"o3\"}}}") catch { e => fail io_container_err("${e}") }
+            write_file_str(std.path.join(t1_ver, "reward.txt"), "1.0") catch { e => fail io_container_err("${e}") }
+            write_file_str(std.path.join(t1_ver, "reward-details.json"), "{\"tests\":1.0,\"lint\":0.5}") catch { e => fail io_container_err("${e}") }
+            write_file_str(std.path.join(t1_agent, "trajectory.json"), "{\"schema_version\":\"ATIF-v1.0\",\"session_id\":\"sess-1\",\"steps\":[{\"step_id\":1,\"source\":\"user\",\"message\":\"fix bug\"},{\"step_id\":2,\"source\":\"agent\",\"message\":\"done\",\"tool_calls\":[{\"tool_call_id\":\"tc1\",\"function_name\":\"delegate\",\"arguments\":{}}],\"observation\":{\"results\":[{\"source_call_id\":\"tc1\",\"content\":\"ok\",\"subagent_trajectory_ref\":[{\"session_id\":\"sub-1\",\"trajectory_path\":\"sub.json\"}]}]}}]}") catch { e => fail io_container_err("${e}") }
+            write_file_str(std.path.join(t1_agent, "sub.json"), "{\"schema_version\":\"ATIF-v1.0\",\"session_id\":\"sub-1\",\"steps\":[{\"step_id\":1,\"source\":\"agent\",\"message\":\"subagent work\"}]}") catch { e => fail io_container_err("${e}") }
+            // Broken sibling trial (corrupt result.json) must be isolated as a rejected row!
+            write_file_str(std.path.join(t2, "result.json"), "{not valid json") catch { e => fail io_container_err("${e}") }
+
+            let sum_h = import_path(coord, hjob, policy, ImportOptions {})?
+            assert sum_h.format == .HarborDir
+            assert sum_h.written_results == 1u64
+            assert sum_h.rejected_results == 1u64
+        }
+        session.Coordinator.close(move coord)
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        match body {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("eval_import_io zip/harbor failed: ${e.message()}")
+                assert false
+            }
+            .Ok(_) => {}
+        }
+    }
+}

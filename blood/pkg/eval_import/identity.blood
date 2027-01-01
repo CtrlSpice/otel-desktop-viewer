@@ -1,0 +1,259 @@
+namespace eval_import
+
+// Deterministic SHA-256 identity derivation and trace/span normalization.
+// Exact bit-for-bit parity with Go `desktopexporter/internal/store/evals/identity.go`.
+
+priv fn deref_trim_opt(opt: Option<str>) -> str {
+    match opt {
+        .None => ""
+        .Some(s) => s.trim()
+    }
+}
+
+/// Returns a trimmed identifier, or `.None` when absent or whitespace-only.
+pub fn clean_optional_id(raw: Option<str>) -> Option<str> {
+    match raw {
+        .None => .None
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+        }
+    }
+}
+
+/// Deterministic SHA-256 UUID for an Experiment.
+/// When `source_eval_id` is non-empty, display labels and file paths do not alter the ID.
+pub fn experiment_id(
+    source: str
+    source_eval_id: Option<str>
+    evaluation: str
+    name: str
+    model: Option<str>
+    agent: Option<str>
+    prompt_variant: Option<str>
+) -> ids.EntityUuid {
+    let eval_id = deref_trim_opt(source_eval_id)
+    if !eval_id.is_empty() {
+        return ids.hash_le64_len_uuid([
+            "eval:experiment",
+            source.trim(),
+            move eval_id,
+            deref_trim_opt(model),
+            deref_trim_opt(agent),
+            deref_trim_opt(prompt_variant),
+        ])
+    }
+    ids.hash_le64_len_uuid([
+        "eval:experiment:unnamed",
+        source.trim(),
+        evaluation.trim(),
+        name.trim(),
+        deref_trim_opt(model),
+        deref_trim_opt(agent),
+        deref_trim_opt(prompt_variant),
+    ])
+}
+
+/// Deterministic SHA-256 UUID for a Case, hashing optional source ID plus canonical
+/// input and target digests regardless of Ordinal.
+pub fn case_id(
+    source_case_id: Option<str>
+    input: EvalValue
+    target: EvalValue
+) -> ids.EntityUuid fails { ImportError } {
+    let in_digest = input.canonical_digest()?
+    let target_digest = target.canonical_digest()?
+    let named = deref_trim_opt(clean_optional_id(source_case_id))
+    ids.hash_le64_len_uuid(["eval:case", move named, move in_digest, move target_digest])
+}
+
+/// Deterministic SHA-256 UUID for a Result.
+pub fn result_id(
+    exp_id: ids.EntityUuid
+    source_result_id: Option<str>
+    cid: ids.EntityUuid
+    repeat_index: Option<u64>
+) -> ids.EntityUuid {
+    let src = deref_trim_opt(source_result_id)
+    if !src.is_empty() {
+        return ids.hash_le64_len_uuid(["eval:result:source", exp_id.to_uuid(), move src])
+    }
+    let rep_str: str = ""
+    std.text.push_u64(mut rep_str, repeat_index ?? 0u64)
+    ids.hash_le64_len_uuid(["eval:result:case", exp_id.to_uuid(), cid.to_uuid(), move rep_str])
+}
+
+/// Deterministic SHA-256 UUID for an Experiment-level summary Grade.
+pub fn summary_grade_id(
+    exp_id: ids.EntityUuid
+    source_grade_id: Option<str>
+    name: Option<str>
+    grader: Option<str>
+    ordinal: u64
+) -> ids.EntityUuid {
+    let src = deref_trim_opt(source_grade_id)
+    if !src.is_empty() {
+        return ids.hash_le64_len_uuid(["eval:grade:experiment:source", exp_id.to_uuid(), move src])
+    }
+    let ord_str: str = ""
+    std.text.push_u64(mut ord_str, ordinal)
+    ids.hash_le64_len_uuid([
+        "eval:grade:experiment",
+        exp_id.to_uuid(),
+        deref_trim_opt(name),
+        deref_trim_opt(grader),
+        move ord_str,
+    ])
+}
+
+/// Deterministic SHA-256 UUID for a Result-level Grade.
+pub fn result_grade_id(
+    res_id: ids.EntityUuid
+    source_grade_id: Option<str>
+    name: Option<str>
+    grader: Option<str>
+    ordinal: u64
+) -> ids.EntityUuid {
+    let src = deref_trim_opt(source_grade_id)
+    if !src.is_empty() {
+        return ids.hash_le64_len_uuid(["eval:grade:result:source", res_id.to_uuid(), move src])
+    }
+    let ord_str: str = ""
+    std.text.push_u64(mut ord_str, ordinal)
+    ids.hash_le64_len_uuid([
+        "eval:grade:result",
+        res_id.to_uuid(),
+        deref_trim_opt(name),
+        deref_trim_opt(grader),
+        move ord_str,
+    ])
+}
+
+/// Deterministic SHA-256 UUID for an evaluation Step.
+pub fn step_id(
+    res_id: ids.EntityUuid
+    source_step_id: Option<str>
+    ordinal: Option<u64>
+    slice_index: u64
+    kind: Option<str>
+    name: Option<str>
+) -> ids.EntityUuid {
+    let src = deref_trim_opt(source_step_id)
+    if !src.is_empty() {
+        return ids.hash_le64_len_uuid(["eval:step:source", res_id.to_uuid(), move src])
+    }
+    let ord_str: str = ""
+    if ordinal is .Some(o) {
+        std.text.push_u64(mut ord_str, o)
+    }
+    let idx_str: str = ""
+    std.text.push_u64(mut idx_str, slice_index)
+    ids.hash_le64_len_uuid([
+        "eval:step:ordinal",
+        res_id.to_uuid(),
+        move ord_str,
+        move idx_str,
+        deref_trim_opt(kind),
+        deref_trim_opt(name),
+    ])
+}
+
+priv fn parse_hex_u64_exact(b: [u8], start: u64, count: u64) -> Option<u64> {
+    if start + count > b.len {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let .Some(nib) = std.enc.hex_nibble(b[start + i]) else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parses a 32-hex or dashed 36-char UUID string into `EntityUuid` (accepting all-zero).
+pub fn parse_flexible_uuid(raw: str) -> Option<ids.EntityUuid> {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    if b.len == 32u64 {
+        let .Some(hi) = parse_hex_u64_exact(b, 0u64, 16u64) else { return .None }
+        let .Some(lo) = parse_hex_u64_exact(b, 16u64, 16u64) else { return .None }
+        return .Some(ids.EntityUuid.from_parts(hi, lo))
+    }
+    if b.len == 36u64 {
+        if try { ids.EntityUuid.from_uuid(trimmed)? } is .Ok(u) {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+/// Parses a 32-hex OTLP trace ID or 36-char UUID string; empty and all-zero normalize to `.None`.
+/// Never echoes raw input in returned error messages so secrets cannot leak.
+pub fn normalize_trace_id(raw: Option<str>) -> Option<ids.EntityUuid> fails { ImportError } {
+    let .Some(r) = raw else {
+        return .None
+    }
+    let s = r.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let b: [u8] = s
+    let parsed: ids.EntityUuid = if b.len == 32u64 {
+        let .Some(hi) = parse_hex_u64_exact(b, 0u64, 16u64) else {
+            fail ImportError.RowInvalid { message: "invalid trace_id: expected 32 hex digits" }
+        }
+        let .Some(lo) = parse_hex_u64_exact(b, 16u64, 16u64) else {
+            fail ImportError.RowInvalid { message: "invalid trace_id: expected 32 hex digits" }
+        }
+        ids.EntityUuid.from_parts(hi, lo)
+    } else {
+        ids.EntityUuid.from_uuid(s) catch {
+            _ => fail ImportError.RowInvalid { message: "invalid trace_id: expected 32-hex or UUID format" }
+        }
+    }
+    if parsed == ids.EntityUuid.from_parts(0u64, 0u64) {
+        return .None
+    }
+    .Some(parsed)
+}
+
+/// Parses a 16-hex OTLP span ID or numeric u64 span ID; zero normalizes to `.None`.
+pub fn normalize_span_id(hex_id: Option<str>, numeric_id: Option<u64>) -> Option<u64> fails { ImportError } {
+    if numeric_id is .Some(n) {
+        if n != 0u64 {
+            return .Some(n)
+        }
+    }
+    let .Some(r) = hex_id else {
+        return .None
+    }
+    let s = r.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let b: [u8] = s
+    if b.len != 16u64 {
+        fail ImportError.RowInvalid { message: "invalid span_id: expected 16 hex digits" }
+    }
+    let .Some(v) = parse_hex_u64_exact(b, 0u64, 16u64) else {
+        fail ImportError.RowInvalid { message: "invalid span_id: invalid hex digits" }
+    }
+    if v == 0u64 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Deterministic UUIDv4-style or SHA-256 rejection row ID matching Go `ingest.rejectionID`.
+pub fn rejection_row_id(signal: str, kind: str) -> ids.EntityUuid {
+    let h = std.crypto.Sha256.new()
+    let sb: [u8] = signal
+    let kb: [u8] = kind
+    let nul: [u8; 1] = [0u8]
+    h.update(sb)
+    h.update(nul)
+    h.update(kb)
+    ids.EntityUuid.from_sha256_prefix(h.finish())
+}

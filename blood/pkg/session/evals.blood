@@ -1,0 +1,317 @@
+namespace session
+
+/// Epoch-fenced evaluation batch ingest on the active session store.
+/// Bumps `CommitGen` and notifies subscribers with `Event.Committed` whenever records or rejections mutate the DB.
+pub fn Coordinator.ingest_eval_batch(
+    c: Coordinator
+    move batch: eval_import.PreparedEvalBatch
+) -> (store.EvalIngestOutcome, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { Error } {
+    let res: Result<(store.EvalIngestOutcome, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.ingest_eval_batch(move batch)? } {
+                    .Ok(out) => {
+                        if out.written_records > 0u64 || out.rejected_results > 0u64 {
+                            st.commit_gen = commit_gen_next(st.commit_gen)
+                            let eid = st.epoch.id()
+                            let g = st.commit_gen
+                            notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+                            Result.Ok((out, g))
+                        } else {
+                            Result.Ok((out, st.commit_gen))
+                        }
+                    }
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Epoch-fenced recording of an upfront evaluation container/header failure into `ingest_rejections`.
+pub fn Coordinator.record_eval_container_failure(
+    c: Coordinator
+    count: u64
+) -> CommitGen needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    let res: Result<CommitGen, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.record_eval_container_failure(count)? } {
+                    .Ok(_) => {
+                        if count > 0u64 {
+                            st.commit_gen = commit_gen_next(st.commit_gen)
+                            let eid = st.epoch.id()
+                            let g = st.commit_gen
+                            notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+                            Result.Ok(g)
+                        } else {
+                            Result.Ok(st.commit_gen)
+                        }
+                    }
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Epoch-fenced attachment of one sealed, redacted, normalized local tag.
+pub fn Coordinator.add_eval_tag(
+    c: Coordinator
+    target: eval_import.AnnotationTarget
+    tag: eval_import.SealedEvalTag
+) -> (store.EvalTagMutationResult, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    let res: Result<(store.EvalTagMutationResult, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.add_eval_tag(target, tag)? } {
+                    .Ok(out) => {
+                        st.commit_gen = commit_gen_next(st.commit_gen)
+                        let eid = st.epoch.id()
+                        let g = st.commit_gen
+                        notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+                        Result.Ok((move out, g))
+                    }
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Epoch-fenced removal of one local tag (legacy raw fallback before redacted form).
+pub fn Coordinator.remove_eval_tag(
+    c: Coordinator
+    target: eval_import.AnnotationTarget
+    removal: eval_import.SealedEvalTagRemoval
+) -> (store.EvalTagMutationResult, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    let res: Result<(store.EvalTagMutationResult, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.remove_eval_tag(target, removal)? } {
+                    .Ok(out) => {
+                        st.commit_gen = commit_gen_next(st.commit_gen)
+                        let eid = st.epoch.id()
+                        let g = st.commit_gen
+                        notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+                        Result.Ok((move out, g))
+                    }
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Epoch-fenced upsert or clear of one sealed, redacted local note.
+pub fn Coordinator.set_eval_note(
+    c: Coordinator
+    target: eval_import.AnnotationTarget
+    note: eval_import.SealedEvalNote
+) -> (store.EvalNoteMutationResult, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    let res: Result<(store.EvalNoteMutationResult, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.set_eval_note(target, note)? } {
+                    .Ok(out) => {
+                        st.commit_gen = commit_gen_next(st.commit_gen)
+                        let eid = st.epoch.id()
+                        let g = st.commit_gen
+                        notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+                        Result.Ok((move out, g))
+                    }
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Epoch-fenced read of distinct local tags and usage counts.
+pub fn Coordinator.list_eval_tags(
+    c: Coordinator
+    evaluation: str
+) -> Vec<store.EvalTagSummary> needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<Vec<store.EvalTagSummary>, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.list_eval_tags(evaluation)? } {
+                    .Ok(tags) => Result.Ok(move tags)
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Epoch-fenced atomic deletion of one evaluation run (`experiment_id`).
+pub fn Coordinator.delete_eval_run(
+    c: Coordinator
+    run_id: str
+) -> (bool, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<(bool, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.delete_eval_run(run_id)? } {
+                    .Ok(deleted) => {
+                        if deleted {
+                            st.commit_gen = commit_gen_next(st.commit_gen)
+                            let eid = st.epoch.id()
+                            let g = st.commit_gen
+                            notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+                            Result.Ok((true, g))
+                        } else {
+                            Result.Ok((false, st.commit_gen))
+                        }
+                    }
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Epoch-fenced atomic deletion of multiple evaluation experiments.
+pub fn Coordinator.delete_eval_experiments(
+    c: Coordinator
+    experiment_ids: [str]
+) -> CommitGen needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<CommitGen, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => match st.active_store {
+                .Some(s) => match try { s.delete_eval_experiments(experiment_ids)? } {
+                    .Ok(_) => {
+                        if experiment_ids.len > 0u64 {
+                            st.commit_gen = commit_gen_next(st.commit_gen)
+                            let eid = st.epoch.id()
+                            let g = st.commit_gen
+                            notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+                            Result.Ok(g)
+                        } else {
+                            Result.Ok(st.commit_gen)
+                        }
+                    }
+                    .Err(e) => Result.Err(Error.Storage { message: e.message })
+                }
+                .None => Result.Err(Error.Closed)
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+test "session evals: epoch-fenced ingest, annotations, delete bump CommitGen and block after close" {
+    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        let policy = redaction.Policy.default()?
+        let raw = eval_import.RawEvalBatch {
+            evaluation: "sess-bench"
+            name: "run-sess"
+            source: "generic"
+            source_eval_id: .Some("sess-exp-1")
+            observed_timestamp: 1_700_000_000_000_000_000u64
+            results: [
+                eval_import.RawResultInput {
+                    case_input: eval_import.RawCaseInput { source_case_id: .Some("c1"), input: .String("hi") }
+                    output: .String("yo")
+                }
+            ]
+        }
+        let prep = eval_import.prepare_eval_batch(
+            policy
+            eval_import.UnredactedEvalBatch.wrap(move raw)
+            1_700_000_000_000_000_000u64
+            redaction.IngestBudget.default()
+        )?
+        let exp_uuid = prep.experiment().id().to_uuid()
+        let target = eval_import.AnnotationTarget.new(.Experiment, "", exp_uuid)?
+        let tag = eval_import.seal_eval_tag(policy, eval_import.UnredactedEvalTag.from_str("gold"))?
+        let note = eval_import.seal_eval_note(policy, eval_import.UnredactedEvalNote.from_str("note"))?
+
+        let coord = Coordinator.open_pinned(":memory:", "../desktopexporter/internal/store/queries/ddl")?
+        let coord_check = coord.share()
+        let body: Result<(), Error> = try {
+            let g0 = coord.commit_gen()
+
+            let (out, g1) = coord.ingest_eval_batch(move prep)?
+            assert out.written_results == 1u64
+            assert g1.value() == g0.value() + 1u64
+
+            let (tres, g2) = coord.add_eval_tag(target, tag)?
+            assert tres.tags.len() == 1u64
+            assert g2.value() == g1.value() + 1u64
+
+            let (nres, g3) = coord.set_eval_note(target, note)?
+            assert nres.note == "note"
+            assert g3.value() == g2.value() + 1u64
+
+            let listed = coord.list_eval_tags("sess-bench")?
+            assert listed.len() == 1u64
+
+            let (deleted, g4) = coord.delete_eval_run(exp_uuid)?
+            assert deleted
+            assert g4.value() == g3.value() + 1u64
+        }
+        Coordinator.close(move coord)
+        let closed_res = try { coord_check.list_eval_tags("sess-bench")? }
+        Coordinator.release(move coord_check)
+        match body {
+            .Err(e) => fail e
+            .Ok(_) => {}
+        }
+        assert closed_res is .Err(Error.Closed)
+    }
+}
