@@ -76,6 +76,12 @@ fi
 if [ -d "$ROOT/pkg/coalescer" ]; then
   copy_pkg "pkg/coalescer"
 fi
+if [ -d "$ROOT/pkg/arrow_ipc_read" ]; then
+  copy_pkg "pkg/arrow_ipc_read"
+fi
+if [ -d "$ROOT/pkg/otap" ]; then
+  copy_pkg "pkg/otap"
+fi
 if [ -d "$ROOT/pkg/receiver_otlp_http" ]; then
   copy_pkg "pkg/receiver_otlp_http"
 fi
@@ -370,6 +376,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_grpc.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_grpc.sh"
+fi
+
+# OTAP + Arrow IPC compile-fail and caps:[] purity proofs (structured blood check --json + jq).
+if [ -f "$ROOT/scripts/compile_fail_otap.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_otap.sh"
 fi
 
 # Slice C1 compile-fail proofs for read_state, query_ast, and shell_state boundaries and caps: [].
