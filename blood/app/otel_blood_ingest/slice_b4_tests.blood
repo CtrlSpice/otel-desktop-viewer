@@ -320,6 +320,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
 test "E2E Slice B4: CLI subcommands exercise QueryEngine and session.Catalog end-to-end" {
     provide {
         std.sys.Host
+        tls.Disabled
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
     } {

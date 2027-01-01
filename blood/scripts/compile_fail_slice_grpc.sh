@@ -150,7 +150,7 @@ pub fn serve_without_sink(
 '
 
 # 70. Receiver package dependencies cannot access `duckdb_sys` or `store` directly.
-run_negative "grpc_receiver_cannot_touch_duckdb" "undeclared_dep.*duckdb_sys" "$SLICE_GRPC_DEPS" 'namespace probe
+run_negative "grpc_receiver_cannot_touch_duckdb" "(unbound_name.*duckdb_sys.*outside this package's declared deps|undeclared_dep.*duckdb_sys)" "$SLICE_GRPC_DEPS" 'namespace probe
 
 pub fn bypass_sink_to_duckdb() -> u64 {
     let _db = duckdb_sys.Database.open_memory()

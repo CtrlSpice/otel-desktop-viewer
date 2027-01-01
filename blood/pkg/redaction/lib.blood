@@ -3134,7 +3134,7 @@ priv fn parse_policy_yaml(yaml_text: str) -> (Vec<str>, Vec<str>) fails { Policy
         validate_aliases: true,
         hash_seed: 0,
     }
-    let doc: yaml.Doc = yaml.parse_with(yaml_text, opts) catch {
+    let doc: yaml.Doc = yaml.Doc.parse(yaml_text, opts) catch {
         yaml.Error { msg, .. } => fail PolicyError.YamlParse { msg: move msg }
     }
     if doc.doc_count() == 0 {

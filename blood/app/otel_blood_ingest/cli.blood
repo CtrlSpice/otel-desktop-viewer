@@ -142,6 +142,7 @@ pub fn run_subcommand_capture(
     std.sys.Poll
     std.sys.Random
     std.sys.TlsRoots
+    tls.Tls
 } {
     let db_path: str = ""
     let sessions_dir: str = ""
@@ -754,6 +755,7 @@ priv fn run_mcp_stdio_subcommand(
     std.sys.Random
     std.sys.Stdio
     std.sys.TlsRoots
+    tls.Tls
 } {
     let db_path: str = ""
     let sessions_dir: str = ""

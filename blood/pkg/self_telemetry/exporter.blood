@@ -290,6 +290,7 @@ pub layer SelfTelemetry.Configured(
     std.sys.Poll
     std.sys.Random
     std.sys.TlsRoots
+    tls.Tls
 } {
     let state: ConfiguredOtlpState = open_configured_otlp(endpoint, mode)
     defer close_configured_otlp(move state)
