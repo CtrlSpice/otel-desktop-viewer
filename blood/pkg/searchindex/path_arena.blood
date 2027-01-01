@@ -1,0 +1,385 @@
+namespace searchindex
+
+pub struct OwnerRow {
+    pub local_id: u32
+    pub ref_key: str
+    pub signal: str
+    pub owner: str
+    pub root_key: str
+    pub record_key: str
+    pub parent_ref: str
+    pub resource_ref: str
+    pub scope_ref: str
+    pub fingerprint: str
+}
+
+pub struct PathRow {
+    pub local_id: u32
+    pub identity: str
+    pub owner: str
+    pub path_json: str
+    pub kind: str
+    pub key: str
+    pub key_text: str
+    pub attribute_scope: str
+    pub is_attribute: bool
+}
+
+pub struct ValueRow {
+    pub local_id: u32
+    pub identity: str
+    pub kind: str
+    pub value: Option<str>
+}
+
+@derive(Copy)
+pub struct PostingRow {
+    pub owner_local_id: u32
+    pub path_local_id: u32
+    pub value_local_id: u32
+}
+
+pub struct TokenRow {
+    pub token_hash: u64
+    pub token_len: u32
+    pub sig0: u64
+    pub sig1: u64
+    pub sig2: u64
+    pub sig3: u64
+    pub token: str
+}
+
+pub struct RootTokenRow {
+    pub signal: u8
+    pub root_id: ids.EntityUuid
+    pub token_hash: u64
+    pub token: str
+}
+
+pub struct ServiceRow {
+    pub resource_id: ids.EntityUuid
+    pub service_ref: str
+    pub name: str
+    pub r#namespace: str
+    pub name_kind: str
+    pub namespace_kind: str
+    pub name_preview: str
+    pub namespace_preview: str
+}
+
+pub struct BatchPlan {
+    pub owners: Vec<OwnerRow>
+    pub paths: Vec<PathRow>
+    pub values: Vec<ValueRow>
+    pub postings: Vec<PostingRow>
+    pub tokens: Vec<TokenRow>
+    pub root_tokens: Vec<RootTokenRow>
+    pub services: Vec<ServiceRow>
+    pub append_only_logs: bool
+}
+
+// --- Opaque 4-byte PathId & parent-pointer PathArena (zero path-vector cloning) ---
+
+/// Opaque 4-byte handle into a `PathArena` identifying a unique JSON path from root.
+@derive(Copy, Eq, Hash, Show)
+pub struct PathId {
+    priv idx: u32
+}
+
+impl std.SipHash for PathId {
+    fn sip_hash(x: PathId, key: std.crypto.SipKey) -> u64 {
+        key.hash13_le(x.idx.to_u64(), 4)
+    }
+}
+
+@derive(Eq)
+priv struct StrChildKey {
+    parent: u32
+    seg: str
+}
+
+impl std.SipHash for StrChildKey {
+    fn sip_hash(x: StrChildKey, key: std.crypto.SipKey) -> u64 {
+        let h_parent: u64 = key.hash13_le(x.parent.to_u64(), 4)
+        let h_seg: u64 = key.hash13(x.seg)
+        std.hash.mix64(h_parent ^ std.hash.mix64(h_seg))
+    }
+}
+
+@derive(Copy, Eq)
+priv struct IdxChildKey {
+    parent: u32
+    idx: u64
+}
+
+impl std.SipHash for IdxChildKey {
+    fn sip_hash(x: IdxChildKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut buf, 0, x.parent.to_u64())
+        std.bytes.store_u64_le_slice(mut buf, 8, x.idx)
+        key.hash13(buf)
+    }
+}
+
+priv enum ArenaSeg {
+    Str(str)
+    Idx(u64)
+}
+
+priv struct PathNode {
+    parent: u32
+    depth: u32
+    root_doc: bool
+    root_is_metadata: bool
+    root_json_skip: u32
+    seg: ArenaSeg
+}
+
+/// Parent-pointer path arena storing each segment once and caching formatted parent prefixes.
+pub struct PathArena {
+    priv nodes: Vec<PathNode>
+    priv str_children: std.SecureMap<StrChildKey, PathId>
+    priv idx_children: std.SecureMap<IdxChildKey, PathId>
+    priv prefix_cache: std.SecureMap<u32, str>
+}
+
+pub fn PathArena.with_sip_key(sip_key: std.crypto.SipKey) -> PathArena {
+    PathArena {
+        nodes: []
+        str_children: std.SecureMap.with_key<StrChildKey, PathId>(sip_key)
+        idx_children: std.SecureMap.with_key<IdxChildKey, PathId>(sip_key)
+        prefix_cache: std.SecureMap.with_key<u32, str>(sip_key)
+    }
+}
+
+pub fn PathArena.new() -> PathArena {
+    PathArena.with_sip_key(default_sip_key())
+}
+
+pub fn PathArena.len(arena: PathArena) -> u64 {
+    arena.nodes.len()
+}
+
+pub fn PathArena.root_str(mut arena: PathArena, seg: str) -> PathId from {} {
+    let key: StrChildKey = StrChildKey { parent: NO_PARENT_PATH, seg: seg.clone() }
+    if arena.str_children.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let idx: u32 = arena.nodes.len().to_u32()
+    let id: PathId = PathId { idx: idx }
+    let root_encoded: str = ""
+    push_go_json_str(mut root_encoded, seg)
+    // Length of `["<root>",` so slicing pjson[root_json_skip..] drops segment 0 in O(1).
+    let root_skip: u32 = (1u64 + root_encoded.len() + 1u64).to_u32()
+    arena.nodes.push(PathNode {
+        parent: NO_PARENT_PATH
+        depth: 1u32
+        root_doc: is_root_document(seg)
+        root_is_metadata: seg == "metadata"
+        root_json_skip: root_skip
+        seg: ArenaSeg.Str(seg.clone())
+    })
+    arena.str_children.insert(StrChildKey { parent: NO_PARENT_PATH, seg: seg.clone() }, id)
+    id
+}
+
+pub fn PathArena.child_str(mut arena: PathArena, parent: PathId, seg: str) -> PathId from {} {
+    let p_idx: u32 = parent.idx
+    let key: StrChildKey = StrChildKey { parent: p_idx, seg: seg.clone() }
+    if arena.str_children.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let pnode: view PathNode = arena.nodes.items.get(p_idx.to_u64())
+    let next_depth: u32 = pnode.depth + 1u32
+    let root_doc: bool = pnode.root_doc
+    let root_is_metadata: bool = pnode.root_is_metadata
+    let root_skip: u32 = pnode.root_json_skip
+    let idx: u32 = arena.nodes.len().to_u32()
+    let id: PathId = PathId { idx: idx }
+    arena.nodes.push(PathNode {
+        parent: p_idx
+        depth: next_depth
+        root_doc: root_doc
+        root_is_metadata: root_is_metadata
+        root_json_skip: root_skip
+        seg: ArenaSeg.Str(seg.clone())
+    })
+    arena.str_children.insert(StrChildKey { parent: p_idx, seg: seg.clone() }, id)
+    id
+}
+
+pub fn PathArena.child_idx(mut arena: PathArena, parent: PathId, elem_idx: u64) -> PathId from {} {
+    let p_idx: u32 = parent.idx
+    let key: IdxChildKey = IdxChildKey { parent: p_idx, idx: elem_idx }
+    if arena.idx_children.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let pnode: view PathNode = arena.nodes.items.get(p_idx.to_u64())
+    let next_depth: u32 = pnode.depth + 1u32
+    let root_doc: bool = pnode.root_doc
+    let root_is_metadata: bool = pnode.root_is_metadata
+    let root_skip: u32 = pnode.root_json_skip
+    let idx: u32 = arena.nodes.len().to_u32()
+    let id: PathId = PathId { idx: idx }
+    arena.nodes.push(PathNode {
+        parent: p_idx
+        depth: next_depth
+        root_doc: root_doc
+        root_is_metadata: root_is_metadata
+        root_json_skip: root_skip
+        seg: ArenaSeg.Idx(elem_idx)
+    })
+    arena.idx_children.insert(key, id)
+    id
+}
+
+priv fn push_arena_seg_json(mut out: str, seg: ArenaSeg) {
+    match seg {
+        ArenaSeg.Str(s) => push_go_json_str(mut out, s)
+        ArenaSeg.Idx(idx) => std.text.push_u64(mut out, idx)
+    }
+}
+
+// Ensures formatted prefix without closing ']' (e.g. `["attributes","a","b"`) is cached for `node_idx`.
+priv fn PathArena.ensure_prefix(mut arena: PathArena, node_idx: u32) {
+    if arena.prefix_cache.contains(node_idx) {
+        return
+    }
+    // Collect uncached ancestor chain from node_idx up to root or first cached ancestor.
+    let chain: Vec<u32> = []
+    let cur: u32 = node_idx
+    while cur != NO_PARENT_PATH && !arena.prefix_cache.contains(cur) {
+        chain.push(cur)
+        let n: view PathNode = arena.nodes.items.get(cur.to_u64())
+        cur = n.parent
+    }
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let nid: u32 = chain.items.get(i)
+        let node: view PathNode = arena.nodes.items.get(nid.to_u64())
+        let out: str = ""
+        if node.parent == NO_PARENT_PATH {
+            out.push("[")
+            push_arena_seg_json(mut out, node.seg)
+        } else {
+            if arena.prefix_cache.get_view(node.parent) is .Some(parent_prefix) {
+                out.push(parent_prefix)
+            } else {
+                out.push("[")
+            }
+            out.push(",")
+            push_arena_seg_json(mut out, node.seg)
+        }
+        arena.prefix_cache.insert(nid, move out)
+    }
+}
+
+/// Materializes the canonical Go JSON path string (e.g. `["attributes","a",0]`) for `id`.
+/// Reuses the cached formatted parent prefix so sibling array elements never re-escape ancestors.
+pub fn PathArena.materialize_json(mut arena: PathArena, id: PathId) -> str {
+    let node: view PathNode = arena.nodes.items.get(id.idx.to_u64())
+    let parent_idx: u32 = node.parent
+    if parent_idx == NO_PARENT_PATH {
+        let out: str = "["
+        push_arena_seg_json(mut out, node.seg)
+        out.push("]")
+        return out
+    }
+    arena.ensure_prefix(parent_idx)
+    let out: str = ""
+    if arena.prefix_cache.get_view(parent_idx) is .Some(parent_prefix) {
+        out.push(parent_prefix)
+    } else {
+        out.push("[")
+    }
+    out.push(",")
+    let leaf: view PathNode = arena.nodes.items.get(id.idx.to_u64())
+    push_arena_seg_json(mut out, leaf.seg)
+    out.push("]")
+    out
+}
+
+priv fn path_arena_key_text_of(arena: PathArena, id: PathId) -> view str {
+    let node: view PathNode = arena.nodes.items.get(id.idx.to_u64())
+    if node.depth <= 1u32 {
+        return ""
+    }
+    match node.seg {
+        ArenaSeg.Str(s) => s
+        ArenaSeg.Idx(_) => ""
+    }
+}
+
+priv fn path_arena_build_path_row(
+    arena: PathArena,
+    local_id: u32,
+    pkey: str,
+    owner: str,
+    path_id: PathId,
+    move pjson: str,
+    kind: str,
+    is_attribute: bool,
+) -> PathRow {
+    let node: view PathNode = arena.nodes.items.get(path_id.idx.to_u64())
+    let key_text: str = if node.depth > 1u32 {
+        match node.seg {
+            ArenaSeg.Str(s) => s.clone()
+            ArenaSeg.Idx(_) => ""
+        }
+    } else {
+        ""
+    }
+    let key: str = if node.depth > 1u32 {
+        if node.root_doc {
+            pjson.clone()
+        } else if node.depth == 2u32 {
+            match node.seg {
+                ArenaSeg.Str(s) => s.clone()
+                ArenaSeg.Idx(idx) => {
+                    let s_idx: str = "["
+                    std.text.push_u64(mut s_idx, idx)
+                    s_idx.push("]")
+                    s_idx
+                }
+            }
+        } else {
+            let skip: u64 = node.root_json_skip.to_u64()
+            let rel: str = "["
+            if skip <= pjson.len() {
+                rel.push(pjson[skip..pjson.len()])
+            } else {
+                rel.push("]")
+            }
+            rel
+        }
+    } else {
+        match node.seg {
+            ArenaSeg.Str(s) => s.clone()
+            ArenaSeg.Idx(idx) => {
+                let s_idx: str = ""
+                std.text.push_u64(mut s_idx, idx)
+                s_idx
+            }
+        }
+    }
+    let scope: str = if owner == "metric" && node.root_is_metadata {
+        "metadata"
+    } else {
+        owner.clone()
+    }
+    PathRow {
+        local_id,
+        identity: pkey.clone(),
+        owner: owner.clone(),
+        path_json: move pjson,
+        kind: kind.clone(),
+        key: move key,
+        key_text: move key_text,
+        attribute_scope: move scope,
+        is_attribute: is_attribute,
+    }
+}
+
+// --- Internal catalogue entry representation ---
+

@@ -110,6 +110,21 @@ pub fn hash_le64_len_hex64(parts: Vec<str>) -> str {
     std.enc.hex_32(sha256_le64_len(parts))
 }
 
+/// Zero-clone 1-part variant of `hash_le64_len_hex64`.
+pub fn hash_le64_len_hex64_1(a: str) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    update_le64_part(mut h, a)
+    std.enc.hex_32(h.finish())
+}
+
+/// Zero-clone 2-part variant of `hash_le64_len_hex64`.
+pub fn hash_le64_len_hex64_2(a: str, b: str) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    update_le64_part(mut h, a)
+    update_le64_part(mut h, b)
+    std.enc.hex_32(h.finish())
+}
+
 /// Zero-clone 3-part variant of `hash_le64_len_hex64`.
 pub fn hash_le64_len_hex64_3(a: str, b: str, c: str) -> str {
     let h: std.crypto.Sha256 = std.crypto.Sha256.new()
@@ -119,17 +134,28 @@ pub fn hash_le64_len_hex64_3(a: str, b: str, c: str) -> str {
     std.enc.hex_32(h.finish())
 }
 
-/// Zero-clone slice+bytes variant of `hash_le64_len_hex64` (used for search owner fingerprints).
-pub fn hash_le64_len_hex64_slice(parts: [str], tail: [u8]) -> str {
-    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
-    for i in 0..parts.len {
-        update_le64_part(mut h, parts[i])
-    }
+/// Streaming zero-clone SHA-256 hasher with `<le64 len><part>` framing.
+pub struct Le64Hasher {
+    priv inner: std.crypto.Sha256
+}
+
+pub fn Le64Hasher.new() -> Le64Hasher {
+    Le64Hasher { inner: std.crypto.Sha256.new() }
+}
+
+pub fn Le64Hasher.push_str(mut h: Le64Hasher, s: str) {
+    update_le64_part(mut h.inner, s)
+}
+
+pub fn Le64Hasher.push_bytes(mut h: Le64Hasher, b: [u8]) {
     let len_bytes: [u8; 8] = [0; 8]
-    std.bytes.store_u64_le_slice(mut len_bytes, 0, tail.len)
-    h.update(len_bytes)
-    h.update(tail)
-    std.enc.hex_32(h.finish())
+    std.bytes.store_u64_le_slice(mut len_bytes, 0, b.len)
+    h.inner.update(len_bytes)
+    h.inner.update(b)
+}
+
+pub fn Le64Hasher.finish_hex64(move h: Le64Hasher) -> str {
+    std.enc.hex_32(h.inner.finish())
 }
 
 /// Pure RFC 1321 MD5 digest delegating to `std.crypto.md5`.
