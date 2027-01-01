@@ -283,19 +283,19 @@ func sampleSignalRequests() []otlpRequest {
 			Signal:      "traces",
 			Name:        "sample-traces",
 			ContentType: "application/json",
-			Body: []byte(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout-svc"}}]},"scopeSpans":[{"spans":[{"traceId":"11111111111111112222222222222222","spanId":"3333333333333333","name":"GET /cart","kind":2,"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000010000000"},{"traceId":"11111111111111112222222222222222","spanId":"4444444444444444","parentSpanId":"3333333333333333","name":"db.select","kind":3,"startTimeUnixNano":"1700000000001000000","endTimeUnixNano":"1700000000008000000"}]}]}]}`),
+			Body:        []byte(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout-svc"}}]},"scopeSpans":[{"spans":[{"traceId":"11111111111111112222222222222222","spanId":"3333333333333333","name":"GET /cart","kind":2,"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000010000000"},{"traceId":"11111111111111112222222222222222","spanId":"4444444444444444","parentSpanId":"3333333333333333","name":"db.select","kind":3,"startTimeUnixNano":"1700000000001000000","endTimeUnixNano":"1700000000008000000"}]}]}]}`),
 		},
 		{
 			Signal:      "metrics",
 			Name:        "sample-metrics",
 			ContentType: "application/json",
-			Body: []byte(`{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout-svc"}}]},"scopeMetrics":[{"metrics":[{"name":"cart.items","unit":"1","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"3"}]}}]}]}]}`),
+			Body:        []byte(`{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout-svc"}}]},"scopeMetrics":[{"metrics":[{"name":"cart.items","unit":"1","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"3"}]}}]}]}]}`),
 		},
 		{
 			Signal:      "logs",
 			Name:        "sample-logs",
 			ContentType: "application/json",
-			Body: []byte(`{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout-svc"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","severityNumber":9,"severityText":"INFO","body":{"stringValue":"cart loaded"}}]}]}]}`),
+			Body:        []byte(`{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout-svc"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","severityNumber":9,"severityText":"INFO","body":{"stringValue":"cart loaded"}}]}]}]}`),
 		},
 	}
 }
