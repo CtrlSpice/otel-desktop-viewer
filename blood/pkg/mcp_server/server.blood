@@ -12,6 +12,7 @@ pub struct ServerConfig {
 priv struct SessionSlot {
     session_id: str
     initialized: bool
+    supports_ui: bool
     last_seen_epoch: Option<session.Epoch>
     cache: FrameCache
 }
@@ -20,6 +21,7 @@ priv fn new_session_slot(id: str, cfg: ServerConfig) -> SessionSlot {
     SessionSlot {
         session_id: id.clone()
         initialized: false
+        supports_ui: false
         last_seen_epoch: .None
         cache: FrameCache.new(cfg.max_cache_items, cfg.max_cache_bytes)
     }
@@ -71,6 +73,7 @@ priv fn insert_http_session_slot(
     mut state: McpState
     sid: str
     init_epoch: Option<session.Epoch>
+    supports_ui: bool
 ) {
     let cap = if state.config.max_sessions == 0u64 { 1u64 } else { state.config.max_sessions }
     if state.sessions.len() >= cap {
@@ -82,8 +85,28 @@ priv fn insert_http_session_slot(
     }
     let slot = new_session_slot(sid, state.config)
     slot.initialized = true
+    slot.supports_ui = supports_ui
     slot.last_seen_epoch = init_epoch.clone()
     state.sessions.push(move slot)
+}
+
+priv fn session_supports_ui(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+) -> bool {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        if !is_http {
+            return st.stdio_session.supports_ui
+        }
+        let .Some(sid) = session_id_opt else {
+            return false
+        }
+        let .Some(idx) = find_session_index(st.sessions.view_of(), sid) else {
+            return false
+        }
+        st.sessions[idx].supports_ui
+    }
 }
 
 priv fn generate_session_id() -> str needs { std.sys.Random } {
@@ -453,15 +476,41 @@ priv fn execute_tool_call(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     session_id_opt: Option<str>
     is_http: bool
+    supports_ui: bool
     tool_name: str
     args: Option<std.json.DocNode>
 ) -> ToolCallOutcome needs { query.Engine } {
+    if is_ui_only_tool(tool_name) && !supports_ui {
+        return tool_error(
+            "${tool_name} requires a client that advertises MCP Apps UI support (${MCP_APPS_EXTENSION_KEY})"
+            .None
+        )
+    }
+
     // Step 1: Observe current session epoch before tool execution so any DB switch
     // invalidates stale cache entries and generates the 1-line switch notice.
     let snap = query.Engine.epoch_state() catch {
         e => return tool_error("Query error (${e.code}): ${e.message}", .None)
     }
     let notice = check_and_record_epoch(shared, session_id_opt, is_http, snap.epoch, snap.commit_gen)
+
+    if tool_name == TOOL_DRAW {
+        let spec = decode_and_validate_spec_opt(args) catch {
+            e => return tool_error(e.format(), notice)
+        }
+        let resolved = resolve_illustration(spec)
+        let after_snap = try { query.Engine.epoch_state()? }
+        let eff_notice: Option<str> = match after_snap {
+            .Ok(s2) => match check_and_record_epoch(shared, session_id_opt, is_http, s2.epoch, s2.commit_gen) {
+                .Some(n) => .Some(n)
+                .None => notice
+            }
+            .Err(_) => notice
+        }
+        let fallback = format_fallback_text(resolved)
+        let sc = format_resolved_illustration_json(resolved)
+        return tool_ok(mcp_tool_result_json(fallback, .Some(sc), false, .None, eff_notice))
+    }
 
     if tool_name == "fetch_cached_frame" {
         let .Some(handle) = arg_opt_str(args, "handle") else {
@@ -914,7 +963,7 @@ priv fn dispatch_jsonrpc_inner(
     is_http: bool
     root: std.json.DocNode
     rpc_tok: self_telemetry.SpanToken
-) -> (DispatchOutcome, str, DispatchTrust, Option<str>) needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
+) -> (DispatchOutcome, str, DispatchTrust, Option<str>) needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry, ResourceStore } {
     if !root.is_object() {
         let err_msg = "Invalid Request: expected JSON object"
         return (
@@ -992,6 +1041,7 @@ priv fn dispatch_jsonrpc_inner(
     }
 
     if method == "initialize" {
+        let supports_ui = client_supports_mcp_apps(root.get("params"))
         let init_snap_opt: Option<query.SessionSnapshot> = match try { query.Engine.epoch_state()? } {
             .Ok(s) => Option.Some(s)
             .Err(_) => Option.None
@@ -1003,19 +1053,20 @@ priv fn dispatch_jsonrpc_inner(
         let effective_sid: Option<str> = if is_http {
             let new_sid = generate_session_id()
             std.sync.Shared.with_mutex(shared) { mut st =>
-                insert_http_session_slot(mut st, new_sid, init_epoch_opt)
+                insert_http_session_slot(mut st, new_sid, init_epoch_opt, supports_ui)
             }
             Option.Some(move new_sid)
         } else {
             std.sync.Shared.with_mutex(shared) { mut st =>
                 st.stdio_session.initialized = true
+                st.stdio_session.supports_ui = supports_ui
                 st.stdio_session.last_seen_epoch = init_epoch_opt.clone()
             }
             Option.None
         }
         return (
             DispatchOutcome {
-                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_initialize_result()))
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_initialize_result(supports_ui)))
                 session_id: effective_sid
                 is_notification: false
             },
@@ -1128,9 +1179,10 @@ priv fn dispatch_jsonrpc_inner(
     }
 
     if method == "tools/list" {
+        let supports_ui = session_supports_ui(shared, session_id_opt, is_http)
         return (
             DispatchOutcome {
-                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_tools_list_result()))
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_tools_list_result(supports_ui)))
                 session_id: session_id_opt.clone()
                 is_notification: false
             },
@@ -1138,6 +1190,117 @@ priv fn dispatch_jsonrpc_inner(
             .Dispatched,
             .None,
         )
+    }
+
+    if method == "resources/list" {
+        let supports_ui = session_supports_ui(shared, session_id_opt, is_http)
+        return (
+            DispatchOutcome {
+                response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_resources_list_result(supports_ui)))
+                session_id: session_id_opt.clone()
+                is_notification: false
+            },
+            method,
+            .Dispatched,
+            .None,
+        )
+    }
+
+    if method == "resources/read" {
+        let .Some(params) = root.get("params") else {
+            let err_msg = "Invalid params: missing params object"
+            return (
+                DispatchOutcome {
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                method,
+                .Dispatched,
+                .Some(err_msg),
+            )
+        }
+        let .Some(uri_node) = params.get("uri") else {
+            let err_msg = "Invalid params: missing resource uri"
+            return (
+                DispatchOutcome {
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                method,
+                .Dispatched,
+                .Some(err_msg),
+            )
+        }
+        let .Some(uri) = uri_node.as_str() else {
+            let err_msg = "Invalid params: resource uri must be a string"
+            return (
+                DispatchOutcome {
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                method,
+                .Dispatched,
+                .Some(err_msg),
+            )
+        }
+        let supports_ui = session_supports_ui(shared, session_id_opt, is_http)
+        if is_ui_only_resource(uri) && !supports_ui {
+            let err_msg = "${uri} requires a client that advertises MCP Apps UI support (${MCP_APPS_EXTENSION_KEY})"
+            return (
+                DispatchOutcome {
+                    response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32602i64, err_msg))
+                    session_id: session_id_opt.clone()
+                    is_notification: false
+                },
+                method,
+                .Dispatched,
+                .Some(err_msg),
+            )
+        }
+        let res = try { ResourceStore.read_resource(uri)? }
+        match res {
+            .Ok((mime_type, text)) => {
+                return (
+                    DispatchOutcome {
+                        response_json: .Some(encode_jsonrpc_ok_traced(rpc_tok, id_raw, format_resource_read_result(uri, mime_type, text)))
+                        session_id: session_id_opt.clone()
+                        is_notification: false
+                    },
+                    method,
+                    .Dispatched,
+                    .None,
+                )
+            }
+            .Err(.NotFound { uri: missing }) => {
+                let err_msg = "Resource not found: ${missing}"
+                return (
+                    DispatchOutcome {
+                        response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32002i64, err_msg))
+                        session_id: session_id_opt.clone()
+                        is_notification: false
+                    },
+                    method,
+                    .Dispatched,
+                    .Some(err_msg),
+                )
+            }
+            .Err(.Unavailable { uri: target, reason }) => {
+                let err_msg = "Resource ${target} unavailable: ${reason}"
+                return (
+                    DispatchOutcome {
+                        response_json: .Some(encode_jsonrpc_error_traced(rpc_tok, id_raw, -32603i64, err_msg))
+                        session_id: session_id_opt.clone()
+                        is_notification: false
+                    },
+                    method,
+                    .Dispatched,
+                    .Some(err_msg),
+                )
+            }
+        }
     }
 
     if method == "tools/call" {
@@ -1180,11 +1343,13 @@ priv fn dispatch_jsonrpc_inner(
                 .Some(err_msg),
             )
         }
+        let supports_ui = session_supports_ui(shared, session_id_opt, is_http)
         let args_opt = params.get("arguments")
         let ToolCallOutcome { result_json, error_msg: tool_err } = execute_tool_call(
             shared
             session_id_opt
             is_http
+            supports_ui
             tool_name
             args_opt
         )
@@ -1225,7 +1390,7 @@ pub fn dispatch_jsonrpc_traced(
     allocate_http_session: bool
     raw_body: str
     traceparent_opt: Option<str>
-) -> DispatchOutcome needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
+) -> DispatchOutcome needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry, ResourceStore } {
     let header_parent: Option<self_telemetry.TraceContext> = match traceparent_opt {
         .Some(tp) => self_telemetry.parse_traceparent(tp)
         .None => .None
@@ -1285,7 +1450,7 @@ pub fn dispatch_jsonrpc(
     allocate_http_session: bool
     raw_body: str
 ) -> DispatchOutcome needs { query.Engine, std.sys.Random } {
-    provide { self_telemetry.SelfTelemetry.Disabled } {
+    provide { self_telemetry.SelfTelemetry.Disabled, ResourceStore.Unavailable } {
         dispatch_jsonrpc_traced(shared, session_id_opt, allocate_http_session, raw_body, .None)
     }
 }
@@ -1337,7 +1502,7 @@ priv fn header_is_json(ct_opt: Option<str>) -> bool {
 /// Live `receiver_otlp_http.McpEndpoint` layer serving Streamable HTTP JSON-RPC 2.0 on `/mcp`.
 pub layer McpEndpointLive(
     state: std.sync.Shared<std.sync.Mutex<McpState>>
-): receiver_otlp_http.McpEndpoint needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry } {
+): receiver_otlp_http.McpEndpoint needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry, ResourceStore } {
     fn enabled() -> bool {
         true
     }
@@ -1413,7 +1578,7 @@ pub const STDIO_FLUSH_INTERVAL_NS: u64 = 2_000_000_000u64
 /// unconditionally on exit (including early `?` stdout write/flush errors) via `defer`.
 pub fn serve_stdio(
     config: ServerConfig
-) needs { query.Engine, std.sys.Clock, std.sys.Stdio, std.sys.Random, self_telemetry.SelfTelemetry } fails { std.sys.IoError } {
+) needs { query.Engine, std.sys.Clock, std.sys.Stdio, std.sys.Random, self_telemetry.SelfTelemetry, ResourceStore } fails { std.sys.IoError } {
     defer self_telemetry.SelfTelemetry.flush()
 
     let state = std.sync.Shared.new_mutex(McpState.new(config))

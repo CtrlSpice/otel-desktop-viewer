@@ -3,6 +3,10 @@ namespace hostguard
 pub const MAX_HOSTNAME_LEN: u64 = 253u64
 pub const MAX_DNS_LABEL_LEN: u64 = 63u64
 
+pub const FORBIDDEN_HOST_BODY: str = "Forbidden: disallowed Host header (use --allowed-host to allow custom hostnames)\n"
+pub const FORBIDDEN_ORIGIN_BODY: str = "Forbidden: cross-origin request\n"
+pub const FORBIDDEN_MCP_ORIGIN_BODY: str = "Forbidden: cross-origin MCP request\n"
+
 priv const ALLOWED_HOST_EXPECTATION: str = "expected hostname, .domain suffix, or IP address without scheme or port"
 
 /// Valid HTTP/HTTPS scheme parsed from a browser `Origin` header.
@@ -1229,4 +1233,105 @@ pub fn HostMatcher.allow_origin(
     let sfs: [u8] = sec_fetch_site
     let trimmed = trim_unicode_space_bytes(sfs)
     !eq_fold_cross_site_bytes(trimmed)
+}
+
+/// Returns a deep copy of this `HostMatcher` for reuse across handlers or tests.
+pub fn HostMatcher.duplicate(m: HostMatcher) -> HostMatcher {
+    let state: MatcherState = match m.state {
+        .Uninitialized => .Uninitialized
+        .Active { bind } => .Active {
+            bind: match bind {
+                .LoopbackFallback => .LoopbackFallback
+                .WildcardAnyIp => .WildcardAnyIp
+                .ExplicitIpv4 { addr } => .ExplicitIpv4 { addr }
+                .ExplicitIpv6 { addr } => .ExplicitIpv6 { addr }
+                .ExplicitHostname { host } => .ExplicitHostname { host: host.clone() }
+            }
+        }
+    }
+    HostMatcher {
+        state: move state
+        allowed: m.allowed.duplicate()
+    }
+}
+
+/// Reports whether `raw_host` (HTTP `Host` header, optionally with `:port` or bracketed
+/// IPv6) is a permitted loopback host (`localhost`, RFC 6761 `*.localhost`, `127.0.0.1`,
+/// or `[::1]`), with zero heap allocations.
+pub fn is_loopback_host_header(raw_host: str) -> bool {
+    let rb: [u8] = raw_host
+    let .Some((host, _port)) = parse_host_port_view(rb) else {
+        return false
+    }
+    is_loopback_parsed(host)
+}
+
+/// Evaluates default loopback-only `Origin` / `Sec-Fetch-Site` policy (equivalent to a
+/// loopback-bound `HostMatcher` with empty `AllowedHosts`), with zero heap allocations.
+pub fn allow_loopback_origin(
+    origin: str
+    sec_fetch_site: str
+    request_host: str
+) -> bool {
+    let ob: [u8] = origin
+    if ob.len > 0u64 {
+        if is_loopback_origin(origin) {
+            return true
+        }
+        return is_same_origin(origin, request_host)
+    }
+    let sfs: [u8] = sec_fetch_site
+    let trimmed = trim_unicode_space_bytes(sfs)
+    !eq_fold_cross_site_bytes(trimmed)
+}
+
+/// Reports whether `path.Clean(path) == "/mcp"` using constant stack space and zero heap
+/// allocations (handles `//mcp`, `/mcp/`, `/./mcp`, `/a/../mcp`, `/mcp/a/..`, etc.).
+pub fn is_mcp_clean_path(path: [u8]) -> bool {
+    if path.len == 0u64 || path[0u64] != '/' {
+        return false
+    }
+    let depth: u64 = 0u64
+    let depth1_is_mcp: bool = false
+    let i: u64 = 0u64
+    while i < path.len {
+        while i < path.len && path[i] == '/' {
+            i += 1u64
+        }
+        if i >= path.len {
+            break
+        }
+        let start = i
+        while i < path.len && path[i] != '/' {
+            i += 1u64
+        }
+        let seg = path[start..i]
+        if seg.len == 1u64 && seg[0u64] == '.' {
+            continue
+        }
+        if seg.len == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' {
+            if depth > 0u64 {
+                depth -= 1u64
+                if depth == 0u64 {
+                    depth1_is_mcp = false
+                }
+            }
+            continue
+        }
+        if depth == 0u64 {
+            depth1_is_mcp = bytes_eq(seg, "mcp")
+        }
+        depth += 1u64
+    }
+    depth == 1u64 && depth1_is_mcp
+}
+
+/// Reports whether `method` is permitted by the server's CORS policy
+/// (`GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`), matching Go `server.go`, with zero heap allocations.
+pub fn is_cors_allowed_method(method: [u8]) -> bool {
+    bytes_eq(method, "GET")
+        || bytes_eq(method, "POST")
+        || bytes_eq(method, "PUT")
+        || bytes_eq(method, "DELETE")
+        || bytes_eq(method, "OPTIONS")
 }

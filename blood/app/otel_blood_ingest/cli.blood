@@ -761,11 +761,13 @@ priv fn run_mcp_stdio_subcommand(
         }
     }
 
+    let resource_paths = mcp_server.resolve_resource_paths(ddl_dir)
     let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
     let eng_ref = std.sync.Shared.share(shared)
 
     let serve_res: Result<(), std.sys.IoError> = provide {
         query.Engine.Live(eng_ref)
+        mcp_server.ResourceStore.Fs(resource_paths)
         self_telemetry.SelfTelemetry.Configured(st_endpoint_opt, .Enabled)
     } {
         try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }

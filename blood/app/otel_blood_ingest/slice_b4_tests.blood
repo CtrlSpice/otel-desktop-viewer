@@ -159,13 +159,16 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
             defer std.tasks.CancelSource.close(move stop_src)
             let stop_tok = stop_src.token()
 
+            let resource_paths = mcp_server.resolve_resource_paths(ddl)
             provide {
                 coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
                 receiver_otlp_http.InstrumentedTelemetrySink
                 coalescer.HealthProbeCoord(probe_coord)
                 query.Engine.Live(query_coord)
                 self_telemetry.SelfTelemetry.Disabled
+                mcp_server.ResourceStore.Fs(resource_paths)
                 mcp_server.McpEndpointLive(mcp_ref)
+                receiver_otlp_http.HostGuard.Loopback
             } {
                 scope {
                     let srv_task = fork {

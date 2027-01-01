@@ -1206,18 +1206,26 @@ priv fn mcp_tool_result_json(
     w.finish()
 }
 
-priv fn format_initialize_result() -> str {
+priv const DRAW_TELEMETRY_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"version\",\"title\",\"blocks\"],\"properties\":{\"version\":{\"type\":\"integer\",\"const\":1},\"title\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"mode\":{\"type\":\"string\",\"enum\":[\"stack\",\"tabs\"]},\"blocks\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"required\":[\"kind\",\"ref\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"trace_waterfall\",\"metric_chart\",\"overview_bubble\",\"service_map\",\"eval_pareto\",\"eval_run_tree\",\"eval_step_chart\"]},\"title\":{\"type\":\"string\",\"maxLength\":160},\"note\":{\"type\":\"string\",\"maxLength\":240},\"tone\":{\"type\":\"string\",\"enum\":[\"neutral\",\"positive\",\"warning\",\"danger\",\"accent\"]},\"ref\":{\"type\":\"object\"},\"overlay\":{\"type\":\"object\",\"description\":\"Optional view overlay. For trace_waterfall, focusSpanId crops the waterfall to a subtree. Use highlightSpanIds alone to keep the full trace.\"}}}}}}"
+
+priv fn format_initialize_result(supports_ui: bool) -> str {
     let w = JsonWriter.new()
     w.raw("{\"protocolVersion\":")
     w.str_val(PROTOCOL_VERSION)
-    w.raw(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    w.raw(",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},\"serverInfo\":{\"name\":")
     w.str_val(SERVER_NAME)
     w.raw(",\"version\":")
     w.str_val(SERVER_VERSION)
     w.raw("},\"instructions\":")
-    w.str_val(
-        "Read-only OpenTelemetry 4-signal observability server (traces, logs, metrics, evals). Start with discover_telemetry, drill down with search_*/get_*, and use query_telemetry for read-only DuckDB SQL. Cached frame handles are fenced by session epoch."
-    )
+    if supports_ui {
+        w.str_val(
+            "Read-only OpenTelemetry 4-signal observability server (traces, logs, metrics, evals). Start with discover_telemetry, drill down with search_*/get_*, use query_telemetry for read-only DuckDB SQL (see otel://guide), and call draw_telemetry to render stored telemetry visuals (see otel://ir-guide). Cached frame handles are fenced by session epoch."
+        )
+    } else {
+        w.str_val(
+            "Read-only OpenTelemetry 4-signal observability server (traces, logs, metrics, evals). Start with discover_telemetry, drill down with search_*/get_*, and use query_telemetry for read-only DuckDB SQL (see otel://guide). Cached frame handles are fenced by session epoch."
+        )
+    }
     w.byte('}')
     w.finish()
 }
@@ -1227,6 +1235,7 @@ priv struct ToolDef {
     title: str
     description: str
     schema_raw: str
+    ui_resource_uri: Option<str> = .None
 }
 
 priv fn push_tool_def(
@@ -1243,10 +1252,16 @@ priv fn push_tool_def(
     w.str_val(def.description)
     w.raw(",\"inputSchema\":")
     w.raw(def.schema_raw)
-    w.raw(",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}")
+    w.raw(",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}")
+    if def.ui_resource_uri is .Some(uri) {
+        w.raw(",\"_meta\":{\"ui\":{\"resourceUri\":")
+        w.str_val(uri)
+        w.raw("}}")
+    }
+    w.byte('}')
 }
 
-priv fn format_tools_list_result() -> str {
+priv fn format_tools_list_result(supports_ui: bool) -> str {
     let w = JsonWriter.new()
     w.raw("{\"tools\":[")
     push_tool_def(
@@ -1359,6 +1374,19 @@ priv fn format_tools_list_result() -> str {
             schema_raw: "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"}},\"required\":[\"handle\"]}"
         }
     )
+    if supports_ui {
+        push_tool_def(
+            mut w
+            false
+            ToolDef {
+                name: TOOL_DRAW
+                title: "Draw Telemetry"
+                description: "Render DuckDB-backed visuals from stored IDs and filters, never inline datapoints. Kinds and required ref: overview_bubble(signal: home|traces|logs|metrics), service_map(ref: {}), trace_waterfall(traceId), metric_chart(metricRef), eval_pareto(ref: {}), eval_run_tree(baseRunId), eval_step_chart(runIds, caseId). See otel://ir-guide for optional filters, overlays, and examples."
+                schema_raw: DRAW_TELEMETRY_INPUT_SCHEMA
+                ui_resource_uri: .Some(APP_RESOURCE_URI)
+            }
+        )
+    }
     w.raw("]}")
     w.finish()
 }

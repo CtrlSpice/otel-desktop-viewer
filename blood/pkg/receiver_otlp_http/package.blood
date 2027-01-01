@@ -2,6 +2,7 @@ Package {
     name: "receiver_otlp_http"
     deps: [
         Dep { name: "ids" }
+        Dep { name: "hostguard" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
         Dep { name: "self_telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -306,6 +306,7 @@ test "live supervisor coalesces 16 concurrent TCP clients, enforces duplicate re
             provide {
                 coalescer.TelemetrySinkLive(policy, sink_ref)
                 coalescer.HealthProbeLive(probe_ref)
+                receiver_otlp_http.HostGuard.Loopback
             } {
                 scope {
                     let srv_task = fork {
@@ -474,6 +475,7 @@ test "live supervisor returns HTTP 503 Retry-After: 1 under PermitPool overload 
             provide {
                 coalescer.TelemetrySinkLive(policy, sink_ref)
                 coalescer.HealthProbeLive(probe_ref)
+                receiver_otlp_http.HostGuard.Loopback
             } {
                 scope {
                     let srv_task = fork {
@@ -613,6 +615,7 @@ test "live supervisor returns HTTP 503 Retry-After: 1 under max_queued_bytes wit
             provide {
                 coalescer.TelemetrySinkLive(policy, sink_ref)
                 coalescer.HealthProbeLive(probe_ref)
+                receiver_otlp_http.HostGuard.Loopback
             } {
                 scope {
                     let srv_task = fork {
@@ -699,5 +702,34 @@ test "live supervisor returns HTTP 503 Retry-After: 1 under max_queued_bytes wit
         assert c200 + c503 == 24u64
         assert queued_i == 0u64
         assert queued_b == 0u64
+    }
+}
+
+test "parse_args supports repeatable and comma-separated --allowed-host and fails fast on invalid patterns" {
+    let args_ok: [str] = [
+        "--db", "/tmp/test.duckdb"
+        "--allowed-host", "otel.internal, .ts.net"
+        "--allowed-host=192.168.1.50"
+        "--allowed-host", "fd7a:115c:a1e0::1"
+    ]
+    let opts = parse_args(args_ok)?
+    assert opts.allowed_hosts.matches_host("otel.internal")
+    assert opts.allowed_hosts.matches_host("viewer.tail123.ts.net")
+    assert opts.allowed_hosts.matches_host("192.168.1.50")
+    assert opts.allowed_hosts.matches_host("fd7a:115c:a1e0::1")
+    assert !opts.allowed_hosts.matches_host("evil.example")
+
+    let invalid_cases: [[str]] = [
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "http://otel.internal"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "*.ts.net"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "otel.internal:8000"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "0.0.0.0"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host="]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "good.internal, "]
+        ["--db", "/tmp/test.duckdb", "--allowed-host"]
+    ]
+    for argv in invalid_cases {
+        let res = try { parse_args(argv)? }
+        assert res is .Err(_)
     }
 }

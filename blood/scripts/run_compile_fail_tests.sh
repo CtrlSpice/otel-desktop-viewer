@@ -378,5 +378,11 @@ if [ -f "$ROOT/scripts/compile_fail_slice_c1.sh" ]; then
   source "$ROOT/scripts/compile_fail_slice_c1.sh"
 fi
 
+# HTTP HostGuard + MCP Edge Parity compile-fail proofs.
+if [ -f "$ROOT/scripts/compile_fail_edge_parity.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_edge_parity.sh"
+fi
+
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

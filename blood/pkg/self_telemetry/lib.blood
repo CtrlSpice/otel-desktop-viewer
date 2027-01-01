@@ -57,6 +57,8 @@ pub fn is_canonical_rpc_metric_method(method: view str) -> bool {
         || method == "ping"
         || method == "tools/list"
         || method == "tools/call"
+        || method == "resources/list"
+        || method == "resources/read"
         || method == "cli.status"
         || method == "cli.query"
         || method == "cli.traces"

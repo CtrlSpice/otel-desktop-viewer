@@ -22,6 +22,7 @@ priv struct CliOptions {
     listen: str
     grpc_listen: Option<str>
     ddl_dir: Option<str>
+    allowed_hosts: hostguard.AllowedHosts
     max_body_bytes: u64
     max_queued_items: u64
     max_batch_items: u64
@@ -40,7 +41,7 @@ priv fn cli_err(msg: str) -> CliError {
 }
 
 priv fn usage_text() -> str {
-    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
+    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--allowed-host <pattern>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
 }
 
 priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
@@ -122,6 +123,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
     let listen: str = DEFAULT_LISTEN
     let grpc_listen: Option<str> = .None
     let ddl_dir: Option<str> = .None
+    let raw_allowed_hosts: Vec<str> = []
     let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
     let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
     let max_batch_items: u64 = coalescer.DEFAULT_MAX_BATCH_ITEMS
@@ -151,6 +153,14 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
             grpc_listen = .Some(next_flag_value(args, mut i, "--grpc-listen")?)
         } else if arg == "--ddl-dir" {
             ddl_dir = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+        } else if arg == "--allowed-host" {
+            raw_allowed_hosts.push(next_flag_value(args, mut i, "--allowed-host")?)
+        } else if arg.starts_with("--allowed-host=") {
+            let bs: [u8] = arg
+            let val_str = std.bytes.to_str(bs[15u64..bs.len]) catch {
+                _ => fail cli_err("invalid UTF-8 in --allowed-host")
+            }
+            raw_allowed_hosts.push(move val_str)
         } else if arg == "--self-telemetry-endpoint" {
             let v = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
             self_telemetry_endpoint = self_telemetry.parse_optional_endpoint(v) catch {
@@ -194,8 +204,13 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         i += 1
     }
 
-    if !help {
+    let allowed_hosts = if help {
+        hostguard.AllowedHosts.empty()
+    } else {
         let _ = resolve_db_target(db_path, sessions_dir)?
+        hostguard.parse_allowed_hosts(raw_allowed_hosts.view_of()) catch {
+            e => fail cli_err("--allowed-host: ${e.message()}")
+        }
     }
 
     CliOptions {
@@ -205,6 +220,7 @@ priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
         listen: move listen
         grpc_listen: move grpc_listen
         ddl_dir: move ddl_dir
+        allowed_hosts: move allowed_hosts
         max_body_bytes: max_body_bytes
         max_queued_items: max_queued_items
         max_batch_items: max_batch_items
@@ -329,6 +345,8 @@ priv fn supervise_unified_receiver(
     policy: redaction.Policy,
     client: coalescer.Client,
     coord: session.Coordinator,
+    move host_matcher: hostguard.HostMatcher,
+    resource_paths: mcp_server.ResourcePaths,
     server_cfg: receiver_otlp_http.ServerConfig,
     grpc_cfg: receiver_otlp_grpc.ServerConfig,
     db_max_size: u64,
@@ -367,6 +385,11 @@ priv fn supervise_unified_receiver(
     defer std.sync.Shared.release_mutex(move mcp_state)
     defer std.sync.Shared.release_mutex(move mcp_ref)
 
+    let guard_handle = receiver_otlp_http.HostGuardHandle.new(move host_matcher)
+    let guard_ref = guard_handle.share()
+    defer receiver_otlp_http.HostGuardHandle.release(move guard_handle)
+    defer receiver_otlp_http.HostGuardHandle.release(move guard_ref)
+
     let cancel_src = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel_src)
     let stop_tok = cancel_src.token()
@@ -387,6 +410,8 @@ priv fn supervise_unified_receiver(
         receiver_otlp_http.InstrumentedTelemetrySink
         coalescer.HealthProbeCoord(probe_coord)
         query.Engine.Live(query_coord)
+        receiver_otlp_http.HostGuard.Live(guard_ref)
+        mcp_server.ResourceStore.Fs(resource_paths)
         mcp_server.McpEndpointLive(mcp_ref)
     } {
         scope {
@@ -693,6 +718,10 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
         std.sys.Stdio.eprintln(line)
     }
 
+    let bind_addr = "${host_str}:${bound_port}"
+    let host_matcher = hostguard.HostMatcher.new(bind_addr, move opts.allowed_hosts)
+    let resource_paths = mcp_server.resolve_resource_paths(ddl_dir)
+
     let serve_err: Option<str> = provide {
         self_telemetry.SelfTelemetry.Configured(opts.self_telemetry_endpoint, st_mode)
     } {
@@ -704,6 +733,8 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
                 policy,
                 client,
                 coord,
+                move host_matcher,
+                resource_paths,
                 server_cfg,
                 grpc_cfg,
                 opts.db_max_size,

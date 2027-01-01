@@ -57,6 +57,30 @@ priv fn zero_alloc_matcher_allow_origin(
     m.allow_origin(origin, sec_fetch_site, request_host)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_loopback_host_header(raw_host: str) -> bool {
+    is_loopback_host_header(raw_host)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_allow_loopback_origin(
+    origin: str
+    sec_fetch_site: str
+    request_host: str
+) -> bool {
+    allow_loopback_origin(origin, sec_fetch_site, request_host)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_mcp_clean_path(path: [u8]) -> bool {
+    is_mcp_clean_path(path)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_cors_allowed_method(method: [u8]) -> bool {
+    is_cors_allowed_method(method)
+}
+
 priv fn repeat_ascii(ch: u8, n: u64) -> str {
     let b = std.bytes.Bytes.new()
     b.grow(n)
@@ -671,4 +695,46 @@ test "hot-path host, origin, CORS, and IP checks perform zero heap allocations" 
     assert zero_alloc_matcher_allow_origin(m_explicit, "", "cro\u{017f}-site", "127.0.0.1:8000")
     assert zero_alloc_matcher_allow_origin(m_explicit, "", "same-origin", "127.0.0.1:8000")
     assert !zero_alloc_matcher_allow_origin(m_zero, "", "", "127.0.0.1:8000")
+
+    // Default loopback fast-path helpers, clean /mcp path check, and CORS method check
+    assert zero_alloc_is_loopback_host_header("localhost:8000")
+    assert zero_alloc_is_loopback_host_header("otel.localhost:4318")
+    assert zero_alloc_is_loopback_host_header("127.0.0.1:4318")
+    assert zero_alloc_is_loopback_host_header("[::1]:4318")
+    assert !zero_alloc_is_loopback_host_header("evil.example:4318")
+    assert !zero_alloc_is_loopback_host_header("0.0.0.0:4318")
+
+    assert zero_alloc_allow_loopback_origin("http://localhost:5173", "", "127.0.0.1:4318")
+    assert zero_alloc_allow_loopback_origin("", "same-origin", "127.0.0.1:4318")
+    assert !zero_alloc_allow_loopback_origin("https://evil.example", "", "127.0.0.1:4318")
+    assert !zero_alloc_allow_loopback_origin("", "cross-site", "127.0.0.1:4318")
+
+    assert zero_alloc_is_mcp_clean_path("/mcp")
+    assert zero_alloc_is_mcp_clean_path("/mcp/")
+    assert zero_alloc_is_mcp_clean_path("//mcp///")
+    assert zero_alloc_is_mcp_clean_path("/./mcp")
+    assert zero_alloc_is_mcp_clean_path("/a/../mcp")
+    assert zero_alloc_is_mcp_clean_path("/mcp/a/..")
+    assert zero_alloc_is_mcp_clean_path("/../mcp")
+    assert !zero_alloc_is_mcp_clean_path("/mcp/sub")
+    assert !zero_alloc_is_mcp_clean_path("/mcp/..")
+    assert !zero_alloc_is_mcp_clean_path("/mcp/../other")
+    assert !zero_alloc_is_mcp_clean_path("/v1/traces")
+    assert !zero_alloc_is_mcp_clean_path("mcp")
+    assert !zero_alloc_is_mcp_clean_path("")
+
+    assert zero_alloc_is_cors_allowed_method("GET")
+    assert zero_alloc_is_cors_allowed_method("POST")
+    assert zero_alloc_is_cors_allowed_method("PUT")
+    assert zero_alloc_is_cors_allowed_method("DELETE")
+    assert zero_alloc_is_cors_allowed_method("OPTIONS")
+    assert !zero_alloc_is_cors_allowed_method("PATCH")
+    assert !zero_alloc_is_cors_allowed_method("TRACE")
+    assert !zero_alloc_is_cors_allowed_method("post")
+
+    // HostMatcher.duplicate preserves policy identically
+    let m_dup = m_explicit.duplicate()
+    assert m_dup.matches_host("10.0.0.5:8000")
+    assert m_dup.matches_host("viewer.tail123.ts.net:443")
+    assert !m_dup.matches_host("evil.example:8000")
 }
