@@ -97,15 +97,14 @@ fi
 
 cat > "$WS/workspace.blood" <<EOF
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
 $(printf "%b" "$MEMBERS")
         "probe"
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 EOF
