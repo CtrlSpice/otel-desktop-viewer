@@ -10,6 +10,18 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 268_435_456u64
 /// Bounded chunk size for streaming file reads and snapshot copies (64 KiB).
 pub const STREAM_CHUNK_BYTES: u64 = 65_536u64
 
+/// Durable summary returned after importing one OTLP JSON or JSONL file through `TelemetrySink`.
+@derive(Eq, Show)
+pub struct ImportFileReport {
+    pub path: str
+    pub accepted_requests: u64
+    pub traces_accepted: u64
+    pub logs_accepted: u64
+    pub metrics_accepted: u64
+    pub rejected_records: u64
+    pub issues: Vec<str>
+}
+
 /// Typed OTLP file import failure.
 @derive(Eq, Show)
 pub enum ImportError {
@@ -19,7 +31,7 @@ pub enum ImportError {
     UnsafePath { path: str, reason: str }
     InvalidConfig { message: str }
     Decode { signal: ingest.SignalKind, message: str }
-    Sink { error: ingest.SinkError }
+    Sink { error: ingest.SinkError, partial: ImportFileReport }
     Io { message: str }
 }
 
@@ -710,6 +722,7 @@ priv struct StreamingDocScanner {
     escaped: bool
     doc_count: u64
     saw_newline: bool
+    missing_newline: bool
     scanned: ScannedImportSpans
 }
 
@@ -727,6 +740,7 @@ priv fn scanner_new() -> StreamingDocScanner {
         escaped: false
         doc_count: 0u64
         saw_newline: false
+        missing_newline: false
         scanned: ScannedImportSpans.new()
     }
 }
@@ -787,33 +801,45 @@ priv fn scanner_drain_ready_docs(mut s: StreamingDocScanner, is_eof: bool) fails
             }
             let first = s.buf[s.scan_pos]
             if first != '{' {
-                // Non-object top-level value or invalid syntax: validate via Cursor for exact offset.
+                // Non-object top-level value or invalid syntax: wait for full token (bounded
+                // by STREAM_CHUNK_BYTES) and validate via Cursor before reporting non-object,
+                // so malformed tokens like `"bad\x01"` or `truex` match `scan_otlp_spans`.
+                let avail = s.buf.len() - s.scan_pos
+                if !is_eof && avail < STREAM_CHUNK_BYTES {
+                    break
+                }
                 let tail = s.buf.view_of()[s.scan_pos..s.buf.len()]
                 let abs_pos = s.file_offset + s.scan_pos
-                if !std.bytes.is_valid_utf8(tail) && is_eof {
+                if is_eof && !std.bytes.is_valid_utf8(tail) {
                     fail ImportError.InvalidJson { byte_offset: abs_pos + 1u64, message: "input must be valid UTF-8" }
-                }
-                if first == '[' || first == '"' || first == 't' || first == 'f' || first == 'n' || first == '-' || (first >= '0' && first <= '9') {
-                    fail ImportError.InvalidJson {
-                        byte_offset: abs_pos + 1u64
-                        message: "OTLP input must contain JSON objects"
-                    }
                 }
                 let cur = std.json.Cursor.new(tail)
                 let _ = cur.next_doc() catch {
-                    e => fail ImportError.InvalidJson {
-                        byte_offset: abs_pos + e.offset() + 1u64
-                        message: e.format_in(tail)
+                    e => {
+                        if !is_eof && e.offset() >= tail.len {
+                            if s.doc_count > 0u64 && !s.saw_newline {
+                                fail ImportError.MissingNewlineSeparator { byte_offset: abs_pos + 1u64 }
+                            }
+                            fail ImportError.InvalidJson {
+                                byte_offset: abs_pos + 1u64
+                                message: "OTLP input must contain JSON objects"
+                            }
+                        }
+                        fail ImportError.InvalidJson {
+                            byte_offset: abs_pos + e.offset() + 1u64
+                            message: e.format_in(tail)
+                        }
                     }
+                }
+                if s.doc_count > 0u64 && !s.saw_newline {
+                    fail ImportError.MissingNewlineSeparator { byte_offset: abs_pos + 1u64 }
                 }
                 fail ImportError.InvalidJson {
                     byte_offset: abs_pos + 1u64
                     message: "OTLP input must contain JSON objects"
                 }
             }
-            if s.doc_count > 0u64 && !s.saw_newline {
-                fail ImportError.MissingNewlineSeparator { byte_offset: s.file_offset + s.scan_pos + 1u64 }
-            }
+            s.missing_newline = s.doc_count > 0u64 && !s.saw_newline
             s.in_doc = true
             s.doc_start = s.scan_pos
             s.depth = 1u64
@@ -853,10 +879,27 @@ priv fn scanner_drain_ready_docs(mut s: StreamingDocScanner, is_eof: bool) fails
 
         let doc_slice = s.buf.view_of()[s.doc_start..s.scan_pos]
         let doc_abs = s.file_offset + s.doc_start
+        if s.missing_newline {
+            if !std.bytes.is_valid_utf8(doc_slice) {
+                fail ImportError.InvalidJson {
+                    byte_offset: doc_abs + 1u64
+                    message: "input must be valid UTF-8"
+                }
+            }
+            let cur = std.json.Cursor.new(doc_slice)
+            let _ = cur.next_doc() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: doc_abs + e.offset() + 1u64
+                    message: e.format_in(doc_slice)
+                }
+            }
+            fail ImportError.MissingNewlineSeparator { byte_offset: doc_abs + 1u64 }
+        }
         scan_single_otlp_doc_spans(doc_slice, doc_abs, mut s.scanned)?
         s.doc_count += 1u64
         s.in_doc = false
         s.saw_newline = false
+        s.missing_newline = false
         s.head = s.scan_pos
     }
 

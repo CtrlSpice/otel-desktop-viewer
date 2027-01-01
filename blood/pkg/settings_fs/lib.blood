@@ -98,7 +98,14 @@ priv fn open_and_verify_private_dir_unix(
     expected_uid: Option<u32>
     allow_missing: bool
 ) -> Option<std.os.DirFd> needs { std.os.Libc } fails { settings.Error } {
-    let open_res = try { std.os.DirFd.open_dir_nofollow(dir)? }
+    // Strip trailing `/` (preserving `"/"`) before `open(..., O_NOFOLLOW)` so POSIX
+    // never resolves a trailing-slash symlink like `"/tmp/sym/"`.
+    let open_path = if dir.is_empty() {
+        dir.clone()
+    } else {
+        std.path.normalize_in(.Posix, dir)
+    }
+    let open_res = try { std.os.DirFd.open_dir_nofollow(open_path)? }
     let dir_fd = match move open_res {
         .Ok(d) => move d
         .Err(std.os.Errno { code }) => {
@@ -345,8 +352,14 @@ priv fn write_private_file_atomic_windows(dir: str, filename: str, bytes: [u8]) 
     ensure_private_dir_windows(dir)?
     let full = std.path.join_in(.Windows, dir, filename)
     let dst_os = std.path.OsPath.from_str(full)
-    if try { std.sys.Fs.stat_os(dst_os)? } is .Ok(st) && !(st.kind is .File) {
-        fail settings_file_err("settings destination ${full} is not a regular file")
+    match try { std.sys.Fs.stat_os(dst_os)? } {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                fail settings_file_err("settings destination ${full} is not a regular file")
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(e) => fail settings_file_err("stat settings destination ${full}: ${e}")
     }
     let suffix = random_hex_suffix()?
     let tmp_os = std.path.OsPath.from_str(std.path.join_in(.Windows, dir, ".settings-${suffix}.tmp"))
@@ -380,6 +393,66 @@ priv fn write_private_file_atomic_windows(dir: str, filename: str, bytes: [u8]) 
     published = true
 }
 
+priv fn dispatch_read_private_file(
+    dir: str
+    filename: str
+    max_bytes: u64
+    expected_uid: Option<u32>
+) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Fs } fails { settings.Error } {
+    if std.os.windows() {
+        read_private_file_windows(dir, filename, max_bytes)?
+    } else {
+        read_private_file_unix(dir, filename, max_bytes, expected_uid)?
+    }
+}
+
+priv fn dispatch_write_private_file_atomic(
+    dir: str
+    filename: str
+    bytes: [u8]
+    expected_uid: Option<u32>
+) needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { settings.Error } {
+    if std.os.windows() {
+        write_private_file_atomic_windows(dir, filename, bytes)?
+    } else {
+        write_private_file_atomic_unix(dir, filename, bytes, expected_uid)?
+    }
+}
+
+priv fn dispatch_ensure_private_dir(
+    dir: str
+    expected_uid: Option<u32>
+) needs { std.os.Libc, std.sys.Fs } fails { settings.Error } {
+    if std.os.windows() {
+        ensure_private_dir_windows(dir)?
+    } else {
+        create_missing_ancestors_0700_unix(dir)?
+        let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, false)? else {
+            fail settings_file_err("expected a private app data directory at ${dir}")
+        }
+        std.os.DirFd.close_quiet(move dir_fd)
+    }
+}
+
+priv fn dispatch_check_private_dir(
+    dir: str
+    expected_uid: Option<u32>
+) needs { std.os.Libc, std.sys.Fs } fails { settings.Error } {
+    if std.os.windows() {
+        let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch {
+            e => fail settings_file_err("stat settings directory ${dir}: ${e}")
+        }
+        if !(st.kind is .Dir) {
+            fail settings_file_err("expected a private app data directory at ${dir}")
+        }
+    } else {
+        let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, false)? else {
+            fail settings_file_err("expected a private app data directory at ${dir}")
+        }
+        std.os.DirFd.close_quiet(move dir_fd)
+    }
+}
+
 /// Live POSIX (`O_DIRECTORY | O_NOFOLLOW` + `fstat` + `*at` syscalls) and Windows
 /// `settings.PrivateDirStore` layer parameterized by `expected_uid` for owner verification tests.
 pub layer PrivateDirStoreWithExpectedUid(expected_uid: Option<u32>): settings.PrivateDirStore needs {
@@ -388,47 +461,19 @@ pub layer PrivateDirStoreWithExpectedUid(expected_uid: Option<u32>): settings.Pr
     std.sys.Random
 } {
     fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { settings.Error } {
-        if std.os.windows() {
-            read_private_file_windows(dir, filename, max_bytes)?
-        } else {
-            read_private_file_unix(dir, filename, max_bytes, expected_uid)?
-        }
+        dispatch_read_private_file(dir, filename, max_bytes, expected_uid)?
     }
 
     fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { settings.Error } {
-        if std.os.windows() {
-            write_private_file_atomic_windows(dir, filename, bytes)?
-        } else {
-            write_private_file_atomic_unix(dir, filename, bytes, expected_uid)?
-        }
+        dispatch_write_private_file_atomic(dir, filename, bytes, expected_uid)?
     }
 
     fn ensure_private_dir(dir: str) fails { settings.Error } {
-        if std.os.windows() {
-            ensure_private_dir_windows(dir)?
-        } else {
-            create_missing_ancestors_0700_unix(dir)?
-            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, false)? else {
-                fail settings_file_err("expected a private app data directory at ${dir}")
-            }
-            std.os.DirFd.close_quiet(move dir_fd)
-        }
+        dispatch_ensure_private_dir(dir, expected_uid)?
     }
 
     fn check_private_dir(dir: str) fails { settings.Error } {
-        if std.os.windows() {
-            let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch {
-                e => fail settings_file_err("stat settings directory ${dir}: ${e}")
-            }
-            if !(st.kind is .Dir) {
-                fail settings_file_err("expected a private app data directory at ${dir}")
-            }
-        } else {
-            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, false)? else {
-                fail settings_file_err("expected a private app data directory at ${dir}")
-            }
-            std.os.DirFd.close_quiet(move dir_fd)
-        }
+        dispatch_check_private_dir(dir, expected_uid)?
     }
 }
 
@@ -440,47 +485,19 @@ pub layer PrivateDirStore.Live: settings.PrivateDirStore needs {
     std.sys.Random
 } {
     fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { settings.Error } {
-        if std.os.windows() {
-            read_private_file_windows(dir, filename, max_bytes)?
-        } else {
-            read_private_file_unix(dir, filename, max_bytes, std.os.current_euid())?
-        }
+        dispatch_read_private_file(dir, filename, max_bytes, std.os.current_euid())?
     }
 
     fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { settings.Error } {
-        if std.os.windows() {
-            write_private_file_atomic_windows(dir, filename, bytes)?
-        } else {
-            write_private_file_atomic_unix(dir, filename, bytes, std.os.current_euid())?
-        }
+        dispatch_write_private_file_atomic(dir, filename, bytes, std.os.current_euid())?
     }
 
     fn ensure_private_dir(dir: str) fails { settings.Error } {
-        if std.os.windows() {
-            ensure_private_dir_windows(dir)?
-        } else {
-            create_missing_ancestors_0700_unix(dir)?
-            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, std.os.current_euid(), false)? else {
-                fail settings_file_err("expected a private app data directory at ${dir}")
-            }
-            std.os.DirFd.close_quiet(move dir_fd)
-        }
+        dispatch_ensure_private_dir(dir, std.os.current_euid())?
     }
 
     fn check_private_dir(dir: str) fails { settings.Error } {
-        if std.os.windows() {
-            let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch {
-                e => fail settings_file_err("stat settings directory ${dir}: ${e}")
-            }
-            if !(st.kind is .Dir) {
-                fail settings_file_err("expected a private app data directory at ${dir}")
-            }
-        } else {
-            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, std.os.current_euid(), false)? else {
-                fail settings_file_err("expected a private app data directory at ${dir}")
-            }
-            std.os.DirFd.close_quiet(move dir_fd)
-        }
+        dispatch_check_private_dir(dir, std.os.current_euid())?
     }
 }
 

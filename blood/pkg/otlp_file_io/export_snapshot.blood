@@ -169,10 +169,11 @@ priv struct ActiveDbInodes {
     shm_stat: Option<std.sys.Stat>
 }
 
-priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ExportError } {
     match try { std.sys.Fs.stat_os(std.path.OsPath.from_str(path))? } {
         .Ok(st) => .Some(st)
-        .Err(_) => .None
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None
+        .Err(e) => fail ExportError.Io { message: "stat active database path '${path}': ${e}" }
     }
 }
 
@@ -180,13 +181,16 @@ priv fn load_active_db_inodes(source_path: str) -> ActiveDbInodes needs { std.sy
     let canon_db = std.sys.Fs.resolve(source_path) catch {
         e => fail ExportError.Io { message: "resolve active database path '${source_path}': ${e}" }
     }
+    let db_stat = stat_optional(source_path)?
+    let wal_stat = stat_optional("${source_path}.wal")?
+    let shm_stat = stat_optional("${source_path}-shm")?
     ActiveDbInodes {
         canon_wal: "${canon_db}.wal"
         canon_shm: "${canon_db}-shm"
         canon_db: move canon_db
-        db_stat: stat_optional(source_path)
-        wal_stat: stat_optional("${source_path}.wal")
-        shm_stat: stat_optional("${source_path}-shm")
+        db_stat
+        wal_stat
+        shm_stat
     }
 }
 

@@ -1,17 +1,5 @@
 namespace otlp_file_io
 
-/// Durable summary returned after importing one OTLP JSON or JSONL file through `TelemetrySink`.
-@derive(Eq, Show)
-pub struct ImportFileReport {
-    pub path: str
-    pub accepted_requests: u64
-    pub traces_accepted: u64
-    pub logs_accepted: u64
-    pub metrics_accepted: u64
-    pub rejected_records: u64
-    pub issues: Vec<str>
-}
-
 priv fn same_file_id_stat(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     match (a.file_id(), b.file_id()) {
         (.Some(fa), .Some(fb)) => fa.dev == fb.dev && fa.low == fb.low && fa.high == fb.high
@@ -35,6 +23,19 @@ priv fn decode_err_to_rejection(sig: ingest.SignalKind, kind: receiver_otlp_http
     }
 }
 
+priv fn format_sink_error(e: ingest.SinkError) -> str {
+    match e {
+        .Overloaded { retry_after_secs } => "receiver overloaded (retry after ${retry_after_secs}s)"
+        .ShuttingDown => "receiver shutting down"
+        .Storage { message } => message.clone()
+    }
+}
+
+priv enum Pass2Error {
+    Sink { error: ingest.SinkError }
+    Io { message: str }
+}
+
 priv struct ImportCounters {
     accepted_requests: u64
     traces_accepted: u64
@@ -52,6 +53,18 @@ priv fn ImportCounters.with_issues(move issues: Vec<str>) -> ImportCounters {
         metrics_accepted: 0u64
         rejected_records: 0u64
         issues: move issues
+    }
+}
+
+priv fn ImportCounters.into_report(move acc: ImportCounters, path: str) -> ImportFileReport {
+    ImportFileReport {
+        path: path.clone()
+        accepted_requests: acc.accepted_requests
+        traces_accepted: acc.traces_accepted
+        logs_accepted: acc.logs_accepted
+        metrics_accepted: acc.metrics_accepted
+        rejected_records: acc.rejected_records
+        issues: move acc.issues
     }
 }
 
@@ -79,13 +92,14 @@ priv fn ImportCounters.record_batch_result(
 /// Decodes and submits one framed OTLP batch into `ingest.TelemetrySink`.
 /// Matching Go `internal/cli/import_command.go`, a per-batch decode or budget failure
 /// records the rejection and appends to `issues` without aborting remaining batches or
-/// discarding accepted counts from earlier batches.
+/// discarding accepted counts from earlier batches. A `SinkError` appends the failure
+/// to `issues` and returns the error so the caller can attach the already-committed counts.
 priv fn submit_framed_batch(
     sig: ingest.SignalKind
     payload: [u8]
     budget: redaction.IngestBudget
     mut acc: ImportCounters
-) needs { ingest.TelemetrySink } fails { ImportError } {
+) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     let (rep, dec_rej): (ingest.SubmitReport, u64) = match sig {
         .Traces => {
             let decoded = receiver_otlp_http.decode_traces_json_with_budget(payload, budget) catch {
@@ -100,7 +114,10 @@ priv fn submit_framed_batch(
                 ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Traces }, rej)
             }
             let submitted = ingest.TelemetrySink.submit_traces(move batch) catch {
-                e => fail ImportError.Sink { error: e }
+                e => {
+                    acc.issues.push("traces: ${format_sink_error(e)}")
+                    fail e
+                }
             }
             (submitted, rej)
         }
@@ -117,7 +134,10 @@ priv fn submit_framed_batch(
                 ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Logs }, rej)
             }
             let submitted = ingest.TelemetrySink.submit_logs(move batch) catch {
-                e => fail ImportError.Sink { error: e }
+                e => {
+                    acc.issues.push("logs: ${format_sink_error(e)}")
+                    fail e
+                }
             }
             (submitted, rej)
         }
@@ -134,7 +154,10 @@ priv fn submit_framed_batch(
                 ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Metrics }, rej)
             }
             let submitted = ingest.TelemetrySink.submit_metrics(move batch) catch {
-                e => fail ImportError.Sink { error: e }
+                e => {
+                    acc.issues.push("metrics: ${format_sink_error(e)}")
+                    fail e
+                }
             }
             (submitted, rej)
         }
@@ -146,7 +169,7 @@ priv fn flush_packer_to_sink(
     mut packer: SignalBatchPacker
     budget: redaction.IngestBudget
     mut acc: ImportCounters
-) needs { ingest.TelemetrySink } fails { ImportError } {
+) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     if !packer_finish_batch_in_place(mut packer) {
         return
     }
@@ -160,7 +183,7 @@ priv fn submit_signal_spans_from_slice(
     spans: Vec<ByteSpan>
     config: ImportConfig
     mut acc: ImportCounters
-) needs { ingest.TelemetrySink } fails { ImportError } {
+) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     if spans.is_empty() {
         return
     }
@@ -190,16 +213,16 @@ priv fn read_exact_at_into(
     at: u64
     len: u64
     mut into: std.bytes.Bytes
-) needs { std.sys.Fs } fails { ImportError } {
+) needs { std.sys.Fs } fails { Pass2Error } {
     let remaining = len
     let pos = at
     while remaining > 0u64 {
         let want = if remaining > STREAM_CHUNK_BYTES { STREAM_CHUNK_BYTES } else { remaining }
         let n = std.sys.Fs.read_at(fd, pos, want, mut into) catch {
-            e => fail ImportError.Io { message: "pread import file '${path}' at ${pos}: ${e}" }
+            e => fail Pass2Error.Io { message: "pread import file '${path}' at ${pos}: ${e}" }
         }
         if n == 0u64 {
-            fail ImportError.Io { message: "unexpected EOF while reading import file '${path}' at ${pos}" }
+            fail Pass2Error.Io { message: "unexpected EOF while reading import file '${path}' at ${pos}" }
         }
         pos += n
         remaining -= n
@@ -213,7 +236,7 @@ priv fn submit_signal_spans_from_fd(
     spans: Vec<ByteSpan>
     config: ImportConfig
     mut acc: ImportCounters
-) needs { ingest.TelemetrySink, std.sys.Fs } fails { ImportError } {
+) needs { ingest.TelemetrySink, std.sys.Fs } fails { Pass2Error } {
     if spans.is_empty() {
         return
     }
@@ -227,7 +250,9 @@ priv fn submit_signal_spans_from_fd(
         let span_len = sp.end - sp.start
         if span_len <= packer.budget {
             if packer_needs_flush_for(packer, span_len) {
-                flush_packer_to_sink(mut packer, budget, mut acc)?
+                flush_packer_to_sink(mut packer, budget, mut acc) catch {
+                    e => fail Pass2Error.Sink { error: e }
+                }
             }
             packer_begin_item(mut packer)
             read_exact_at_into(fd, path, sp.start, span_len, mut packer.buf)?
@@ -248,14 +273,18 @@ priv fn submit_signal_spans_from_fd(
             for j in 0u64..pieces.len() {
                 let piece = pieces[j]
                 if packer_needs_flush_for(packer, piece.byte_len) {
-                    flush_packer_to_sink(mut packer, budget, mut acc)?
+                    flush_packer_to_sink(mut packer, budget, mut acc) catch {
+                        e => fail Pass2Error.Sink { error: e }
+                    }
                 }
                 packer_begin_item(mut packer)
                 materialize_span_piece(oversized.view_of(), piece, mut packer.buf)
             }
         }
     }
-    flush_packer_to_sink(mut packer, budget, mut acc)?
+    flush_packer_to_sink(mut packer, budget, mut acc) catch {
+        e => fail Pass2Error.Sink { error: e }
+    }
 }
 
 /// Imports an OTLP JSON or JSONL byte slice through `receiver_otlp_http` decoders
@@ -271,17 +300,15 @@ pub fn import_otlp_bytes(
 ) -> ImportFileReport needs { ingest.TelemetrySink } fails { ImportError } {
     let scanned = scan_otlp_spans(raw)?
     let acc = ImportCounters.with_issues(move scanned.issues)
-    submit_signal_spans_from_slice(raw, .Traces, scanned.traces, config, mut acc)?
-    submit_signal_spans_from_slice(raw, .Logs, scanned.logs, config, mut acc)?
-    submit_signal_spans_from_slice(raw, .Metrics, scanned.metrics, config, mut acc)?
-    ImportFileReport {
-        path: label.clone()
-        accepted_requests: acc.accepted_requests
-        traces_accepted: acc.traces_accepted
-        logs_accepted: acc.logs_accepted
-        metrics_accepted: acc.metrics_accepted
-        rejected_records: acc.rejected_records
-        issues: move acc.issues
+    let submit_res: Result<(), ingest.SinkError> = try {
+        submit_signal_spans_from_slice(raw, .Traces, scanned.traces, config, mut acc)?
+        submit_signal_spans_from_slice(raw, .Logs, scanned.logs, config, mut acc)?
+        submit_signal_spans_from_slice(raw, .Metrics, scanned.metrics, config, mut acc)?
+    }
+    let report = acc.into_report(label)
+    match submit_res {
+        .Ok(_) => move report
+        .Err(error) => fail ImportError.Sink { error, partial: move report }
     }
 }
 
@@ -366,16 +393,14 @@ pub fn import_otlp_file(
     // Pass 2: `pread` each resource span directly into one reusable `max_request_bytes`
     // batch buffer per signal and submit immediately to `TelemetrySink`.
     let acc = ImportCounters.with_issues(move scanned.issues)
-    submit_signal_spans_from_fd(fd, path, .Traces, scanned.traces, config, mut acc)?
-    submit_signal_spans_from_fd(fd, path, .Logs, scanned.logs, config, mut acc)?
-    submit_signal_spans_from_fd(fd, path, .Metrics, scanned.metrics, config, mut acc)?
-    ImportFileReport {
-        path: path.clone()
-        accepted_requests: acc.accepted_requests
-        traces_accepted: acc.traces_accepted
-        logs_accepted: acc.logs_accepted
-        metrics_accepted: acc.metrics_accepted
-        rejected_records: acc.rejected_records
-        issues: move acc.issues
+    let submit_res: Result<(), Pass2Error> = try {
+        submit_signal_spans_from_fd(fd, path, .Traces, scanned.traces, config, mut acc)?
+        submit_signal_spans_from_fd(fd, path, .Logs, scanned.logs, config, mut acc)?
+        submit_signal_spans_from_fd(fd, path, .Metrics, scanned.metrics, config, mut acc)?
+    }
+    match submit_res {
+        .Ok(_) => acc.into_report(path)
+        .Err(.Sink { error }) => fail ImportError.Sink { error, partial: acc.into_report(path) }
+        .Err(.Io { message }) => fail ImportError.Io { message }
     }
 }

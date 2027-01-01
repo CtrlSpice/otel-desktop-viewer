@@ -357,6 +357,14 @@ priv fn run_import_subcommand(
                     }
                     reports.push(move rep)
                 }
+                .Err(otlp_file_io.ImportError.Sink { error, partial }) => {
+                    had_issues = true
+                    let rep = move partial
+                    if rep.issues.is_empty() {
+                        rep.issues.push("${error}")
+                    }
+                    reports.push(move rep)
+                }
                 .Err(e) => {
                     had_issues = true
                     file_errors.push((p.clone(), "${e}"))

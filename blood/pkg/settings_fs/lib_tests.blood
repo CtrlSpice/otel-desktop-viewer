@@ -69,11 +69,20 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
             assert (try settings.load_file(open_file)) is .Err(.SettingsFile { .. })
             assert (try settings.save_file(open_file, settings.FileValues.empty())) is .Err(.SettingsFile { .. })
 
-            // Symlinked settings directory must be rejected by O_DIRECTORY | O_NOFOLLOW.
+            // Symlinked settings directory must be rejected by O_DIRECTORY | O_NOFOLLOW,
+            // including when passed with trailing slashes (`"/tmp/sym/"` or `"/tmp/sym///"`).
             let real_dir = std.path.join(tmp.path(), "real-private-dir")
             std.sys.Fs.create_dir_mode(real_dir, 0o700u32)?
+            settings.check_private_dir("${real_dir}/")?
+            settings.ensure_private_dir("${real_dir}/")?
             let sym_dir_link = std.path.join(tmp.path(), "sym-private-dir")
             std.sys.Fs.symlink(real_dir, sym_dir_link)?
+            assert (try settings.check_private_dir(sym_dir_link)) is .Err(.SettingsFile { .. })
+            assert (try settings.ensure_private_dir(sym_dir_link)) is .Err(.SettingsFile { .. })
+            assert (try settings.check_private_dir("${sym_dir_link}/")) is .Err(.SettingsFile { .. })
+            assert (try settings.ensure_private_dir("${sym_dir_link}/")) is .Err(.SettingsFile { .. })
+            assert (try settings.check_private_dir("${sym_dir_link}///")) is .Err(.SettingsFile { .. })
+            assert (try settings.ensure_private_dir("${sym_dir_link}///")) is .Err(.SettingsFile { .. })
             let via_sym_dir = std.path.join(sym_dir_link, settings.SETTINGS_FILE_NAME)
             assert (try settings.load_file(via_sym_dir)) is .Err(.SettingsFile { .. })
             assert (try settings.save_file(via_sym_dir, settings.FileValues.empty())) is .Err(.SettingsFile { .. })

@@ -15,7 +15,8 @@ priv fn check_streaming_scanner_matches_direct(raw: [u8], chunk_step: u64) -> bo
     }
     match (direct, stream_res) {
         (.Ok(a), .Ok(b)) => a.traces == b.traces && a.logs == b.logs && a.metrics == b.metrics && a.issues == b.issues
-        (.Err(_), .Err(_)) => true
+        (.Err(.InvalidJson { byte_offset: a, .. }), .Err(.InvalidJson { byte_offset: b, .. })) => a == b
+        (.Err(.MissingNewlineSeparator { byte_offset: a }), .Err(.MissingNewlineSeparator { byte_offset: b })) => a == b
         _ => false
     }
 }
