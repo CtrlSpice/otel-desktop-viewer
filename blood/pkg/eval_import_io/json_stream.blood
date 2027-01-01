@@ -315,7 +315,7 @@ priv fn stream_generic_json_array_bytes(
         agent: ""
         prompt_variant: ""
     }
-    let items = eval_import.decode_json_array_elements_bounded(raw, MAX_SINGLE_JSON_FILE_BYTES * 4u64, sip_key) catch {
+    let items = eval_import.decode_json_array_elements_bounded(raw, eval_import.MAX_SINGLE_JSON_FILE_BYTES * 4u64, sip_key) catch {
         e => fail from_eval_err(e)
     }
     if items.is_empty() {

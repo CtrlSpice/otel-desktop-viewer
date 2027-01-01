@@ -34,6 +34,20 @@ pub struct ParquetBoundsReport {
 priv struct CompactReader {
     buf: [u8]
     pos: u64
+    remaining_steps: u64
+}
+
+@derive(Copy, Eq)
+priv enum SkipContext {
+    StructField
+    ContainerElement
+}
+
+priv fn cr_charge_step(mut r: CompactReader) fails { ImportError } {
+    if r.remaining_steps == 0u64 {
+        fail ImportError.InvalidContainer { message: "parquet footer skip budget exceeded" }
+    }
+    r.remaining_steps -= 1u64
 }
 
 priv fn cr_read_byte(mut r: CompactReader) -> u8 fails { ImportError } {
@@ -102,17 +116,21 @@ priv fn cr_read_list_header(mut r: CompactReader) -> (u8, u64) fails { ImportErr
     (elem_ty, count)
 }
 
-priv fn cr_skip_value(mut r: CompactReader, ftype: u8, depth: u64) fails { ImportError } {
+priv fn cr_skip_value(mut r: CompactReader, ftype: u8, ctx: SkipContext, depth: u64) fails { ImportError } {
     if depth > 64u64 {
         fail ImportError.InvalidContainer { message: "parquet footer nesting too deep" }
     }
+    cr_charge_step(mut r)?
     match ftype {
-        1u8 => {} // BOOL TRUE
-        2u8 => {} // BOOL FALSE
+        1u8 | 2u8 => {
+            // In Thrift Compact Protocol, BOOL_TRUE (1) and BOOL_FALSE (2) carry 0 payload bytes
+            // in struct field headers, while boolean elements in LIST/SET/MAP occupy 1 byte each.
+            if ctx is .ContainerElement {
+                let _ = cr_read_byte(mut r)?
+            }
+        }
         3u8 => { let _ = cr_read_byte(mut r)? } // BYTE
-        4u8 => { let _ = cr_read_varint_u64(mut r)? } // I16
-        5u8 => { let _ = cr_read_varint_u64(mut r)? } // I32
-        6u8 => { let _ = cr_read_varint_u64(mut r)? } // I64
+        4u8 | 5u8 | 6u8 => { let _ = cr_read_varint_u64(mut r)? } // I16 / I32 / I64
         7u8 => {
             if r.buf.len - r.pos < 8u64 {
                 fail ImportError.InvalidContainer { message: "parquet footer truncated double" }
@@ -126,36 +144,29 @@ priv fn cr_skip_value(mut r: CompactReader, ftype: u8, depth: u64) fails { Impor
             }
             r.pos += len_u
         }
-        9u8 => { // LIST
+        9u8 | 10u8 => { // LIST / SET
             let (elem_ty, count) = cr_read_list_header(mut r)?
-            if count > 10_000_000u64 {
-                fail ImportError.InvalidContainer { message: "parquet footer list too large" }
+            // Every Thrift Compact container element occupies at least 1 byte and 1 skip step.
+            if count > r.buf.len - r.pos || count > r.remaining_steps {
+                fail ImportError.InvalidContainer { message: "parquet footer container element count exceeds remaining bytes" }
             }
             for _ in 0u64..count {
-                cr_skip_value(mut r, elem_ty, depth + 1u64)?
-            }
-        }
-        10u8 => { // SET
-            let (elem_ty, count) = cr_read_list_header(mut r)?
-            if count > 10_000_000u64 {
-                fail ImportError.InvalidContainer { message: "parquet footer set too large" }
-            }
-            for _ in 0u64..count {
-                cr_skip_value(mut r, elem_ty, depth + 1u64)?
+                cr_skip_value(mut r, elem_ty, .ContainerElement, depth + 1u64)?
             }
         }
         11u8 => { // MAP
             let count = cr_read_varint_u64(mut r)?
             if count > 0u64 {
-                if count > 10_000_000u64 {
-                    fail ImportError.InvalidContainer { message: "parquet footer map too large" }
-                }
                 let kv = cr_read_byte(mut r)?
                 let kty = (kv >> 4u8) & 0x0Fu8
                 let vty = kv & 0x0Fu8
+                // Every Thrift Compact map entry occupies at least 2 bytes (key + value) and 2 skip steps.
+                if count > (r.buf.len - r.pos) / 2u64 || count > r.remaining_steps / 2u64 {
+                    fail ImportError.InvalidContainer { message: "parquet footer map entry count exceeds remaining bytes" }
+                }
                 for _ in 0u64..count {
-                    cr_skip_value(mut r, kty, depth + 1u64)?
-                    cr_skip_value(mut r, vty, depth + 1u64)?
+                    cr_skip_value(mut r, kty, .ContainerElement, depth + 1u64)?
+                    cr_skip_value(mut r, vty, .ContainerElement, depth + 1u64)?
                 }
             }
         }
@@ -173,7 +184,7 @@ priv fn cr_skip_value(mut r: CompactReader, ftype: u8, depth: u64) fails { Impor
                 } else {
                     last_id += delta.to_i16()
                 }
-                cr_skip_value(mut r, ft, depth + 1u64)?
+                cr_skip_value(mut r, ft, .StructField, depth + 1u64)?
             }
         }
         13u8 => { // UUID
@@ -211,7 +222,7 @@ priv fn parse_schema_element_is_leaf(mut r: CompactReader) -> bool fails { Impor
                 if fid == 5i16 && ft == 5u8 {
                     num_children = cr_read_i32(mut r)?
                 } else {
-                    cr_skip_value(mut r, ft, 1u64)?
+                    cr_skip_value(mut r, ft, .StructField, 1u64)?
                 }
             }
         }
@@ -242,7 +253,7 @@ priv fn parse_col_meta_uncomp(mut r: CompactReader) -> u64 fails { ImportError }
                         fail ImportError.InvalidContainer { message: "parquet column has negative total_compressed_size" }
                     }
                 } else {
-                    cr_skip_value(mut r, ft, 2u64)?
+                    cr_skip_value(mut r, ft, .StructField, 2u64)?
                 }
             }
         }
@@ -260,7 +271,7 @@ priv fn parse_column_chunk_uncomp(mut r: CompactReader) -> u64 fails { ImportErr
                 if fid == 3i16 && ft == 12u8 {
                     uncomp = parse_col_meta_uncomp(mut r)?
                 } else {
-                    cr_skip_value(mut r, ft, 1u64)?
+                    cr_skip_value(mut r, ft, .StructField, 1u64)?
                 }
             }
         }
@@ -282,7 +293,7 @@ priv fn parse_row_group_uncomp(mut r: CompactReader, max_columns: u64, max_uncom
                     if elem_ty != 12u8 {
                         fail ImportError.InvalidContainer { message: "parquet row_group.columns is not struct list" }
                     }
-                    if count > col_chunk_cap {
+                    if count > col_chunk_cap || count > r.buf.len - r.pos {
                         fail ImportError.InvalidContainer { message: "parquet row_group column count exceeds limit" }
                     }
                     for _ in 0u64..count {
@@ -303,7 +314,7 @@ priv fn parse_row_group_uncomp(mut r: CompactReader, max_columns: u64, max_uncom
                         fail ImportError.InvalidContainer { message: "parquet row group has negative num_rows" }
                     }
                 } else {
-                    cr_skip_value(mut r, ft, 1u64)?
+                    cr_skip_value(mut r, ft, .StructField, 1u64)?
                 }
             }
         }
@@ -325,7 +336,7 @@ priv fn parse_kv_entry(mut r: CompactReader) -> (str, Option<str>) fails { Impor
                 } else if fid == 2i16 && ft == 8u8 {
                     v = .Some(cr_read_str(mut r)?)
                 } else {
-                    cr_skip_value(mut r, ft, 1u64)?
+                    cr_skip_value(mut r, ft, .StructField, 1u64)?
                 }
             }
         }
@@ -536,7 +547,7 @@ pub fn validate_parquet_footer_bytes(
         fail ImportError.InvalidContainer { message: "invalid parquet file: footer length out of bounds" }
     }
     let fstart = footer_and_tail.len - 8u64 - flen
-    let r = CompactReader { buf: footer_and_tail[fstart..(fstart + flen)], pos: 0u64 }
+    let r = CompactReader { buf: footer_and_tail[fstart..(fstart + flen)], pos: 0u64, remaining_steps: flen }
 
     let last_id: i16 = 0i16
     let leaf_cols: u64 = 0u64
@@ -553,7 +564,7 @@ pub fn validate_parquet_footer_bytes(
                     if elem_ty != 12u8 {
                         fail ImportError.InvalidContainer { message: "parquet schema is not struct list" }
                     }
-                    if max_columns > 0u64 && count > max_columns * 8u64 + 16u64 {
+                    if count > r.buf.len - r.pos || (max_columns > 0u64 && count > max_columns * 8u64 + 16u64) {
                         fail ImportError.InvalidContainer { message: "parquet schema element count exceeds limit" }
                     }
                     for idx in 0u64..count {
@@ -575,7 +586,7 @@ pub fn validate_parquet_footer_bytes(
                     if elem_ty != 12u8 {
                         fail ImportError.InvalidContainer { message: "parquet row_groups is not struct list" }
                     }
-                    if count > 1_000_000u64 {
+                    if count > 1_000_000u64 || count > r.buf.len - r.pos {
                         fail ImportError.InvalidContainer { message: "parquet row group count exceeds limit" }
                     }
                     for _ in 0u64..count {
@@ -590,7 +601,7 @@ pub fn validate_parquet_footer_bytes(
                     if elem_ty != 12u8 {
                         fail ImportError.InvalidContainer { message: "parquet key_value_metadata is not struct list" }
                     }
-                    if count > 100_000u64 {
+                    if count > 100_000u64 || count > r.buf.len - r.pos {
                         fail ImportError.InvalidContainer { message: "parquet key_value_metadata too large" }
                     }
                     for _ in 0u64..count {
@@ -600,7 +611,7 @@ pub fn validate_parquet_footer_bytes(
                         }
                     }
                 } else {
-                    cr_skip_value(mut r, ft, 0u64)?
+                    cr_skip_value(mut r, ft, .StructField, 0u64)?
                 }
             }
         }

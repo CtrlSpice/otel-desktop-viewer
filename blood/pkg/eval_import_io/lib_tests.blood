@@ -289,10 +289,33 @@ test "eval_import_io: parquet timestamp bounds, sqlite virtual table trick, and 
         assert r_min < 1_000u64
         assert q_min < 0i64
 
-        // Comment/whitespace-prefixed CREATE VIRTUAL TABLE must be rejected.
-        assert is_virtual_table_ddl("  /* comment */ -- line\n  CREATE  VIRTUAL TABLE evil USING fts5(x)")
-        assert is_virtual_table_ddl("CREATE TEMPORARY VIRTUAL TABLE v USING rtree(id, x0, x1)")
-        assert !is_virtual_table_ddl("CREATE TABLE samples (id TEXT)")
+        // Ordinary table DDL allowlist: rejects CREATE VIRTUAL TABLE (incl. \v 0x0B whitespace) and non-table DDL.
+        let vt_ddl_b = std.bytes.Bytes.new()
+        vt_ddl_b.push_str("CREATE")
+        vt_ddl_b.push_byte(0x0Bu8)
+        vt_ddl_b.push_str("VIRTUAL TABLE evil USING fts5(x)")
+        let vt_ddl = vt_ddl_b.into_str_lossy()
+        assert !is_ordinary_table_ddl(vt_ddl)
+        assert !is_ordinary_table_ddl("  /* comment */ -- line\n  CREATE  VIRTUAL TABLE evil USING fts5(x)")
+        assert !is_ordinary_table_ddl("CREATE TEMPORARY VIRTUAL TABLE v USING rtree(id, x0, x1)")
+        assert !is_ordinary_table_ddl("CREATE VIEW v AS SELECT 1")
+        assert !is_ordinary_table_ddl("   ")
+        assert is_ordinary_table_ddl("")
+        assert is_ordinary_table_ddl("CREATE TABLE samples (id TEXT)")
+        assert is_ordinary_table_ddl("  /* lead */ CREATE TEMP TABLE samples (id TEXT)")
+        assert is_ordinary_table_ddl("CREATE TEMPORARY TABLE samples (id TEXT)")
+
+        // Thrift Compact LIST<BOOL, 10_000_000> skip-bomb must be rejected in < 5ms.
+        let bomb_body: [u8; 8] = [0x09u8, 0x14u8, 0xF2u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, 0x00u8]
+        let bomb_buf: Vec<u8> = [0x50u8, 0x41u8, 0x52u8, 0x31u8]
+        bomb_buf.push_bytes(bomb_body)
+        push_u32_le(mut bomb_buf, 8u32)
+        bomb_buf.push_bytes([0x50u8, 0x41u8, 0x52u8, 0x31u8])
+        let timer = std.time.Timer.start()
+        let bomb_res = try eval_import.validate_parquet_footer_bytes(bomb_buf.view_of(), true, 2048u64, 1_073_741_824u64)
+        let elapsed_ms = timer.elapsed_ms()
+        assert bomb_res is .Err(eval_import.ImportError.InvalidContainer { .. })
+        assert elapsed_ms < 5u64
 
         // Safe f64->i64 rejects NaN, Inf, and out-of-range floats cleanly.
         assert safe_f64_to_i64(eval_import.make_nan_f64()) is .None
@@ -330,6 +353,94 @@ test "eval_import_io: parquet timestamp bounds, sqlite virtual table trick, and 
             let sum = import_path(coord, db_p, policy, ImportOptions {})?
             assert sum.format == .InspectSQLite
             assert sum.written_results == 1u64
+
+            // Shadowed user `rowid TEXT` column ('a', 'b', ...) across multiple pages:
+            // must pick `_rowid_`, make strict monotonic progress, and never infinite-loop.
+            let shadow_p = std.path.join(dir, "shadowed_rowid.db")
+            let shadow_scratch = std.path.join(dir, "shadow_scratch")
+            let sdb = bsqlite.Database.open_writer(shadow_p, shadow_scratch) catch {
+                e => fail io_container_err(bsqlite.error_text(e))
+            }
+            let ssetup: Result<(), IoImportError> = try {
+                let _ = sdb.exec("create table eval (data text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("create table samples (rowid text, id text, epoch integer, input text, target text, output text, scores text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("create table all_shadowed (rowid text, _rowid_ text, oid text, v text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("insert into eval values ('{\"eval_id\":\"shadow-1\",\"task\":\"shadow-bench\",\"model\":\"m\"}')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("begin") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("insert into samples values ('a', 's0', 1, 'q0', 't0', '{\"completion\":\"t0\"}', '{\"exact\":{\"value\":\"C\"}}')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("insert into samples values ('b', 's1', 1, 'q1', 't1', '{\"completion\":\"t1\"}', '{\"exact\":{\"value\":\"C\"}}')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                for i in 2u64..520u64 {
+                    let _ = sdb.exec_params(
+                        "insert into samples values (?, ?, 1, ?, ?, ?, '{\"exact\":{\"value\":\"C\"}}')"
+                        [
+                            bsqlite.OwnedVal.text("r${i}")
+                            bsqlite.OwnedVal.text("s${i}")
+                            bsqlite.OwnedVal.text("q${i}")
+                            bsqlite.OwnedVal.text("t${i}")
+                            bsqlite.OwnedVal.text("{\"completion\":\"t${i}\"}")
+                        ]
+                    ) catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                }
+                let _ = sdb.exec("insert into all_shadowed values ('a', 'x', 'p', 'v1')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("insert into all_shadowed values ('b', 'y', 'q', 'v2')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = sdb.exec("commit") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+
+                // Verify pager picks `_rowid_` for `samples` and falls back to OFFSET for `all_shadowed`.
+                assert sqlite_rowid_alias(mut sdb, "samples") == .Some("_rowid_")
+                assert sqlite_rowid_alias(mut sdb, "all_shadowed") is .None
+
+                let p_all = sqlite_table_pager_open(mut sdb, "all_shadowed", "v", 1u64, 1u64, "all_shadowed")?
+                let seen_all: u64 = 0u64
+                loop {
+                    let .Some(pg) = sqlite_table_pager_next_page(mut p_all, mut sdb)? else { break }
+                    seen_all += pg.len()
+                    assert seen_all <= 2u64
+                }
+                assert seen_all == 2u64
+            }
+            bsqlite.Database.close(move sdb)
+            match ssetup { .Err(e) => fail e, .Ok(_) => {} }
+
+            let sum_shadow = import_path(coord, shadow_p, policy, ImportOptions {})?
+            assert sum_shadow.format == .InspectSQLite
+            assert sum_shadow.written_results == 520u64
+
+            // Promptfoo SQLite eval_results multi-page keyset pagination (530 rows, NULLs in test_idx/prompt_idx, shadowed rowid TEXT).
+            let pf_ks_p = std.path.join(dir, "pf_keyset.db")
+            let pf_ks_scratch = std.path.join(dir, "pf_ks_scratch")
+            let pfdb = bsqlite.Database.open_writer(pf_ks_p, pf_ks_scratch) catch {
+                e => fail io_container_err(bsqlite.error_text(e))
+            }
+            let pfsetup: Result<(), IoImportError> = try {
+                let _ = pfdb.exec("create table evals (id text primary key, created_at integer, description text, config text, prompts text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = pfdb.exec("create table eval_results (rowid text, id text, eval_id text, prompt_idx integer, test_idx integer, prompt_id text, provider text, test_case text, response text, success integer, score real)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = pfdb.exec("insert into evals values ('pf-ks-1', 1700000000000, 'pf-keyset-bench', '{}', '[]')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = pfdb.exec("begin") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                // Insert rows with NULL test_idx/prompt_idx and out-of-order test_idx across 530 rows (> 512 page size).
+                let _ = pfdb.exec("insert into eval_results values ('a', 'r_null_0', 'pf-ks-1', null, null, 'p0', 'openai:gpt-4', '{\"vars\":{\"q\":\"n0\"}}', '{\"output\":\"o0\"}', 1, 1.0)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = pfdb.exec("insert into eval_results values ('b', 'r_null_1', 'pf-ks-1', 0, null, 'p0', 'openai:gpt-4', '{\"vars\":{\"q\":\"n1\"}}', '{\"output\":\"o1\"}', 1, 1.0)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                for i in 0u64..528u64 {
+                    let tidx = (527u64 - i).to_i64()
+                    let pidx = if i % 10u64 == 0u64 { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.Int((i % 2u64).to_i64()) }
+                    let _ = pfdb.exec_params(
+                        "insert into eval_results values (?, ?, 'pf-ks-1', ?, ?, 'p0', 'openai:gpt-4', ?, '{\"output\":\"ok\"}', 1, 1.0)"
+                        [
+                            bsqlite.OwnedVal.text("u_${i}")
+                            bsqlite.OwnedVal.text("r_${i}")
+                            move pidx
+                            bsqlite.OwnedVal.Int(tidx)
+                            bsqlite.OwnedVal.text("{\"vars\":{\"q\":\"q_${i}\"}}")
+                        ]
+                    ) catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                }
+                let _ = pfdb.exec("commit") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+            }
+            bsqlite.Database.close(move pfdb)
+            match pfsetup { .Err(e) => fail e, .Ok(_) => {} }
+
+            let sum_pf_ks = import_path(coord, pf_ks_p, policy, ImportOptions {})?
+            assert sum_pf_ks.format == .PromptfooSQLite
+            assert sum_pf_ks.written_results == 530u64
         }
         session.Coordinator.close(move coord)
         let _ = try { std.sys.Fs.remove_tree(dir)? }

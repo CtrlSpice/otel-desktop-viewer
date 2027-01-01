@@ -1274,7 +1274,8 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 		_ = os.WriteFile(targetFile, []byte("x"), 0o600)
 		_ = os.Symlink(targetFile, sqlWal+"-wal")
 
-		// Confirm Blood rejects a 32-level shared-offset Parquet Variant DAG bomb immediately (O(budget)) with 0 rows!
+		// Confirm Blood rejects a 32-level shared-offset Parquet Variant DAG bomb AND a
+		// Thrift Compact LIST<BOOL, 10_000_000> skip-bomb footer immediately with 0 rows!
 		pqVariantDAG := filepath.Join(advDir, "variant_dag.parquet")
 		writeParquetVariantDAGFixture(t, pqVariantDAG, 32)
 		blSymDB := filepath.Join(tmp, "bl_sym.duckdb")
@@ -1286,9 +1287,37 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 			t.Fatalf("blood Parquet Variant DAG rejection took too long (%v)", elapsed)
 		}
 
-		for _, p := range []string{symInput, sqlWal} {
+		pqBoolBomb := filepath.Join(advDir, "bool_list_bomb.parquet")
+		{
+			// PAR1 + Thrift field 10 LIST<BOOL, 10_000_000> + STOP + le32(8) + PAR1
+			body := []byte{0x09, 0x14, 0xF2, 0x80, 0xAD, 0xE2, 0x04, 0x00}
+			b := make([]byte, 0, 4+len(body)+8)
+			b = append(b, "PAR1"...)
+			b = append(b, body...)
+			b = binary.LittleEndian.AppendUint32(b, uint32(len(body)))
+			b = append(b, "PAR1"...)
+			_ = os.WriteFile(pqBoolBomb, b, 0o600)
+		}
+		bombStart := time.Now()
+		if stdout, stderr, bErr := runBloodCLI(t, bloodBin, "import", pqBoolBomb, "--db", blSymDB, "--ddl-dir", ddlDir); bErr == nil {
+			t.Fatalf("blood unexpectedly accepted Parquet LIST<BOOL, 10_000_000> skip-bomb: stdout=%s stderr=%s", stdout, stderr)
+		}
+		if elapsed := time.Since(bombStart); elapsed > 10*time.Second {
+			t.Fatalf("blood Parquet LIST<BOOL> skip-bomb rejection took too long (%v)", elapsed)
+		}
+
+		// Confirm Blood rejects a SQLite CREATE\vVIRTUAL TABLE (vertical-tab 0x0B) DDL cleanly with 0 rows!
+		sqlVirtVT := filepath.Join(advDir, "virtual_vt.db")
+		writeSQLiteFixture(t, sqlVirtVT, []string{
+			`create table dummy (x integer)`,
+			`pragma writable_schema = on`,
+			`update sqlite_schema set name = 'samples', tbl_name = 'samples', sql = 'CREATE' || char(11) || 'VIRTUAL TABLE samples USING fts5(id, epoch, scores)' where name = 'dummy'`,
+			`pragma writable_schema = off`,
+		})
+
+		for _, p := range []string{symInput, sqlWal, sqlVirtVT} {
 			if stdout, stderr, bErr := runBloodCLI(t, bloodBin, "import", p, "--db", blSymDB, "--ddl-dir", ddlDir); bErr == nil {
-				t.Fatalf("blood unexpectedly accepted symlink fixture %s: stdout=%s stderr=%s", p, stdout, stderr)
+				t.Fatalf("blood unexpectedly accepted adversarial fixture %s: stdout=%s stderr=%s", p, stdout, stderr)
 			}
 		}
 		symDB, err := sql.Open("duckdb", blSymDB+"?access_mode=READ_ONLY")
@@ -1614,5 +1643,142 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 			t.Fatalf("blood high-event sqlite import exceeded linear-time budget (%v > 20s)", elapsed)
 		}
 		compareEvalDuckDBs(t, "HighEventSQLite", goDBPath, blDBPath, nil)
+	})
+
+	// =========================================================================
+	// Subtest 5: Shadowed `rowid TEXT` Inspect Samples & Multi-Page Promptfoo Keyset Parity
+	// =========================================================================
+	t.Run("ShadowedRowidAndKeysetSQLiteParity", func(t *testing.T) {
+		tmp := t.TempDir()
+
+		// 1. Inspect SQLite `samples` with an explicit user-defined `rowid TEXT` column ('a', 'b', ...)
+		// spanning 520 rows (> 512 page boundary) — verifies zero infinite loop and exact Go parity.
+		shadowFile := filepath.Join(tmp, "inspect_shadow_rowid.db")
+		sdb, err := sql.Open("sqlite", shadowFile)
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", shadowFile, err)
+		}
+		for _, ddl := range []string{
+			`create table eval (data text)`,
+			`create table samples (rowid text, id text, epoch integer, input text, target text, output text, scores text)`,
+		} {
+			if _, err := sdb.Exec(ddl); err != nil {
+				sdb.Close()
+				t.Fatalf("ddl %q: %v", ddl, err)
+			}
+		}
+		tx, err := sdb.Begin()
+		if err != nil {
+			sdb.Close()
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`insert into eval values ('{"eval_id":"shadow-rowid-1","task":"shadow-rowid-bench","model":"openai/gpt-4o","created":"2026-05-06T00:00:00Z"}')`); err != nil {
+			t.Fatal(err)
+		}
+		sStmt, err := tx.Prepare(`insert into samples values (?, ?, 1, ?, ?, ?, '{"exact":{"value":"C"}}')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 520; i++ {
+			ridVal := fmt.Sprintf("row_%04d", i)
+			if i == 0 {
+				ridVal = "a"
+			} else if i == 1 {
+				ridVal = "b"
+			}
+			if _, err := sStmt.Exec(
+				ridVal,
+				fmt.Sprintf("s%04d", i),
+				fmt.Sprintf("prompt-%d", i),
+				fmt.Sprintf("target-%d", i),
+				fmt.Sprintf(`{"completion":"target-%d"}`, i),
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sStmt.Close()
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb.Close()
+
+		// 2. Promptfoo SQLite `eval_results` spanning 530 rows (> 512 page boundary) with NULLs in
+		// test_idx/prompt_idx and out-of-order inserts — verifies O(N) keyset pagination preserves exact Go order.
+		pfFile := filepath.Join(tmp, "promptfoo_keyset.db")
+		pdb, err := sql.Open("sqlite", pfFile)
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", pfFile, err)
+		}
+		for _, ddl := range []string{
+			`create table evals (id text primary key, created_at integer, description text, config text, prompts text)`,
+			`create table eval_results (id text, eval_id text, prompt_idx integer, test_idx integer, prompt_id text, provider text, test_case text, response text, success integer, score real)`,
+		} {
+			if _, err := pdb.Exec(ddl); err != nil {
+				pdb.Close()
+				t.Fatalf("ddl %q: %v", ddl, err)
+			}
+		}
+		ptx, err := pdb.Begin()
+		if err != nil {
+			pdb.Close()
+			t.Fatal(err)
+		}
+		if _, err := ptx.Exec(`insert into evals values ('pf-keyset-1', 1700000000000, 'pf-keyset-bench', '{}', '[]')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ptx.Exec(`insert into eval_results values ('r_null_0', 'pf-keyset-1', null, null, 'p0', 'openai:gpt-4', '{"vars":{"q":"n0"}}', '{"output":"o0"}', 1, 1.0)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ptx.Exec(`insert into eval_results values ('r_null_1', 'pf-keyset-1', 0, null, 'p0', 'openai:gpt-4', '{"vars":{"q":"n1"}}', '{"output":"o1"}', 1, 1.0)`); err != nil {
+			t.Fatal(err)
+		}
+		pStmt, err := ptx.Prepare(`insert into eval_results values (?, 'pf-keyset-1', ?, ?, 'p0', 'openai:gpt-4', ?, '{"output":"ok"}', 1, 1.0)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 528; i++ {
+			var pidx any = i % 2
+			if i%10 == 0 {
+				pidx = nil
+			}
+			tidx := 527 - i
+			if _, err := pStmt.Exec(
+				fmt.Sprintf("r_%04d", i),
+				pidx,
+				tidx,
+				fmt.Sprintf(`{"vars":{"q":"q_%04d"}}`, i),
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pStmt.Close()
+		if err := ptx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		pdb.Close()
+
+		goDBPath := filepath.Join(tmp, "go_ks.duckdb")
+		blDBPath := filepath.Join(tmp, "bl_ks.duckdb")
+		goSrv := startGoEvalViewer(ctx, t, goBin, goDBPath)
+		for _, f := range []string{shadowFile, pfFile} {
+			status, _, rawBody, err := postGoEvalFile(ctx, goSrv.endpoint, f)
+			if err != nil || status != http.StatusOK {
+				_ = goSrv.stop()
+				t.Fatalf("go sqlite import %s failed: status=%d err=%v body=%s", f, status, err, rawBody)
+			}
+		}
+		_ = goSrv.stop()
+
+		start := time.Now()
+		for _, f := range []string{shadowFile, pfFile} {
+			stdout, stderr, bErr := runBloodCLI(t, bloodBin, "import", f, "--db", blDBPath, "--ddl-dir", ddlDir)
+			if bErr != nil {
+				t.Fatalf("blood sqlite import %s failed: %v\nstdout: %s\nstderr: %s", f, bErr, stdout, stderr)
+			}
+		}
+		if elapsed := time.Since(start); elapsed > 20*time.Second {
+			t.Fatalf("blood shadowed-rowid/keyset sqlite imports took too long (%v)", elapsed)
+		}
+		compareEvalDuckDBs(t, "ShadowedRowidAndKeysetSQLite", goDBPath, blDBPath, nil)
 	})
 }

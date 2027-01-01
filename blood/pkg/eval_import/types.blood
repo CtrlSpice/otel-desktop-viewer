@@ -4,7 +4,7 @@ namespace eval_import
 // and Parquet VARIANT v1 encoder for the 13 Evals importers and annotation pipeline.
 
 // Shared container and streaming limits matching Go `desktopexporter/internal/store/evals/containers.go`.
-pub const MAX_SINGLE_JSON_FILE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_SINGLE_JSON_FILE_BYTES: u64 = 268_435_456u64 // 256 MiB
 pub const MAX_JSONL_LINE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000u64
 pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128u64 * 1024u64 * 1024u64

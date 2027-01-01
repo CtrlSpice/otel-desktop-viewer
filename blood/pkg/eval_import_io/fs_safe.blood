@@ -12,7 +12,6 @@ pub const MAX_HARBOR_BATCH_RAW_BYTES: u64 = 16_777_216u64 // 16 MiB
 pub const MAX_HARBOR_BATCH_DECODED_BYTES: u64 = 67_108_864u64 // 64 MiB
 pub const MAX_HARBOR_TRIAL_DECODED_BYTES: u64 = 268_435_456u64 // 256 MiB
 pub const MAX_HARBOR_TRIAL_BATCH_COUNT: u64 = 64u64
-pub const MAX_SINGLE_JSON_FILE_BYTES: u64 = 268_435_456u64 // 256 MiB
 pub const MAX_JSONL_LINE_BYTES: u64 = 67_108_864u64 // 64 MiB
 pub const MAX_PARQUET_UNCOMPRESSED_BYTES: u64 = 1_073_741_824u64 // 1 GiB
 pub const MAX_PARQUET_COLUMNS: u64 = 2_048u64
@@ -253,7 +252,7 @@ pub fn check_pre_detect_file_bounds(
     if !(info.kind is .File) {
         fail io_container_err("${cleaned} is not a regular file or directory")
     }
-    if info.len <= MAX_SINGLE_JSON_FILE_BYTES {
+    if info.len <= eval_import.MAX_SINGLE_JSON_FILE_BYTES {
         return
     }
     let ext = eval_import.lowercase_ext(cleaned)
@@ -269,7 +268,7 @@ pub fn check_pre_detect_file_bounds(
     {
         return
     }
-    fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
+    fail io_container_err("${raw_path} exceeds ${eval_import.MAX_SINGLE_JSON_FILE_BYTES} bytes")
 }
 
 /// Exact port of Go `DetectPathFormat`, holding the `O_NOFOLLOW` descriptor directly into
@@ -324,14 +323,14 @@ pub fn detect_path_format(
     }
 
     // 4. Streaming JSON / JSONL inspection on the exact open fd.
-    if ext != ".jsonl" && ext != ".ndjson" && finfo.len > MAX_SINGLE_JSON_FILE_BYTES {
-        fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
+    if ext != ".jsonl" && ext != ".ndjson" && finfo.len > eval_import.MAX_SINGLE_JSON_FILE_BYTES {
+        fail io_container_err("${raw_path} exceeds ${eval_import.MAX_SINGLE_JSON_FILE_BYTES} bytes")
     }
 
     let cap: u64 = if ext == ".jsonl" || ext == ".ndjson" {
         MAX_JSONL_LINE_BYTES
     } else {
-        MAX_SINGLE_JSON_FILE_BYTES
+        eval_import.MAX_SINGLE_JSON_FILE_BYTES
     }
     let fmt = if ext == ".jsonl" || ext == ".ndjson" {
         let line = read_first_non_empty_jsonl_line(fd, MAX_JSONL_LINE_BYTES)?
@@ -343,8 +342,8 @@ pub fn detect_path_format(
         }
         eval_import.detect_json_bytes_format(body.view_of(), ext, sip_key) catch { e => fail from_eval_err(e) }
     }
-    if (fmt == .PromptfooJSON || fmt == .InspectJSON || fmt == .HarborFile) && finfo.len > MAX_SINGLE_JSON_FILE_BYTES {
-        fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
+    if (fmt == .PromptfooJSON || fmt == .InspectJSON || fmt == .HarborFile) && finfo.len > eval_import.MAX_SINGLE_JSON_FILE_BYTES {
+        fail io_container_err("${raw_path} exceeds ${eval_import.MAX_SINGLE_JSON_FILE_BYTES} bytes")
     }
     fmt
 }

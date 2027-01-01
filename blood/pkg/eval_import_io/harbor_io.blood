@@ -963,13 +963,12 @@ priv fn stream_harbor_job(
             let tp_case_rec_idx = group_arena.items.get(gi).items.get(pi).case_rec_idx
             let tfull = join_abs_rel(plan.abs_root, tp_rel_dir)
 
-            let cached_opt = group_arena.items.get(gi).items.get(pi).cached_trial.clone()
-            let (trial, rb, db) = match cached_opt {
+            let cached_opt = std.mem.replace(mut group_arena[gi][pi].cached_trial, .None)
+            let (trial, rb, db) = match move cached_opt {
                 .Some(ct) => {
-                    // Release cached copy promptly and attach optional reward-details.json without re-parsing the trial.
+                    // Attach optional reward-details.json without re-parsing or cloning the cached trial.
                     let rb_c = group_arena.items.get(gi).items.get(pi).cached_raw_bytes
                     let db_c = group_arena.items.get(gi).items.get(pi).cached_dec_bytes
-                    group_arena[gi][pi].cached_trial = .None
                     if plan_dir_entries_has(plan, tp_rel_dir, "verifier/reward-details.json") {
                         let (rv, rdrb, rddb) = read_harbor_reward_details(std.path.join(tfull, "verifier"), db_c, mut tracker)
                         if rv.is_recorded() {

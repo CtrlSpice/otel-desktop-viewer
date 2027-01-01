@@ -478,6 +478,52 @@ test "parquet_bounds: rejects bad magic, negative/huge footer, and spoofed metad
         0x50u8, 0x41u8, 0x52u8, 0x31u8,
     ]
     assert (try validate_parquet_footer_bytes(neg_len, true, 512u64, 1024u64)) is .Err(_)
+    assert MAX_SINGLE_JSON_FILE_BYTES == 268_435_456u64
+}
+
+priv fn wrap_test_parquet_footer(thrift_body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64 + thrift_body.len + 8u64)
+    out.push_bytes([0x50u8, 0x41u8, 0x52u8, 0x31u8])
+    out.push_bytes(thrift_body)
+    push_le32(mut out, thrift_body.len.to_u32())
+    out.push_bytes([0x50u8, 0x41u8, 0x52u8, 0x31u8])
+    out.view_of().to_vec()
+}
+
+test "parquet_bounds: Thrift Compact LIST<BOOL, 10_000_000> skip-bomb rejected and valid LIST/MAP/STRUCT booleans aligned" {
+    // 1. Skip-bomb: field id 10 LIST<BOOL(2), 10_000_000> in an 8-byte Thrift footer.
+    let bomb_list_2 = wrap_test_parquet_footer([
+        0x09u8, 0x14u8, // field id 10 (delta=0, zigzag(10)=20), type=LIST(9)
+        0xF2u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, // size>=15, elem=BOOL(2), varint 10_000_000
+        0x00u8, // STOP
+    ])
+    assert (try validate_parquet_footer_bytes(bomb_list_2.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
+
+    // 2. Skip-bomb with elem_ty=1 (BOOL_TRUE) in LIST, SET<BOOL>, and MAP<BOOL, BOOL>.
+    let bomb_list_1 = wrap_test_parquet_footer([0x09u8, 0x14u8, 0xF1u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, 0x00u8])
+    assert (try validate_parquet_footer_bytes(bomb_list_1.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
+
+    let bomb_set = wrap_test_parquet_footer([0x0Au8, 0x14u8, 0xF2u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, 0x00u8])
+    assert (try validate_parquet_footer_bytes(bomb_set.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
+
+    let bomb_map = wrap_test_parquet_footer([0x0Bu8, 0x14u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, 0x22u8, 0x00u8])
+    assert (try validate_parquet_footer_bytes(bomb_map.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
+
+    // 3. Valid small LIST<BOOL>(3 bytes) + MAP<BOOL,BOOL>(4 bytes) + STRUCT with 0-byte BOOL fields,
+    // followed by FileMetaData.num_rows (field id 3, I64 = 42). Misaligned boolean skipping would corrupt field 3.
+    let valid_bool_containers = wrap_test_parquet_footer([
+        0x09u8, 0x14u8, 0x32u8, 0x01u8, 0x00u8, 0x01u8, // field 10: LIST<BOOL> len=3 (3 payload bytes)
+        0x1Bu8, 0x02u8, 0x22u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, // field 11: MAP<BOOL,BOOL> len=2 (4 payload bytes)
+        0x1Cu8, 0x11u8, 0x12u8, 0x00u8, // field 12: STRUCT { field 1 = BOOL_TRUE (0B), field 2 = BOOL_FALSE (0B) }
+        0x06u8, 0x06u8, 0x54u8, // field 3 (delta=0, zigzag(3)=6): I64 num_rows = 42 (zigzag=84=0x54)
+        0x00u8, // STOP
+    ])
+    let rep = validate_parquet_footer_bytes(valid_bool_containers.view_of(), true, 2048u64, 1_073_741_824u64)?
+    assert rep.num_rows == 42u64
+
+    // 4. Truncated LIST<BOOL> (declares 3 bools but only 2 bytes remain) is rejected cleanly.
+    let trunc_list = wrap_test_parquet_footer([0x09u8, 0x14u8, 0x32u8, 0x01u8, 0x00u8])
+    assert (try validate_parquet_footer_bytes(trunc_list.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
 }
 
 test "mapper_tabular: envelope, single row, last-valid-wins dedupe, NaN rejection" {
