@@ -1153,37 +1153,50 @@ priv struct SqlRows {
 }
 
 /// Paginates an ordered SQL query up to `limit` rows using `sat_add_one_u64(limit)` so
-/// `truncated` is exact and `limit + 1` can never overflow `u64`.
+/// `truncated` is exact and `limit + 1` can never overflow `u64`. Never buffers more than
+/// `limit` rows (avoiding large-slice clones on overflow) and respects backend `page.truncated`.
 priv fn sql_query_bounded(base_sql: str, limit: u64) -> SqlRows needs { ReadSql } fails { CliError } {
     let fetch_cap = cli_views.sat_add_one_u64(limit)
     let out: Vec<Vec<SqlVal>> = []
     let offset: u64 = 0u64
+    let truncated = false
     loop {
-        let remain = if fetch_cap > out.len() { fetch_cap - out.len() } else { 0u64 }
-        if remain == 0u64 {
+        let fetched = out.len()
+        if fetched >= fetch_cap {
             break
         }
+        let remain = fetch_cap - fetched
         let page_lim = if remain < SQL_PAGE_LIMIT { remain } else { SQL_PAGE_LIMIT }
         let paged_sql = "select * from (${base_sql}) _q limit ${page_lim} offset ${offset}"
         let page = ReadSql.query_page(paged_sql, page_lim)?
         let got = page.rows.len()
-        for i in 0u64..got {
+        let take = if out.len() < limit {
+            let room = limit - out.len()
+            if got < room { got } else { room }
+        } else {
+            0u64
+        }
+        for i in 0u64..take {
             out.push(page.rows[i].clone())
+        }
+        if got > take {
+            truncated = true
+            break
+        }
+        if page.truncated {
+            if out.len() >= limit || got == 0u64 {
+                truncated = true
+                break
+            }
+            offset += got
+            continue
         }
         if got < page_lim {
             break
         }
         offset += got
     }
-    let truncated = out.len() > limit
-    if truncated {
-        let trimmed: Vec<Vec<SqlVal>> = Vec.with_capacity<Vec<SqlVal>>(limit)
-        for i in 0u64..limit {
-            trimmed.push(out[i].clone())
-        }
-        return SqlRows { rows: move trimmed, truncated: true }
-    }
-    SqlRows { rows: move out, truncated: false }
+    SqlRows { rows: move out, truncated: truncated }
 }
 
 /// Paginates an ordered SQL query to completion (never silently dropping rows).
@@ -4028,6 +4041,32 @@ priv fn reduce_series_exp_histogram(
     out
 }
 
+priv fn validate_metric_descriptors_uniform_type(
+    target_arg: str
+    descs: [LoadedMetricMeta]
+) fails { CliError } {
+    if descs.len <= 1u64 {
+        return
+    }
+    let first_type = descs[0u64].metric_type
+    for i in 1u64..descs.len {
+        if descs[i].metric_type != first_type {
+            let b = std.bytes.Bytes.new()
+            b.push_str("metric '${target_arg}' has mixed metric types (${first_type} vs ${descs[i].metric_type}: ")
+            for j in 0u64..descs.len {
+                if j > 0u64 { b.push_str(", ") }
+                let d = descs[j]
+                if !d.service_name.is_empty() {
+                    b.push_str("${d.service_name}=")
+                }
+                b.push_str("${d.metric_ref} [${d.metric_type}]")
+            }
+            b.push_str("); pass --service <name> or a specific <metric-ref>")
+            fail cli_err(b.into_str_lossy())
+        }
+    }
+}
+
 priv fn build_metric_view_payload(
     descs: [LoadedMetricMeta]
     all_series: [cli_views.MetricSeriesCatalogItem]
@@ -4037,7 +4076,11 @@ priv fn build_metric_view_payload(
     target_buckets: u64
     quantiles: [f64]
     selected_only: bool
-) -> cli_views.MetricViewPayload needs { metrics_math.TimeZone, std.sys.Random } {
+) -> cli_views.MetricViewPayload needs { metrics_math.TimeZone, std.sys.Random } fails { CliError } {
+    if descs.len == 0u64 {
+        fail cli_err("no metric descriptors provided")
+    }
+    validate_metric_descriptors_uniform_type(descs[0u64].name, descs)?
     let first = descs[0u64]
     let sip_key = cli_sip_key()
     let desc_idx = std.SecureMap.with_key<str, u64>(sip_key)
@@ -4463,6 +4506,15 @@ priv fn run_metric_cmd(args: [str]) -> (u8, str, str) needs {
             return (0u8, move out, "")
         }
 
+        // Reject ambiguous multi-descriptor `--metadata` or mixed `metric_type` ambiguity up front
+        // before scanning series catalogs or datapoints.
+        if metadata_flag && descs.len() > 1u64 {
+            return (1u8, "", "error: metric '${target_arg}' matches ${descs.len()} metrics; pass --service <name> or a specific <metric-ref> for --metadata")
+        }
+        validate_metric_descriptors_uniform_type(target_arg, descs.view_of()) catch {
+            e => return (1u8, "", "error: ${e.message}")
+        }
+
         // Load series catalog across all matching descriptors.
         let all_series: Vec<cli_views.MetricSeriesCatalogItem> = []
         let filtered_series: Vec<cli_views.MetricSeriesCatalogItem> = []
@@ -4487,9 +4539,6 @@ priv fn run_metric_cmd(args: [str]) -> (u8, str, str) needs {
 
         // Mode 2: `--metadata`
         if metadata_flag {
-            if descs.len() > 1u64 {
-                return (1u8, "", "error: metric '${target_arg}' matches ${descs.len()} services; pass --service <name> or a metricRef for --metadata")
-            }
             let d = descs[0u64]
             let mview = cli_views.MetricMetadataView {
                 metric_ref: d.metric_ref.clone()
@@ -4571,7 +4620,9 @@ priv fn run_metric_cmd(args: [str]) -> (u8, str, str) needs {
                     target_buckets
                     qs.view_of()
                     true
-                )
+                ) catch {
+                    e => return (1u8, "", "error: ${e.message}")
+                }
                 entries.push(cli_views.MetricGroupAggregateEntry {
                     group_label: g.label.clone()
                     series_count: g.series_refs.len()
@@ -4604,7 +4655,9 @@ priv fn run_metric_cmd(args: [str]) -> (u8, str, str) needs {
             target_buckets
             qs.view_of()
             selected_only
-        )
+        ) catch {
+            e => return (1u8, "", "error: ${e.message}")
+        }
         let out = if aggregate_flag {
             match fmt {
                 .Json => cli_views.format_metric_aggregate_only_json(payload)
@@ -5779,7 +5832,7 @@ priv fn load_eval_errors_view(
         let norm = cli_views.normalize_eval_error_pattern(err_msg, status)
 
         // Accumulate tool facet
-        let t_key = "${step_kind}\x00${step_name}"
+        let t_key = "${step_kind.len()}:${step_kind}:${step_name}"
         match tool_idx.get_cloned(t_key) {
             .Some(ti) => {
                 tools[ti].step_count += 1u64
@@ -5837,7 +5890,7 @@ priv fn load_eval_errors_view(
         }
 
         if include_matches {
-            let m_key = "${run_id}\x00${res_id}\x00${step_kind}\x00${step_name}\x00${norm.pattern_key}"
+            let m_key = "${run_id.len()}:${run_id}:${res_id.len()}:${res_id}:${step_kind.len()}:${step_kind}:${step_name.len()}:${step_name}:${norm.pattern_key.len()}:${norm.pattern_key}"
             match match_idx.get_cloned(m_key) {
                 .Some(mi) => {
                     matches[mi].hit_count += 1u64

@@ -253,17 +253,32 @@ pub fn run_subcommand_capture(
         e => return (1u8, "", "error: ${e.message}")
     }
 
+    let read_args = CliReadArgs {
+        service_opt: move service_opt
+        name_opt: move name_opt
+        status_opt: move status_opt
+        trace_id_opt: move trace_id_opt
+        span_id_opt: move span_id_opt
+        log_id_opt: move log_id_opt
+        metric_id_opt: move metric_id_opt
+        series_id_opt: move series_id_opt
+        run_id_opt: move run_id_opt
+        case_id_opt: move case_id_opt
+        step_id_opt: move step_id_opt
+        severity_min_opt: move severity_min_opt
+        body_opt: move body_opt
+        mode_opt: move mode_opt
+        kind_opt: move kind_opt
+        sql_opt: move sql_opt
+        format_opt: move format_opt
+        limit_opt: limit_opt
+        count_only: count_only
+        detail_flag: detail_flag
+        positionals: move positionals
+    }
+
     if endpoint_opt is .Some(ep) {
-        let proxy_args = CliReadArgs {
-            service_opt: move service_opt, name_opt: move name_opt, status_opt: move status_opt,
-            trace_id_opt: move trace_id_opt, span_id_opt: move span_id_opt, log_id_opt: move log_id_opt,
-            metric_id_opt: move metric_id_opt, series_id_opt: move series_id_opt, run_id_opt: move run_id_opt,
-            case_id_opt: move case_id_opt, step_id_opt: move step_id_opt, severity_min_opt: move severity_min_opt,
-            body_opt: move body_opt, mode_opt: move mode_opt, kind_opt: move kind_opt, sql_opt: move sql_opt,
-            format_opt: move format_opt, limit_opt: limit_opt, count_only: count_only, detail_flag: detail_flag,
-            positionals: move positionals
-        }
-        return proxy_existing_read_subcommand(ep, subcmd, proxy_args)
+        return proxy_existing_read_subcommand(ep, subcmd, read_args)
     }
 
     let target = match move target_res {
@@ -271,16 +286,7 @@ pub fn run_subcommand_capture(
         .Unspecified => {
             if subcmd != "retention" && subcmd != "clear" && subcmd != "db" {
                 if discover_viewer_endpoint("", "") is .Some(ep) {
-                    let proxy_args = CliReadArgs {
-                        service_opt: move service_opt, name_opt: move name_opt, status_opt: move status_opt,
-                        trace_id_opt: move trace_id_opt, span_id_opt: move span_id_opt, log_id_opt: move log_id_opt,
-                        metric_id_opt: move metric_id_opt, series_id_opt: move series_id_opt, run_id_opt: move run_id_opt,
-                        case_id_opt: move case_id_opt, step_id_opt: move step_id_opt, severity_min_opt: move severity_min_opt,
-                        body_opt: move body_opt, mode_opt: move mode_opt, kind_opt: move kind_opt, sql_opt: move sql_opt,
-                        format_opt: move format_opt, limit_opt: limit_opt, count_only: count_only, detail_flag: detail_flag,
-                        positionals: move positionals
-                    }
-                    return proxy_existing_read_subcommand(ep, subcmd, proxy_args)
+                    return proxy_existing_read_subcommand(ep, subcmd, read_args)
                 }
             }
             return (1u8, "", "error: missing required flag --db <path> or --sessions-dir <dir>")
@@ -302,16 +308,7 @@ pub fn run_subcommand_capture(
         e => {
             if subcmd != "retention" && subcmd != "clear" && subcmd != "db" && cli_views.is_duckdb_lock_error(e.message) {
                 if discover_viewer_endpoint(db_path, sessions_dir) is .Some(ep) {
-                    let proxy_args = CliReadArgs {
-                        service_opt: move service_opt, name_opt: move name_opt, status_opt: move status_opt,
-                        trace_id_opt: move trace_id_opt, span_id_opt: move span_id_opt, log_id_opt: move log_id_opt,
-                        metric_id_opt: move metric_id_opt, series_id_opt: move series_id_opt, run_id_opt: move run_id_opt,
-                        case_id_opt: move case_id_opt, step_id_opt: move step_id_opt, severity_min_opt: move severity_min_opt,
-                        body_opt: move body_opt, mode_opt: move mode_opt, kind_opt: move kind_opt, sql_opt: move sql_opt,
-                        format_opt: move format_opt, limit_opt: limit_opt, count_only: count_only, detail_flag: detail_flag,
-                        positionals: move positionals
-                    }
-                    return proxy_existing_read_subcommand(ep, subcmd, proxy_args)
+                    return proxy_existing_read_subcommand(ep, subcmd, read_args)
                 }
             }
             return (1u8, "", "error: ${e.message}")
@@ -328,34 +325,11 @@ pub fn run_subcommand_capture(
         } else if subcmd == "clear" {
             run_cli_clear_traced(coord, signal_opt)
         } else if subcmd == "db" {
-            run_cli_db_traced(coord, is_managed, managed_dir, positionals)
+            run_cli_db_traced(coord, is_managed, managed_dir, read_args.positionals)
         } else {
             // Read subcommands strictly execute via `query.Engine.Live`!
             let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
             let eng_ref = std.sync.Shared.share(shared)
-            let read_args = CliReadArgs {
-                service_opt: move service_opt
-                name_opt: move name_opt
-                status_opt: move status_opt
-                trace_id_opt: move trace_id_opt
-                span_id_opt: move span_id_opt
-                log_id_opt: move log_id_opt
-                metric_id_opt: move metric_id_opt
-                series_id_opt: move series_id_opt
-                run_id_opt: move run_id_opt
-                case_id_opt: move case_id_opt
-                step_id_opt: move step_id_opt
-                severity_min_opt: move severity_min_opt
-                body_opt: move body_opt
-                mode_opt: move mode_opt
-                kind_opt: move kind_opt
-                sql_opt: move sql_opt
-                format_opt: move format_opt
-                limit_opt: limit_opt
-                count_only: count_only
-                detail_flag: detail_flag
-                positionals: move positionals
-            }
             let r = provide { query.Engine.Live(eng_ref) } {
                 run_cli_read_traced(subcmd, move read_args)
             }

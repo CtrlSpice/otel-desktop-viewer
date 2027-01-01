@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1288,6 +1289,153 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		for mode, raw := range map[string][]byte{"direct": triExp.Direct, "endpoint": triExp.Endpoint, "autolock": triExp.AutoLock} {
 			assertHistogramViewParity(t, "exp_hist "+mode, goExp, decodeJSONMap(t, "bl exp hist "+mode, raw))
 		}
+
+		// 4g. Mixed metric_type descriptors sharing a name (Histogram+ExponentialHistogram, Gauge+Histogram)
+		// MUST be rejected up front by both Go and Blood with guidance, while narrowing via --service succeeds.
+		mixedDB := filepath.Join(tmpDir, "mixed_metric_types.duckdb")
+		mixedPorts, err := getFreePorts(3)
+		if err != nil {
+			t.Fatalf("getFreePorts for mixed metrics: %v", err)
+		}
+		mixedHTTP, mixedGRPC, mixedBrowser := mixedPorts[0], mixedPorts[1], mixedPorts[2]
+		mixedCmd := exec.CommandContext(ctx, goBin,
+			"--host", "127.0.0.1",
+			"--http", fmt.Sprintf("%d", mixedHTTP),
+			"--grpc", fmt.Sprintf("%d", mixedGRPC),
+			"--browser-port", fmt.Sprintf("%d", mixedBrowser),
+			"--open-browser=false",
+			"--db", mixedDB,
+			"--db-max-size", "0",
+		)
+		var mixedOut bytes.Buffer
+		mixedCmd.Stdout = &mixedOut
+		mixedCmd.Stderr = &mixedOut
+		if err := mixedCmd.Start(); err != nil {
+			t.Fatalf("start mixed metric viewer: %v", err)
+		}
+		mixedStopped := false
+		stopMixed := func() {
+			if !mixedStopped {
+				mixedStopped = true
+				_ = stopGracefully(mixedCmd)
+			}
+		}
+		defer stopMixed()
+		mixedEndpoint := fmt.Sprintf("http://127.0.0.1:%d", mixedBrowser)
+		mixedOTLP := fmt.Sprintf("http://127.0.0.1:%d", mixedHTTP)
+		if err := waitForGoRPC(ctx, mixedEndpoint, 30*time.Second); err != nil {
+			t.Fatalf("mixed metric viewer startup failed: %v\n%s", err, mixedOut.String())
+		}
+		tBase := int64(1759392000_000_000_000)
+		mixedPayload := fmt.Sprintf(`{
+			"resourceMetrics": [
+				{
+					"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc-a"}}]},
+					"scopeMetrics": [{
+						"scope": {"name": "mixed.meter"},
+						"metrics": [
+							{
+								"name": "mixed.latency",
+								"unit": "ms",
+								"histogram": {
+									"aggregationTemporality": 2,
+									"dataPoints": [{
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"count": "2",
+										"sum": 30.0,
+										"bucketCounts": ["1", "1", "0"],
+										"explicitBounds": [10.0, 50.0]
+									}]
+								}
+							},
+							{
+								"name": "mixed.kind",
+								"unit": "1",
+								"gauge": {
+									"dataPoints": [{
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"asDouble": 4.2
+									}]
+								}
+							}
+						]
+					}]
+				},
+				{
+					"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc-b"}}]},
+					"scopeMetrics": [{
+						"scope": {"name": "mixed.meter"},
+						"metrics": [
+							{
+								"name": "mixed.latency",
+								"unit": "ms",
+								"exponentialHistogram": {
+									"aggregationTemporality": 2,
+									"dataPoints": [{
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"count": "2",
+										"sum": 20.0,
+										"scale": 0,
+										"zeroCount": "0",
+										"positive": {"offset": 0, "bucketCounts": ["2"]}
+									}]
+								}
+							},
+							{
+								"name": "mixed.kind",
+								"unit": "1",
+								"histogram": {
+									"aggregationTemporality": 2,
+									"dataPoints": [{
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"count": "1",
+										"sum": 5.0,
+										"bucketCounts": ["1", "0"],
+										"explicitBounds": [10.0]
+									}]
+								}
+							}
+						]
+					}]
+				}
+			]
+		}`, tBase, tBase+60_000_000_000, tBase, tBase+60_000_000_000, tBase, tBase+60_000_000_000, tBase, tBase+60_000_000_000)
+		if err := sendOTLPRequests(ctx, httpClient, mixedOTLP, "mixed", []otlpRequest{
+			{Signal: "metrics", Name: "mixed.json", ContentType: "application/json", Body: []byte(mixedPayload)},
+		}, 1); err != nil {
+			t.Fatalf("seed mixed metrics failed: %v", err)
+		}
+		for _, mName := range []string{"mixed.latency", "mixed.kind"} {
+			goMixedCmd := exec.CommandContext(ctx, goBin, "metric", mName, "--all-time", "--endpoint", mixedEndpoint, "--json")
+			if out, err := goMixedCmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected Go to reject mixed metric_type for %s, got:\n%s", mName, string(out))
+			}
+		}
+		// Close Go viewer so Blood can open mixedDB directly.
+		stopMixed()
+		for _, mName := range []string{"mixed.latency", "mixed.kind"} {
+			out, err := runBloodCLI(ctx, bloodBin, "metric", "--db", mixedDB, "--ddl-dir", ddlDir, mName, "--all-time", "--json")
+			if err == nil {
+				t.Fatalf("expected Blood to reject mixed metric_type for %s, got stdout:\n%s", mName, string(out))
+			}
+			if !strings.Contains(err.Error(), "mixed metric types") ||
+				!strings.Contains(err.Error(), "--service") ||
+				!strings.Contains(err.Error(), "<metric-ref>") {
+				t.Fatalf("expected mixed-type guidance for %s, got: %v", mName, err)
+			}
+			// Narrowing with --service MUST succeed for each side!
+			for _, svc := range []string{"svc-a", "svc-b"} {
+				narrowOut, narrowErr := runBloodCLI(ctx, bloodBin, "metric", "--db", mixedDB, "--ddl-dir", ddlDir, mName, "--service", svc, "--all-time", "--json")
+				if narrowErr != nil {
+					t.Fatalf("expected Blood metric %s --service %s to succeed, got: %v", mName, svc, narrowErr)
+				}
+				_ = decodeJSONMap(t, "narrow "+mName+" "+svc, narrowOut)
+			}
+		}
 	})
 
 	// ---- 5. eval, evals overview, evals errors ----
@@ -1746,10 +1894,23 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		}
 		defer advSrv.stop()
 
-		sidecarPath := filepath.Join(advDir, ".viewer-endpoint")
+		// For `--db <advDB>` (without `--sessions-dir`), `sidecar_paths_for` checks `<advDB>.viewer-endpoint`.
+		sidecarPath := advDB + ".viewer-endpoint"
 		validPayload := fmt.Sprintf(`{"url":%q,"nonce":"test-nonce-1","pid":1234,"target":%q}`+"\n", bloodEndpoint, advDB)
 
-		// 12a. Symlinked `.viewer-endpoint` pointing to a valid 0600 file MUST be rejected.
+		// Positive control: a valid 0600 regular sidecar at `<advDB>.viewer-endpoint` pointing to
+		// the real running Blood viewer MUST succeed over locked-DB fallback.
+		if err := os.WriteFile(sidecarPath, []byte(validPayload), 0o600); err != nil {
+			t.Fatalf("write positive-control sidecar: %v", err)
+		}
+		posOut, posErr := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir)
+		if posErr != nil {
+			t.Fatalf("expected valid 0600 sidecar at %s to succeed, got: %v", sidecarPath, posErr)
+		}
+		_ = decodeJSONMap(t, "positive-control sidecar status", posOut)
+		_ = os.Remove(sidecarPath)
+
+		// 12a. Symlinked `<advDB>.viewer-endpoint` pointing to a valid 0600 file MUST be rejected.
 		symlinkTarget := filepath.Join(tmpDir, "real_sidecar_target")
 		if err := os.WriteFile(symlinkTarget, []byte(validPayload), 0o600); err != nil {
 			t.Fatalf("write symlinkTarget: %v", err)
@@ -1758,11 +1919,11 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			t.Fatalf("symlink sidecar: %v", err)
 		}
 		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
-			t.Fatalf("expected symlinked .viewer-endpoint to be rejected, got stdout:\n%s", string(out))
+			t.Fatalf("expected symlinked %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
 		}
 		_ = os.Remove(sidecarPath)
 
-		// 12b. World-readable (0644) `.viewer-endpoint` MUST be rejected.
+		// 12b. World-readable (0644) `<advDB>.viewer-endpoint` MUST be rejected.
 		if err := os.WriteFile(sidecarPath, []byte(validPayload), 0o644); err != nil {
 			t.Fatalf("write 0644 sidecar: %v", err)
 		}
@@ -1770,45 +1931,65 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			t.Fatalf("chmod 0644 sidecar: %v", err)
 		}
 		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
-			t.Fatalf("expected 0644 .viewer-endpoint to be rejected, got stdout:\n%s", string(out))
+			t.Fatalf("expected 0644 %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
 		}
 		_ = os.Remove(sidecarPath)
 
-		// 12c. Non-loopback 0600 `.viewer-endpoint` MUST be rejected without connecting.
+		// 12c. Non-loopback 0600 `<advDB>.viewer-endpoint` MUST be rejected without connecting.
 		nonLoopbackPayload := `{"url":"http://192.0.2.1:4318","nonce":"n-remote","pid":1234,"target":"x"}` + "\n"
 		if err := os.WriteFile(sidecarPath, []byte(nonLoopbackPayload), 0o600); err != nil {
 			t.Fatalf("write non-loopback sidecar: %v", err)
 		}
 		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
-			t.Fatalf("expected non-loopback .viewer-endpoint to be rejected, got stdout:\n%s", string(out))
+			t.Fatalf("expected non-loopback %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
 		}
 		_ = os.Remove(sidecarPath)
 
-		// 12d. Non-loopback OTEL_DESKTOP_ENDPOINT MUST be rejected for auto-discovery.
-		if out, err := runBloodCLIWithEnv(ctx, bloodBin, map[string]string{
-			"OTEL_DESKTOP_ENDPOINT": "http://192.0.2.1:4318",
-		}, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
-			t.Fatalf("expected non-loopback OTEL_DESKTOP_ENDPOINT to be rejected, got stdout:\n%s", string(out))
-		}
-
-		// 12e. Fake local HTTP server returning 200 on /healthz and wrong serverInfo.name on /mcp MUST be rejected.
+		// Impostor local HTTP server returning 200 on /healthz and wrong serverInfo.name on /mcp,
+		// with atomic hit counters proving both zero-traffic loopback rejection (12d) and real probe execution (12e).
+		var healthzHits, mcpHits atomic.Int64
 		fakeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/healthz" {
+				healthzHits.Add(1)
 				w.WriteHeader(http.StatusOK)
 				_, _ = io.WriteString(w, "ok")
 				return
 			}
+			mcpHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"impostor-service","version":"0.0.1"}}}`)
 		}))
 		defer fakeSrv.Close()
+
+		// 12d. Non-loopback OTEL_DESKTOP_ENDPOINT (IP, external hostname, and reachable non-loopback literal `127.1`)
+		// MUST be rejected immediately without network traffic.
+		fakeNonLoopbackAlias := strings.Replace(fakeSrv.URL, "127.0.0.1", "127.1", 1)
+		for _, badEnvEP := range []string{
+			"http://192.0.2.1:4318",
+			"http://example.com:8000",
+			fakeNonLoopbackAlias,
+		} {
+			if out, err := runBloodCLIWithEnv(ctx, bloodBin, map[string]string{
+				"OTEL_DESKTOP_ENDPOINT": badEnvEP,
+			}, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+				t.Fatalf("expected non-loopback OTEL_DESKTOP_ENDPOINT=%s to be rejected, got stdout:\n%s", badEnvEP, string(out))
+			}
+		}
+		if healthzHits.Load() != 0 || mcpHits.Load() != 0 {
+			t.Fatalf("expected zero HTTP hits for non-loopback OTEL_DESKTOP_ENDPOINT, got healthz=%d mcp=%d", healthzHits.Load(), mcpHits.Load())
+		}
+
+		// 12e. Fake local HTTP server returning 200 on /healthz and wrong serverInfo.name on /mcp MUST be probed and rejected.
 		fakePayload := fmt.Sprintf(`{"url":%q,"nonce":"n-fake","pid":1234,"target":%q}`+"\n", fakeSrv.URL, advDB)
 		if err := os.WriteFile(sidecarPath, []byte(fakePayload), 0o600); err != nil {
 			t.Fatalf("write fake-server sidecar: %v", err)
 		}
 		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
 			t.Fatalf("expected impostor local server to fail viewer identity probe, got stdout:\n%s", string(out))
+		}
+		if healthzHits.Load() < 1 || mcpHits.Load() < 1 {
+			t.Fatalf("expected identity probe to hit impostor server /healthz and /mcp, got healthz=%d mcp=%d", healthzHits.Load(), mcpHits.Load())
 		}
 		_ = os.Remove(sidecarPath)
 
