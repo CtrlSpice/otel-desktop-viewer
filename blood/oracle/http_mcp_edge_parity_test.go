@@ -2164,10 +2164,23 @@ func TestLiveHTTPAndMCPEdgeParity(t *testing.T) {
 			t.Fatalf("POST /mcp text/plain: want 415, got %d (err=%v body=%q)", rBadCT.Status, err, rBadCT.Body)
 		}
 
-		oversize := `{"jsonrpc":"2.0","id":4,"method":"ping","params":{"pad":"` + strings.Repeat("a", 4_300_000) + `"}}`
-		rTooBig, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/mcp", hostHeader,
+		// Verify http.Config.max_body = max(max_body_bytes, max_mcp_body_bytes):
+		// 1.5 MiB exceeds --max-body-bytes (1 MiB) yet fits the 4 MiB MCP cap (reaches MCP -> 400 missing sid, not 413).
+		midBody := `{"jsonrpc":"2.0","id":4,"method":"ping","params":{"pad":"` + strings.Repeat("a", 1_500_000) + `"}}`
+		rMid, err := doRawHostRequest(ctx, baseURL, http.MethodPost, "/mcp", hostHeader,
 			map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-			oversize)
+			midBody)
+		if err != nil || rMid.Status != http.StatusBadRequest {
+			t.Fatalf("POST /mcp 1.5MiB (above 1MiB OTLP cap, below 4MiB MCP cap): want 400 missing sid, got %d (err=%v)", rMid.Status, err)
+		}
+
+		// >4 MiB Content-Length is rejected immediately with 413 on headers before draining the body
+		// (use raw TCP headers so Linux does not race EPIPE while streaming a 4.3 MiB body after server close).
+		wireTooBig := fmt.Sprintf(
+			"POST /mcp HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 4300000\r\nConnection: close\r\n\r\n",
+			hostHeader,
+		)
+		rTooBig, err := doRawTCPHTTP(ctx, hostHeader, http.MethodPost, wireTooBig)
 		if err != nil || rTooBig.Status != http.StatusRequestEntityTooLarge {
 			t.Fatalf("POST /mcp >4MiB: want 413, got %d (err=%v)", rTooBig.Status, err)
 		}
