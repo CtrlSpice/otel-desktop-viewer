@@ -225,23 +225,24 @@ pub fn encode_grpc_frame(payload: [u8]) -> Vec<u8> fails { GrpcError } {
     out
 }
 
-priv fn gzip_error_to_grpc(err: std.compress.gzip.Error) -> GrpcError {
+priv fn decompress_error_to_grpc(err: decompress.Error) -> GrpcError {
     match err {
-        std.compress.gzip.Error.OutputTooLarge => GrpcError.resource_exhausted(
+        decompress.Error.OutputTooLarge { .. } | decompress.Error.WindowTooLarge => GrpcError.resource_exhausted(
             "decompressed gRPC message exceeds configured limit",
         )
-        std.compress.gzip.Error.BadMagic => GrpcError.invalid_argument("invalid gzip header")
-        std.compress.gzip.Error.Truncated => GrpcError.invalid_argument("truncated gzip stream")
-        std.compress.gzip.Error.ChecksumMismatch => GrpcError.invalid_argument("gzip checksum mismatch")
-        std.compress.gzip.Error.Corrupt => GrpcError.invalid_argument("corrupt gzip stream")
+        decompress.Error.UnsupportedEncoding => GrpcError.unimplemented("unsupported grpc-encoding")
+        decompress.Error.BadHeader => GrpcError.invalid_argument("invalid gzip header")
+        decompress.Error.Truncated => GrpcError.invalid_argument("truncated gzip stream")
+        decompress.Error.ChecksumMismatch => GrpcError.invalid_argument("gzip checksum mismatch")
+        decompress.Error.Corrupt => GrpcError.invalid_argument("corrupt gzip stream")
     }
 }
 
 /// Decompresses a gzip-compressed gRPC message payload with a strict anti-zip-bomb ceiling.
 /// Fails `RESOURCE_EXHAUSTED (8)` on overflow and `INVALID_ARGUMENT (3)` on corrupt/truncated gzip.
 pub fn decompress_gzip_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { GrpcError } {
-    std.compress.gzip.decompress(input, max_decompressed_bytes) catch {
-        e => fail gzip_error_to_grpc(e)
+    decompress.decompress_gzip_bounded(input, max_decompressed_bytes) catch {
+        e => fail decompress_error_to_grpc(e)
     }
 }
 

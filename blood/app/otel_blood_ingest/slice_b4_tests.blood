@@ -162,7 +162,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
             let resource_paths = mcp_server.resolve_resource_paths(ddl)
             provide {
                 coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
-                receiver_otlp_http.InstrumentedTelemetrySink
+                self_telemetry.InstrumentedTelemetrySink
                 coalescer.HealthProbeCoord(probe_coord)
                 query.Engine.Live(query_coord)
                 self_telemetry.SelfTelemetry.Disabled
@@ -323,6 +323,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
 test "E2E Slice B4: CLI subcommands exercise QueryEngine and session.Catalog end-to-end" {
     provide {
         std.sys.Host
+        tls.Disabled
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
     } {

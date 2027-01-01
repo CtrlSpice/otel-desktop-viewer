@@ -1,0 +1,360 @@
+namespace store
+
+priv fn prestage_traces_batch(
+    bi: u64
+    traces: redaction.RedactedTraces
+    mut st: PreStageState
+    mut ring: ingest.RejectionRing
+) needs { std.sys.Random } fails { Error } {
+    for ri in 0..traces.resource_spans_len() {
+        let .Some(rs) = traces.resource_spans_at(ri) else { continue }
+        let res = rs.resource()
+        let res_schema = rs.schema_url().to_owned()
+        let svc_name = searchindex.service_name_with_key(res.attributes(), st.sip_key)
+        let res_interned: Option<(u32, ids.EntityUuid)> = .None
+        for si in 0..rs.scope_spans_len() {
+            let .Some(ss) = rs.scope_spans_at(si) else { continue }
+            let sc = ss.scope()
+            let sc_schema = ss.schema_url().to_owned()
+            let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+            for pi in 0..ss.spans_len() {
+                let .Some(sp) = ss.span_at(pi) else { continue }
+                let .Some(tid) = sp.trace_id() else {
+                    add_rejected(mut st.outcomes, bi, 1)
+                    ring.push(ingest.RejectionSample.MalformedWire { signal: .Traces })
+                    continue
+                }
+                let .Some(sid) = sp.span_id() else {
+                    add_rejected(mut st.outcomes, bi, 1)
+                    ring.push(ingest.RejectionSample.MalformedWire { signal: .Traces })
+                    continue
+                }
+                let key = SpanKey { trace_hi: tid.hi(), trace_lo: tid.lo(), span_id: sid.to_u64() }
+                if st.seen_keys.contains(key) {
+                    add_rejected(mut st.outcomes, bi, 1)
+                    ring.push(ingest.RejectionSample.DuplicateSpan { trace_id: tid, span_id: sid })
+                    continue
+                }
+                let span_attrs = match encode_map_try(mut st.enc, sp.attributes(), mut st.vbuf, mut st.variant_encode_ns) {
+                    .Ok(b) => b
+                    .Err(ve) => {
+                        add_rejected(mut st.outcomes, bi, 1)
+                        record_variant_rejection(mut ring, .Traces, ve)
+                        continue
+                    }
+                }
+                let (res_local_id, res_id) = match res_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        match intern_resource_pre(
+                            mut st.ctx_stager
+                            mut st.res_refs
+                            bi
+                            ri
+                            true
+                            false
+                            res
+                            res_schema
+                            mut st.enc
+                            mut st.vbuf
+                            mut st.variant_encode_ns
+                        ) {
+                            .Ok((lid, rid, _)) => {
+                                res_interned = .Some((lid, rid))
+                                (lid, rid)
+                            }
+                            .Err(ve) => {
+                                add_rejected(mut st.outcomes, bi, 1)
+                                record_variant_rejection(mut ring, .Traces, ve)
+                                continue
+                            }
+                        }
+                    }
+                }
+                let (sc_local_id, sc_id) = match sc_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        match intern_scope_pre(
+                            mut st.ctx_stager
+                            mut st.sc_refs
+                            bi
+                            ri
+                            si
+                            true
+                            false
+                            sc
+                            sc_schema
+                            mut st.enc
+                            mut st.vbuf
+                            mut st.variant_encode_ns
+                        ) {
+                            .Ok((lid, scid)) => {
+                                sc_interned = .Some((lid, scid))
+                                (lid, scid)
+                            }
+                            .Err(ve) => {
+                                add_rejected(mut st.outcomes, bi, 1)
+                                record_variant_rejection(mut ring, .Traces, ve)
+                                continue
+                            }
+                        }
+                    }
+                }
+
+                let ev_start = st.events.len()
+                let ev_ids: Vec<ids.EntityUuid> = []
+                let trace_uuid = tid.to_uuid()
+                let ev_err: Option<variant.Error> = for ei in 0..sp.events_len() {
+                    let .Some(ev) = sp.event_at(ei) else { continue }
+                    let ev_attrs = match encode_map_try(mut st.enc, ev.attributes(), mut st.vbuf, mut st.variant_encode_ns) {
+                        .Ok(b) => b
+                        .Err(ve) => break .Some(ve)
+                    }
+                    let ev_id = next_uuid(mut st.ugen)?
+                    ev_ids.push(ev_id)
+                    st.events.push(StagedEvent {
+                        id_str: ev_id.to_uuid()
+                        trace_uuid: trace_uuid.clone()
+                        span_id: sid.to_u64()
+                        name: ev.name().to_owned()
+                        timestamp: ev.time_unix_nano().as_u64()
+                        attrs_blob: move ev_attrs
+                        dropped_attrs: ev.dropped_attributes_count()
+                        ordinal: ei.to_u32()
+                    })
+                } else {
+                    .None
+                }
+                if ev_err is .Some(ve) {
+                    truncate_vec(mut st.events, ev_start)
+                    add_rejected(mut st.outcomes, bi, 1)
+                    record_variant_rejection(mut ring, .Traces, ve)
+                    continue
+                }
+
+                let lk_start = st.links.len()
+                let lk_ids: Vec<ids.EntityUuid> = []
+                let lk_err: Option<variant.Error> = for li in 0..sp.links_len() {
+                    let .Some(lk) = sp.link_at(li) else { continue }
+                    let lk_attrs = match encode_map_try(mut st.enc, lk.attributes(), mut st.vbuf, mut st.variant_encode_ns) {
+                        .Ok(b) => b
+                        .Err(ve) => break .Some(ve)
+                    }
+                    let lk_id = next_uuid(mut st.ugen)?
+                    lk_ids.push(lk_id)
+                    let ltid_opt: Option<str> = match lk.trace_id() {
+                        .Some(ltid) => .Some(ltid.to_uuid())
+                        .None => .None
+                    }
+                    let lsid_opt: Option<u64> = match lk.span_id() {
+                        .Some(lsid) => .Some(lsid.to_u64())
+                        .None => .None
+                    }
+                    st.links.push(StagedLink {
+                        id_str: lk_id.to_uuid()
+                        trace_uuid: trace_uuid.clone()
+                        span_id: sid.to_u64()
+                        linked_trace_uuid: move ltid_opt
+                        linked_span_id: lsid_opt
+                        trace_state: lk.trace_state().to_owned()
+                        attrs_blob: move lk_attrs
+                        dropped_attrs: lk.dropped_attributes_count()
+                        flags: lk.flags()
+                        ordinal: li.to_u32()
+                    })
+                } else {
+                    .None
+                }
+                if lk_err is .Some(ve) {
+                    truncate_vec(mut st.events, ev_start)
+                    truncate_vec(mut st.links, lk_start)
+                    add_rejected(mut st.outcomes, bi, 1)
+                    record_variant_rejection(mut ring, .Traces, ve)
+                    continue
+                }
+
+                st.seen_keys.insert(key, 1u8)
+                st.candidate_keys.push(key)
+                let parent_opt: Option<u64> = match sp.parent_span_id() {
+                    .Some(pid) => .Some(pid.to_u64())
+                    .None => .None
+                }
+                let ev_len = st.events.len() - ev_start
+                let lk_len = st.links.len() - lk_start
+                st.spans.push(PreStagedSpanRef {
+                    caller_idx: bi
+                    ri: ri
+                    si: si
+                    pi: pi
+                    key: key
+                    trace_id: tid
+                    span_id: sid
+                    res_local_id: res_local_id
+                    sc_local_id: sc_local_id
+                    res_id: res_id
+                    sc_id: sc_id
+                    ev_start: ev_start
+                    ev_len: ev_len
+                    lk_start: lk_start
+                    lk_len: lk_len
+                    ev_ids: move ev_ids
+                    lk_ids: move lk_ids
+                    span: StagedSpan {
+                        trace_uuid: move trace_uuid
+                        trace_state: sp.trace_state().to_owned()
+                        span_id: sid.to_u64()
+                        parent_span_id: parent_opt
+                        flags: sp.flags()
+                        name: sp.name().to_owned()
+                        kind: sp.kind()
+                        start_time: sp.start_time_unix_nano().as_u64()
+                        end_time: sp.end_time_unix_nano().as_u64()
+                        res_local_id: res_local_id
+                        sc_local_id: sc_local_id
+                        attrs_blob: move span_attrs
+                        dropped_attrs: sp.dropped_attributes_count()
+                        dropped_events: sp.dropped_events_count()
+                        dropped_links: sp.dropped_links_count()
+                        status_code: sp.status_code()
+                        status_message: sp.status_message().to_owned()
+                        service_name: svc_name.clone()
+                    }
+                })
+            }
+        }
+    }
+}
+
+priv fn prestage_logs_batch(
+    bi: u64
+    logs_batch: redaction.RedactedLogs
+    mut st: PreStageState
+    mut ring: ingest.RejectionRing
+) needs { std.sys.Random } fails { Error } {
+    for ri in 0..logs_batch.resource_logs_len() {
+        let .Some(rl) = logs_batch.resource_logs_at(ri) else { continue }
+        let res = rl.resource()
+        let res_schema = rl.schema_url().to_owned()
+        let svc_name = searchindex.service_name_with_key(res.attributes(), st.sip_key)
+        let res_interned: Option<(u32, ids.EntityUuid)> = .None
+        for si in 0..rl.scope_logs_len() {
+            let .Some(sl) = rl.scope_logs_at(si) else { continue }
+            let sc = sl.scope()
+            let sc_schema = sl.schema_url().to_owned()
+            let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+            for li in 0..sl.log_records_len() {
+                let .Some(lr) = sl.log_record_at(li) else { continue }
+                let body_blob = match encode_value_try(mut st.enc, lr.body(), mut st.vbuf, mut st.variant_encode_ns) {
+                    .Ok(b) => b
+                    .Err(ve) => {
+                        add_rejected(mut st.outcomes, bi, 1)
+                        record_variant_rejection(mut ring, .Logs, ve)
+                        continue
+                    }
+                }
+                let attrs_blob = match encode_map_try(mut st.enc, lr.attributes(), mut st.vbuf, mut st.variant_encode_ns) {
+                    .Ok(b) => b
+                    .Err(ve) => {
+                        add_rejected(mut st.outcomes, bi, 1)
+                        record_variant_rejection(mut ring, .Logs, ve)
+                        continue
+                    }
+                }
+                let (res_local_id, res_id) = match res_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        match intern_resource_pre(
+                            mut st.ctx_stager
+                            mut st.res_refs
+                            bi
+                            ri
+                            false
+                            true
+                            res
+                            res_schema
+                            mut st.enc
+                            mut st.vbuf
+                            mut st.variant_encode_ns
+                        ) {
+                            .Ok((lid, rid, _)) => {
+                                res_interned = .Some((lid, rid))
+                                (lid, rid)
+                            }
+                            .Err(ve) => {
+                                add_rejected(mut st.outcomes, bi, 1)
+                                record_variant_rejection(mut ring, .Logs, ve)
+                                continue
+                            }
+                        }
+                    }
+                }
+                let (sc_local_id, sc_id) = match sc_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        match intern_scope_pre(
+                            mut st.ctx_stager
+                            mut st.sc_refs
+                            bi
+                            ri
+                            si
+                            false
+                            true
+                            sc
+                            sc_schema
+                            mut st.enc
+                            mut st.vbuf
+                            mut st.variant_encode_ns
+                        ) {
+                            .Ok((lid, scid)) => {
+                                sc_interned = .Some((lid, scid))
+                                (lid, scid)
+                            }
+                            .Err(ve) => {
+                                add_rejected(mut st.outcomes, bi, 1)
+                                record_variant_rejection(mut ring, .Logs, ve)
+                                continue
+                            }
+                        }
+                    }
+                }
+                let log_id = next_uuid(mut st.ugen)?
+                let trace_opt: Option<str> = match lr.trace_id() {
+                    .Some(tid) => .Some(tid.to_uuid())
+                    .None => .None
+                }
+                let span_opt: Option<u64> = match lr.span_id() {
+                    .Some(sid) => .Some(sid.to_u64())
+                    .None => .None
+                }
+                st.logs.push(PreStagedLogRef {
+                    caller_idx: bi
+                    ri: ri
+                    si: si
+                    li: li
+                    log_id: log_id
+                    res_local_id: res_local_id
+                    sc_local_id: sc_local_id
+                    res_id: res_id
+                    sc_id: sc_id
+                    log: StagedLog {
+                        id_str: log_id.to_uuid()
+                        timestamp: lr.time_unix_nano().as_u64()
+                        observed_timestamp: lr.observed_time_unix_nano().as_u64()
+                        trace_uuid: move trace_opt
+                        span_id: span_opt
+                        severity_text: lr.severity_text().to_owned()
+                        severity_number: lr.severity_number()
+                        body_blob: move body_blob
+                        res_local_id: res_local_id
+                        sc_local_id: sc_local_id
+                        attrs_blob: move attrs_blob
+                        dropped_attrs: lr.dropped_attributes_count()
+                        flags: lr.flags()
+                        event_name: lr.event_name().to_owned()
+                        service_name: svc_name.clone()
+                    }
+                })
+            }
+        }
+    }
+}

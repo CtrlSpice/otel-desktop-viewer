@@ -18,6 +18,7 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     std.sys.Random
     std.sys.TlsRoots
     std.tasks.Tasks
+    tls.Tls
 } {
     let opts = parse_args(args) catch {
         e => {
@@ -105,37 +106,39 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
         }
     }
 
-    let grpc_raw_fd: Option<i32> = .None
     let grpc_bound: Option<(str, u16)> = .None
     let grpc_announce: Option<str> = .None
-    if grpc_listen_target is .Some((grpc_host, grpc_addr)) {
-        let gfd = std.sys.Net.listen(grpc_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
-            e => {
-                std.sys.Net.close_quiet(move listener)
-                session.Coordinator.close(move coord)
-                std.sys.Stdio.eprintln("error: failed to listen on --grpc-listen: ${e}")
-                return 1u8
+    let grpc_listener: Option<std.os.Fd> = match grpc_listen_target {
+        .None => .None
+        .Some((grpc_host, grpc_addr)) => {
+            let gfd = std.sys.Net.listen(grpc_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    session.Coordinator.close(move coord)
+                    std.sys.Stdio.eprintln("error: failed to listen on --grpc-listen: ${e}")
+                    return 1u8
+                }
             }
-        }
-        if (try { std.sys.Net.set_nonblocking(gfd, true)? }) is .Err(e) {
-            std.sys.Net.close_quiet(move gfd)
-            std.sys.Net.close_quiet(move listener)
-            session.Coordinator.close(move coord)
-            std.sys.Stdio.eprintln("error: failed to set gRPC listener non-blocking: ${e}")
-            return 1u8
-        }
-        let gport = std.sys.Net.local_port(gfd) catch {
-            e => {
+            if (try { std.sys.Net.set_nonblocking(gfd, true)? }) is .Err(e) {
                 std.sys.Net.close_quiet(move gfd)
                 std.sys.Net.close_quiet(move listener)
                 session.Coordinator.close(move coord)
-                std.sys.Stdio.eprintln("error: failed to read bound gRPC port: ${e}")
+                std.sys.Stdio.eprintln("error: failed to set gRPC listener non-blocking: ${e}")
                 return 1u8
             }
+            let gport = std.sys.Net.local_port(gfd) catch {
+                e => {
+                    std.sys.Net.close_quiet(move gfd)
+                    std.sys.Net.close_quiet(move listener)
+                    session.Coordinator.close(move coord)
+                    std.sys.Stdio.eprintln("error: failed to read bound gRPC port: ${e}")
+                    return 1u8
+                }
+            }
+            grpc_bound = .Some((grpc_host.clone(), gport))
+            grpc_announce = .Some("otel-blood-ingest listening on grpc://${grpc_host}:${gport} (db=${active_db})")
+            .Some(move gfd)
         }
-        grpc_raw_fd = .Some(std.os.into_raw(move gfd))
-        grpc_bound = .Some((grpc_host.clone(), gport))
-        grpc_announce = .Some("otel-blood-ingest listening on grpc://${grpc_host}:${gport} (db=${active_db})")
     }
 
     let st_mode: self_telemetry.TelemetryMode = match self_telemetry.classify_mode(opts.self_telemetry_endpoint, host_str, [bound_port]) {
@@ -167,14 +170,14 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     } {
         coalescer.with_coordinator(coord, queue_cfg) { client =>
             supervise_unified_receiver(
-                listener, grpc_raw_fd, signals, policy, client, coord,
+                listener, grpc_listener, signals, policy, client, coord,
                 move host_matcher, resource_paths, server_cfg, grpc_cfg, opts.db_max_size, st_mode
             )
         }
     }
 
-    if grpc_raw_fd is .Some(raw_gfd) {
-        std.sys.Net.close_quiet(std.os.from_raw(raw_gfd))
+    if move grpc_listener is .Some(gfd) {
+        std.sys.Net.close_quiet(move gfd)
     }
     std.sys.Net.close_quiet(move listener)
     session.Coordinator.close(move coord)
@@ -207,6 +210,7 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     std.sys.Stdio
     std.sys.Random
     std.sys.TlsRoots
+    tls.Tls
 } {
     let first = args[0u64]
     let rest = [args[i].clone() for i in 1u64..args.len]
@@ -226,6 +230,8 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         std.sys.Host
+        tls.awslc.Sys
+        tls.awslc.Live
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
     } {

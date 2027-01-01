@@ -123,15 +123,19 @@ pub fn TelemetryMode.label(mode: TelemetryMode) -> view str {
 @derive(Copy, Eq, Hash, Show)
 pub enum IngestSignal {
     Traces
-    Metrics
     Logs
+    Metrics
+    Profiles
+    Evals
 }
 
 pub fn IngestSignal.as_str(signal: IngestSignal) -> view str {
     match signal {
         .Traces => "traces"
-        .Metrics => "metrics"
         .Logs => "logs"
+        .Metrics => "metrics"
+        .Profiles => "profiles"
+        .Evals => "evals"
     }
 }
 

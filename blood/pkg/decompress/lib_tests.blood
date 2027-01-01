@@ -1,0 +1,105 @@
+namespace decompress
+
+test "parse_content_encoding accepts identity, gzip, deflate, zstd and rejects unknown" {
+    assert parse_content_encoding(.None)? == .Identity
+    assert parse_content_encoding(.Some(""))? == .Identity
+    assert parse_content_encoding(.Some("  identity "))? == .Identity
+    assert parse_content_encoding(.Some(" GZIP "))? == .Gzip
+    assert parse_content_encoding(.Some("Deflate"))? == .Deflate
+    assert parse_content_encoding(.Some("ZsTd"))? == .Zstd
+
+    assert match try parse_content_encoding(.Some("br")) {
+        .Err(.UnsupportedEncoding) => true
+        _ => false
+    }
+    assert match try parse_content_encoding(.Some("gzip, deflate")) {
+        .Err(.UnsupportedEncoding) => true
+        _ => false
+    }
+}
+
+test "round-trip gzip, zlib deflate, raw deflate, zstd, and identity" {
+    let payload = std.bytes.of_str("otel-desktop-viewer bounded decompression payload 0123456789")
+
+    let id_out = decompress_bounded(.Identity, payload.view_of(), 1024u64)?
+    assert id_out == payload
+
+    let gz = std.compress.gzip.compress(payload.view_of())
+    let gz_out = decompress_bounded(.Gzip, gz.view_of(), 1024u64)?
+    assert gz_out == payload
+
+    let zlib = std.compress.deflate.deflate_zlib(payload.view_of())
+    let zlib_out = decompress_bounded(.Deflate, zlib.view_of(), 1024u64)?
+    assert zlib_out == payload
+
+    let raw_def = std.compress.deflate.deflate(payload.view_of())
+    let raw_def_out = decompress_bounded(.Deflate, raw_def.view_of(), 1024u64)?
+    assert raw_def_out == payload
+
+    let zs = std.compress.zstd.compress(payload.view_of())
+    let zs_out = decompress_bounded(.Zstd, zs.view_of(), 1024u64)?
+    assert zs_out == payload
+}
+
+test "decompression bombs fail with OutputTooLarge across gzip, deflate, and zstd" {
+    let big: Vec<u8> = Vec.filled<u8>(65_536u64, 'A')
+    let limit: u64 = 1_024u64
+
+    let gz = std.compress.gzip.compress(big.view_of())
+    assert match try decompress_bounded(.Gzip, gz.view_of(), limit) {
+        .Err(.OutputTooLarge { limit: got }) => got == limit
+        _ => false
+    }
+
+    let zlib = std.compress.deflate.deflate_zlib(big.view_of())
+    assert match try decompress_bounded(.Deflate, zlib.view_of(), limit) {
+        .Err(.OutputTooLarge { limit: got }) => got == limit
+        _ => false
+    }
+
+    let raw_def = std.compress.deflate.deflate(big.view_of())
+    assert match try decompress_bounded(.Deflate, raw_def.view_of(), limit) {
+        .Err(.OutputTooLarge { limit: got }) => got == limit
+        _ => false
+    }
+
+    let zs = std.compress.zstd.compress(big.view_of())
+    assert match try decompress_bounded(.Zstd, zs.view_of(), limit) {
+        .Err(.OutputTooLarge { limit: got }) => got == limit
+        _ => false
+    }
+
+    assert match try decompress_bounded(.Identity, big.view_of(), limit) {
+        .Err(.OutputTooLarge { limit: got }) => got == limit
+        _ => false
+    }
+}
+
+test "corrupt, bad header, and truncated inputs map to typed errors" {
+    let bad: [u8; 4] = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    assert match try decompress_gzip_bounded(bad, 1024u64) {
+        .Err(.BadHeader) | .Err(.Truncated) | .Err(.Corrupt) => true
+        _ => false
+    }
+    assert match try decompress_zstd_bounded(bad, 1024u64) {
+        .Err(.BadHeader) => true
+        _ => false
+    }
+
+    // Crafted zstd frame header with Window_Log == 25 (0x78 => 32 MiB window, exceeding
+    // DEFAULT_ZSTD_MAX_WINDOW 8 MiB) must map directly to Error.WindowTooLarge.
+    let huge_win: [u8; 9] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0x78u8, 0x01u8, 0x00u8, 0x00u8]
+    assert match try decompress_zstd_bounded(huge_win, 4096u64) {
+        .Err(.WindowTooLarge) => true
+        _ => false
+    }
+    // Window_Log == 41 (> ZSTD_WINDOWLOG_MAX 31) maps to Error.Corrupt.
+    let invalid_win: [u8; 9] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8, 0xffu8, 0x01u8, 0x00u8, 0x00u8]
+    assert match try decompress_zstd_bounded(invalid_win, 4096u64) {
+        .Err(.Corrupt) => true
+        _ => false
+    }
+    assert Error.WindowTooLarge.is_limit_exceeded()
+    assert Error.OutputTooLarge { limit: 1u64 }.is_limit_exceeded()
+    assert !Error.Corrupt.is_limit_exceeded()
+}

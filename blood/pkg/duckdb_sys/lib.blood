@@ -46,8 +46,12 @@ pub enum ColType {
     Double
     Varchar
     Blob
+    ListBool
+    ListUInt32
     ListUBigInt
     ListDouble
+    ListVarchar
+    ListBlob
 }
 
 priv fn make_col_logical_type(t: ColType) -> RawLogicalType needs { RawDuckDb } fails { DbError } {
@@ -61,6 +65,24 @@ priv fn make_col_logical_type(t: ColType) -> RawLogicalType needs { RawDuckDb } 
         .Double => make_simple_logical_type(DUCKDB_TYPE_DOUBLE)?
         .Varchar => make_simple_logical_type(DUCKDB_TYPE_VARCHAR)?
         .Blob => make_simple_logical_type(DUCKDB_TYPE_BLOB)?
+        .ListBool => {
+            let elem = make_simple_logical_type(DUCKDB_TYPE_BOOLEAN)?
+            let list_opt = RawDuckDb.create_list_type(elem)
+            destroy_lt(elem)
+            match list_opt {
+                .Some(lt) => lt
+                .None => fail DbError { message: "out of memory allocating LIST(BOOLEAN) logical type" }
+            }
+        }
+        .ListUInt32 => {
+            let elem = make_simple_logical_type(DUCKDB_TYPE_UINTEGER)?
+            let list_opt = RawDuckDb.create_list_type(elem)
+            destroy_lt(elem)
+            match list_opt {
+                .Some(lt) => lt
+                .None => fail DbError { message: "out of memory allocating LIST(UINTEGER) logical type" }
+            }
+        }
         .ListUBigInt => {
             let elem = make_simple_logical_type(DUCKDB_TYPE_UBIGINT)?
             let list_opt = RawDuckDb.create_list_type(elem)
@@ -77,6 +99,24 @@ priv fn make_col_logical_type(t: ColType) -> RawLogicalType needs { RawDuckDb } 
             match list_opt {
                 .Some(lt) => lt
                 .None => fail DbError { message: "out of memory allocating LIST(DOUBLE) logical type" }
+            }
+        }
+        .ListVarchar => {
+            let elem = make_simple_logical_type(DUCKDB_TYPE_VARCHAR)?
+            let list_opt = RawDuckDb.create_list_type(elem)
+            destroy_lt(elem)
+            match list_opt {
+                .Some(lt) => lt
+                .None => fail DbError { message: "out of memory allocating LIST(VARCHAR) logical type" }
+            }
+        }
+        .ListBlob => {
+            let elem = make_simple_logical_type(DUCKDB_TYPE_BLOB)?
+            let list_opt = RawDuckDb.create_list_type(elem)
+            destroy_lt(elem)
+            match list_opt {
+                .Some(lt) => lt
+                .None => fail DbError { message: "out of memory allocating LIST(BLOB) logical type" }
             }
         }
     }
@@ -1147,8 +1187,12 @@ pub shareable service DuckDb {
     fn append_f64(app: Appender, val: f64) fails { DbError }
     fn append_str(app: Appender, val: str) fails { DbError }
     fn append_blob(app: Appender, data: [u8]) fails { DbError }
+    fn append_bool_list(app: Appender, vals: [bool]) fails { DbError }
+    fn append_u32_list(app: Appender, vals: [u32]) fails { DbError }
     fn append_u64_list(app: Appender, vals: [u64]) fails { DbError }
     fn append_f64_list(app: Appender, vals: [f64]) fails { DbError }
+    fn append_str_list(app: Appender, vals: [str]) fails { DbError }
+    fn append_blob_list(app: Appender, vals: [Vec<u8>]) fails { DbError }
     fn appender_flush(app: Appender) fails { DbError }
     fn appender_close(move app: Appender) fails { DbError }
     fn appender_close_quiet(move app: Appender)
@@ -2027,14 +2071,11 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
                 } else {
                     .Some(to_cstr(table_name)?)
                 }
-                let name_cstrs: Vec<std.ffi.CStr> = Vec.with_capacity<std.ffi.CStr>(col_names.len())
                 let name_ptrs: Vec<u64> = Vec.with_capacity<u64>(col_names.len())
                 for name in col_names {
                     let cs = to_cstr(name)?
                     name_ptrs.push(cs.as_ptr())
-                    name_cstrs.push(cs)
                 }
-                defer keep(name_cstrs)
                 let types_opt: Option<[RawLogicalType]> = if types.is_empty() {
                     .None
                 } else {
@@ -2204,6 +2245,14 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
         }
     }
 
+    fn append_bool_list(app: Appender, vals: [bool]) fails { DbError } {
+        raw_append_bool_list(app.raw, vals)?
+    }
+
+    fn append_u32_list(app: Appender, vals: [u32]) fails { DbError } {
+        raw_append_u32_list(app.raw, vals)?
+    }
+
     fn append_u64_list(app: Appender, vals: [u64]) fails { DbError } {
         if vals.len > MAX_APPEND_LIST_ELEMS {
             fail DbError { message: "u64 list element count exceeds maximum allowed buckets" }
@@ -2290,6 +2339,14 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
         if rc != DUCKDB_SUCCESS {
             fail appender_error(app.raw, "duckdb_append_value failed for DOUBLE list")
         }
+    }
+
+    fn append_str_list(app: Appender, vals: [str]) fails { DbError } {
+        raw_append_str_list(app.raw, vals)?
+    }
+
+    fn append_blob_list(app: Appender, vals: [Vec<u8>]) fails { DbError } {
+        raw_append_blob_list(app.raw, vals)?
     }
 
     fn appender_flush(app: Appender) fails { DbError } {
@@ -2525,12 +2582,28 @@ pub fn Appender.append_blob(app: Appender, data: [u8]) needs { DuckDb } fails { 
     DuckDb.append_blob(app, data)?
 }
 
+pub fn Appender.append_bool_list(app: Appender, vals: [bool]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_bool_list(app, vals)?
+}
+
+pub fn Appender.append_u32_list(app: Appender, vals: [u32]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u32_list(app, vals)?
+}
+
 pub fn Appender.append_u64_list(app: Appender, vals: [u64]) needs { DuckDb } fails { DbError } {
     DuckDb.append_u64_list(app, vals)?
 }
 
 pub fn Appender.append_f64_list(app: Appender, vals: [f64]) needs { DuckDb } fails { DbError } {
     DuckDb.append_f64_list(app, vals)?
+}
+
+pub fn Appender.append_str_list(app: Appender, vals: [str]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_str_list(app, vals)?
+}
+
+pub fn Appender.append_blob_list(app: Appender, vals: [Vec<u8>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_blob_list(app, vals)?
 }
 
 pub fn Appender.flush(app: Appender) needs { DuckDb } fails { DbError } {

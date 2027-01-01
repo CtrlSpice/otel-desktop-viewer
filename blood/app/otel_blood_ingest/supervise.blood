@@ -53,7 +53,7 @@ priv fn coord_current_size_bytes(
 /// optionally alongside an OTLP/gRPC listener sharing the exact same `TelemetrySink` and shutdown.
 priv fn supervise_unified_receiver(
     listener: std.os.Fd
-    grpc_raw_fd: Option<i32>
+    grpc_listener: Option<std.os.Fd>
     signals: std.sys.SignalWatcher
     policy: redaction.Policy
     client: coalescer.Client
@@ -114,7 +114,7 @@ priv fn supervise_unified_receiver(
 
     let http_done = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move http_done)
-    let grpc_done = std.sync.Shared.new_atomic<bool>(grpc_raw_fd is .None)
+    let grpc_done = std.sync.Shared.new_atomic<bool>(grpc_listener is .None)
     defer std.sync.Shared.release_atomic(move grpc_done)
 
     let bg_stop = std.sync.Shared.new_atomic<bool>(false)
@@ -125,7 +125,7 @@ priv fn supervise_unified_receiver(
 
     provide {
         coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
-        receiver_otlp_http.InstrumentedTelemetrySink
+        self_telemetry.InstrumentedTelemetrySink
         coalescer.HealthProbeCoord(probe_coord)
         query.Engine.Live(query_coord)
         receiver_otlp_http.HostGuard.Live(guard_ref)
@@ -147,12 +147,12 @@ priv fn supervise_unified_receiver(
             }
 
             let grpc_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            if grpc_raw_fd is .Some(raw_gfd) {
+            if grpc_listener is .Some { .. } {
                 let gt: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let gfd: std.os.Fd = std.os.from_raw(raw_gfd)
-                    defer { let _ = std.os.into_raw(move gfd) }
-                    receiver_otlp_grpc.serve(gfd, stop_tok, grpc_cfg) catch {
-                        std.sys.IoError { kind, path } => { let _ = err_ch.try_send("grpc ${kind}: ${path}") }
+                    if grpc_listener is .Some(gfd) {
+                        receiver_otlp_grpc.serve(gfd, stop_tok, grpc_cfg) catch {
+                            std.sys.IoError { kind, path } => { let _ = err_ch.try_send("grpc ${kind}: ${path}") }
+                        }
                     }
                     std.sync.Shared.with(grpc_done) { a => a.store(true, .Release) }
                 }
@@ -187,7 +187,7 @@ priv fn supervise_unified_receiver(
             loop {
                 let h_done = std.sync.Shared.with(http_done) { a => a.load(.Acquire) }
                 let g_done = std.sync.Shared.with(grpc_done) { a => a.load(.Acquire) }
-                if h_done || (grpc_raw_fd is .Some { .. } && g_done) { break }
+                if h_done || (grpc_listener is .Some { .. } && g_done) { break }
                 match try { std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS))? } {
                     .Ok(.Some(_sig)) => break
                     .Ok(.None) => continue
