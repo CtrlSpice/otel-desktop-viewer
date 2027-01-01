@@ -1570,6 +1570,16 @@ pub layer TelemetrySinkCoord(
         }
     }
 
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_profiles(move batch)
+        fail .Storage { message: "profiles ingestion is not yet enabled on this store" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_evals(move batch)
+        fail .Storage { message: "evals ingestion is not yet enabled on this store" }
+    }
+
     fn record_rejection(sample: ingest.RejectionSample) {
         std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejection(sample) }
         std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejection(sample) }
@@ -1724,6 +1734,16 @@ pub layer TelemetrySinkLive(policy: redaction.Policy, client: std.sync.Shared<st
             .Ok(out) => to_submit_report(out, redact_ns)
             .Err(e) => fail map_sink_error(e)
         }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_profiles(move batch)
+        fail .Storage { message: "profiles ingestion is not yet enabled on this store" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_evals(move batch)
+        fail .Storage { message: "evals ingestion is not yet enabled on this store" }
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {

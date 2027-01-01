@@ -1,0 +1,188 @@
+namespace decompress
+
+/// Maximum zstd sliding window accepted before rejecting with `Error.WindowTooLarge` (8 MiB).
+pub const DEFAULT_ZSTD_MAX_WINDOW: u64 = 8_388_608u64
+
+priv const DECOMPRESS_STEP_BYTES: u64 = 65_536u64
+
+/// Supported HTTP/gRPC payload content encodings.
+@derive(Copy, Eq, Hash, Show)
+pub enum Encoding {
+    Identity
+    Gzip
+    Deflate
+    Zstd
+}
+
+/// Typed bounded decompression failure (never carries raw payload text or stringified errors).
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    OutputTooLarge { limit: u64 }
+    WindowTooLarge
+    UnsupportedEncoding
+    BadHeader
+    Truncated
+    ChecksumMismatch
+    Corrupt
+}
+
+pub fn Error.is_limit_exceeded(e: Error) -> bool {
+    match e {
+        .OutputTooLarge { .. } | .WindowTooLarge => true
+        .UnsupportedEncoding | .BadHeader | .Truncated | .ChecksumMismatch | .Corrupt => false
+    }
+}
+
+pub fn Encoding.as_str(enc: Encoding) -> view str {
+    match enc {
+        .Identity => "identity"
+        .Gzip => "gzip"
+        .Deflate => "deflate"
+        .Zstd => "zstd"
+    }
+}
+
+/// Parses an optional `Content-Encoding` header value (ASCII case-insensitive, trimmed).
+/// Absent, empty, or `"identity"` returns `Encoding.Identity`.
+pub fn parse_content_encoding(raw: Option<str>) -> Encoding fails { Error } {
+    let .Some(value) = raw else {
+        return .Identity
+    }
+    let trimmed: [u8] = std.bytes.trim_ascii(value)
+    if trimmed.len == 0u64 || std.bytes.eq_ignore_ascii_case(trimmed, 0u64, trimmed.len, "identity") {
+        return .Identity
+    }
+    if std.bytes.eq_ignore_ascii_case(trimmed, 0u64, trimmed.len, "gzip") {
+        return .Gzip
+    }
+    if std.bytes.eq_ignore_ascii_case(trimmed, 0u64, trimmed.len, "deflate") {
+        return .Deflate
+    }
+    if std.bytes.eq_ignore_ascii_case(trimmed, 0u64, trimmed.len, "zstd") {
+        return .Zstd
+    }
+    fail .UnsupportedEncoding
+}
+
+priv fn map_gzip_error(err: std.compress.gzip.Error, limit: u64) -> Error {
+    match err {
+        std.compress.gzip.Error.OutputTooLarge => .OutputTooLarge { limit }
+        std.compress.gzip.Error.BadMagic => .BadHeader
+        std.compress.gzip.Error.Truncated => .Truncated
+        std.compress.gzip.Error.ChecksumMismatch => .ChecksumMismatch
+        std.compress.gzip.Error.Corrupt => .Corrupt
+    }
+}
+
+priv fn map_deflate_error(err: std.compress.deflate.Error, limit: u64) -> Error {
+    match err {
+        std.compress.deflate.Error.OutputTooLarge => .OutputTooLarge { limit }
+        std.compress.deflate.Error.Truncated => .Truncated
+        std.compress.deflate.Error.ChecksumMismatch => .ChecksumMismatch
+        std.compress.deflate.Error.Malformed => .Corrupt
+        std.compress.deflate.Error.BlockLimit => .Corrupt
+        std.compress.deflate.Error.UnsupportedDictionary => .BadHeader
+    }
+}
+
+priv fn map_zstd_error(err: std.compress.zstd.Error, limit: u64) -> Error {
+    match err {
+        std.compress.zstd.Error.OutputTooLarge => .OutputTooLarge { limit }
+        std.compress.zstd.Error.WindowTooLarge => .WindowTooLarge
+        std.compress.zstd.Error.BadMagic => .BadHeader
+        std.compress.zstd.Error.Truncated => .Truncated
+        std.compress.zstd.Error.ChecksumMismatch => .ChecksumMismatch
+        std.compress.zstd.Error.Corrupt => .Corrupt
+        std.compress.zstd.Error.UnsupportedDict => .BadHeader
+        std.compress.zstd.Error.DictMismatch => .Corrupt
+    }
+}
+
+/// Decompresses a gzip stream with a hard ceiling of `max_decompressed_bytes`.
+pub fn decompress_gzip_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { Error } {
+    std.compress.gzip.decompress(input, max_decompressed_bytes) catch {
+        e => fail map_gzip_error(e, max_decompressed_bytes)
+    }
+}
+
+/// Decompresses a zlib-wrapped HTTP `deflate` stream (falling back to raw RFC 1951 deflate
+/// only when the zlib header itself is malformed) under a hard `max_decompressed_bytes` cap.
+pub fn decompress_deflate_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { Error } {
+    let opts = std.compress.deflate.Options {
+        max_out: max_decompressed_bytes
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS
+        size_hint: 0u64
+    }
+    let out: Vec<u8> = []
+    let res = try std.compress.deflate.inflate_zlib_into(input, opts, mut out)
+    match res {
+        .Ok(_) => return out
+        .Err(std.compress.deflate.Error.Malformed) => {}
+        .Err(e) => fail map_deflate_error(e, max_decompressed_bytes)
+    }
+    std.compress.deflate.inflate_raw(input, max_decompressed_bytes) catch {
+        e => fail map_deflate_error(e, max_decompressed_bytes)
+    }
+}
+
+/// Decompresses a zstd stream with a hard ceiling of `max_decompressed_bytes` and a bounded
+/// window (`DEFAULT_ZSTD_MAX_WINDOW`), matching `OutputTooLarge` and `WindowTooLarge` directly.
+pub fn decompress_zstd_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { Error } {
+    decompress_zstd_with_window(input, max_decompressed_bytes, DEFAULT_ZSTD_MAX_WINDOW)?
+}
+
+/// Decompresses a zstd stream enforcing explicit output and sliding-window ceilings.
+pub fn decompress_zstd_with_window(
+    input: [u8]
+    max_decompressed_bytes: u64
+    max_window: u64
+) -> Vec<u8> fails { Error } {
+    let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+        max_out: max_decompressed_bytes
+        max_window: max_window
+        reject_large_window: true
+    })
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    let empty: [u8] = []
+    while pos < input.len {
+        let (consumed, emitted) = dec.push_bounded(input[pos..input.len], DECOMPRESS_STEP_BYTES, mut out) catch {
+            e => fail map_zstd_error(e, max_decompressed_bytes)
+        }
+        if consumed == 0u64 && emitted == 0u64 {
+            fail .Corrupt
+        }
+        pos += consumed
+    }
+    loop {
+        let (_consumed, emitted) = dec.push_bounded(empty, DECOMPRESS_STEP_BYTES, mut out) catch {
+            e => fail map_zstd_error(e, max_decompressed_bytes)
+        }
+        if emitted == 0u64 {
+            break
+        }
+    }
+    let _total = std.compress.zstd.Decoder.finish(move dec, mut out) catch {
+        e => fail map_zstd_error(e, max_decompressed_bytes)
+    }
+    out
+}
+
+/// Decompresses `input` according to `encoding`, enforcing `max_decompressed_bytes` against bombs.
+pub fn decompress_bounded(
+    encoding: Encoding
+    input: [u8]
+    max_decompressed_bytes: u64
+) -> Vec<u8> fails { Error } {
+    match encoding {
+        .Identity => {
+            if input.len > max_decompressed_bytes {
+                fail .OutputTooLarge { limit: max_decompressed_bytes }
+            }
+            input.to_vec()
+        }
+        .Gzip => decompress_gzip_bounded(input, max_decompressed_bytes)?
+        .Deflate => decompress_deflate_bounded(input, max_decompressed_bytes)?
+        .Zstd => decompress_zstd_bounded(input, max_decompressed_bytes)?
+    }
+}

@@ -3424,6 +3424,10 @@ priv fn RedactScratch.new() -> RedactScratch {
     }
 }
 
+priv fn new_redact_scratch() -> RedactScratch {
+    RedactScratch.new()
+}
+
 priv fn collect_and_merge_spans(
     p: Policy,
     data: [u8],

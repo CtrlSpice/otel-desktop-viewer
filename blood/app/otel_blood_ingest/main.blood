@@ -384,7 +384,7 @@ priv fn supervise_unified_receiver(
 
     provide {
         coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
-        receiver_otlp_http.InstrumentedTelemetrySink
+        self_telemetry.InstrumentedTelemetrySink
         coalescer.HealthProbeCoord(probe_coord)
         query.Engine.Live(query_coord)
         mcp_server.McpEndpointLive(mcp_ref)

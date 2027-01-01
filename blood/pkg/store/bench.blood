@@ -1,0 +1,342 @@
+namespace store
+
+@derive(Copy, Eq, Show)
+pub struct StoreBenchStats {
+    pub accepted: u64
+    pub elapsed_ns: u64
+    pub redact_ns: u64
+    pub variant_encode_ns: u64
+    pub signal_write_ns: u64
+    pub search_plan_ns: u64
+    pub search_write_ns: u64
+    pub commit_ns: u64
+    pub heap_allocs: u64
+    pub heap_bytes: u64
+    pub buffer_copies: u64
+    pub peak_rss_bytes: u64
+}
+
+priv fn bench_ddl_dir() -> str needs { std.sys.Fs } fails { Error } {
+    let p1 = "../desktopexporter/internal/store/queries/ddl"
+    let p2 = "../../../desktopexporter/internal/store/queries/ddl"
+    let e1 = std.sys.Fs.exists("${p1}/tables/_order") catch { _ => false }
+    if e1 {
+        return p1
+    }
+    let e2 = std.sys.Fs.exists("${p2}/tables/_order") catch { _ => false }
+    if e2 {
+        return p2
+    }
+    "desktopexporter/internal/store/queries/ddl"
+}
+
+priv fn bench_resource(service: str) -> redaction.RawResource {
+    let mb = redaction.RawMapBuilder.with_capacity(3)
+    mb.put_str("service.name", service)
+    mb.put_str("service.namespace", "bench-ns")
+    mb.put_str("deployment.environment", "local")
+    redaction.RawResource.new(mb.into_raw(), 0)
+}
+
+priv fn bench_scope(name: str) -> redaction.RawScope {
+    let mb = redaction.RawMapBuilder.with_capacity(1)
+    mb.put_str("otel.scope.name", name)
+    redaction.RawScope.new(name, "1.0.0", mb.into_raw(), 0)
+}
+
+priv fn make_bench_logs(count: u64, iter: u64) -> redaction.UnredactedLogs {
+    let sl = redaction.RawScopeLogsBuilder.new(bench_scope("bench.logger"), "https://otel.dev/scope")
+    let base_ts: u64 = 1735200000000000000u64 + iter * 1000u64
+    for i in 0u64..count {
+        let am = redaction.RawMapBuilder.with_capacity(5)
+        am.put_str("http.request.method", "POST")
+        am.put_str("url.path", "/api/v1/checkout")
+        am.put_int("log.seq", i.to_i64())
+        if (i & 7u64) == 0u64 {
+            am.put_str("authorization", "Bearer sk-bench-secret-token-value")
+        } else {
+            am.put_str("component", "router")
+        }
+        am.put_str("service.version", "1.4.0")
+
+        let lr = redaction.RawLogRecordBuilder.new()
+        lr.set_time(ids.TimestampNs.from_u64(base_ts + i))
+        lr.set_observed_time(ids.TimestampNs.from_u64(base_ts + i + 5u64))
+        lr.set_severity(9, "INFO")
+        if (i & 15u64) == 0u64 {
+            lr.set_body(redaction.RawValue.str_val("request failed with password=hunter2"))
+        } else {
+            lr.set_body(redaction.RawValue.str_val("handled checkout request ok"))
+        }
+        lr.set_event_name("http.request")
+        lr.with_attributes(am.into_raw())
+        sl.push_log_record(lr.build())
+    }
+    let rl = redaction.RawResourceLogsBuilder.new(bench_resource("bench-logs"), "https://otel.dev/res")
+    rl.push_scope_logs(sl.build())
+    let lb = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl.build())
+    lb.build()
+}
+
+priv fn make_bench_spans(count: u64, iter: u64) -> redaction.UnredactedTraces {
+    let ss = redaction.RawScopeSpansBuilder.new(bench_scope("bench.tracer"), "https://otel.dev/scope")
+    let base_ts: u64 = 1735200000000000000u64 + iter * 10000u64
+    let trace_hi: u64 = 0x0102_0304_0506_0708u64 + iter
+    for i in 0u64..count {
+        let tid_opt: Option<ids.TraceId> = match try ids.TraceId.from_parts(trace_hi, i + 1u64) {
+            .Ok(t) => .Some(t)
+            .Err(_) => .None
+        }
+        let sid_opt: Option<ids.SpanId> = match try ids.SpanId.from_u64(iter * 1024u64 + i + 1u64) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        let am = redaction.RawMapBuilder.with_capacity(5)
+        am.put_str("http.request.method", "POST")
+        am.put_str("url.path", "/api/v1/orders")
+        am.put_int("http.response.status_code", 200)
+        am.put_int("span.index", i.to_i64())
+        if (i & 7u64) == 0u64 {
+            am.put_str("api_key", "sk-proj-abcdefghijklmnopqrstuvwxyz123456")
+        } else {
+            am.put_str("note", "clean request completed")
+        }
+        let sp = redaction.RawSpanBuilder.new("POST /api/v1/orders")
+        sp.set_trace_id(tid_opt)
+        sp.set_span_id(sid_opt)
+        sp.set_kind(2)
+        sp.set_times(
+            ids.TimestampNs.from_u64(base_ts + i * 10u64)
+            ids.TimestampNs.from_u64(base_ts + i * 10u64 + 500u64)
+        )
+        sp.with_attributes(am.into_raw())
+        sp.set_status(1, "ok")
+        if (i & 7u64) == 0u64 {
+            let ev_a = redaction.RawMapBuilder.with_capacity(1)
+            ev_a.put_str("event.detail", "cache hit")
+            let ev = redaction.RawEventBuilder.new("cache.lookup", ids.TimestampNs.from_u64(base_ts + i * 10u64 + 100u64))
+            ev.with_attributes(ev_a.into_raw())
+            sp.push_event(ev.build())
+        }
+        ss.push_span(sp.build())
+    }
+    let rs = redaction.RawResourceSpansBuilder.new(bench_resource("bench-traces"), "https://otel.dev/res")
+    rs.push_scope_spans(ss.build())
+    let tb = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs.build())
+    tb.build()
+}
+
+priv fn make_bench_metrics(count: u64, iter: u64) -> redaction.UnredactedMetrics {
+    let sc = redaction.RawScopeMetricsBuilder.new(bench_scope("bench.metrics"), "https://otel.dev/scope")
+    let base_ts: u64 = 1735200000000000000u64 + iter * 1000u64
+    let gauge_pts: Vec<redaction.RawNumberPoint> = Vec.with_capacity(count / 2u64)
+    let hist_pts: Vec<redaction.RawHistogramPoint> = Vec.with_capacity(count / 2u64)
+    for i in 0u64..(count / 2u64) {
+        let ga = redaction.RawMapBuilder.with_capacity(3)
+        ga.put_str("host", "worker-${i & 3u64}")
+        ga.put_str("region", "ca-central-1")
+        ga.put_int("slot", i.to_i64())
+        let gp = redaction.RawNumberPointBuilder.new(
+            ids.TimestampNs.from_u64(base_ts + i)
+            .Double(42.5 + i.to_f64())
+        )
+        gp.with_attributes(ga.into_raw())
+        gauge_pts.push(gp.build())
+
+        let ha = redaction.RawMapBuilder.with_capacity(2)
+        ha.put_str("route", "/api/v1/orders")
+        ha.put_int("slot", i.to_i64())
+        let hp = redaction.RawHistogramPointBuilder.new(
+            ids.TimestampNs.from_u64(base_ts + i)
+            10u64
+        )
+        hp.set_sum(.Some(125.0))
+        hp.set_min_max(.Some(1.0), .Some(40.0))
+        hp.set_buckets([2u64, 5u64, 3u64], [5.0, 20.0])
+        hp.with_attributes(ha.into_raw())
+        hist_pts.push(hp.build())
+    }
+    let gm = redaction.RawMetricBuilder.new("http.server.active", "Active requests", "1").build_gauge(move gauge_pts)
+    let hm = redaction.RawMetricBuilder.new("http.server.duration", "Request duration", "ms").build_histogram(move hist_pts, 2)
+    sc.push_metric(move gm)
+    sc.push_metric(move hm)
+
+    let rm = redaction.RawResourceMetricsBuilder.new(bench_resource("bench-metrics"), "https://otel.dev/res")
+    rm.push_scope_metrics(sc.build())
+    let mb = redaction.MetricBatchBuilder.new()
+    mb.push_resource_metrics(rm.build())
+    mb.build()
+}
+
+pub fn bench_store_write_logs_64(
+    warmup: u64
+    iters: u64
+) -> StoreBenchStats needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
+    let ddl = bench_ddl_dir()?
+    let policy = redaction.Policy.default() catch { e => fail Error { message: "policy: ${e}" } }
+    let s = Store.open_memory(ddl)?
+    defer Store.close(move s)
+
+    for w in 0u64..warmup {
+        let raw = make_bench_logs(64u64, w)
+        let red = policy.redact_logs(move raw)
+        let _ = s.ingest_logs(red)?
+    }
+
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+    let t0 = std.perf.now_ns()
+    let acc: u64 = 0u64
+    let redact_ns: u64 = 0u64
+    let variant_encode_ns: u64 = 0u64
+    let signal_write_ns: u64 = 0u64
+    let search_plan_ns: u64 = 0u64
+    let search_write_ns: u64 = 0u64
+    let commit_ns: u64 = 0u64
+
+    for i in 0u64..iters {
+        let raw = make_bench_logs(64u64, warmup + i)
+        let tr = std.perf.now_ns()
+        let red = policy.redact_logs(move raw)
+        redact_ns += std.perf.now_ns() - tr
+        let rep = s.ingest_logs(red)?
+        acc += rep.accepted
+        variant_encode_ns += rep.timings.variant_encode_ns
+        signal_write_ns += rep.timings.signal_write_ns
+        search_plan_ns += rep.timings.search_plan_ns
+        search_write_ns += rep.timings.search_write_ns
+        commit_ns += rep.timings.commit_ns
+    }
+
+    StoreBenchStats {
+        accepted: acc
+        elapsed_ns: std.perf.now_ns() - t0
+        redact_ns: redact_ns
+        variant_encode_ns: variant_encode_ns
+        signal_write_ns: signal_write_ns
+        search_plan_ns: search_plan_ns
+        search_write_ns: search_write_ns
+        commit_ns: commit_ns
+        heap_allocs: std.perf.heap_allocs() - a0
+        heap_bytes: std.perf.heap_bytes() - b0
+        buffer_copies: std.perf.buffer_copies() - c0
+        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0u64
+    }
+}
+
+pub fn bench_store_write_spans_64(
+    warmup: u64
+    iters: u64
+) -> StoreBenchStats needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
+    let ddl = bench_ddl_dir()?
+    let policy = redaction.Policy.default() catch { e => fail Error { message: "policy: ${e}" } }
+    let s = Store.open_memory(ddl)?
+    defer Store.close(move s)
+
+    for w in 0u64..warmup {
+        let raw = make_bench_spans(64u64, w)
+        let red = policy.redact_traces(move raw)
+        let _ = s.ingest_traces(red)?
+    }
+
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+    let t0 = std.perf.now_ns()
+    let acc: u64 = 0u64
+    let redact_ns: u64 = 0u64
+    let variant_encode_ns: u64 = 0u64
+    let signal_write_ns: u64 = 0u64
+    let search_plan_ns: u64 = 0u64
+    let search_write_ns: u64 = 0u64
+    let commit_ns: u64 = 0u64
+
+    for i in 0u64..iters {
+        let raw = make_bench_spans(64u64, warmup + i)
+        let tr = std.perf.now_ns()
+        let red = policy.redact_traces(move raw)
+        redact_ns += std.perf.now_ns() - tr
+        let rep = s.ingest_traces(red)?
+        acc += rep.accepted
+        variant_encode_ns += rep.timings.variant_encode_ns
+        signal_write_ns += rep.timings.signal_write_ns
+        search_plan_ns += rep.timings.search_plan_ns
+        search_write_ns += rep.timings.search_write_ns
+        commit_ns += rep.timings.commit_ns
+    }
+
+    StoreBenchStats {
+        accepted: acc
+        elapsed_ns: std.perf.now_ns() - t0
+        redact_ns: redact_ns
+        variant_encode_ns: variant_encode_ns
+        signal_write_ns: signal_write_ns
+        search_plan_ns: search_plan_ns
+        search_write_ns: search_write_ns
+        commit_ns: commit_ns
+        heap_allocs: std.perf.heap_allocs() - a0
+        heap_bytes: std.perf.heap_bytes() - b0
+        buffer_copies: std.perf.buffer_copies() - c0
+        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0u64
+    }
+}
+
+pub fn bench_store_write_metrics_64(
+    warmup: u64
+    iters: u64
+) -> StoreBenchStats needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
+    let ddl = bench_ddl_dir()?
+    let policy = redaction.Policy.default() catch { e => fail Error { message: "policy: ${e}" } }
+    let s = Store.open_memory(ddl)?
+    defer Store.close(move s)
+
+    for w in 0u64..warmup {
+        let raw = make_bench_metrics(64u64, w)
+        let red = policy.redact_metrics(move raw)
+        let _ = s.ingest_metrics(red)?
+    }
+
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+    let t0 = std.perf.now_ns()
+    let acc: u64 = 0u64
+    let redact_ns: u64 = 0u64
+    let variant_encode_ns: u64 = 0u64
+    let signal_write_ns: u64 = 0u64
+    let search_plan_ns: u64 = 0u64
+    let search_write_ns: u64 = 0u64
+    let commit_ns: u64 = 0u64
+
+    for i in 0u64..iters {
+        let raw = make_bench_metrics(64u64, warmup + i)
+        let tr = std.perf.now_ns()
+        let red = policy.redact_metrics(move raw)
+        redact_ns += std.perf.now_ns() - tr
+        let rep = s.ingest_metrics(red)?
+        acc += rep.accepted
+        variant_encode_ns += rep.timings.variant_encode_ns
+        signal_write_ns += rep.timings.signal_write_ns
+        search_plan_ns += rep.timings.search_plan_ns
+        search_write_ns += rep.timings.search_write_ns
+        commit_ns += rep.timings.commit_ns
+    }
+
+    StoreBenchStats {
+        accepted: acc
+        elapsed_ns: std.perf.now_ns() - t0
+        redact_ns: redact_ns
+        variant_encode_ns: variant_encode_ns
+        signal_write_ns: signal_write_ns
+        search_plan_ns: search_plan_ns
+        search_write_ns: search_write_ns
+        commit_ns: commit_ns
+        heap_allocs: std.perf.heap_allocs() - a0
+        heap_bytes: std.perf.heap_bytes() - b0
+        buffer_copies: std.perf.buffer_copies() - c0
+        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0u64
+    }
+}

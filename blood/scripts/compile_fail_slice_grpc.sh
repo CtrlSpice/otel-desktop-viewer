@@ -17,6 +17,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "ids" }
+        Dep { name: "decompress" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
     ]
