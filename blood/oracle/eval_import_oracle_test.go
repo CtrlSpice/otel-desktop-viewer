@@ -541,8 +541,10 @@ func writeCustomZip(t *testing.T, dst string, entries []zipFileSpec) {
 		if err != nil {
 			t.Fatalf("zip create %s: %v", e.name, err)
 		}
-		if _, err := w.Write(e.body); err != nil {
-			t.Fatalf("zip write %s: %v", e.name, err)
+		if len(e.body) > 0 {
+			if _, err := w.Write(e.body); err != nil {
+				t.Fatalf("zip write %s: %v", e.name, err)
+			}
 		}
 	}
 	if err := zw.Close(); err != nil {
@@ -642,7 +644,7 @@ func writeParquetFixture(t *testing.T, dst string) {
 		t.Fatalf("create parquet %s: %v", dst, err)
 	}
 	defer f.Close()
-	pw, err := pqarrow.NewFileWriter(schema, f, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps())
+	pw, err := pqarrow.NewFileWriter(schema, f, parquet.NewWriterProperties(), pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
 	if err != nil {
 		t.Fatalf("new parquet writer: %v", err)
 	}
@@ -674,7 +676,7 @@ func writeWideParquetFixture(t *testing.T, dst string, numCols int) {
 		t.Fatalf("create wide parquet: %v", err)
 	}
 	defer f.Close()
-	pw, err := pqarrow.NewFileWriter(schema, f, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps())
+	pw, err := pqarrow.NewFileWriter(schema, f, parquet.NewWriterProperties(), pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
 	if err != nil {
 		t.Fatalf("wide parquet writer: %v", err)
 	}
@@ -683,6 +685,160 @@ func writeWideParquetFixture(t *testing.T, dst string, numCols int) {
 	}
 	if err := pw.Close(); err != nil {
 		t.Fatalf("wide parquet close: %v", err)
+	}
+}
+
+func writeZip64MultiDisk(t *testing.T, dst string) {
+	t.Helper()
+	var buf bytes.Buffer
+	// Minimal ZIP64 EOCD record (56 bytes) claiming multi-disk archive (disk_no=1, cd_disk=1, entries_disk=0, total_entries=1).
+	z64Off := uint64(buf.Len())
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0x06064b50)) // ZIP64 EOCD sig
+	_ = binary.Write(&buf, binary.LittleEndian, uint64(44))         // size of remaining record
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(45))         // version made by
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(45))         // version needed
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(1))          // disk_no = 1 (multi-disk!)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(1))          // cd_disk = 1
+	_ = binary.Write(&buf, binary.LittleEndian, uint64(0))          // entries on this disk
+	_ = binary.Write(&buf, binary.LittleEndian, uint64(1))          // total entries
+	_ = binary.Write(&buf, binary.LittleEndian, uint64(0))          // cd size
+	_ = binary.Write(&buf, binary.LittleEndian, uint64(0))          // cd offset
+	// ZIP64 EOCD Locator (20 bytes) with total_disks = 2
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0x07064b50))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&buf, binary.LittleEndian, z64Off)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(2))
+	// Standard EOCD (22 bytes) pointing to ZIP64
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0x06054b50))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0xffff))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0xffff))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0xffff))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0xffff))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0xffffffff))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0xffffffff))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(0))
+	if err := os.WriteFile(dst, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write zip64 multi-disk %s: %v", dst, err)
+	}
+}
+
+func writeCumulativeZipBomb(t *testing.T, dst string) {
+	t.Helper()
+	f, err := os.Create(dst)
+	if err != nil {
+		t.Fatalf("create cumulative zip bomb %s: %v", dst, err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	writeEntry := func(name string, fn func(io.Writer) error) {
+		hdr := &zip.FileHeader{
+			Name:           name,
+			Method:         zip.Deflate,
+			CreatorVersion: 3 << 8,
+			ExternalAttrs:  0o100644 << 16,
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("zip bomb create %s: %v", name, err)
+		}
+		if err := fn(w); err != nil {
+			t.Fatalf("zip bomb write %s: %v", name, err)
+		}
+	}
+	writeEntry("header.json", func(w io.Writer) error {
+		_, err := w.Write([]byte(`{"eval":{"eval_id":"bomb-1","task":"bomb","model":"m"}}`))
+		return err
+	})
+	// 5 entries * 110 MiB = 550 MiB total (> 512 MiB cap), each < 128 MiB per-entry cap, ~550 KiB compressed.
+	const entrySize = 110 * 1024 * 1024
+	spaces := bytes.Repeat([]byte(" "), 64*1024)
+	for i := 0; i < 5; i++ {
+		writeEntry(fmt.Sprintf("samples/s%d_epoch_1.json", i), func(w io.Writer) error {
+			if _, err := w.Write([]byte(`{"id":"s","epoch":1,"input":"`)); err != nil {
+				return err
+			}
+			rem := entrySize - 32
+			for rem > 0 {
+				n := len(spaces)
+				if rem < n {
+					n = rem
+				}
+				if _, err := w.Write(spaces[:n]); err != nil {
+					return err
+				}
+				rem -= n
+			}
+			_, err := w.Write([]byte(`"}`))
+			return err
+		})
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close cumulative zip bomb: %v", err)
+	}
+}
+
+func buildVariantDAGPayload(levels int) ([]byte, []byte) {
+	meta := []byte{0x01, 0x00, 0x00}
+	cur := []byte{0x00} // leaf primitive NULL
+	for i := 0; i < levels; i++ {
+		psize := len(cur)
+		next := make([]byte, 0, 8+psize)
+		// Array header: basic=3, eos=2 bytes (0x01), is_large=0 -> (1<<2)|3 = 0x07
+		next = append(next, 0x07, 2)
+		// offset[0]=0, offset[1]=0 (shared offset!), offset[2]=psize
+		next = append(next, 0, 0, 0, 0, byte(psize&0xff), byte((psize>>8)&0xff))
+		next = append(next, cur...)
+		cur = next
+	}
+	return meta, cur
+}
+
+func writeParquetVariantDAGFixture(t *testing.T, dst string, levels int) {
+	t.Helper()
+	alloc := memory.DefaultAllocator
+	variantMeta := arrow.NewMetadata([]string{"ARROW:extension:name"}, []string{"arrow.parquet.variant"})
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "evaluation", Type: arrow.BinaryTypes.String},
+		{Name: "case_id", Type: arrow.BinaryTypes.String},
+		{Name: "input", Type: arrow.BinaryTypes.String},
+		{
+			Name: "output",
+			Type: arrow.StructOf(
+				arrow.Field{Name: "metadata", Type: arrow.BinaryTypes.Binary},
+				arrow.Field{Name: "value", Type: arrow.BinaryTypes.Binary},
+			),
+			Metadata: variantMeta,
+		},
+	}, nil)
+
+	rb := array.NewRecordBuilder(alloc, schema)
+	defer rb.Release()
+
+	metaBytes, valBytes := buildVariantDAGPayload(levels)
+	rb.Field(0).(*array.StringBuilder).Append("dag-bench")
+	rb.Field(1).(*array.StringBuilder).Append("dag-c1")
+	rb.Field(2).(*array.StringBuilder).Append("dag-input")
+	sb := rb.Field(3).(*array.StructBuilder)
+	sb.Append(true)
+	sb.FieldBuilder(0).(*array.BinaryBuilder).Append(metaBytes)
+	sb.FieldBuilder(1).(*array.BinaryBuilder).Append(valBytes)
+
+	rec := rb.NewRecordBatch()
+	defer rec.Release()
+	f, err := os.Create(dst)
+	if err != nil {
+		t.Fatalf("create variant dag parquet %s: %v", dst, err)
+	}
+	defer f.Close()
+	pw, err := pqarrow.NewFileWriter(schema, f, parquet.NewWriterProperties(), pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
+	if err != nil {
+		t.Fatalf("new variant dag parquet writer: %v", err)
+	}
+	if err := pw.Write(rec); err != nil {
+		t.Fatalf("write variant dag parquet: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close variant dag parquet: %v", err)
 	}
 }
 
@@ -1028,6 +1184,18 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 			{name: "header.json", method: 0, body: []byte(`/etc/passwd`), unixMode: 0o120777},
 		})
 
+		zipSymDir := filepath.Join(advDir, "symlink_dir.eval")
+		writeCustomZip(t, zipSymDir, []zipFileSpec{
+			{name: "header.json", method: 0, body: []byte(`{"eval":{"eval_id":"symdir","task":"t","model":"m"}}`)},
+			{name: "evil_dir/", method: 0, body: nil, unixMode: 0o120777},
+		})
+
+		zip64Multi := filepath.Join(advDir, "zip64_multidisk.eval")
+		writeZip64MultiDisk(t, zip64Multi)
+
+		zipCumBomb := filepath.Join(advDir, "zip_cumulative_bomb.eval")
+		writeCumulativeZipBomb(t, zipCumBomb)
+
 		zipBadCRC := filepath.Join(advDir, "badcrc.eval")
 		writeCustomZip(t, zipBadCRC, []zipFileSpec{
 			{name: "header.json", method: 0, body: []byte(`{"eval":{"eval_id":"badcrc","task":"t"}}`), corruptCR: true},
@@ -1061,6 +1229,9 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 		}{
 			{"zip_traversal", zipTrav},
 			{"zip_symlink", zipSym},
+			{"zip_symlink_dir", zipSymDir},
+			{"zip64_multi_disk", zip64Multi},
+			{"zip_cumulative_bomb", zipCumBomb},
 			{"zip_bad_crc", zipBadCRC},
 			{"zip_late_corrupt_rollback", zipLateCorrupt},
 			{"parquet_wide_schema", pqWide},
@@ -1103,7 +1274,18 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 		_ = os.WriteFile(targetFile, []byte("x"), 0o600)
 		_ = os.Symlink(targetFile, sqlWal+"-wal")
 
+		// Confirm Blood rejects a 32-level shared-offset Parquet Variant DAG bomb immediately (O(budget)) with 0 rows!
+		pqVariantDAG := filepath.Join(advDir, "variant_dag.parquet")
+		writeParquetVariantDAGFixture(t, pqVariantDAG, 32)
 		blSymDB := filepath.Join(tmp, "bl_sym.duckdb")
+		dagStart := time.Now()
+		if stdout, stderr, bErr := runBloodCLI(t, bloodBin, "import", pqVariantDAG, "--db", blSymDB, "--ddl-dir", ddlDir); bErr == nil {
+			t.Fatalf("blood unexpectedly accepted 32-level Parquet Variant DAG bomb: stdout=%s stderr=%s", stdout, stderr)
+		}
+		if elapsed := time.Since(dagStart); elapsed > 10*time.Second {
+			t.Fatalf("blood Parquet Variant DAG rejection took too long (%v)", elapsed)
+		}
+
 		for _, p := range []string{symInput, sqlWal} {
 			if stdout, stderr, bErr := runBloodCLI(t, bloodBin, "import", p, "--db", blSymDB, "--ddl-dir", ddlDir); bErr == nil {
 				t.Fatalf("blood unexpectedly accepted symlink fixture %s: stdout=%s stderr=%s", p, stdout, stderr)
@@ -1200,6 +1382,9 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 			{"evals", "tag", "add", "  High   Priority  ", "--run", secExpID, "--endpoint", goSrv.endpoint, "--json"},
 			{"evals", "tag", "add", "leak-" + secretToken, "--run", secExpID, "--endpoint", goSrv.endpoint, "--json"},
 			{"evals", "tag", "add", "baseline", "--run", keepExpID, "--endpoint", goSrv.endpoint, "--json"},
+			{"evals", "tag", "add", "  ΑΒΓΔ  ", "--run", keepExpID, "--endpoint", goSrv.endpoint, "--json"},
+			{"evals", "tag", "add", "ПРИВЕТ", "--run", keepExpID, "--endpoint", goSrv.endpoint, "--json"},
+			{"evals", "tag", "add", "ÉÀÜÑČ", "--run", keepExpID, "--endpoint", goSrv.endpoint, "--json"},
 			{"evals", "tag", "add", "Regression", "--dataset", "keep-bench", "--case", "keep-c1", "--endpoint", goSrv.endpoint, "--json"},
 			{"evals", "tag", "remove", "leak-" + secretToken, "--run", secExpID, "--endpoint", goSrv.endpoint, "--json"},
 			{"evals", "note", "  Reviewed token " + secretToken + "  ", "--run", secExpID, "--endpoint", goSrv.endpoint, "--json"},
@@ -1219,7 +1404,10 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 			{"evals", "tag", "add", "  High   Priority  ", "--run", secExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
 			{"evals", "tag", "add", "leak-" + secretToken, "--run", secExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
 			{"evals", "tag", "add", "baseline", "--run", keepExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
-			{"evals", "tag", "add", "Regression", "--dataset", "keep-bench", "--case", "keep-c1", "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
+			{"evals", "tag", "add", "  ΑΒΓΔ  ", "--run", keepExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
+			{"evals", "tag", "add", "ПРИВЕТ", "--run", keepExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
+			{"evals", "tag", "add", "ÉÀÜÑČ", "--run", keepExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
+			{"evals", "tag", "add", "Regression", "--evaluation", "keep-bench", "--case", "keep-c1", "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
 			{"evals", "tag", "remove", "leak-" + secretToken, "--run", secExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
 			{"evals", "note", "  Reviewed token " + secretToken + "  ", "--run", secExpID, "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
 			{"evals", "note", "initial note", "--dataset", "keep-bench", "--case", "keep-c1", "--db", blDBPath, "--ddl-dir", ddlDir, "--policy", policyYAML},
@@ -1310,7 +1498,121 @@ func TestEvalImportersAnnotationsAndDeleteOracle(t *testing.T) {
 			t.Fatalf("blood evals delete failed: %v\nstdout: %s\nstderr: %s", bErr, stdout, stderr)
 		}
 
+		// Multi-ID delete on non-existent UUIDs must report deleted=false and count=0.
+		missOut, missErr, missBerr := runBloodCLI(t, bloodBin, "evals", "delete",
+			"00000000-0000-0000-0000-000000000098",
+			"00000000-0000-0000-0000-000000000099",
+			"--db", blDBPath, "--ddl-dir", ddlDir)
+		if missBerr != nil {
+			t.Fatalf("blood evals delete missing IDs failed: %v\nstdout: %s\nstderr: %s", missBerr, missOut, missErr)
+		}
+		if !strings.Contains(missOut, `"deleted":false`) || !strings.Contains(missOut, `"count":0`) {
+			t.Fatalf("expected deleted=false,count=0 for missing IDs, got: %s", missOut)
+		}
+
 		// Compare post-delete state row-for-row across ALL 15 tables!
 		compareEvalDuckDBs(t, "PostDelete", goDBPath, blDBPath, nil)
+	})
+
+	// =========================================================================
+	// Subtest 4: High-Event / High-Attachment Inspect SQLite Linear-Time Parity
+	// =========================================================================
+	t.Run("HighEventSQLiteParity", func(t *testing.T) {
+		tmp := t.TempDir()
+		dbFile := filepath.Join(tmp, "high_event_inspect.db")
+		sdb, err := sql.Open("sqlite", dbFile)
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", dbFile, err)
+		}
+		for _, ddl := range []string{
+			`create table eval (data text)`,
+			`create table attachments (id text, content text)`,
+			`create table samples (id text, epoch integer, input text, target text, output text, scores text)`,
+			`create table events (sample_id text, epoch integer, data text)`,
+		} {
+			if _, err := sdb.Exec(ddl); err != nil {
+				sdb.Close()
+				t.Fatalf("ddl %q: %v", ddl, err)
+			}
+		}
+		tx, err := sdb.Begin()
+		if err != nil {
+			sdb.Close()
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`insert into eval values ('{"eval_id":"high-ev-1","task":"high-event-bench","model":"openai/gpt-4o","created":"2026-05-05T00:00:00Z"}')`); err != nil {
+			t.Fatal(err)
+		}
+		attStmt, err := tx.Prepare(`insert into attachments values (?, ?)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 5000; i++ {
+			if _, err := attStmt.Exec(fmt.Sprintf("att_%05d", i), fmt.Sprintf("resolved-attachment-%d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		attStmt.Close()
+
+		sampStmt, err := tx.Prepare(`insert into samples values (?, 1, ?, ?, ?, ?)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for s := 0; s < 20; s++ {
+			if _, err := sampStmt.Exec(
+				fmt.Sprintf("s%d", s),
+				fmt.Sprintf("attachment://att_%05d", s*100),
+				fmt.Sprintf("target-%d", s),
+				fmt.Sprintf(`{"completion":"ans-%d"}`, s),
+				`{"exact":{"value":"C"}}`,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sampStmt.Close()
+
+		evStmt, err := tx.Prepare(`insert into events values (?, 1, ?)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 10000; i++ {
+			sid := fmt.Sprintf("s%d", i%20)
+			if i%500 == 0 {
+				if _, err := evStmt.Exec(sid, fmt.Sprintf(`{"event":"model","timestamp":"2026-05-05T00:00:01Z","model":"openai/gpt-4o","output":{"completion":"step-%d"}}`, i)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := evStmt.Exec(sid, fmt.Sprintf(`{"event":"info","data":"event-payload-%d"}`, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		evStmt.Close()
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb.Close()
+
+		goDBPath := filepath.Join(tmp, "go_highev.duckdb")
+		blDBPath := filepath.Join(tmp, "bl_highev.duckdb")
+		goSrv := startGoEvalViewer(ctx, t, goBin, goDBPath)
+		status, _, rawBody, err := postGoEvalFile(ctx, goSrv.endpoint, dbFile)
+		if err != nil || status != http.StatusOK {
+			_ = goSrv.stop()
+			t.Fatalf("go high-event sqlite import failed: status=%d err=%v body=%s", status, err, rawBody)
+		}
+		_ = goSrv.stop()
+
+		start := time.Now()
+		stdout, stderr, bErr := runBloodCLI(t, bloodBin, "import", dbFile, "--db", blDBPath, "--ddl-dir", ddlDir)
+		elapsed := time.Since(start)
+		if bErr != nil {
+			t.Fatalf("blood high-event sqlite import failed (%v): %v\nstdout: %s\nstderr: %s", elapsed, bErr, stdout, stderr)
+		}
+		t.Logf("blood 10,000-event + 5,000-attachment SQLite import completed in %v", elapsed)
+		if elapsed > 20*time.Second {
+			t.Fatalf("blood high-event sqlite import exceeded linear-time budget (%v > 20s)", elapsed)
+		}
+		compareEvalDuckDBs(t, "HighEventSQLite", goDBPath, blDBPath, nil)
 	})
 }

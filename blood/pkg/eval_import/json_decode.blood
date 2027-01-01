@@ -61,11 +61,14 @@ pub fn parse_json_number_to_eval_value(raw: [u8]) -> EvalValue fails { ImportErr
     .Float64(fv)
 }
 
+pub const DEFAULT_MAX_JSON_DECODED_BYTES: u64 = MAX_SINGLE_JSON_FILE_BYTES * 4u64
+
 priv fn pull_eval_value_at(
     mut p: std.json.Pull
     depth: u64
     mut budget_used: u64
     budget_max: u64
+    sip_key: std.crypto.SipKey
 ) -> EvalValue fails { ImportError } {
     if depth > MAX_EVAL_VALUE_DEPTH {
         fail ImportError.BudgetExceeded { message: "JSON nesting exceeds maximum depth" }
@@ -115,7 +118,7 @@ priv fn pull_eval_value_at(
                 match next_k {
                     .None => break
                     .Some(_) => {
-                        let item = pull_eval_value_at(mut p, depth + 1u64, mut budget_used, budget_max)?
+                        let item = pull_eval_value_at(mut p, depth + 1u64, mut budget_used, budget_max, sip_key)?
                         items.push(move item)
                     }
                 }
@@ -127,7 +130,7 @@ priv fn pull_eval_value_at(
                 e => fail ImportError.InvalidContainer { message: "invalid JSON object: ${e.format()}" }
             }
             charge_json_bytes(mut budget_used, budget_max, 8u64)?
-            let entries: Vec<EvalMapEntry> = []
+            let builder = EvalMapBuilder.new(sip_key)
             let scratch = std.bytes.Bytes.new()
             loop {
                 let next_key = p.next_field_key_bytes(mut scratch) catch {
@@ -140,49 +143,71 @@ priv fn pull_eval_value_at(
                             std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "invalid UTF-8 in JSON object key" }
                         }
                         charge_json_bytes(mut budget_used, budget_max, key_str.len() + 1u64)?
-                        let val = pull_eval_value_at(mut p, depth + 1u64, mut budget_used, budget_max)?
-                        eval_map_set(mut entries, key_str, move val)
+                        let val = pull_eval_value_at(mut p, depth + 1u64, mut budget_used, budget_max, sip_key)?
+                        builder.set(key_str, move val)
                     }
                 }
             }
-            .Map(move entries)
+            .Map(builder.finish())
         }
     }
 }
 
 priv fn charge_json_bytes(mut used: u64, max_bytes: u64, add: u64) fails { ImportError } {
-    if max_bytes == 0u64 {
-        return
-    }
-    if add > max_bytes || used > max_bytes - add {
+    if max_bytes == 0u64 || add > max_bytes || used > max_bytes - add {
         fail ImportError.BudgetExceeded { message: "decoded JSON payload exceeds limit (${max_bytes} bytes)" }
     }
     used += add
 }
 
-/// Decodes one complete JSON value (rejecting empty input and trailing garbage),
+/// Decodes one complete JSON value under `DEFAULT_MAX_JSON_DECODED_BYTES` (rejecting empty input and trailing garbage),
 /// matching Go `evals.DecodeJSONValue`.
-pub fn decode_json_eval_value(raw: [u8]) -> EvalValue fails { ImportError } {
-    decode_json_eval_value_bounded(raw, 0u64)?
+pub fn decode_json_eval_value(raw: [u8], sip_key: std.crypto.SipKey) -> EvalValue fails { ImportError } {
+    decode_json_eval_value_bounded(raw, DEFAULT_MAX_JSON_DECODED_BYTES, sip_key)?
 }
 
-pub fn decode_json_eval_value_bounded(raw: [u8], max_decoded_bytes: u64) -> EvalValue fails { ImportError } {
+/// Decodes one complete JSON value enforcing an explicit non-zero decoded byte budget during parsing,
+/// returning both the decoded `EvalValue` and the cumulative decoded byte footprint.
+pub fn decode_json_eval_value_bounded_with_usage(
+    raw: [u8]
+    max_decoded_bytes: u64
+    sip_key: std.crypto.SipKey
+) -> (EvalValue, u64) fails { ImportError } {
     let trimmed = trim_ascii_ws_slice(strip_utf8_bom(raw))
     if trimmed.len == 0u64 {
         fail ImportError.InvalidContainer { message: "empty JSON input" }
     }
+    let eff_max = if max_decoded_bytes == 0u64 { DEFAULT_MAX_JSON_DECODED_BYTES } else { max_decoded_bytes }
     let p = std.json.Pull.new(trimmed)
     let used: u64 = 0u64
-    let val = pull_eval_value_at(mut p, 0u64, mut used, max_decoded_bytes)?
+    let val = pull_eval_value_at(mut p, 0u64, mut used, eff_max, sip_key)?
     if !p.at_end() {
         fail ImportError.InvalidContainer { message: "unexpected trailing JSON token" }
     }
-    val
+    (move val, used)
 }
 
-pub fn decode_json_str_eval_value(text: str) -> EvalValue fails { ImportError } {
+pub fn decode_json_eval_value_bounded(
+    raw: [u8]
+    max_decoded_bytes: u64
+    sip_key: std.crypto.SipKey
+) -> EvalValue fails { ImportError } {
+    let (val, _used) = decode_json_eval_value_bounded_with_usage(raw, max_decoded_bytes, sip_key)?
+    move val
+}
+
+pub fn decode_json_str_eval_value_bounded(
+    text: str
+    max_decoded_bytes: u64
+    sip_key: std.crypto.SipKey
+) -> EvalValue fails { ImportError } {
     let bytes: [u8] = text
-    decode_json_eval_value(bytes)?
+    decode_json_eval_value_bounded(bytes, max_decoded_bytes, sip_key)?
+}
+
+pub fn decode_json_str_eval_value(text: str, sip_key: std.crypto.SipKey) -> EvalValue fails { ImportError } {
+    let bytes: [u8] = text
+    decode_json_eval_value_bounded(bytes, DEFAULT_MAX_JSON_DECODED_BYTES, sip_key)?
 }
 
 /// Decodes a top-level JSON array into individual `EvalValue` elements while checking a
@@ -190,11 +215,13 @@ pub fn decode_json_str_eval_value(text: str) -> EvalValue fails { ImportError } 
 pub fn decode_json_array_elements_bounded(
     raw: [u8]
     max_decoded_bytes: u64
+    sip_key: std.crypto.SipKey
 ) -> Vec<EvalValue> fails { ImportError } {
     let trimmed = trim_ascii_ws_slice(strip_utf8_bom(raw))
     if trimmed.len == 0u64 {
         fail ImportError.InvalidContainer { message: "empty JSON input" }
     }
+    let eff_max = if max_decoded_bytes == 0u64 { DEFAULT_MAX_JSON_DECODED_BYTES } else { max_decoded_bytes }
     let p = std.json.Pull.new(trimmed)
     p.enter_array() catch {
         e => fail ImportError.InvalidContainer { message: "expected JSON array: ${e.format()}" }
@@ -208,7 +235,7 @@ pub fn decode_json_array_elements_bounded(
         match next_k {
             .None => break
             .Some(_) => {
-                let elem = pull_eval_value_at(mut p, 1u64, mut used, max_decoded_bytes)?
+                let elem = pull_eval_value_at(mut p, 1u64, mut used, eff_max, sip_key)?
                 out.push(move elem)
             }
         }

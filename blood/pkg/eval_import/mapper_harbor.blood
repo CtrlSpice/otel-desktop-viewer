@@ -104,6 +104,7 @@ pub fn map_harbor_single_document(
     file_stem: str
     source_path: Option<str>
     observed_nanos: u64
+    sip_key: std.crypto.SipKey
 ) -> Vec<RawEvalBatch> fails { ImportError } {
     if !(doc is .Map(_)) {
         fail ImportError.InvalidContainer { message: "Harbor JSON document must be an object" }
@@ -128,12 +129,13 @@ pub fn map_harbor_single_document(
         observed_nanos: observed_nanos
         trials: [move trial]
     }
-    map_harbor_bundle(bundle, source_path)?
+    map_harbor_bundle(bundle, source_path, sip_key)?
 }
 
 pub fn map_harbor_bundle(
     bundle: HarborJobBundle
     source_path: Option<str>
+    sip_key: std.crypto.SipKey
 ) -> Vec<RawEvalBatch> fails { ImportError } {
     if bundle.trials.is_empty() && !bundle.job_result.is_recorded() && !bundle.job_config.is_recorded() {
         fail ImportError.InvalidContainer { message: "empty Harbor bundle" }
@@ -145,7 +147,7 @@ pub fn map_harbor_bundle(
     let job_config = bundle.job_config.clone()
     let job_meta = extract_harbor_job_metadata(bundle.job_result)
     let (job_start, job_end, job_dur) = extract_harbor_timing(bundle.job_result)
-    let job_summary_grades = extract_harbor_summary_grades(bundle.job_result)
+    let job_summary_grades = extract_harbor_summary_grades(bundle.job_result, sip_key)
 
     if bundle.trials.is_empty() {
         let (agent, model) = extract_harbor_agent_model(bundle.job_result, bundle.job_config, .Unrecorded)
@@ -172,7 +174,7 @@ pub fn map_harbor_bundle(
     let (job_def_agent, job_def_model) = extract_harbor_agent_model(bundle.job_result, bundle.job_config, .Unrecorded)
 
     let group_order: Vec<HarborGroupKey> = []
-    let group_idx_map: std.SecureMap<HarborGroupKey, u64> = std.SecureMap.with_key<HarborGroupKey, u64>(eval_sip_key())
+    let group_idx_map: std.SecureMap<HarborGroupKey, u64> = std.SecureMap.with_key<HarborGroupKey, u64>(sip_key)
     // Store (trial_index_in_bundle, mapped_idx_opt) per group
     let group_trial_indices: Vec<Vec<(u64, Option<u64>)>> = []
     let mapped_results: Vec<RawResultInput> = []
@@ -215,7 +217,7 @@ pub fn map_harbor_bundle(
         }
         let ord_in_group = group_trial_indices[gidx].len()
         let (case_input, has_explicit) = extract_harbor_case_input(trial.result, trial.config, trial.trajectory, trial.dir_name)
-        let res = map_harbor_trial_with_case(trial, case_input.clone(), ord_in_group)
+        let res = map_harbor_trial_with_case(trial, case_input.clone(), ord_in_group, sip_key)
         let midx = mapped_results.len()
         case_records.push(HarborCaseRecord {
             case_input: case_input.clone()
@@ -228,7 +230,7 @@ pub fn map_harbor_bundle(
         group_trial_indices[gidx].push((t_idx, .Some(midx)))
     }
 
-    reconcile_harbor_case_records(mut case_records)
+    reconcile_harbor_case_records(mut case_records, sip_key)
     for i in 0u64..case_records.len() {
         mapped_results[i].case_input = case_records.items.get(i).case_input.clone()
     }
@@ -484,10 +486,10 @@ priv fn append_harbor_finite_summary_grade(
     grades.push(RawGradeInput { name: .Some(move trimmed), score: .Some(sc) })
 }
 
-pub fn extract_harbor_summary_grades(job_result: EvalValue) -> Vec<RawGradeInput> {
+pub fn extract_harbor_summary_grades(job_result: EvalValue, sip_key: std.crypto.SipKey) -> Vec<RawGradeInput> {
     if !(job_result is .Map(_)) { return [] }
     let grades: Vec<RawGradeInput> = []
-    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     let stats = job_result.field(["stats", "metrics"])
     if stats.as_map() is .Some(m) {
         let indices = sorted_unique_eval_map_indices(m.view_of())
@@ -644,57 +646,80 @@ pub fn extract_harbor_case_input(
 
 priv fn extract_harbor_case_metadata(res: EvalValue, cfg: EvalValue, traj: EvalValue) -> EvalValue {
     let entries: Vec<EvalMapEntry> = []
-    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    let seen: [bool; 7] = [false; 7]
     let srcs: [EvalValue; 3] = [cfg.clone(), res.clone(), traj.field(["extra", "metadata"])]
     let keys: [str; 7] = ["difficulty", "category", "domain", "tags", "environment", "task_metadata", "orca_category"]
     for s_i in 0u64..3u64 {
         let src = srcs[s_i]
         if !(src is .Map(_)) { continue }
         for k_i in 0u64..7u64 {
-            let k = keys[k_i].clone()
-            if seen.contains_str(k) { continue }
+            if seen[k_i] { continue }
+            let k = keys[k_i]
             let v = src.non_null_field1(k)
             if v.is_recorded() {
-                seen.insert(k.clone(), true)
-                eval_map_set(mut entries, k, move v)
+                seen[k_i] = true
+                entries.push(EvalMapEntry { key: k.clone(), value: move v })
             }
         }
     }
     if entries.is_empty() { .Unrecorded } else { .Map(move entries) }
 }
 
+priv struct HarborCaseSortEntry {
+    rec_idx: u64
+    sort_key: str
+    orig_idx: u64
+}
+
+priv fn cmp_harbor_case_sort_entry(a: HarborCaseSortEntry, b: HarborCaseSortEntry) -> std.Ordering {
+    let c = cmp_str_bytes(a.sort_key, b.sort_key)
+    if !(c is .Equal) { return c }
+    if a.orig_idx < b.orig_idx { std.Ordering.Less }
+    else if a.orig_idx > b.orig_idx { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
 /// Reconciles sibling Harbor trial cases across a job bundle, splitting only when >= 2
 /// distinct non-empty `task_checksum` values exist for the same `source_case_id`.
-pub fn reconcile_harbor_case_records(mut records: Vec<HarborCaseRecord>) {
+pub fn reconcile_harbor_case_records(mut records: Vec<HarborCaseRecord>, sip_key: std.crypto.SipKey) {
     if records.len() <= 1u64 { return }
-    let checksum_counts: std.SecureMap<str, Vec<str>> = std.SecureMap.with_key<str, Vec<str>>(eval_sip_key())
+    let checksum_slot: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let checksum_arena: Vec<Vec<str>> = []
     for i in 0u64..records.len() {
         let rec: view HarborCaseRecord = records.items.get(i)
         let .Some(cid) = clean_optional_id(rec.case_input.source_case_id.clone()) else { continue }
         if rec.task_checksum.is_empty() { continue }
-        let existing = checksum_counts.get_cloned_str(cid) ?? []
-        let found = false
-        for j in 0u64..existing.len() {
-            if existing.items.get(j) == rec.task_checksum {
-                found = true
-                break
+        match checksum_slot.get_cloned_str(cid) {
+            .Some(slot) => {
+                let existing: view Vec<str> = checksum_arena.items.get(slot)
+                let found = false
+                for j in 0u64..existing.len() {
+                    if existing.items.get(j) == rec.task_checksum {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    checksum_arena[slot].push(rec.task_checksum.clone())
+                }
             }
-        }
-        if !found {
-            existing.push(rec.task_checksum.clone())
-            checksum_counts.insert(move cid, move existing)
+            .None => {
+                let slot = checksum_arena.len()
+                checksum_slot.insert(move cid, slot)
+                checksum_arena.push([rec.task_checksum.clone()])
+            }
         }
     }
 
     let group_order: Vec<HarborCaseGroupKey> = []
-    let group_idx_map: std.SecureMap<HarborCaseGroupKey, u64> = std.SecureMap.with_key<HarborCaseGroupKey, u64>(eval_sip_key())
+    let group_idx_map: std.SecureMap<HarborCaseGroupKey, u64> = std.SecureMap.with_key<HarborCaseGroupKey, u64>(sip_key)
     let groups: Vec<Vec<u64>> = []
 
     for i in 0u64..records.len() {
         let rec: view HarborCaseRecord = records.items.get(i)
         let .Some(cid) = clean_optional_id(rec.case_input.source_case_id.clone()) else { continue }
-        let distinct_cs = match checksum_counts.get_cloned_str(cid) {
-            .Some(v) => v.len()
+        let distinct_cs = match checksum_slot.get_cloned_str(cid) {
+            .Some(slot) => checksum_arena.items.get(slot).len()
             .None => 0u64
         }
         let key = HarborCaseGroupKey {
@@ -714,25 +739,22 @@ pub fn reconcile_harbor_case_records(mut records: Vec<HarborCaseRecord>) {
 
     for g_i in 0u64..group_order.len() {
         let key: view HarborCaseGroupKey = group_order.items.get(g_i)
-        let idxs = groups.items.get(g_i).clone()
-        if idxs.len() <= 1u64 { continue }
-        // Sort members by (sort_key, orig_idx) using insertion sort (groups are small/medium and deterministic).
-        for a in 1u64..idxs.len() {
-            let cur_idx = idxs.items.get(a)
-            let cur_sk = records.items.get(cur_idx).sort_key.clone()
-            let cur_oi = records.items.get(cur_idx).orig_idx
-            let pos = a
-            while pos > 0u64 {
-                let prev_idx = idxs.items.get(pos - 1u64)
-                let prev_sk = records.items.get(prev_idx).sort_key
-                let prev_oi = records.items.get(prev_idx).orig_idx
-                let cmp = cmp_str_bytes(prev_sk, cur_sk)
-                let greater = (cmp is .Greater) || ((cmp is .Equal) && prev_oi > cur_oi)
-                if !greater { break }
-                idxs[pos] = prev_idx
-                pos -= 1u64
-            }
-            idxs[pos] = cur_idx
+        let raw_idxs: view Vec<u64> = groups.items.get(g_i)
+        if raw_idxs.len() <= 1u64 { continue }
+        let sorted_entries: Vec<HarborCaseSortEntry> = Vec.with_capacity<HarborCaseSortEntry>(raw_idxs.len())
+        for a in 0u64..raw_idxs.len() {
+            let ri = raw_idxs.items.get(a)
+            let rec: view HarborCaseRecord = records.items.get(ri)
+            sorted_entries.push(HarborCaseSortEntry {
+                rec_idx: ri
+                sort_key: rec.sort_key.clone()
+                orig_idx: rec.orig_idx
+            })
+        }
+        sorted_entries.sort_by(cmp_harbor_case_sort_entry)
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(sorted_entries.len())
+        for a in 0u64..sorted_entries.len() {
+            idxs.push(sorted_entries.items.get(a).rec_idx)
         }
 
         let explicit_input: EvalValue = .Unrecorded
@@ -741,7 +763,7 @@ pub fn reconcile_harbor_case_records(mut records: Vec<HarborCaseRecord>) {
         let canonical_name: Option<str> = .None
         let first_non_map_meta: EvalValue = .Unrecorded
         let merged_meta: Vec<EvalMapEntry> = []
-        let merged_seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+        let merged_seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
 
         for m_i in 0u64..idxs.len() {
             let r_i = idxs.items.get(m_i)
@@ -796,6 +818,7 @@ pub fn map_harbor_trial_with_case(
     trial: HarborTrialFiles
     case_input: RawCaseInput
     ordinal: u64
+    sip_key: std.crypto.SipKey
 ) -> RawResultInput {
     let res = trial.result
     let traj = trial.trajectory
@@ -846,7 +869,7 @@ pub fn map_harbor_trial_with_case(
         cost_currency = move cc3
     }
 
-    let (steps, traj_first_ts, traj_last_ts, last_agent_msg) = map_atif_trajectory_steps(traj, trial.subagent_trajectories.view_of())
+    let (steps, traj_first_ts, traj_last_ts, last_agent_msg) = map_atif_trajectory_steps(traj, trial.subagent_trajectories.view_of(), sip_key)
 
     let (start, end, dur) = extract_harbor_timing(res)
     let (ag_start, ag_end, _) = extract_harbor_timing(agent_res)
@@ -862,7 +885,7 @@ pub fn map_harbor_trial_with_case(
         move last_agent_msg,
     ])
 
-    let grades = extract_harbor_trial_grades(res, trial.reward_json, trial.reward_text)
+    let grades = extract_harbor_trial_grades(res, trial.reward_json, trial.reward_text, sip_key)
     let has_reward_details = is_harbor_reward_details(trial.reward_details)
     if has_reward_details {
         apply_harbor_reward_detail_explanations(mut grades, trial.reward_details)
@@ -976,9 +999,10 @@ priv fn extract_harbor_trial_grades(
     res: EvalValue
     reward_json: EvalValue
     reward_text: Option<str>
+    sip_key: std.crypto.SipKey
 ) -> Vec<RawGradeInput> {
     let grades: Vec<RawGradeInput> = []
-    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     let verifier = res.field1("verifier_result")
     let explanation = opt_string(verifier.field(["explanation", "reason", "output"]))
 
@@ -1154,6 +1178,7 @@ priv struct HarborAtifWalkState {
     last_ts: Option<u64>
     last_agent_msg: EvalValue
     next_ordinal: u64
+    sip_key: std.crypto.SipKey
     subagent_trajs: std.SecureMap<str, EvalValue>
     active_sub_refs: std.SecureMap<str, bool>
 }
@@ -1230,6 +1255,11 @@ priv fn resolve_atif_subagent_traj(
         if sub_trajs.get_cloned_str(slashed) is .Some(traj) {
             return (move traj, move slashed)
         }
+        if try { sanitize_harbor_subagent_rel_path(raw_path)? } is .Ok(clean_rel) {
+            if sub_trajs.get_cloned_str(clean_rel) is .Some(traj) {
+                return (move traj, move clean_rel)
+            }
+        }
         return (.Unrecorded, move raw_path)
     }
     (.Unrecorded, move session_id)
@@ -1238,9 +1268,9 @@ priv fn resolve_atif_subagent_traj(
 pub fn map_atif_trajectory_steps(
     traj: EvalValue
     subagent_list: [HarborSubagentTraj]
+    sip_key: std.crypto.SipKey
 ) -> (Vec<RawStepInput>, Option<u64>, Option<u64>, EvalValue) {
-    let k = eval_sip_key()
-    let sub_map: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(k)
+    let sub_map: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(sip_key)
     for i in 0u64..subagent_list.len {
         sub_map.insert(subagent_list[i].key.clone(), subagent_list[i].trajectory.clone())
     }
@@ -1250,8 +1280,9 @@ pub fn map_atif_trajectory_steps(
         last_ts: .None
         last_agent_msg: .Unrecorded
         next_ordinal: 0u64
+        sip_key: sip_key
         subagent_trajs: move sub_map
-        active_sub_refs: std.SecureMap.with_key<str, bool>(k)
+        active_sub_refs: std.SecureMap.with_key<str, bool>(sip_key)
     }
     atif_map_trajectory(mut w, traj, "", "", "", .None, true, 0u64)
     (move w.out, w.first_ts, w.last_ts, move w.last_agent_msg)
@@ -1302,7 +1333,7 @@ priv fn atif_map_trajectory(
     if raw_steps.is_empty() { return }
 
     let obs_list: Vec<AtifObsResult> = []
-    let obs_by_call_id: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(eval_sip_key())
+    let obs_by_call_id: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(w.sip_key)
     for step_idx in 0u64..raw_steps.len() {
         let raw_step: view EvalValue = raw_steps.items.get(step_idx)
         if !(raw_step is .Map(_)) { continue }
@@ -1323,8 +1354,8 @@ priv fn atif_map_trajectory(
         }
     }
 
-    let consumed_raw: std.SecureMap<u64, bool> = std.SecureMap.with_key<u64, bool>(eval_sip_key())
-    let tool_local_by_call: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_sip_key())
+    let consumed_raw: std.SecureMap<u64, bool> = std.SecureMap.with_key<u64, bool>(w.sip_key)
+    let tool_local_by_call: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(w.sip_key)
 
     for idx in 0u64..raw_steps.len() {
         let raw_step: view EvalValue = raw_steps.items.get(idx)

@@ -249,6 +249,7 @@ pub fn EvalValue.as_map(v: EvalValue) -> Option<Vec<EvalMapEntry>> {
 }
 
 /// Inserts or replaces `key` in a `Vec<EvalMapEntry>` (last-write-wins, matching Go `map[string]Value`).
+/// For large dynamic maps, use `EvalMapBuilder` to avoid `O(N^2)` linear scans.
 pub fn eval_map_set(mut entries: Vec<EvalMapEntry>, key: str, move val: EvalValue) {
     for i in 0u64..entries.len() {
         if entries.items.get(i).key == key {
@@ -257,6 +258,67 @@ pub fn eval_map_set(mut entries: Vec<EvalMapEntry>, key: str, move val: EvalValu
         }
     }
     entries.push(EvalMapEntry { key: key.clone(), value: move val })
+}
+
+priv const EVAL_MAP_INDEX_THRESHOLD: u64 = 32u64
+
+/// Incremental last-write-wins builder for `Vec<EvalMapEntry>` that stays allocation-free
+/// for small objects (< 32 keys) and upgrades to an `O(1)` keyed `SecureMap` index for large objects.
+pub struct EvalMapBuilder {
+    priv entries: Vec<EvalMapEntry>
+    priv use_index: bool
+    priv index: std.SecureMap<str, u64>
+}
+
+pub fn EvalMapBuilder.new(sip_key: std.crypto.SipKey) -> EvalMapBuilder {
+    EvalMapBuilder {
+        entries: []
+        use_index: false
+        index: std.SecureMap.with_key_and_capacity<str, u64>(sip_key, 0u64)
+    }
+}
+
+pub fn EvalMapBuilder.with_capacity(cap: u64, sip_key: std.crypto.SipKey) -> EvalMapBuilder {
+    let init_cap = if cap > 1024u64 { 1024u64 } else { cap }
+    EvalMapBuilder {
+        entries: Vec.with_capacity<EvalMapEntry>(init_cap)
+        use_index: false
+        index: std.SecureMap.with_key_and_capacity<str, u64>(sip_key, 0u64)
+    }
+}
+
+pub fn EvalMapBuilder.set(mut b: EvalMapBuilder, key: str, move val: EvalValue) {
+    if b.use_index {
+        match b.index.get_cloned_str(key) {
+            .Some(pos) => {
+                b.entries[pos] = EvalMapEntry { key: key.clone(), value: move val }
+            }
+            .None => {
+                let pos = b.entries.len()
+                b.index.insert(key.clone(), pos)
+                b.entries.push(EvalMapEntry { key: key.clone(), value: move val })
+            }
+        }
+        return
+    }
+    for i in 0u64..b.entries.len() {
+        if b.entries.items.get(i).key == key {
+            b.entries[i] = EvalMapEntry { key: key.clone(), value: move val }
+            return
+        }
+    }
+    b.entries.push(EvalMapEntry { key: key.clone(), value: move val })
+    if b.entries.len() >= EVAL_MAP_INDEX_THRESHOLD {
+        for i in 0u64..b.entries.len() {
+            b.index.insert(b.entries.items.get(i).key.clone(), i)
+        }
+        b.use_index = true
+    }
+}
+
+pub fn EvalMapBuilder.finish(move b: EvalMapBuilder) -> Vec<EvalMapEntry> {
+    let EvalMapBuilder { entries, .. } = move b
+    move entries
 }
 
 pub fn eval_map_get(entries: [EvalMapEntry], key: str) -> EvalValue {
@@ -328,33 +390,32 @@ priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
     else { std.Ordering.Equal }
 }
 
-priv fn eval_sip_key() -> std.crypto.SipKey {
-    std.crypto.SipKey.from_bytes([
-        0x45u8, 0x76u8, 0x61u8, 0x6cu8, 0x49u8, 0x6du8, 0x70u8, 0x6fu8,
-        0x72u8, 0x74u8, 0x53u8, 0x69u8, 0x70u8, 0x4bu8, 0x31u8, 0x21u8,
-    ])
+priv struct EvalMapKeyIdx {
+    key: str
+    idx: u64
 }
 
-/// Deduplicates map entries (last-write-wins) and returns sorted `(key, last_idx)` indices.
+priv fn cmp_eval_map_key_idx(a: EvalMapKeyIdx, b: EvalMapKeyIdx) -> std.Ordering {
+    cmp_str_bytes(a.key, b.key)
+}
+
+/// Deduplicates map entries (last-write-wins) and returns indices sorted by UTF-8 key order.
+/// Uses stable `O(N log N)` sorting with zero hash-table allocations (HashDoS-free).
 priv fn sorted_unique_eval_map_indices(entries: [EvalMapEntry]) -> Vec<u64> {
     if entries.len == 0u64 {
         return []
     }
-    let last_pos: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(eval_sip_key(), entries.len)
-    let keys: Vec<str> = Vec.with_capacity<str>(entries.len)
+    let pairs: Vec<EvalMapKeyIdx> = Vec.with_capacity<EvalMapKeyIdx>(entries.len)
     for i in 0u64..entries.len {
-        let k = entries[i].key
-        if !last_pos.contains_str(k) {
-            keys.push(k.clone())
-        }
-        last_pos.insert(k.clone(), i)
+        pairs.push(EvalMapKeyIdx { key: entries[i].key.clone(), idx: i })
     }
-    keys.sort_by(cmp_str_bytes)
-    let out: Vec<u64> = Vec.with_capacity<u64>(keys.len())
-    for i in 0u64..keys.len() {
-        let k: view str = keys.items.get(i)
-        if last_pos.get_cloned_str(k) is .Some(idx) {
-            out.push(idx)
+    // Stable sort preserves original entry order for duplicate keys so the last entry in each run wins.
+    pairs.sort_by(cmp_eval_map_key_idx)
+    let out: Vec<u64> = Vec.with_capacity<u64>(pairs.len())
+    for i in 0u64..pairs.len() {
+        let is_last = (i + 1u64 == pairs.len()) || (pairs.items.get(i).key != pairs.items.get(i + 1u64).key)
+        if is_last {
+            out.push(pairs.items.get(i).idx)
         }
     }
     out
@@ -608,8 +669,8 @@ pub fn RedactedEvalValue.is_recorded(rv: RedactedEvalValue) -> bool {
     rv.val.is_recorded()
 }
 
-/// Sealed stored string minted ONLY from `redaction.RedactedText` or from DuckDB storage.
-/// `Show` never leaks contents.
+/// Sealed stored string minted ONLY from `redaction.RedactedText`.
+/// Private field and absence of raw string constructors prevent external forgery; `Show` never leaks contents.
 @derive(Eq)
 pub struct StoredString {
     priv text: str
@@ -623,10 +684,6 @@ impl std.Show for StoredString {
 
 pub fn StoredString.from_redacted(rt: redaction.RedactedText) -> StoredString {
     StoredString { text: rt.as_str().to_owned() }
-}
-
-pub fn StoredString.from_stored_db(s: str) -> StoredString {
-    StoredString { text: s.clone() }
 }
 
 pub fn StoredString.as_str(s: StoredString) -> view str {
@@ -971,7 +1028,7 @@ priv fn ev_enc_append_value(mut enc: EvalVariantEnc, v: EvalValue, depth: u64) f
 
 /// Encodes a sealed `RedactedEvalValue` into Parquet VARIANT v1 (`metadata || value`) bytes.
 /// Returns `.None` for `Unrecorded` so DuckDB writes SQL `NULL`.
-pub fn encode_eval_variant(rv: RedactedEvalValue) -> Option<Vec<u8>> fails { ImportError } {
+pub fn encode_eval_variant(rv: RedactedEvalValue, sip_key: std.crypto.SipKey) -> Option<Vec<u8>> fails { ImportError } {
     rv.val.validate()?
     if !rv.val.is_recorded() {
         return .None
@@ -979,7 +1036,7 @@ pub fn encode_eval_variant(rv: RedactedEvalValue) -> Option<Vec<u8>> fails { Imp
     let enc = EvalVariantEnc {
         dict_bytes: std.bytes.Bytes.new()
         dict_spans: []
-        dict_index: std.SecureMap.with_key<str, u32>(eval_sip_key())
+        dict_index: std.SecureMap.with_key<str, u32>(sip_key)
         val_buf: std.bytes.Bytes.new()
     }
     ev_enc_append_value(mut enc, rv.val, 0u64)?

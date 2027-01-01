@@ -8,6 +8,7 @@ pub fn map_inspect_document(
     file_stem: str
     source_path: Option<str>
     observed_nanos: u64
+    sip_key: std.crypto.SipKey
 ) -> RawEvalBatch fails { ImportError } {
     let header = parse_inspect_header(doc, file_stem, source_path, observed_nanos)?
     let reductions = doc.field1("reductions")
@@ -17,7 +18,7 @@ pub fn map_inspect_document(
     if doc.field1("samples").as_array() is .Some(samples) {
         let results: Vec<RawResultInput> = Vec.with_capacity<RawResultInput>(samples.len())
         let run_budget: i64 = MAX_INSPECT_ARCHIVE_ATTACHMENT_BYTES.to_i64()
-        let empty_att: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_sip_key())
+        let empty_att: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
         for idx in 0u64..samples.len() {
             let s: view EvalValue = samples.items.get(idx)
             if !(s is .Map(_)) {
@@ -28,7 +29,7 @@ pub fn map_inspect_document(
                 continue
             }
             let att_res = try {
-                resolve_inspect_sample_attachments(s.clone(), empty_att, [], mut run_budget)?
+                resolve_inspect_sample_attachments(s.clone(), empty_att, [], mut run_budget, sip_key)?
             }
             match att_res {
                 .Err(e) => {
@@ -41,7 +42,7 @@ pub fn map_inspect_document(
                     })
                 }
                 .Ok((resolved_sample, _)) => {
-                    results.push(map_inspect_sample(resolved_sample, [], idx, header.observed_timestamp))
+                    results.push(map_inspect_sample(resolved_sample, [], idx, header.observed_timestamp, sip_key))
                 }
             }
         }
@@ -81,27 +82,21 @@ pub fn derive_inspect_stem_identity(file_stem: str) -> (str, Option<str>) {
 
 /// Resolves `attachment://<id>` references within strict per-sample (32 MiB) and per-run (256 MiB)
 /// budgets and strips the raw `attachments` dictionary from `sample`.
+/// Borrows `external_attachments` directly without cloning so large attachment tables stay `O(sample_size)`.
 pub fn resolve_inspect_sample_attachments(
     sample: EvalValue
     external_attachments: std.SecureMap<str, str>
     external_events: [EvalValue]
     mut remaining_run_budget: i64
+    sip_key: std.crypto.SipKey
 ) -> (EvalValue, Vec<EvalValue>) fails { ImportError } {
     if !(sample is .Map(_)) {
         let evs: Vec<EvalValue> = Vec.with_capacity<EvalValue>(external_events.len)
         for i in 0u64..external_events.len { evs.push(external_events[i].clone()) }
         return (sample.clone(), move evs)
     }
-    let combined: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_sip_key())
-    let has_any_att = false
-    let ext_keys = external_attachments.keys()
-    for i in 0u64..ext_keys.len() {
-        let k = ext_keys.items.get(i)
-        if external_attachments.get_cloned_str(k) is .Some(v) {
-            combined.insert(k.clone(), move v)
-            has_any_att = true
-        }
-    }
+    let local_attachments: Option<std.SecureMap<str, str>> = .None
+    let has_any_att = !external_attachments.is_empty()
     let cleaned_entries: Vec<EvalMapEntry> = []
     if sample.as_map() is .Some(smap) {
         let dict_bytes: i64 = 0i64
@@ -109,16 +104,23 @@ pub fn resolve_inspect_sample_attachments(
             let e: view EvalMapEntry = smap.items.get(i)
             if e.key == "attachments" {
                 if e.value.as_map() is .Some(amap) {
-                    for j in 0u64..amap.len() {
-                        let ae: view EvalMapEntry = amap.items.get(j)
-                        if ae.value.as_str() is .Some(s) {
-                            dict_bytes += ae.key.len().to_i64() + s.len().to_i64()
-                            if dict_bytes > MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES.to_i64() {
-                                fail ImportError.BudgetExceeded { message: "sample attachments exceed ${MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES} bytes" }
-                            }
-                            combined.insert(ae.key.clone(), move s)
-                            has_any_att = true
+                    if !amap.is_empty() {
+                        let lmap: std.SecureMap<str, str> = match move local_attachments {
+                            .Some(m) => move m
+                            .None => std.SecureMap.with_key_and_capacity<str, str>(sip_key, amap.len())
                         }
+                        for j in 0u64..amap.len() {
+                            let ae: view EvalMapEntry = amap.items.get(j)
+                            if ae.value.as_str() is .Some(s) {
+                                dict_bytes += ae.key.len().to_i64() + s.len().to_i64()
+                                if dict_bytes > MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES.to_i64() {
+                                    fail ImportError.BudgetExceeded { message: "sample attachments exceed ${MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES} bytes" }
+                                }
+                                lmap.insert(ae.key.clone(), move s)
+                                has_any_att = true
+                            }
+                        }
+                        local_attachments = .Some(move lmap)
                     }
                 }
             } else {
@@ -133,17 +135,31 @@ pub fn resolve_inspect_sample_attachments(
         return (move cleaned_sample, move evs)
     }
     let sample_budget: i64 = MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES.to_i64()
-    let resolved_sample = resolve_att_bounded(cleaned_sample, combined, mut sample_budget, mut remaining_run_budget, 0u64)?
+    let resolved_sample = resolve_att_bounded(cleaned_sample, local_attachments, external_attachments, mut sample_budget, mut remaining_run_budget, 0u64)?
     let resolved_events: Vec<EvalValue> = Vec.with_capacity<EvalValue>(external_events.len)
     for i in 0u64..external_events.len {
-        resolved_events.push(resolve_att_bounded(external_events[i], combined, mut sample_budget, mut remaining_run_budget, 0u64)?)
+        resolved_events.push(resolve_att_bounded(external_events[i], local_attachments, external_attachments, mut sample_budget, mut remaining_run_budget, 0u64)?)
     }
     (move resolved_sample, move resolved_events)
 }
 
+priv fn lookup_inspect_attachment(
+    local_attachments: Option<std.SecureMap<str, str>>
+    external_attachments: std.SecureMap<str, str>
+    att_id: str
+) -> Option<str> {
+    if local_attachments is .Some(lmap) {
+        if lmap.get_cloned_str(att_id) is .Some(v) {
+            return .Some(move v)
+        }
+    }
+    external_attachments.get_cloned_str(att_id)
+}
+
 priv fn resolve_att_bounded(
     v: EvalValue
-    attachments: std.SecureMap<str, str>
+    local_attachments: Option<std.SecureMap<str, str>>
+    external_attachments: std.SecureMap<str, str>
     mut sample_budget: i64
     mut run_budget: i64
     depth: u64
@@ -155,7 +171,7 @@ priv fn resolve_att_bounded(
         .String(s) => {
             if s.starts_with("attachment://") {
                 let att_id = s[13..s.len()]
-                if attachments.get_cloned_str(att_id) is .Some(resolved) {
+                if lookup_inspect_attachment(local_attachments, external_attachments, att_id) is .Some(resolved) {
                     let sz = resolved.len().to_i64()
                     sample_budget -= sz
                     if sample_budget < 0i64 {
@@ -173,7 +189,7 @@ priv fn resolve_att_bounded(
         .Array(items) => {
             let out: Vec<EvalValue> = Vec.with_capacity<EvalValue>(items.len())
             for i in 0u64..items.len() {
-                out.push(resolve_att_bounded(items.items.get(i), attachments, mut sample_budget, mut run_budget, depth + 1u64)?)
+                out.push(resolve_att_bounded(items.items.get(i), local_attachments, external_attachments, mut sample_budget, mut run_budget, depth + 1u64)?)
             }
             .Array(move out)
         }
@@ -181,7 +197,7 @@ priv fn resolve_att_bounded(
             let out: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(entries.len())
             for i in 0u64..entries.len() {
                 let e: view EvalMapEntry = entries.items.get(i)
-                let rv = resolve_att_bounded(e.value, attachments, mut sample_budget, mut run_budget, depth + 1u64)?
+                let rv = resolve_att_bounded(e.value, local_attachments, external_attachments, mut sample_budget, mut run_budget, depth + 1u64)?
                 out.push(EvalMapEntry { key: e.key.clone(), value: move rv })
             }
             .Map(move out)
@@ -376,6 +392,7 @@ pub fn map_inspect_sample(
     external_events: [EvalValue]
     fallback_ordinal: u64
     default_obs: u64
+    sip_key: std.crypto.SipKey
 ) -> RawResultInput {
     if !(sample is .Map(_)) {
         return RawResultInput {
@@ -471,7 +488,7 @@ pub fn map_inspect_sample(
             v
         }
     }
-    let (steps, first_ts, last_ts) = extract_inspect_steps(events_owned.view_of(), sample.field1("messages"))
+    let (steps, first_ts, last_ts) = extract_inspect_steps(events_owned.view_of(), sample.field1("messages"), sip_key)
     if dur is .None {
         dur = compute_duration(first_ts, last_ts)
     }
@@ -633,9 +650,9 @@ priv fn extract_inspect_span_end_times(events: [EvalValue], mut dest: std.Secure
     }
 }
 
-priv fn collect_inspect_model_tool_call_ids(ev: EvalValue) -> Vec<str> {
+priv fn collect_inspect_model_tool_call_ids(ev: EvalValue, sip_key: std.crypto.SipKey) -> Vec<str> {
     let out: Vec<str> = []
-    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     let out_obj = ev.field1("output")
     if out_obj.field1("choices").as_array() is .Some(choices) {
         for i in 0u64..choices.len() {
@@ -692,6 +709,7 @@ priv struct InspectEventWalker {
     first_ts: Option<u64>
     last_ts: Option<u64>
     ord: u64
+    sip_key: std.crypto.SipKey
     span_end_by_id: std.SecureMap<str, u64>
     span_local_by_id: std.SecureMap<str, str>
     model_local_by_call_id: std.SecureMap<str, str>
@@ -859,7 +877,7 @@ priv fn walk_inspect_events(
             let span_ref = clean_optional_id(opt_string(ev.field1("span_id")))
             let (parent_step_id, parent_local_key) = extract_inspect_event_parent(exp_parent, span_ref, default_parent_local_key, w.span_local_by_id)
             let model_local_key = "inspect:model:${step_ord}"
-            let call_ids = collect_inspect_model_tool_call_ids(ev)
+            let call_ids = collect_inspect_model_tool_call_ids(ev, w.sip_key)
             for c_idx in 0u64..call_ids.len() {
                 w.model_local_by_call_id.insert(call_ids.items.get(c_idx).clone(), model_local_key.clone())
             }
@@ -939,19 +957,19 @@ priv fn walk_inspect_events(
     }
 }
 
-priv fn extract_inspect_steps(events: [EvalValue], messages_val: EvalValue) -> (Vec<RawStepInput>, Option<u64>, Option<u64>) {
+priv fn extract_inspect_steps(events: [EvalValue], messages_val: EvalValue, sip_key: std.crypto.SipKey) -> (Vec<RawStepInput>, Option<u64>, Option<u64>) {
     if events.len > 0u64 {
-        let k = eval_sip_key()
-        let span_end_by_id: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(k)
+        let span_end_by_id: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
         extract_inspect_span_end_times(events, mut span_end_by_id)
         let w = InspectEventWalker {
             steps: []
             first_ts: .None
             last_ts: .None
             ord: 0u64
+            sip_key: sip_key
             span_end_by_id: move span_end_by_id
-            span_local_by_id: std.SecureMap.with_key<str, str>(k)
-            model_local_by_call_id: std.SecureMap.with_key<str, str>(k)
+            span_local_by_id: std.SecureMap.with_key<str, str>(sip_key)
+            model_local_by_call_id: std.SecureMap.with_key<str, str>(sip_key)
         }
         walk_inspect_events(mut w, events, "", 0u64)
         return (move w.steps, w.first_ts, w.last_ts)
@@ -959,8 +977,8 @@ priv fn extract_inspect_steps(events: [EvalValue], messages_val: EvalValue) -> (
 
     let .Some(msgs) = messages_val.as_array() else { return ([], .None, .None) }
     if msgs.is_empty() { return ([], .None, .None) }
-    let tool_outputs: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(eval_sip_key())
-    let tool_errors: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_sip_key())
+    let tool_outputs: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(sip_key)
+    let tool_errors: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
     for i in 0u64..msgs.len() {
         let msg: view EvalValue = msgs.items.get(i)
         if ascii_lower(deref_trim_opt(opt_string(msg.field1("role")))) == "tool" {

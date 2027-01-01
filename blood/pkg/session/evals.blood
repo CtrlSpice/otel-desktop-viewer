@@ -221,23 +221,24 @@ pub fn Coordinator.delete_eval_run(
 }
 
 /// Epoch-fenced atomic deletion of multiple evaluation experiments.
+/// Only bumps `CommitGen` and notifies subscribers when at least one experiment was actually deleted.
 pub fn Coordinator.delete_eval_experiments(
     c: Coordinator
     experiment_ids: [str]
-) -> CommitGen needs { duckdb_sys.DuckDb } fails { Error } {
-    let res: Result<CommitGen, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+) -> (u64, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<(u64, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
         match st.phase {
             .Running => match st.active_store {
                 .Some(s) => match try { s.delete_eval_experiments(experiment_ids)? } {
-                    .Ok(_) => {
-                        if experiment_ids.len > 0u64 {
+                    .Ok(deleted_count) => {
+                        if deleted_count > 0u64 {
                             st.commit_gen = commit_gen_next(st.commit_gen)
                             let eid = st.epoch.id()
                             let g = st.commit_gen
                             notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
-                            Result.Ok(g)
+                            Result.Ok((deleted_count, g))
                         } else {
-                            Result.Ok(st.commit_gen)
+                            Result.Ok((0u64, st.commit_gen))
                         }
                     }
                     .Err(e) => Result.Err(Error.Storage { message: e.message })
@@ -256,6 +257,7 @@ pub fn Coordinator.delete_eval_experiments(
 
 test "session evals: epoch-fenced ingest, annotations, delete bump CommitGen and block after close" {
     provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        let sip_key = std.crypto.SipKey.random()?
         let policy = redaction.Policy.default()?
         let raw = eval_import.RawEvalBatch {
             evaluation: "sess-bench"
@@ -275,6 +277,7 @@ test "session evals: epoch-fenced ingest, annotations, delete bump CommitGen and
             eval_import.UnredactedEvalBatch.wrap(move raw)
             1_700_000_000_000_000_000u64
             redaction.IngestBudget.default()
+            sip_key
         )?
         let exp_uuid = prep.experiment().id().to_uuid()
         let target = eval_import.AnnotationTarget.new(.Experiment, "", exp_uuid)?
@@ -300,6 +303,10 @@ test "session evals: epoch-fenced ingest, annotations, delete bump CommitGen and
 
             let listed = coord.list_eval_tags("sess-bench")?
             assert listed.len() == 1u64
+
+            let (deleted_missing, g_miss) = coord.delete_eval_experiments(["00000000-0000-0000-0000-000000000099"])?
+            assert deleted_missing == 0u64
+            assert g_miss.value() == g3.value()
 
             let (deleted, g4) = coord.delete_eval_run(exp_uuid)?
             assert deleted

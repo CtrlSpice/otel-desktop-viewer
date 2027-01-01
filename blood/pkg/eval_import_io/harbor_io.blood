@@ -3,13 +3,15 @@ namespace eval_import_io
 priv const MAX_HARBOR_SUBAGENT_LOAD_DEPTH: u64 = 8u64
 
 priv struct HarborReadTracker {
+    sip_key: std.crypto.SipKey
     counted_raw: std.SecureMap<str, u64>
     total_raw: u64
 }
 
-priv fn HarborReadTracker.new() -> HarborReadTracker {
+priv fn HarborReadTracker.new(sip_key: std.crypto.SipKey) -> HarborReadTracker {
     HarborReadTracker {
-        counted_raw: std.SecureMap.with_key<str, u64>(eval_io_sip_key())
+        sip_key: sip_key
+        counted_raw: std.SecureMap.with_key<str, u64>(sip_key)
         total_raw: 0u64
     }
 }
@@ -32,37 +34,50 @@ priv fn HarborReadTracker.account_raw(
     t.total_raw += size
 }
 
+/// Reads and decodes a Harbor JSON artifact directly from its `O_NOFOLLOW` descriptor (zero TOCTOU),
+/// enforcing both raw artifact caps and bounded JSON decode caps during parsing.
 priv fn HarborReadTracker.read_json(
     mut t: HarborReadTracker
     file_path: str
+    max_decoded_bytes: u64
 ) -> (eval_import.EvalValue, std.sys.Stat, u64, u64) needs { std.sys.Fs } fails { IoImportError } {
     let (fd, info, abs_path) = open_regular_file(file_path)?
-    std.sys.Fs.close_quiet(move fd)
+    defer std.sys.Fs.close_quiet(move fd)
     t.account_raw(abs_path, info.len)?
-    let (raw, info2) = read_regular_file_bounded(abs_path, MAX_HARBOR_ARTIFACT_BYTES)?
+    let raw = read_open_fd_bounded(fd, info, file_path, MAX_HARBOR_ARTIFACT_BYTES)?
     let raw_bytes = raw.len()
-    let val = eval_import.decode_json_eval_value(raw.view_of()) catch { e => fail from_eval_err(e) }
-    let dec_bytes = val.approx_decoded_bytes()
-    if dec_bytes > MAX_HARBOR_TRIAL_DECODED_BYTES {
-        fail IoImportError.BudgetExceeded { message: "decoded Harbor artifact ${file_path} exceeds ${MAX_HARBOR_TRIAL_DECODED_BYTES} bytes" }
+    let decode_cap = if max_decoded_bytes == 0u64 || max_decoded_bytes > MAX_HARBOR_TRIAL_DECODED_BYTES {
+        MAX_HARBOR_TRIAL_DECODED_BYTES
+    } else {
+        max_decoded_bytes
     }
-    (move val, info2, raw_bytes, dec_bytes)
+    let (val, _used) = eval_import.decode_json_eval_value_bounded_with_usage(
+        raw.view_of()
+        decode_cap
+        t.sip_key
+    ) catch { e => fail from_eval_err(e) }
+    let dec_bytes = val.approx_decoded_bytes()
+    if dec_bytes > decode_cap {
+        fail IoImportError.BudgetExceeded { message: "decoded Harbor artifact ${file_path} exceeds ${decode_cap} bytes" }
+    }
+    (move val, info, raw_bytes, dec_bytes)
 }
 
+/// Reads a Harbor text artifact directly from its `O_NOFOLLOW` descriptor (zero TOCTOU).
 priv fn HarborReadTracker.read_text(
     mut t: HarborReadTracker
     file_path: str
 ) -> (str, std.sys.Stat, u64) needs { std.sys.Fs } fails { IoImportError } {
     let (fd, info, abs_path) = open_regular_file(file_path)?
-    std.sys.Fs.close_quiet(move fd)
+    defer std.sys.Fs.close_quiet(move fd)
     t.account_raw(abs_path, info.len)?
-    let (raw, info2) = read_regular_file_bounded(abs_path, MAX_HARBOR_ARTIFACT_BYTES)?
+    let raw = read_open_fd_bounded(fd, info, file_path, MAX_HARBOR_ARTIFACT_BYTES)?
     let raw_bytes = raw.len()
     let raw_s = std.bytes.to_str(raw.view_of()) catch {
         _ => fail io_container_err("invalid UTF-8 in ${file_path}")
     }
     let s = raw_s.trim().clone()
-    (move s, info2, raw_bytes)
+    (move s, info, raw_bytes)
 }
 
 priv fn rel_dir_base(rel: str) -> str {
@@ -115,17 +130,51 @@ priv struct HarborTreePlan {
     raw_root: str
     abs_root: str
     root_mod_ns: u64
-    dir_files: std.SecureMap<str, std.SecureMap<str, bool>>
+    dir_file_slots: std.SecureMap<str, u64>
+    dir_file_arena: Vec<std.SecureMap<str, bool>>
     dir_mods: std.SecureMap<str, u64>
     single_root_trial: bool
     jobs: Vec<HarborJobSpec>
 }
 
+priv fn ensure_dir_file_slot(
+    mut dir_file_slots: std.SecureMap<str, u64>
+    mut dir_file_arena: Vec<std.SecureMap<str, bool>>
+    rel_dir: str
+    sip_key: std.crypto.SipKey
+) -> u64 {
+    match dir_file_slots.get_cloned_str(rel_dir) {
+        .Some(slot) => slot
+        .None => {
+            let slot = dir_file_arena.len()
+            dir_file_slots.insert(rel_dir.clone(), slot)
+            dir_file_arena.push(std.SecureMap.with_key<str, bool>(sip_key))
+            slot
+        }
+    }
+}
+
+priv fn plan_dir_entries_has(plan: HarborTreePlan, rel_dir: str, name: str) -> bool {
+    match plan.dir_file_slots.get_cloned_str(rel_dir) {
+        .Some(slot) => plan.dir_file_arena.items.get(slot).contains_str(name)
+        .None => false
+    }
+}
+
+priv fn plan_dir_entries_ref(plan: HarborTreePlan, rel_dir: str, sip_key: std.crypto.SipKey) -> std.SecureMap<str, bool> {
+    match plan.dir_file_slots.get_cloned_str(rel_dir) {
+        .Some(slot) => plan.dir_file_arena.items.get(slot).clone()
+        .None => std.SecureMap.with_key<str, bool>(sip_key)
+    }
+}
+
 priv fn walk_harbor_dir_rec(
     abs_root: str
     rel_dir: str
+    sip_key: std.crypto.SipKey
     mut visited: u64
-    mut dir_files: std.SecureMap<str, std.SecureMap<str, bool>>
+    mut dir_file_slots: std.SecureMap<str, u64>
+    mut dir_file_arena: Vec<std.SecureMap<str, bool>>
     mut dir_mods: std.SecureMap<str, u64>
 ) needs { std.sys.Fs } fails { IoImportError } {
     let full_dir = join_abs_rel(abs_root, rel_dir)
@@ -136,9 +185,8 @@ priv fn walk_harbor_dir_rec(
         fail io_container_err("symlink directory ${rel_dir} is not allowed")
     }
     dir_mods.insert(rel_dir.clone(), mod_time_nanos(dinfo.modified))
-    if !dir_files.contains_str(rel_dir) {
-        dir_files.insert(rel_dir.clone(), std.SecureMap.with_key<str, bool>(eval_io_sip_key()))
-    }
+    let cur_slot = ensure_dir_file_slot(mut dir_file_slots, mut dir_file_arena, rel_dir, sip_key)
+
     let entries = std.sys.Fs.list(full_dir) catch {
         e => fail io_container_err("list ${rel_dir}: ${e}")
     }
@@ -158,25 +206,22 @@ priv fn walk_harbor_dir_rec(
             fail io_container_err("symlink ${child_rel} is not allowed")
         }
         if cinfo.kind is .Dir {
-            walk_harbor_dir_rec(abs_root, child_rel, mut visited, mut dir_files, mut dir_mods)?
+            walk_harbor_dir_rec(abs_root, child_rel, sip_key, mut visited, mut dir_file_slots, mut dir_file_arena, mut dir_mods)?
             continue
         }
         if cinfo.kind is .File {
-            let cur = dir_files.get_cloned_str(rel_dir) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
-            cur.insert(name.clone(), true)
-            dir_files.insert(rel_dir.clone(), move cur)
+            dir_file_arena[cur_slot].insert(name.clone(), true)
             if rel_dir != "." {
                 let parent = rel_dir_parent(rel_dir)
                 let base_d = rel_dir_base(rel_dir)
-                let pmap = dir_files.get_cloned_str(parent) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
-                pmap.insert("${base_d}/${name}", true)
-                dir_files.insert(move parent, move pmap)
+                let pslot = ensure_dir_file_slot(mut dir_file_slots, mut dir_file_arena, parent, sip_key)
+                dir_file_arena[pslot].insert("${base_d}/${name}", true)
             }
         }
     }
 }
 
-priv fn plan_harbor_tree(raw_root: str) -> HarborTreePlan needs { std.sys.Fs } fails { IoImportError } {
+priv fn plan_harbor_tree(raw_root: str, sip_key: std.crypto.SipKey) -> HarborTreePlan needs { std.sys.Fs } fails { IoImportError } {
     let cleaned = eval_import.validate_input_path(raw_root) catch { e => fail from_eval_err(e) }
     let root_info = std.sys.Fs.lstat(cleaned) catch {
         e => fail io_container_err("lstat ${cleaned}: ${e}")
@@ -185,61 +230,81 @@ priv fn plan_harbor_tree(raw_root: str) -> HarborTreePlan needs { std.sys.Fs } f
         fail io_container_err("${cleaned} is not a directory")
     }
     let abs_root = std.path.resolve(cleaned) catch { std.sys.IoError { .. } => cleaned.clone() }
-    let dir_files: std.SecureMap<str, std.SecureMap<str, bool>> = std.SecureMap.with_key<str, std.SecureMap<str, bool>>(eval_io_sip_key())
-    let dir_mods: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(eval_io_sip_key())
+    let dir_file_slots: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let dir_file_arena: Vec<std.SecureMap<str, bool>> = []
+    let dir_mods: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
     let visited: u64 = 0u64
-    walk_harbor_dir_rec(abs_root, ".", mut visited, mut dir_files, mut dir_mods)?
+    walk_harbor_dir_rec(abs_root, ".", sip_key, mut visited, mut dir_file_slots, mut dir_file_arena, mut dir_mods)?
 
     let trial_dirs: Vec<str> = []
-    let dkeys = dir_files.keys()
+    let dkeys = dir_file_slots.keys()
     for i in 0u64..dkeys.len() {
         let rel = dkeys.items.get(i)
         if rel == "." { continue }
         let base = rel_dir_base(rel)
         if base == "agent" || base == "verifier" || base == "trajectories" || base == "logs" { continue }
-        let fmap = dir_files.get_cloned_str(rel) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+        let .Some(slot) = dir_file_slots.get_cloned_str(rel) else { continue }
+        let fmap: view std.SecureMap<str, bool> = dir_file_arena.items.get(slot)
         if fmap.contains_str("result.json") || is_harbor_trial_dir(fmap) {
             trial_dirs.push(rel.clone())
         }
     }
     sort_str_vec(mut trial_dirs)
 
-    let filtered: Vec<str> = []
+    // O(N * depth) ancestor-set check: eliminates O(N^2) prefix scan AND avoids ASCII '-'/'/' sort traps.
+    let has_descendant: std.SecureMap<str, bool> = std.SecureMap.with_key_and_capacity<str, bool>(sip_key, trial_dirs.len())
+    for i in 0u64..trial_dirs.len() {
+        let anc = rel_dir_parent(trial_dirs.items.get(i))
+        while anc != "." && !anc.is_empty() {
+            if has_descendant.contains_str(anc) { break }
+            has_descendant.insert(anc.clone(), true)
+            anc = rel_dir_parent(anc)
+        }
+    }
+    let filtered: Vec<str> = Vec.with_capacity<str>(trial_dirs.len())
     for i in 0u64..trial_dirs.len() {
         let cand = trial_dirs.items.get(i)
-        let prefix = "${cand}/"
-        let has_child = for j in 0u64..trial_dirs.len() {
-            if trial_dirs.items.get(j).starts_with(prefix) {
-                break true
-            }
-        } else {
-            false
+        if !has_descendant.contains_str(cand) {
+            filtered.push(cand.clone())
         }
-        if !has_child { filtered.push(cand.clone()) }
     }
 
-    let root_entries = dir_files.get_cloned_str(".") ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+    let root_has_result = match dir_file_slots.get_cloned_str(".") {
+        .Some(rs) => dir_file_arena.items.get(rs).contains_str("result.json")
+        .None => false
+    }
+    let root_has_config = match dir_file_slots.get_cloned_str(".") {
+        .Some(rs) => dir_file_arena.items.get(rs).contains_str("config.json")
+        .None => false
+    }
+    let root_is_trial = match dir_file_slots.get_cloned_str(".") {
+        .Some(rs) => is_harbor_trial_dir(dir_file_arena.items.get(rs))
+        .None => false
+    }
+
     if filtered.is_empty() {
-        if !root_entries.contains_str("result.json") && !is_harbor_trial_dir(root_entries) {
+        if !root_has_result && !root_is_trial {
             fail io_container_err("directory ${raw_root} contains no Harbor trial or job files")
         }
         return HarborTreePlan {
             raw_root: raw_root.clone()
             abs_root: move abs_root
             root_mod_ns: mod_time_nanos(root_info.modified)
-            dir_files: move dir_files
+            dir_file_slots: move dir_file_slots
+            dir_file_arena: move dir_file_arena
             dir_mods: move dir_mods
             single_root_trial: true
             jobs: []
         }
     }
 
-    if root_entries.contains_str("config.json") || root_entries.contains_str("result.json") {
+    if root_has_config || root_has_result {
         return HarborTreePlan {
             raw_root: raw_root.clone()
             abs_root: move abs_root
             root_mod_ns: mod_time_nanos(root_info.modified)
-            dir_files: move dir_files
+            dir_file_slots: move dir_file_slots
+            dir_file_arena: move dir_file_arena
             dir_mods: move dir_mods
             single_root_trial: false
             jobs: [HarborJobSpec { rel_dir: ".", trial_rel_dirs: move filtered }]
@@ -247,20 +312,25 @@ priv fn plan_harbor_tree(raw_root: str) -> HarborTreePlan needs { std.sys.Fs } f
     }
 
     let job_order: Vec<str> = []
-    let trials_by_job: std.SecureMap<str, Vec<str>> = std.SecureMap.with_key<str, Vec<str>>(eval_io_sip_key())
+    let job_slots: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let job_arena: Vec<Vec<str>> = []
     let all_nested = for i in 0u64..filtered.len() {
         let rel = filtered.items.get(i)
         let parent = rel_dir_parent(rel)
         if parent == "." {
             break false
         }
-        if !trials_by_job.contains_str(parent) {
-            job_order.push(parent.clone())
-            trials_by_job.insert(parent.clone(), [])
+        let slot = match job_slots.get_cloned_str(parent) {
+            .Some(s) => s
+            .None => {
+                let s = job_arena.len()
+                job_order.push(parent.clone())
+                job_slots.insert(move parent, s)
+                job_arena.push([])
+                s
+            }
         }
-        let cur = trials_by_job.get_cloned_str(parent) ?? []
-        cur.push(rel.clone())
-        trials_by_job.insert(move parent, move cur)
+        job_arena[slot].push(rel.clone())
     } else {
         true
     }
@@ -269,10 +339,12 @@ priv fn plan_harbor_tree(raw_root: str) -> HarborTreePlan needs { std.sys.Fs } f
     if all_nested {
         for i in 0u64..job_order.len() {
             let jrel = job_order.items.get(i)
-            let jmap = dir_files.get_cloned_str(jrel) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
-            if jmap.contains_str("config.json") || jmap.contains_str("result.json") {
-                any_parent_meta = true
-                break
+            if dir_file_slots.get_cloned_str(jrel) is .Some(js) {
+                let jmap: view std.SecureMap<str, bool> = dir_file_arena.items.get(js)
+                if jmap.contains_str("config.json") || jmap.contains_str("result.json") {
+                    any_parent_meta = true
+                    break
+                }
             }
         }
     }
@@ -280,9 +352,10 @@ priv fn plan_harbor_tree(raw_root: str) -> HarborTreePlan needs { std.sys.Fs } f
     let jobs: Vec<HarborJobSpec> = []
     if all_nested && any_parent_meta {
         for i in 0u64..job_order.len() {
-            let jrel = job_order.items.get(i)
-            let tlist = trials_by_job.get_cloned_str(jrel) ?? []
-            jobs.push(HarborJobSpec { rel_dir: jrel.clone(), trial_rel_dirs: move tlist })
+            let jrel = job_order.items.get(i).clone()
+            let tlist = job_arena.items.get(i).clone()
+            job_arena[i] = []
+            jobs.push(HarborJobSpec { rel_dir: move jrel, trial_rel_dirs: move tlist })
         }
     } else {
         jobs.push(HarborJobSpec { rel_dir: ".", trial_rel_dirs: move filtered })
@@ -292,7 +365,8 @@ priv fn plan_harbor_tree(raw_root: str) -> HarborTreePlan needs { std.sys.Fs } f
         raw_root: raw_root.clone()
         abs_root: move abs_root
         root_mod_ns: mod_time_nanos(root_info.modified)
-        dir_files: move dir_files
+        dir_file_slots: move dir_file_slots
+        dir_file_arena: move dir_file_arena
         dir_mods: move dir_mods
         single_root_trial: false
         jobs: move jobs
@@ -367,11 +441,12 @@ priv fn load_harbor_subagent_trajs_rec(
     collect_atif_subagent_paths_rec(cur_traj, mut paths)
     for i in 0u64..paths.len() {
         let raw_ref = paths.items.get(i)
-        if visited.contains_str(raw_ref) { continue }
         let clean_rel = match try { eval_import.sanitize_harbor_subagent_rel_path(raw_ref)? } {
             .Ok(c) => move c
             .Err(_) => continue
         }
+        // Key `visited` by canonical `clean_rel` (and resolved `abs_sub`) so `./sub.json` vs `sub.json` never alias!
+        if visited.contains_str(clean_rel) { continue }
         let found_path: Option<str> = .None
         if !traj_dir.is_empty() && traj_dir != "." {
             found_path = check_symlink_free_subpath(std.path.join(full_dir, traj_dir), clean_rel)?
@@ -380,21 +455,26 @@ priv fn load_harbor_subagent_trajs_rec(
             found_path = check_symlink_free_subpath(full_dir, clean_rel)?
         }
         let .Some(abs_sub) = found_path else { continue }
-        visited.insert(raw_ref.clone(), true)
-        let (sub_val, _st, rb, db) = tracker.read_json(abs_sub)?
+        if visited.contains_str(abs_sub) { continue }
+        visited.insert(clean_rel.clone(), true)
+        visited.insert(abs_sub.clone(), true)
+
+        let rem_dec = if dec_total >= MAX_HARBOR_TRIAL_DECODED_BYTES { 1u64 } else { MAX_HARBOR_TRIAL_DECODED_BYTES - dec_total }
+        let (sub_val, _st, rb, db) = tracker.read_json(abs_sub, rem_dec)?
         raw_total += rb
-        dec_total += db
-        if dec_total > MAX_HARBOR_TRIAL_DECODED_BYTES {
+        if db > MAX_HARBOR_TRIAL_DECODED_BYTES || dec_total > MAX_HARBOR_TRIAL_DECODED_BYTES - db {
             fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds ${MAX_HARBOR_TRIAL_DECODED_BYTES} bytes" }
         }
-        out.push(eval_import.HarborSubagentTraj { key: raw_ref.clone(), trajectory: sub_val.clone() })
+        dec_total += db
+        out.push(eval_import.HarborSubagentTraj { key: clean_rel.clone(), trajectory: sub_val.clone() })
         if clean_rel != raw_ref {
-            out.push(eval_import.HarborSubagentTraj { key: clean_rel.clone(), trajectory: sub_val.clone() })
+            out.push(eval_import.HarborSubagentTraj { key: raw_ref.clone(), trajectory: sub_val.clone() })
         }
         load_harbor_subagent_trajs_rec(full_dir, traj_dir, sub_val, depth + 1u64, mut raw_total, mut dec_total, mut tracker, mut visited, mut out)?
     }
 }
 
+/// Reads optional `verifier/reward-details.json` directly from its `O_NOFOLLOW` descriptor (zero TOCTOU).
 priv fn read_harbor_reward_details(
     verifier_dir: str
     cur_trial_dec: u64
@@ -406,28 +486,30 @@ priv fn read_harbor_reward_details(
     }
     if !v_ok { return (.Unrecorded, 0u64, 0u64) }
     let target = std.path.join(verifier_dir, "reward-details.json")
-    let (info, abs_path) = match try { open_regular_file(target)? } {
-        .Ok((fd, st, ap)) => {
-            std.sys.Fs.close_quiet(move fd)
-            (st, move ap)
-        }
-        .Err(_) => return (.Unrecorded, 0u64, 0u64)
+    let .Ok((fd, info, abs_path)) = try { open_regular_file(target)? } else {
+        return (.Unrecorded, 0u64, 0u64)
     }
+    defer std.sys.Fs.close_quiet(move fd)
+
     let already = tracker.counted_raw.contains_str(abs_path)
     if info.len > MAX_HARBOR_REWARD_DETAILS_BYTES || (!already && info.len > MAX_HARBOR_TOTAL_ARTIFACT_BYTES - tracker.total_raw) {
         return (.Unrecorded, 0u64, 0u64)
     }
-    let (raw, _st) = match try { read_regular_file_bounded(abs_path, MAX_HARBOR_REWARD_DETAILS_BYTES)? } {
-        .Ok(p) => move p
+    if cur_trial_dec >= MAX_HARBOR_TRIAL_DECODED_BYTES {
+        return (.Unrecorded, 0u64, 0u64)
+    }
+    let rem_dec = MAX_HARBOR_TRIAL_DECODED_BYTES - cur_trial_dec
+    let raw = match try { read_open_fd_bounded(fd, info, target, MAX_HARBOR_REWARD_DETAILS_BYTES)? } {
+        .Ok(d) => move d
         .Err(_) => return (.Unrecorded, 0u64, 0u64)
     }
     let rb = raw.len()
-    let val = match try { eval_import.decode_json_eval_value(raw.view_of())? } {
+    let (val, _used) = match try { eval_import.decode_json_eval_value_bounded_with_usage(raw.view_of(), rem_dec, tracker.sip_key)? } {
         .Ok(v) => move v
         .Err(_) => return (.Unrecorded, 0u64, 0u64)
     }
     let db = val.approx_decoded_bytes()
-    if db > MAX_HARBOR_TRIAL_DECODED_BYTES || db > MAX_HARBOR_TRIAL_DECODED_BYTES - cur_trial_dec {
+    if db > rem_dec {
         return (.Unrecorded, 0u64, 0u64)
     }
     if !eval_import.is_harbor_reward_details(val) {
@@ -437,6 +519,20 @@ priv fn read_harbor_reward_details(
         return (.Unrecorded, 0u64, 0u64)
     }
     (move val, if already { 0u64 } else { rb }, db)
+}
+
+priv fn remaining_trial_dec_budget(dec_tot: u64) -> u64 fails { IoImportError } {
+    if dec_tot >= MAX_HARBOR_TRIAL_DECODED_BYTES {
+        fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds ${MAX_HARBOR_TRIAL_DECODED_BYTES} bytes" }
+    }
+    MAX_HARBOR_TRIAL_DECODED_BYTES - dec_tot
+}
+
+priv fn charge_trial_dec(mut dec_tot: u64, delta: u64) fails { IoImportError } {
+    if delta > MAX_HARBOR_TRIAL_DECODED_BYTES || dec_tot > MAX_HARBOR_TRIAL_DECODED_BYTES - delta {
+        fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds ${MAX_HARBOR_TRIAL_DECODED_BYTES} bytes" }
+    }
+    dec_tot += delta
 }
 
 priv fn load_harbor_trial_bounded(
@@ -458,12 +554,13 @@ priv fn load_harbor_trial_bounded(
 
     // config.json
     if entries.contains_str("config.json") {
-        match try { tracker.read_json(std.path.join(full_dir, "config.json"))? } {
+        let rem = remaining_trial_dec_budget(dec_tot)?
+        match try { tracker.read_json(std.path.join(full_dir, "config.json"), rem)? } {
             .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
             .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/config.json: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
             .Ok((v, st, rb, db)) => {
-                raw_tot += rb; dec_tot += db
-                if dec_tot > MAX_HARBOR_TRIAL_DECODED_BYTES { fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds budget" } }
+                raw_tot += rb
+                charge_trial_dec(mut dec_tot, db)?
                 let ts = mod_time_nanos(st.modified)
                 if ts > trial.observed_nanos { trial.observed_nanos = ts }
                 trial.config = move v
@@ -472,12 +569,13 @@ priv fn load_harbor_trial_bounded(
     }
     // result.json
     if entries.contains_str("result.json") {
-        match try { tracker.read_json(std.path.join(full_dir, "result.json"))? } {
+        let rem = remaining_trial_dec_budget(dec_tot)?
+        match try { tracker.read_json(std.path.join(full_dir, "result.json"), rem)? } {
             .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
             .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/result.json: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
             .Ok((v, st, rb, db)) => {
-                raw_tot += rb; dec_tot += db
-                if dec_tot > MAX_HARBOR_TRIAL_DECODED_BYTES { fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds budget" } }
+                raw_tot += rb
+                charge_trial_dec(mut dec_tot, db)?
                 let ts = mod_time_nanos(st.modified)
                 if ts > trial.observed_nanos { trial.observed_nanos = ts }
                 trial.result = move v
@@ -490,12 +588,13 @@ priv fn load_harbor_trial_bounded(
     for ti in 0u64..3u64 {
         let tc = traj_cands[ti]
         if entries.contains_str(tc) {
-            match try { tracker.read_json(std.path.join(full_dir, tc))? } {
+            let rem = remaining_trial_dec_budget(dec_tot)?
+            match try { tracker.read_json(std.path.join(full_dir, tc), rem)? } {
                 .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
                 .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/${tc}: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
                 .Ok((v, st, rb, db)) => {
-                    raw_tot += rb; dec_tot += db
-                    if dec_tot > MAX_HARBOR_TRIAL_DECODED_BYTES { fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds budget" } }
+                    raw_tot += rb
+                    charge_trial_dec(mut dec_tot, db)?
                     let ts = mod_time_nanos(st.modified)
                     if ts > trial.observed_nanos { trial.observed_nanos = ts }
                     trial.trajectory = move v
@@ -506,7 +605,7 @@ priv fn load_harbor_trial_bounded(
         }
     }
     if trial.trajectory.is_recorded() {
-        let visited_sub: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+        let visited_sub: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(tracker.sip_key)
         let subs: Vec<eval_import.HarborSubagentTraj> = []
         match try {
             load_harbor_subagent_trajs_rec(full_dir, traj_dir, trial.trajectory, 0u64, mut raw_tot, mut dec_tot, mut tracker, mut visited_sub, mut subs)?
@@ -521,11 +620,13 @@ priv fn load_harbor_trial_bounded(
     for ri in 0u64..2u64 {
         let rc = rj_cands[ri]
         if entries.contains_str(rc) {
-            match try { tracker.read_json(std.path.join(full_dir, rc))? } {
+            let rem = remaining_trial_dec_budget(dec_tot)?
+            match try { tracker.read_json(std.path.join(full_dir, rc), rem)? } {
                 .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
                 .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/${rc}: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
                 .Ok((v, st, rb, db)) => {
-                    raw_tot += rb; dec_tot += db
+                    raw_tot += rb
+                    charge_trial_dec(mut dec_tot, db)?
                     let ts = mod_time_nanos(st.modified)
                     if ts > trial.observed_nanos { trial.observed_nanos = ts }
                     trial.reward_json = move v
@@ -543,7 +644,8 @@ priv fn load_harbor_trial_bounded(
                 .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
                 .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/${rc}: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
                 .Ok((txt, st, rb)) => {
-                    raw_tot += rb; dec_tot += txt.len()
+                    raw_tot += rb
+                    charge_trial_dec(mut dec_tot, txt.len())?
                     let ts = mod_time_nanos(st.modified)
                     if ts > trial.observed_nanos { trial.observed_nanos = ts }
                     trial.reward_text = .Some(move txt)
@@ -573,6 +675,15 @@ priv struct HarborTrialProbe {
     orig_idx: u64
     probe_err: Option<str>
     case_rec_idx: Option<u64>
+    cached_trial: Option<eval_import.HarborTrialFiles>
+    cached_raw_bytes: u64
+    cached_dec_bytes: u64
+}
+
+priv fn cmp_harbor_probe_orig_idx(a: HarborTrialProbe, b: HarborTrialProbe) -> std.Ordering {
+    if a.orig_idx < b.orig_idx { std.Ordering.Less }
+    else if a.orig_idx > b.orig_idx { std.Ordering.Greater }
+    else { std.Ordering.Equal }
 }
 
 priv fn stream_harbor_dir(
@@ -582,11 +693,12 @@ priv fn stream_harbor_dir(
     explicit_display: str
     source_path: Option<str>
 ) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
-    let plan = plan_harbor_tree(raw_root)?
-    let tracker = HarborReadTracker.new()
+    let sip_key = em.sip_key
+    let plan = plan_harbor_tree(raw_root, sip_key)?
+    let tracker = HarborReadTracker.new(sip_key)
 
     if plan.single_root_trial {
-        let root_entries = plan.dir_files.get_cloned_str(".") ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+        let root_entries = plan_dir_entries_ref(plan, ".", sip_key)
         let root_mod = plan.dir_mods.get_cloned_str(".") ?? plan.root_mod_ns
         let base_name = rel_dir_base(plan.abs_root)
         let (trial, _, _) = load_harbor_trial_bounded(plan.abs_root, ".", base_name, root_entries, root_mod, mut tracker, true)?
@@ -601,7 +713,7 @@ priv fn stream_harbor_dir(
             root_name: move root_name
             observed_nanos: plan.root_mod_ns
             trials: [move trial]
-        }, source_path) catch { e => fail from_eval_err(e) }
+        }, source_path, sip_key) catch { e => fail from_eval_err(e) }
         for bi in 0u64..batches.len() {
             emit_eval_batch(mut em, batches.items.get(bi).clone())?
         }
@@ -625,6 +737,7 @@ priv fn stream_harbor_job(
     source_path: Option<str>
     mut tracker: HarborReadTracker
 ) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let sip_key = em.sip_key
     let job_abs = join_abs_rel(plan.abs_root, job.rel_dir)
     let root_name = if job.rel_dir != "." { rel_dir_base(job.rel_dir) } else { rel_dir_base(plan.abs_root) }
     if !multi_job && (!explicit_display.is_empty() || root_name.trim().is_empty()) {
@@ -637,13 +750,12 @@ priv fn stream_harbor_job(
         root_name: root_name.clone()
         observed_nanos: header_obs
     }
-    let jentries = plan.dir_files.get_cloned_str(job.rel_dir) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
-    if jentries.contains_str("config.json") {
-        let (v, _, _, _) = tracker.read_json(std.path.join(job_abs, "config.json"))?
+    if plan_dir_entries_has(plan, job.rel_dir, "config.json") {
+        let (v, _, _, _) = tracker.read_json(std.path.join(job_abs, "config.json"), MAX_HARBOR_TRIAL_DECODED_BYTES)?
         header.job_config = move v
     }
-    if jentries.contains_str("result.json") {
-        let (v, st, _, _) = tracker.read_json(std.path.join(job_abs, "result.json"))?
+    if plan_dir_entries_has(plan, job.rel_dir, "result.json") {
+        let (v, st, _, _) = tracker.read_json(std.path.join(job_abs, "result.json"), MAX_HARBOR_TRIAL_DECODED_BYTES)?
         header.job_result = move v
         header.observed_nanos = mod_time_nanos(st.modified)
     }
@@ -657,34 +769,37 @@ priv fn stream_harbor_job(
             } else {
                 trel.clone()
             }
-            let tent = plan.dir_files.get_cloned_str(trel) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+            let tent = plan_dir_entries_ref(plan, trel, sip_key)
             let tmod = plan.dir_mods.get_cloned_str(trel) ?? plan.root_mod_ns
             let (trial, _, _) = load_harbor_trial_bounded(tfull, rel_in_job, rel_dir_base(trel), tent, tmod, mut tracker, true)?
             header.trials.push(move trial)
         }
         if header.trials.len() == 1u64 && (header.trials.items.get(0u64).row_decode_error is .Some(re)) && !header.job_config.is_recorded() && !header.job_result.is_recorded() {
-            fail io_container_err(re.clone())
+            fail io_container_err(re)
         }
-        let batches = eval_import.map_harbor_bundle(header, source_path) catch { e => fail from_eval_err(e) }
+        let batches = eval_import.map_harbor_bundle(header, source_path, sip_key) catch { e => fail from_eval_err(e) }
         for bi in 0u64..batches.len() {
             emit_eval_batch(mut em, batches.items.get(bi).clone())?
         }
         return
     }
 
-    // Multi-trial job: probe metadata -> reconcile sibling cases -> stream bounded chunks per (agent, model) group.
+    // Multi-trial job: probe metadata (caching decoded trials up to 64 MiB to avoid double-load) ->
+    // reconcile sibling cases -> stream bounded chunks per (agent, model) group.
     let evaluation = eval_import.extract_harbor_evaluation(header)
     let base_name = eval_import.extract_harbor_job_name(header, "")
     let job_eval_id = eval_import.extract_harbor_job_id(header)
     let job_meta = eval_import.extract_harbor_job_metadata(header.job_result)
     let (job_start, job_end, job_dur) = eval_import.extract_harbor_timing(header.job_result)
-    let job_sgrades = eval_import.extract_harbor_summary_grades(header.job_result)
+    let job_sgrades = eval_import.extract_harbor_summary_grades(header.job_result, sip_key)
     let (job_def_agent, job_def_model) = eval_import.extract_harbor_agent_model(header.job_result, header.job_config, .Unrecorded)
 
     let group_order: Vec<eval_import.HarborGroupKey> = []
-    let grouped: std.SecureMap<eval_import.HarborGroupKey, Vec<HarborTrialProbe>> = std.SecureMap.with_key<eval_import.HarborGroupKey, Vec<HarborTrialProbe>>(eval_io_sip_key())
+    let group_slots: std.SecureMap<eval_import.HarborGroupKey, u64> = std.SecureMap.with_key<eval_import.HarborGroupKey, u64>(sip_key)
+    let group_arena: Vec<Vec<HarborTrialProbe>> = []
     let failed_probes: Vec<HarborTrialProbe> = []
     let case_records: Vec<eval_import.HarborCaseRecord> = []
+    let cached_dec_total: u64 = 0u64
 
     for idx in 0u64..job.trial_rel_dirs.len() {
         let trel = job.trial_rel_dirs.items.get(idx)
@@ -694,10 +809,10 @@ priv fn stream_harbor_job(
         } else {
             trel.clone()
         }
-        let tent = plan.dir_files.get_cloned_str(trel) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+        let tent = plan_dir_entries_ref(plan, trel, sip_key)
         let tmod = plan.dir_mods.get_cloned_str(trel) ?? plan.root_mod_ns
         let dname = rel_dir_base(trel)
-        let (trial, _, _) = load_harbor_trial_bounded(tfull, rel_in_job, dname, tent, tmod, mut tracker, false)?
+        let (trial, rb, db) = load_harbor_trial_bounded(tfull, rel_in_job, dname, tent, tmod, mut tracker, false)?
         let obs = trial.observed_nanos
         if trial.row_decode_error is .Some(re) {
             failed_probes.push(HarborTrialProbe {
@@ -710,6 +825,9 @@ priv fn stream_harbor_job(
                 orig_idx: idx
                 probe_err: .Some(re.clone())
                 case_rec_idx: .None
+                cached_trial: .None
+                cached_raw_bytes: 0u64
+                cached_dec_bytes: 0u64
             })
             continue
         }
@@ -739,26 +857,40 @@ priv fn stream_harbor_job(
         })
         let (ts_start, ts_end, _) = eval_import.extract_harbor_timing(trial.result)
         let key = eval_import.HarborGroupKey { agent: move agent, model: move model }
-        if !grouped.contains(key) {
-            group_order.push(key.clone())
-            grouped.insert(key.clone(), [])
+        let slot = match group_slots.get_cloned(key) {
+            .Some(s) => s
+            .None => {
+                let s = group_arena.len()
+                group_order.push(key.clone())
+                group_slots.insert(key.clone(), s)
+                group_arena.push([])
+                s
+            }
         }
-        let cur = grouped.get_cloned(key) ?? []
-        cur.push(HarborTrialProbe {
+        let keep_cached = db <= MAX_HARBOR_BATCH_DECODED_BYTES && cached_dec_total <= MAX_HARBOR_BATCH_DECODED_BYTES - db
+        let cached_opt: Option<eval_import.HarborTrialFiles> = if keep_cached {
+            cached_dec_total += db
+            .Some(move trial)
+        } else {
+            .None
+        }
+        group_arena[slot].push(HarborTrialProbe {
             rel_dir: trel.clone()
             rel_within_job: move rel_in_job
-            group: key.clone()
+            group: move key
             obs: obs
             start: ts_start
             end: ts_end
             orig_idx: idx
             probe_err: .None
             case_rec_idx: .Some(rec_idx)
+            cached_trial: move cached_opt
+            cached_raw_bytes: rb
+            cached_dec_bytes: db
         })
-        grouped.insert(move key, move cur)
     }
 
-    eval_import.reconcile_harbor_case_records(mut case_records)
+    eval_import.reconcile_harbor_case_records(mut case_records, sip_key)
 
     if !failed_probes.is_empty() {
         if group_order.is_empty() {
@@ -766,24 +898,12 @@ priv fn stream_harbor_job(
             fail io_container_err(msg)
         }
         let target_key = group_order.items.get(0u64).clone()
-        let cur = grouped.get_cloned(target_key) ?? []
         for fi in 0u64..failed_probes.len() {
             let fp = failed_probes.items.get(fi).clone()
             fp.group = target_key.clone()
-            cur.push(move fp)
+            group_arena[0u64].push(move fp)
         }
-        // Insertion sort by orig_idx.
-        for i in 1u64..cur.len() {
-            let kitem = cur.items.get(i).clone()
-            let j = i
-            while j > 0u64 && cur.items.get(j - 1u64).orig_idx > kitem.orig_idx {
-                let prev = cur.items.get(j - 1u64).clone()
-                cur[j] = move prev
-                j -= 1u64
-            }
-            cur[j] = move kitem
-        }
-        grouped.insert(move target_key, move cur)
+        group_arena[0u64].sort_by(cmp_harbor_probe_orig_idx)
     }
 
     if evaluation.is_empty() {
@@ -795,7 +915,6 @@ priv fn stream_harbor_job(
     let multi_group = group_order.len() > 1u64
     for gi in 0u64..group_order.len() {
         let key = group_order.items.get(gi).clone()
-        let probes = grouped.get_cloned(key) ?? []
         let exp_name = base_name.clone()
         if multi_group {
             let suffix = format_harbor_group_suffix(key.agent, key.model)
@@ -804,8 +923,9 @@ priv fn stream_harbor_job(
         let group_obs = header.observed_nanos
         let min_start: Option<u64> = .None
         let max_end: Option<u64> = .None
-        for pi in 0u64..probes.len() {
-            let tp = probes.items.get(pi)
+        let probe_len = group_arena.items.get(gi).len()
+        for pi in 0u64..probe_len {
+            let tp: view HarborTrialProbe = group_arena.items.get(gi).items.get(pi)
             if tp.obs > group_obs { group_obs = tp.obs }
             if tp.start is .Some(st) {
                 match min_start {
@@ -829,19 +949,44 @@ priv fn stream_harbor_job(
         let chunk_raw_b: u64 = 0u64
         let chunk_dec_b: u64 = 0u64
 
-        for pi in 0u64..probes.len() {
-            let tp = probes.items.get(pi)
-            if tp.probe_err is .Some(pe) {
+        for pi in 0u64..probe_len {
+            let tp_err = group_arena.items.get(gi).items.get(pi).probe_err.clone()
+            if tp_err is .Some(pe) {
                 if !chunk_results.is_empty() && chunk_results.len() >= MAX_HARBOR_TRIAL_BATCH_COUNT {
                     flush_harbor_group_chunk(mut em, mut first_chunk, mut chunk_results, mut chunk_raw_b, mut chunk_dec_b, evaluation, exp_name, job_eval_id, source_path, key, group_obs, header.job_config, job_meta, start, end, dur, multi_group, job_sgrades, header.job_result)?
                 }
-                chunk_results.push(eval_import.RawResultInput { ordinal: .Some(pi), row_error: .Some(pe.clone()) })
+                chunk_results.push(eval_import.RawResultInput { ordinal: .Some(pi), row_error: .Some(move pe) })
                 continue
             }
-            let tfull = join_abs_rel(plan.abs_root, tp.rel_dir)
-            let tent = plan.dir_files.get_cloned_str(tp.rel_dir) ?? std.SecureMap.with_key<str, bool>(eval_io_sip_key())
-            let tmod = plan.dir_mods.get_cloned_str(tp.rel_dir) ?? plan.root_mod_ns
-            let (trial, rb, db) = load_harbor_trial_bounded(tfull, tp.rel_within_job, rel_dir_base(tp.rel_dir), tent, tmod, mut tracker, true)?
+            let tp_rel_dir = group_arena.items.get(gi).items.get(pi).rel_dir.clone()
+            let tp_rel_in_job = group_arena.items.get(gi).items.get(pi).rel_within_job.clone()
+            let tp_case_rec_idx = group_arena.items.get(gi).items.get(pi).case_rec_idx
+            let tfull = join_abs_rel(plan.abs_root, tp_rel_dir)
+
+            let cached_opt = group_arena.items.get(gi).items.get(pi).cached_trial.clone()
+            let (trial, rb, db) = match cached_opt {
+                .Some(ct) => {
+                    // Release cached copy promptly and attach optional reward-details.json without re-parsing the trial.
+                    let rb_c = group_arena.items.get(gi).items.get(pi).cached_raw_bytes
+                    let db_c = group_arena.items.get(gi).items.get(pi).cached_dec_bytes
+                    group_arena[gi][pi].cached_trial = .None
+                    if plan_dir_entries_has(plan, tp_rel_dir, "verifier/reward-details.json") {
+                        let (rv, rdrb, rddb) = read_harbor_reward_details(std.path.join(tfull, "verifier"), db_c, mut tracker)
+                        if rv.is_recorded() {
+                            ct.reward_details = move rv
+                            rb_c += rdrb
+                            db_c += rddb
+                        }
+                    }
+                    (move ct, rb_c, db_c)
+                }
+                .None => {
+                    let tent = plan_dir_entries_ref(plan, tp_rel_dir, sip_key)
+                    let tmod = plan.dir_mods.get_cloned_str(tp_rel_dir) ?? plan.root_mod_ns
+                    load_harbor_trial_bounded(tfull, tp_rel_in_job, rel_dir_base(tp_rel_dir), tent, tmod, mut tracker, true)?
+                }
+            }
+
             if !chunk_results.is_empty() && (chunk_results.len() >= MAX_HARBOR_TRIAL_BATCH_COUNT
                 || chunk_raw_b + rb > MAX_HARBOR_BATCH_RAW_BYTES
                 || chunk_dec_b + db > MAX_HARBOR_BATCH_DECODED_BYTES)
@@ -854,19 +999,19 @@ priv fn stream_harbor_job(
                 chunk_results.push(eval_import.RawResultInput { ordinal: .Some(pi), row_error: .Some(re.clone()) })
                 continue
             }
-            let res_item = match tp.case_rec_idx {
+            let res_item = match tp_case_rec_idx {
                 .Some(cidx) => {
                     let crec = case_records.items.get(cidx)
                     if crec.reconciled {
-                        eval_import.map_harbor_trial_with_case(trial, crec.case_input, pi)
+                        eval_import.map_harbor_trial_with_case(trial, crec.case_input, pi, sip_key)
                     } else {
                         let (ci, _) = eval_import.extract_harbor_case_input(trial.result, trial.config, trial.trajectory, trial.dir_name)
-                        eval_import.map_harbor_trial_with_case(trial, ci, pi)
+                        eval_import.map_harbor_trial_with_case(trial, ci, pi, sip_key)
                     }
                 }
                 .None => {
                     let (ci, _) = eval_import.extract_harbor_case_input(trial.result, trial.config, trial.trajectory, trial.dir_name)
-                    eval_import.map_harbor_trial_with_case(trial, ci, pi)
+                    eval_import.map_harbor_trial_with_case(trial, ci, pi, sip_key)
                 }
             }
             chunk_results.push(move res_item)

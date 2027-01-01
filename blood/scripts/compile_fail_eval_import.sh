@@ -60,9 +60,9 @@ run_negative_json() {
     FAIL=$((FAIL + 1))
     return
   fi
-  if printf '%s\n' "$diag_text" | grep -Eqi "$expect_re"; then
+  if printf '%s\n' "$diag_text" | grep -Eq "$expect_re"; then
     local first_line
-    first_line=$(printf '%s\n' "$diag_text" | grep -Ei "$expect_re" | head -n 1)
+    first_line=$(printf '%s\n' "$diag_text" | grep -E "$expect_re" | head -n 1)
     echo "PASS [compile-fail-json] $label -> $first_line"
     PASS=$((PASS + 1))
   else
@@ -79,8 +79,9 @@ pub fn valid_eval_pipeline(
     s: store.Store
     p: redaction.Policy
     move raw: eval_import.UnredactedEvalBatch
+    sip_key: std.crypto.SipKey
 ) -> store.EvalIngestOutcome needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { eval_import.ImportError, store.Error } {
-    let prep = eval_import.prepare_eval_batch(p, move raw, 1000u64, redaction.IngestBudget.default())?
+    let prep = eval_import.prepare_eval_batch(p, move raw, 1000u64, redaction.IngestBudget.default(), sip_key)?
     let rep = s.ingest_eval_batch(move prep)?
     let target = eval_import.AnnotationTarget.new(.Experiment, "", rep.experiment_id.to_uuid())?
     let sealed_tag = eval_import.seal_eval_tag(p, eval_import.UnredactedEvalTag.from_str("baseline"))?
@@ -92,7 +93,7 @@ pub fn valid_eval_pipeline(
 '
 
 # 80. Dropping linear UnredactedEvalBatch without calling prepare_eval_batch fails linearity.
-run_negative_json "drop_unredacted_eval_batch" "linear_not_consumed|linear" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "drop_unredacted_eval_batch" 'rejected linear_not_consumed:' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn leak_batch() {
     let _b = eval_import.UnredactedEvalBatch.wrap(eval_import.RawEvalBatch {})
@@ -100,7 +101,7 @@ pub fn leak_batch() {
 '
 
 # 81. Dropping linear UnredactedEvalValue without calling redact_eval_value fails linearity.
-run_negative_json "drop_unredacted_eval_value" "linear_not_consumed|linear" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "drop_unredacted_eval_value" 'rejected linear_not_consumed:' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn leak_value() {
     let _v = eval_import.UnredactedEvalValue.wrap(.String("sk-secret-123"))
@@ -108,7 +109,7 @@ pub fn leak_value() {
 '
 
 # 82. Dropping linear UnredactedEvalTag without calling seal_eval_tag fails linearity.
-run_negative_json "drop_unredacted_eval_tag" "linear_not_consumed|linear" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "drop_unredacted_eval_tag" 'rejected linear_not_consumed:' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn leak_tag() {
     let _t = eval_import.UnredactedEvalTag.from_str("secret-tag")
@@ -116,7 +117,7 @@ pub fn leak_tag() {
 '
 
 # 83. Dropping linear UnredactedEvalNote without calling seal_eval_note fails linearity.
-run_negative_json "drop_unredacted_eval_note" "linear_not_consumed|linear" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "drop_unredacted_eval_note" 'rejected linear_not_consumed:' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn leak_note() {
     let _n = eval_import.UnredactedEvalNote.from_str("secret-note")
@@ -124,17 +125,21 @@ pub fn leak_note() {
 '
 
 # 84. Double-consuming linear UnredactedEvalBatch fails single-use check.
-run_negative_json "double_use_unredacted_eval_batch" "use_after_move|moved|linear" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "double_use_unredacted_eval_batch" 'rejected use_after_move:' "$EVAL_IMPORT_DEPS" 'namespace probe
 
-pub fn double_prepare(p: redaction.Policy, move raw: eval_import.UnredactedEvalBatch) -> (eval_import.PreparedEvalBatch, eval_import.PreparedEvalBatch) fails { eval_import.ImportError } {
-    let a = eval_import.prepare_eval_batch(p, move raw, 1u64, redaction.IngestBudget.default())?
-    let b = eval_import.prepare_eval_batch(p, move raw, 1u64, redaction.IngestBudget.default())?
+pub fn double_prepare(
+    p: redaction.Policy
+    move raw: eval_import.UnredactedEvalBatch
+    sip_key: std.crypto.SipKey
+) -> (eval_import.PreparedEvalBatch, eval_import.PreparedEvalBatch) fails { eval_import.ImportError } {
+    let a = eval_import.prepare_eval_batch(p, move raw, 1u64, redaction.IngestBudget.default(), sip_key)?
+    let b = eval_import.prepare_eval_batch(p, move raw, 1u64, redaction.IngestBudget.default(), sip_key)?
     (a, b)
 }
 '
 
 # 85. Interpolating/showing linear UnredactedEvalTag fails because Show is omitted.
-run_negative_json "show_unredacted_eval_tag" "Show|trait|no_impl|missing_impl|type_mismatch" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "show_unredacted_eval_tag" 'rejected trait_impl: no impl of `std\.Show` for `eval_import\.UnredactedEvalTag`' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn show_tag(p: redaction.Policy, move raw: eval_import.UnredactedEvalTag) -> str fails { eval_import.ImportError } {
     let s = "${raw}"
@@ -144,7 +149,7 @@ pub fn show_tag(p: redaction.Policy, move raw: eval_import.UnredactedEvalTag) ->
 '
 
 # 86. Reading private raw field of UnredactedEvalValue fails privacy check.
-run_negative_json "read_unredacted_eval_value_field" "sealed_field_read|privacy_violation|private|sealed" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "read_unredacted_eval_value_field" 'rejected sealed_field_read:' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn steal_val(p: redaction.Policy, move raw: eval_import.UnredactedEvalValue) -> eval_import.EvalValue {
     let leaked = raw.val.clone()
@@ -154,7 +159,7 @@ pub fn steal_val(p: redaction.Policy, move raw: eval_import.UnredactedEvalValue)
 '
 
 # 87. Forging RedactedEvalValue directly without Policy fails privacy check.
-run_negative_json "forge_redacted_eval_value" "privacy_violation|private|sealed" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "forge_redacted_eval_value" 'rejected privacy_violation: priv struct literal is sealed' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn forge_rv() -> eval_import.RedactedEvalValue {
     eval_import.RedactedEvalValue { val: .String("sk-secret") }
@@ -162,15 +167,31 @@ pub fn forge_rv() -> eval_import.RedactedEvalValue {
 '
 
 # 88. Forging StoredString directly without RedactedText fails privacy check.
-run_negative_json "forge_stored_string" "privacy_violation|private|sealed" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "forge_stored_string" 'rejected privacy_violation: priv struct literal is sealed' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn forge_ss() -> eval_import.StoredString {
     eval_import.StoredString { text: "sk-secret" }
 }
 '
 
+# 88b. Forging StoredString from raw str via from_redacted fails type check.
+run_negative_json "forge_stored_string_from_raw_str" 'rejected type_mismatch: expected `redaction\.RedactedText`, found `str`' "$EVAL_IMPORT_DEPS" 'namespace probe
+
+pub fn forge_ss_raw() -> eval_import.StoredString {
+    eval_import.StoredString.from_redacted("sk-secret")
+}
+'
+
+# 88c. Removed raw StoredString.from_stored_db backdoor cannot be called.
+run_negative_json "stored_string_from_stored_db_removed" 'rejected trait_impl: no trait impl providing `from_stored_db` for `eval_import\.StoredString`' "$EVAL_IMPORT_DEPS" 'namespace probe
+
+pub fn forge_ss_db() -> eval_import.StoredString {
+    eval_import.StoredString.from_stored_db("sk-secret")
+}
+'
+
 # 89. Forging SealedEvalTag directly without Policy fails privacy check.
-run_negative_json "forge_sealed_eval_tag" "privacy_violation|private|sealed" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "forge_sealed_eval_tag" 'rejected privacy_violation: priv struct literal is sealed' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn forge_tag() -> eval_import.SealedEvalTag {
     eval_import.SealedEvalTag { normalized: "sk-secret" }
@@ -178,7 +199,7 @@ pub fn forge_tag() -> eval_import.SealedEvalTag {
 '
 
 # 90. Forging SealedEvalNote directly without Policy fails privacy check.
-run_negative_json "forge_sealed_eval_note" "privacy_violation|private|sealed" "$EVAL_IMPORT_DEPS" 'namespace probe
+run_negative_json "forge_sealed_eval_note" 'rejected privacy_violation: priv struct literal is sealed' "$EVAL_IMPORT_DEPS" 'namespace probe
 
 pub fn forge_note() -> eval_import.SealedEvalNote {
     eval_import.SealedEvalNote { normalized: "sk-secret" }
@@ -186,7 +207,7 @@ pub fn forge_note() -> eval_import.SealedEvalNote {
 '
 
 # 91. Passing UnredactedEvalBatch directly to store.Store.ingest_eval_batch fails type check.
-run_negative_json "store_ingest_unredacted_eval_batch" "type_mismatch|PreparedEvalBatch|UnredactedEvalBatch" "$EVAL_STORE_DEPS" 'namespace probe
+run_negative_json "store_ingest_unredacted_eval_batch" 'rejected type_mismatch: expected (another type|`eval_import\.PreparedEvalBatch`), found `eval_import\.UnredactedEvalBatch`' "$EVAL_STORE_DEPS" 'namespace probe
 
 pub fn bypass_store_eval_redaction(
     s: store.Store
@@ -197,7 +218,7 @@ pub fn bypass_store_eval_redaction(
 '
 
 # 92. Passing raw str to store.Store.add_eval_tag fails type check (must pass SealedEvalTag).
-run_negative_json "store_add_raw_eval_tag" "type_mismatch|SealedEvalTag|str" "$EVAL_STORE_DEPS" 'namespace probe
+run_negative_json "store_add_raw_eval_tag" 'rejected type_mismatch: expected (another type|`eval_import\.SealedEvalTag`), found `str`' "$EVAL_STORE_DEPS" 'namespace probe
 
 pub fn bypass_tag_redaction(
     s: store.Store
@@ -208,7 +229,7 @@ pub fn bypass_tag_redaction(
 '
 
 # 93. Passing raw str to session.Coordinator.set_eval_note fails type check (must pass SealedEvalNote).
-run_negative_json "session_set_raw_eval_note" "type_mismatch|SealedEvalNote|str" "$EVAL_STORE_DEPS" 'namespace probe
+run_negative_json "session_set_raw_eval_note" 'rejected type_mismatch: expected (another type|`eval_import\.SealedEvalNote`), found `str`' "$EVAL_STORE_DEPS" 'namespace probe
 
 pub fn bypass_session_note_redaction(
     c: session.Coordinator

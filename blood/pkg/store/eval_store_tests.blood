@@ -6,8 +6,9 @@ priv fn test_ddl_dir_eval() -> str {
 
 test "evals store: ingest, idempotent re-ingest, partial update inheritance, annotations, and delete" {
     provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        let sip_key = std.crypto.SipKey.random()?
         let policy = redaction.Policy.default()?
-        let cfg_val = eval_import.decode_json_str_eval_value("{\"temp\":0.2}")?
+        let cfg_val = eval_import.decode_json_str_eval_value("{\"temp\":0.2}", sip_key)?
         let raw1 = eval_import.RawEvalBatch {
             evaluation: "math-bench"
             name: "run-1"
@@ -70,12 +71,40 @@ test "evals store: ingest, idempotent re-ingest, partial update inheritance, ann
             eval_import.UnredactedEvalBatch.wrap(raw1.clone())
             1_700_000_000_000_000_000u64
             redaction.IngestBudget.default()
+            sip_key
         )?
         let prep_dup = eval_import.prepare_eval_batch(
             policy
             eval_import.UnredactedEvalBatch.wrap(move raw1)
             1_700_000_000_000_000_000u64
             redaction.IngestBudget.default()
+            sip_key
+        )?
+        let raw_partial = eval_import.RawEvalBatch {
+            evaluation: "math-bench"
+            name: "run-1"
+            source: "generic"
+            source_eval_id: .Some("exp-1")
+            model: .Some("gpt-4")
+            observed_timestamp: 0u64
+            results: [
+                eval_import.RawResultInput {
+                    case_input: eval_import.RawCaseInput {
+                        source_case_id: .Some("case-2")
+                        input: .String("What is 3+3?")
+                        target: .String("6")
+                    }
+                    output: .String("6")
+                    status: .Some("passed")
+                }
+            ]
+        }
+        let prep_partial = eval_import.prepare_eval_batch(
+            policy
+            eval_import.UnredactedEvalBatch.wrap(move raw_partial)
+            1_700_000_000_000_000_500u64
+            redaction.IngestBudget.default()
+            sip_key
         )?
         let exp_uuid = prep1.experiment().id().to_uuid()
         let exp_target = eval_import.AnnotationTarget.new(.Experiment, "", exp_uuid)?
@@ -109,6 +138,17 @@ test "evals store: ingest, idempotent re-ingest, partial update inheritance, ann
             assert out_dup.written_records == 0u64
             assert out_dup.written_results == 0u64
             assert out_dup.skipped_unchanged == 1u64
+
+            // Partial update inherits stored observed_timestamp, config, and summary_grades!
+            let out_part = s.ingest_eval_batch(move prep_partial)?
+            assert out_part.written_records == 1u64
+            assert out_part.written_results == 1u64
+            assert store_query_u64(s, "select observed_timestamp from eval_experiments")? == .Some(1_700_000_000_000_000_000u64)
+            assert store_query_u64(s, "select count(*) from eval_results")? == .Some(2u64)
+            assert store_query_u64(s, "select count(*) from eval_grades")? == .Some(2u64)
+
+            // Deleting a non-existent experiment ID reports 0 deleted!
+            assert s.delete_eval_experiments(["00000000-0000-0000-0000-000000000099"])? == 0u64
 
             // Record container failure
             s.record_eval_container_failure(2u64)?

@@ -268,10 +268,11 @@ priv fn parse_column_chunk_uncomp(mut r: CompactReader) -> u64 fails { ImportErr
     uncomp
 }
 
-priv fn parse_row_group_uncomp(mut r: CompactReader, max_uncomp: u64) -> u64 fails { ImportError } {
+priv fn parse_row_group_uncomp(mut r: CompactReader, max_columns: u64, max_uncomp: u64) -> u64 fails { ImportError } {
     let last_id: i16 = 0i16
     let total_byte_size: i64 = 0i64
     let col_uncomp_sum: u64 = 0u64
+    let col_chunk_cap = if max_columns > 0u64 { max_columns * 4u64 } else { MAX_PARQUET_COLUMNS * 4u64 }
     loop {
         match cr_read_field_header(mut r, mut last_id)? {
             .None => break
@@ -281,7 +282,7 @@ priv fn parse_row_group_uncomp(mut r: CompactReader, max_uncomp: u64) -> u64 fai
                     if elem_ty != 12u8 {
                         fail ImportError.InvalidContainer { message: "parquet row_group.columns is not struct list" }
                     }
-                    if count > MAX_PARQUET_COLUMNS * 4u64 {
+                    if count > col_chunk_cap {
                         fail ImportError.InvalidContainer { message: "parquet row_group column count exceeds limit" }
                     }
                     for _ in 0u64..count {
@@ -578,7 +579,7 @@ pub fn validate_parquet_footer_bytes(
                         fail ImportError.InvalidContainer { message: "parquet row group count exceeds limit" }
                     }
                     for _ in 0u64..count {
-                        let rgu = parse_row_group_uncomp(mut r, max_uncompressed_bytes)?
+                        let rgu = parse_row_group_uncomp(mut r, max_columns, max_uncompressed_bytes)?
                         if max_uncompressed_bytes > 0u64 && (rgu > max_uncompressed_bytes || total_uncomp > max_uncompressed_bytes - rgu) {
                             fail ImportError.InvalidContainer { message: "parquet declared uncompressed bytes exceed limit" }
                         }
@@ -649,9 +650,35 @@ pub fn arrow_duration_to_eval_value(raw: i64, unit: ArrowDurationUnit, is_durati
     }
 }
 
-/// Decodes a Parquet VARIANT v1 `(metadata, value)` pair into an `EvalValue`,
-/// matching Go `variantToEvalValue` for `arrow.parquet.variant` columns.
-pub fn decode_parquet_variant_to_eval_value(meta: [u8], val: [u8]) -> EvalValue fails { ImportError } {
+pub const MAX_EVAL_VARIANT_NODES: u64 = 250_000u64
+pub const MAX_EVAL_VARIANT_DECODED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy)
+priv struct PvDecodeBudget {
+    remaining_nodes: u64
+    remaining_bytes: u64
+}
+
+priv fn pv_charge(mut budget: PvDecodeBudget, nodes: u64, bytes: u64) fails { ImportError } {
+    if nodes > budget.remaining_nodes {
+        fail ImportError.BudgetExceeded { message: "parquet variant decoded node budget exceeded" }
+    }
+    if bytes > budget.remaining_bytes {
+        fail ImportError.BudgetExceeded { message: "parquet variant decoded byte budget exceeded" }
+    }
+    budget.remaining_nodes -= nodes
+    budget.remaining_bytes -= bytes
+}
+
+/// Decodes a Parquet VARIANT v1 `(metadata, value)` pair into an `EvalValue` with explicit
+/// cumulative node and decoded-byte budgets (preventing shared-offset DAG exponential expansion).
+pub fn decode_parquet_variant_to_eval_value_bounded(
+    meta: [u8]
+    val: [u8]
+    max_nodes: u64
+    max_bytes: u64
+    sip_key: std.crypto.SipKey
+) -> EvalValue fails { ImportError } {
     if meta.len < 3u64 || val.len == 0u64 {
         fail ImportError.InvalidContainer { message: "truncated parquet variant column value" }
     }
@@ -662,12 +689,35 @@ pub fn decode_parquet_variant_to_eval_value(meta: [u8], val: [u8]) -> EvalValue 
     let off_sz: u64 = ((header >> 6u8) & 3u8).to_u64() + 1u64
     let dict_sz = pv_read_le_uint(meta, 1u64, off_sz)?
     let offs_start = 1u64 + off_sz
+    if offs_start > meta.len || dict_sz >= (meta.len - offs_start) / off_sz {
+        fail ImportError.InvalidContainer { message: "parquet variant metadata offsets truncated" }
+    }
     let offs_bytes = (dict_sz + 1u64) * off_sz
-    if offs_start > meta.len || offs_bytes > meta.len - offs_start {
+    if offs_bytes > meta.len - offs_start {
         fail ImportError.InvalidContainer { message: "parquet variant metadata offsets truncated" }
     }
     let str_start = offs_start + offs_bytes
-    pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, 0u64, 0u64)?
+    let budget = PvDecodeBudget {
+        remaining_nodes: max_nodes
+        remaining_bytes: max_bytes
+    }
+    pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, 0u64, 0u64, mut budget, sip_key)?
+}
+
+/// Decodes a Parquet VARIANT v1 `(metadata, value)` pair into an `EvalValue` under default
+/// node and byte budgets, matching Go `variantToEvalValue` for `arrow.parquet.variant` columns.
+pub fn decode_parquet_variant_to_eval_value(
+    meta: [u8]
+    val: [u8]
+    sip_key: std.crypto.SipKey
+) -> EvalValue fails { ImportError } {
+    decode_parquet_variant_to_eval_value_bounded(
+        meta
+        val
+        MAX_EVAL_VARIANT_NODES
+        MAX_EVAL_VARIANT_DECODED_BYTES
+        sip_key
+    )?
 }
 
 priv fn pv_read_le_uint(buf: [u8], pos: u64, width: u64) -> u64 fails { ImportError } {
@@ -704,6 +754,8 @@ priv fn pv_decode_val(
     val: [u8]
     pos: u64
     depth: u64
+    mut budget: PvDecodeBudget
+    sip_key: std.crypto.SipKey
 ) -> EvalValue fails { ImportError } {
     if depth > MAX_EVAL_VALUE_DEPTH {
         fail ImportError.BudgetExceeded { message: "parquet variant nesting depth exceeded" }
@@ -720,6 +772,7 @@ priv fn pv_decode_val(
         if slen > val.len - start {
             fail ImportError.InvalidContainer { message: "parquet variant short string truncated" }
         }
+        pv_charge(mut budget, 1u64, slen + 1u64)?
         let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
             std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "parquet variant short string invalid UTF-8" }
         }
@@ -727,24 +780,50 @@ priv fn pv_decode_val(
     }
     if basic == 0u8 {
         match vh {
-            0u8 => return .Null
-            1u8 => return .Bool(true)
-            2u8 => return .Bool(false)
+            0u8 => {
+                pv_charge(mut budget, 1u64, 4u64)?
+                return .Null
+            }
+            1u8 => {
+                pv_charge(mut budget, 1u64, 1u64)?
+                return .Bool(true)
+            }
+            2u8 => {
+                pv_charge(mut budget, 1u64, 1u64)?
+                return .Bool(false)
+            }
             3u8 => {
                 if pos + 1u64 >= val.len { fail ImportError.InvalidContainer { message: "truncated int8" } }
+                pv_charge(mut budget, 1u64, 8u64)?
                 return .Int64(val[pos + 1u64].to_i8().to_i64())
             }
-            4u8 => return .Int64(pv_read_le_uint(val, pos + 1u64, 2u64)?.to_u16().to_i16().to_i64())
-            5u8 => return .Int64(pv_read_le_uint(val, pos + 1u64, 4u64)?.to_u32().to_i32().to_i64())
-            6u8 => return .Int64(pv_read_le_uint(val, pos + 1u64, 8u64)?.to_i64())
-            7u8 => return .Float64(std.f64.from_bits(pv_read_le_uint(val, pos + 1u64, 8u64)?))
-            14u8 => return .Float64(std.f32.from_bits(pv_read_le_uint(val, pos + 1u64, 4u64)?.to_u32()).to_f64())
+            4u8 => {
+                pv_charge(mut budget, 1u64, 8u64)?
+                return .Int64(pv_read_le_uint(val, pos + 1u64, 2u64)?.to_u16().to_i16().to_i64())
+            }
+            5u8 => {
+                pv_charge(mut budget, 1u64, 8u64)?
+                return .Int64(pv_read_le_uint(val, pos + 1u64, 4u64)?.to_u32().to_i32().to_i64())
+            }
+            6u8 => {
+                pv_charge(mut budget, 1u64, 8u64)?
+                return .Int64(pv_read_le_uint(val, pos + 1u64, 8u64)?.to_i64())
+            }
+            7u8 => {
+                pv_charge(mut budget, 1u64, 8u64)?
+                return .Float64(std.f64.from_bits(pv_read_le_uint(val, pos + 1u64, 8u64)?))
+            }
+            14u8 => {
+                pv_charge(mut budget, 1u64, 8u64)?
+                return .Float64(std.f32.from_bits(pv_read_le_uint(val, pos + 1u64, 4u64)?.to_u32()).to_f64())
+            }
             15u8 => {
                 let blen = pv_read_le_uint(val, pos + 1u64, 4u64)?
                 let start = pos + 5u64
                 if start > val.len || blen > val.len - start {
                     fail ImportError.InvalidContainer { message: "truncated parquet variant binary" }
                 }
+                pv_charge(mut budget, 1u64, blen + 1u64)?
                 let out: Vec<u8> = Vec.with_capacity<u8>(blen)
                 out.push_bytes(val[start..(start + blen)])
                 return .Bytes(move out)
@@ -755,6 +834,7 @@ priv fn pv_decode_val(
                 if start > val.len || slen > val.len - start {
                     fail ImportError.InvalidContainer { message: "truncated parquet variant string" }
                 }
+                pv_charge(mut budget, 1u64, slen + 1u64)?
                 let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
                     std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "parquet variant string invalid UTF-8" }
                 }
@@ -764,13 +844,17 @@ priv fn pv_decode_val(
         }
     }
     if basic == 3u8 {
+        pv_charge(mut budget, 1u64, 8u64)?
         let eos: u64 = (vh & 0x03u8).to_u64() + 1u64
         let is_large = ((vh >> 2u8) & 1u8) != 0u8
         let cw: u64 = if is_large { 4u64 } else { 1u64 }
         let n = pv_read_le_uint(val, pos + 1u64, cw)?
         let ostart = pos + 1u64 + cw
+        if ostart > val.len || n >= (val.len - ostart) / eos {
+            fail ImportError.InvalidContainer { message: "parquet variant array offsets truncated" }
+        }
         let obytes = (n + 1u64) * eos
-        if ostart > val.len || obytes > val.len - ostart {
+        if obytes > val.len - ostart {
             fail ImportError.InvalidContainer { message: "parquet variant array offsets truncated" }
         }
         let dstart = ostart + obytes
@@ -778,28 +862,36 @@ priv fn pv_decode_val(
         if dstart > val.len || psize > val.len - dstart {
             fail ImportError.InvalidContainer { message: "parquet variant array data out of bounds" }
         }
-        let items: Vec<EvalValue> = Vec.with_capacity<EvalValue>(n)
+        if n > budget.remaining_nodes || n > budget.remaining_bytes {
+            fail ImportError.BudgetExceeded { message: "parquet variant array exceeds decoded budget" }
+        }
+        let init_cap = if n > 1024u64 { 1024u64 } else { n }
+        let items: Vec<EvalValue> = Vec.with_capacity<EvalValue>(init_cap)
         for i in 0u64..n {
             let eo = pv_read_le_uint(val, ostart + i * eos, eos)?
             if eo >= psize { fail ImportError.InvalidContainer { message: "parquet variant array element offset out of bounds" } }
-            items.push(pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, dstart + eo, depth + 1u64)?)
+            items.push(pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, dstart + eo, depth + 1u64, mut budget, sip_key)?)
         }
         return .Array(move items)
     }
     if basic == 2u8 {
+        pv_charge(mut budget, 1u64, 8u64)?
         let eos: u64 = (vh & 0x03u8).to_u64() + 1u64
         let id_sz: u64 = ((vh >> 2u8) & 0x03u8).to_u64() + 1u64
         let is_large = ((vh >> 4u8) & 1u8) != 0u8
         let cw: u64 = if is_large { 4u64 } else { 1u64 }
         let n = pv_read_le_uint(val, pos + 1u64, cw)?
         let id_start = pos + 1u64 + cw
-        let id_bytes = n * id_sz
-        if id_start > val.len || id_bytes > val.len - id_start {
+        if id_start > val.len || n > (val.len - id_start) / id_sz {
             fail ImportError.InvalidContainer { message: "parquet variant object ids truncated" }
         }
+        let id_bytes = n * id_sz
         let ostart = id_start + id_bytes
+        if ostart > val.len || n >= (val.len - ostart) / eos {
+            fail ImportError.InvalidContainer { message: "parquet variant object offsets truncated" }
+        }
         let obytes = (n + 1u64) * eos
-        if ostart > val.len || obytes > val.len - ostart {
+        if obytes > val.len - ostart {
             fail ImportError.InvalidContainer { message: "parquet variant object offsets truncated" }
         }
         let dstart = ostart + obytes
@@ -807,16 +899,20 @@ priv fn pv_decode_val(
         if dstart > val.len || psize > val.len - dstart {
             fail ImportError.InvalidContainer { message: "parquet variant object data out of bounds" }
         }
-        let entries: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(n)
+        if n > budget.remaining_nodes || n > budget.remaining_bytes {
+            fail ImportError.BudgetExceeded { message: "parquet variant object exceeds decoded budget" }
+        }
+        let builder = EvalMapBuilder.with_capacity(n, sip_key)
         for i in 0u64..n {
             let fid = pv_read_le_uint(val, id_start + i * id_sz, id_sz)?
             let fo = pv_read_le_uint(val, ostart + i * eos, eos)?
             if fo >= psize { fail ImportError.InvalidContainer { message: "parquet variant object field offset out of bounds" } }
             let fkey = pv_meta_key(meta, off_sz, dict_sz, offs_start, str_start, fid)?
-            let fval = pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, dstart + fo, depth + 1u64)?
-            eval_map_set(mut entries, fkey, move fval)
+            pv_charge(mut budget, 0u64, fkey.len() + 1u64)?
+            let fval = pv_decode_val(meta, off_sz, dict_sz, offs_start, str_start, val, dstart + fo, depth + 1u64, mut budget, sip_key)?
+            builder.set(fkey, move fval)
         }
-        return .Map(move entries)
+        return .Map(builder.finish())
     }
     fail ImportError.InvalidContainer { message: "invalid parquet variant basic type" }
 }

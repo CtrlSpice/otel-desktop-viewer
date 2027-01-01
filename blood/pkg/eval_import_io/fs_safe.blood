@@ -3,6 +3,7 @@ namespace eval_import_io
 pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000u64
 pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 134_217_728u64 // 128 MiB
 pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 536_870_912u64 // 512 MiB
+pub const MAX_SQLITE_FILE_BYTES: u64 = 536_870_912u64 // 512 MiB
 pub const MAX_HARBOR_VISITED_NODES: u64 = 50_000u64
 pub const MAX_HARBOR_ARTIFACT_BYTES: u64 = 67_108_864u64 // 64 MiB
 pub const MAX_HARBOR_REWARD_DETAILS_BYTES: u64 = 1_048_576u64 // 1 MiB
@@ -64,11 +65,91 @@ priv fn mod_time_nanos(ts: std.time.Timestamp) -> u64 {
     if ts.ns > 0i64 { ts.ns.to_u64() } else { 0u64 }
 }
 
-priv fn eval_io_sip_key() -> std.crypto.SipKey {
-    std.crypto.SipKey.from_bytes([
-        0x61u8, 0x2du8, 0x9eu8, 0x47u8, 0x13u8, 0x8bu8, 0x5cu8, 0x04u8,
-        0xd2u8, 0x79u8, 0x3au8, 0xf1u8, 0x48u8, 0x62u8, 0xc5u8, 0xe7u8,
-    ])
+/// Draws a fresh cryptographic SipHash key from the OS CSPRNG at the I/O boundary.
+priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { IoImportError } {
+    std.crypto.SipKey.random() catch {
+        e => fail io_container_err("generate random hash seed: ${e}")
+    }
+}
+
+priv fn hex_lower_16(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len * 2u64)
+    for i in 0u64..raw.len {
+        let b = raw[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u64) & 0xFu64))
+        out.push_byte(std.enc.hex_digit_lower(b & 0xFu64))
+    }
+    out.into_str_lossy()
+}
+
+/// Creates a fresh private `0700` staging directory under `/tmp` using 128 bits of CSPRNG entropy.
+priv fn create_private_stage_dir() -> str needs { std.sys.Fs, std.sys.Random } fails { IoImportError } {
+    for _attempt in 0u64..16u64 {
+        let rb = std.sys.Random.bytes(16u64) catch {
+            e => fail io_container_err("random staging dir name: ${e}")
+        }
+        let dir = "/tmp/blood_eval_stage_${hex_lower_16(rb.view_of())}"
+        match try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? } {
+            .Ok(_) => return dir
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue
+            .Err(e) => fail io_container_err("create private staging dir ${dir}: ${e}")
+        }
+    }
+    fail io_container_err("failed to allocate unique private staging directory")
+}
+
+/// Streams an already-opened, `fstat`-verified regular file descriptor in 64 KiB chunks into a
+/// brand-new `0600` (`O_CREAT|O_EXCL`) file inside a private staging directory, enforcing `max_bytes`
+/// during the copy without buffering the full file in RAM. Returns the open staged descriptor and
+/// exact copied byte count.
+priv fn stage_fd_to_private_file(
+    src_fd: std.os.Fd
+    dst_path: str
+    max_bytes: u64
+    label: str
+) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { IoImportError } {
+    let dst_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(dst_path)
+        .ReadWriteCreateNew
+        0o600u32
+    ) catch {
+        e => fail io_container_err("create staged file ${label}: ${e}")
+    }
+    let copy_res: Result<u64, IoImportError> = try {
+        let off: u64 = 0u64
+        loop {
+            let rem = max_bytes - off
+            let step: u64 = if rem == 0u64 {
+                1u64
+            } else if rem > 65_536u64 {
+                65_536u64
+            } else {
+                rem
+            }
+            let chunk = std.bytes.Bytes.with_capacity(step)
+            let n = std.sys.Fs.read_at(src_fd, off, step, mut chunk) catch {
+                e => fail io_container_err("read ${label} during staging: ${e}")
+            }
+            if n == 0u64 {
+                break
+            }
+            if rem == 0u64 || n > rem {
+                fail io_container_err("${label} exceeds ${max_bytes} bytes")
+            }
+            std.sys.Fs.write_all(dst_fd, chunk.view_of()) catch {
+                e => fail io_container_err("write staged ${label}: ${e}")
+            }
+            off += n
+        }
+        off
+    }
+    match copy_res {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move dst_fd)
+            fail e
+        }
+        .Ok(copied) => (move dst_fd, copied)
+    }
 }
 
 /// Validates path, rejects symlinks and non-regular files via `lstat` + `open(ReadNonBlockNoFollow)`
@@ -127,25 +208,31 @@ priv fn read_fd_slice_at(
     out.view_of().to_vec()
 }
 
+/// Reads the entire contents of an already-opened, `fstat`-verified descriptor bounded by `max_bytes`.
+priv fn read_open_fd_bounded(
+    fd: std.os.Fd
+    info: std.sys.Stat
+    label: str
+    max_bytes: u64
+) -> Vec<u8> needs { std.sys.Fs } fails { IoImportError } {
+    if info.len > max_bytes {
+        fail io_container_err("${label} exceeds ${max_bytes} bytes")
+    }
+    let data = read_fd_slice_at(fd, 0u64, max_bytes + 1u64)?
+    if data.len() > max_bytes {
+        fail io_container_err("${label} exceeds ${max_bytes} bytes")
+    }
+    data
+}
+
 /// Reads an entire regular file bounded by `max_bytes`, rejecting symlinks and oversized files.
 pub fn read_regular_file_bounded(
     raw_path: str
     max_bytes: u64
 ) -> (Vec<u8>, std.sys.Stat) needs { std.sys.Fs } fails { IoImportError } {
     let (fd, info, _abs) = open_regular_file(raw_path)?
-    if info.len > max_bytes {
-        std.sys.Fs.close_quiet(move fd)
-        fail io_container_err("${raw_path} exceeds ${max_bytes} bytes")
-    }
-    let data_res = try { read_fd_slice_at(fd, 0u64, max_bytes + 1u64)? }
-    std.sys.Fs.close_quiet(move fd)
-    let data = match data_res {
-        .Err(e) => fail e
-        .Ok(d) => move d
-    }
-    if data.len() > max_bytes {
-        fail io_container_err("${raw_path} exceeds ${max_bytes} bytes")
-    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = read_open_fd_bounded(fd, info, raw_path, max_bytes)?
     (move data, info)
 }
 
@@ -174,12 +261,8 @@ pub fn check_pre_detect_file_bounds(
         return
     }
     let (fd, _finfo, _abs) = open_regular_file(cleaned)?
-    let head_res = try { read_fd_slice_at(fd, 0u64, 32u64)? }
-    std.sys.Fs.close_quiet(move fd)
-    let head = match head_res {
-        .Err(e) => fail e
-        .Ok(h) => move h
-    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_fd_slice_at(fd, 0u64, 32u64)?
     if eval_import.has_sqlite_magic(head.view_of())
         || eval_import.has_parquet_magic(head.view_of())
         || eval_import.has_zip_magic(head.view_of())
@@ -189,10 +272,11 @@ pub fn check_pre_detect_file_bounds(
     fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
 }
 
-/// Exact port of Go `DetectPathFormat`.
+/// Exact port of Go `DetectPathFormat`, holding the `O_NOFOLLOW` descriptor directly into
+/// SQLite staging and JSON sniffing with zero path-reopen TOCTOU.
 pub fn detect_path_format(
     raw_path: str
-) -> eval_import.SourceFormat needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { IoImportError } {
+) -> eval_import.SourceFormat needs { std.sys.Fs, std.sys.Random } fails { IoImportError } {
     let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
     let info = std.sys.Fs.lstat(cleaned) catch {
         e => fail io_container_err("lstat ${cleaned}: ${e}")
@@ -207,6 +291,7 @@ pub fn detect_path_format(
         fail io_container_err("${cleaned} is not a regular file or directory")
     }
 
+    let sip_key = random_sip_key()?
     let ext = eval_import.lowercase_ext(cleaned)
     let (fd, finfo, abs_path) = open_regular_file(cleaned)?
     let head_res = try { read_fd_slice_at(fd, 0u64, 32u64)? }
@@ -218,57 +303,45 @@ pub fn detect_path_format(
         .Ok(h) => move h
     }
 
-    // 1. SQLite magic or explicit SQLite extension.
+    // 1. SQLite magic or explicit SQLite extension: stage directly from the open O_NOFOLLOW fd!
     if eval_import.has_sqlite_magic(head.view_of()) {
-        std.sys.Fs.close_quiet(move fd)
-        return detect_sqlite_format(abs_path)?
+        return detect_sqlite_format_from_fd(move fd, finfo, abs_path, sip_key)?
     }
+
+    defer std.sys.Fs.close_quiet(move fd)
     if ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" {
-        std.sys.Fs.close_quiet(move fd)
         fail io_container_err("${cleaned} does not have a valid SQLite header")
     }
 
     // 2. Parquet magic or explicit .parquet extension.
     if eval_import.has_parquet_magic(head.view_of()) || ext == ".parquet" {
-        std.sys.Fs.close_quiet(move fd)
         return .Parquet
     }
 
     // 3. Inspect .eval archive or ZIP magic.
     if ext == ".eval" || eval_import.has_zip_magic(head.view_of()) {
-        std.sys.Fs.close_quiet(move fd)
         return .InspectArchive
     }
 
-    // 4. Streaming JSON / JSONL inspection.
+    // 4. Streaming JSON / JSONL inspection on the exact open fd.
     if ext != ".jsonl" && ext != ".ndjson" && finfo.len > MAX_SINGLE_JSON_FILE_BYTES {
-        std.sys.Fs.close_quiet(move fd)
         fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
     }
 
-    // For JSONL/NDJSON read the first line bounded (64 MiB) + check for second line;
-    // for single JSON files read bounded up to MAX_SINGLE_JSON_FILE_BYTES.
     let cap: u64 = if ext == ".jsonl" || ext == ".ndjson" {
         MAX_JSONL_LINE_BYTES
     } else {
         MAX_SINGLE_JSON_FILE_BYTES
     }
-    let sniff_res: Result<eval_import.SourceFormat, IoImportError> = try {
-        if ext == ".jsonl" || ext == ".ndjson" {
-            let line = read_first_non_empty_jsonl_line(fd, MAX_JSONL_LINE_BYTES)?
-            eval_import.detect_json_bytes_format(line.view_of(), ext) catch { e => fail from_eval_err(e) }
-        } else {
-            let body = read_fd_slice_at(fd, 0u64, cap + 1u64)?
-            if body.len() > cap {
-                fail io_container_err("${raw_path} exceeds ${cap} bytes")
-            }
-            eval_import.detect_json_bytes_format(body.view_of(), ext) catch { e => fail from_eval_err(e) }
+    let fmt = if ext == ".jsonl" || ext == ".ndjson" {
+        let line = read_first_non_empty_jsonl_line(fd, MAX_JSONL_LINE_BYTES)?
+        eval_import.detect_json_bytes_format(line.view_of(), ext, sip_key) catch { e => fail from_eval_err(e) }
+    } else {
+        let body = read_fd_slice_at(fd, 0u64, cap + 1u64)?
+        if body.len() > cap {
+            fail io_container_err("${raw_path} exceeds ${cap} bytes")
         }
-    }
-    std.sys.Fs.close_quiet(move fd)
-    let fmt = match sniff_res {
-        .Err(e) => fail e
-        .Ok(f) => f
+        eval_import.detect_json_bytes_format(body.view_of(), ext, sip_key) catch { e => fail from_eval_err(e) }
     }
     if (fmt == .PromptfooJSON || fmt == .InspectJSON || fmt == .HarborFile) && finfo.len > MAX_SINGLE_JSON_FILE_BYTES {
         fail io_container_err("${raw_path} exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
@@ -296,13 +369,13 @@ priv fn read_first_non_empty_jsonl_line(
         } else {
             raw_line.view_of()
         }
-        let has_non_ws = false
-        for i in 0u64..slice.len {
+        let has_non_ws = for i in 0u64..slice.len {
             let c = slice[i]
             if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-                has_non_ws = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if has_non_ws {
             return slice.to_vec()

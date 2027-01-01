@@ -145,14 +145,12 @@ priv fn is_unicode_space(cp: u32) -> bool {
         || cp == 0x3000u32
 }
 
-priv fn lower_scalar_basic(cp: u32) -> u32 {
-    if cp >= 0x41u32 && cp <= 0x5Au32 {
-        return cp + 32u32
+priv fn lower_unicode_scalar(cp: u32) -> u32 {
+    if cp < 1_114_112u32 && (cp < 55_296u32 || cp > 57_343u32) {
+        std.text.lower_char(std.text.Char(cp))
+    } else {
+        cp
     }
-    if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) {
-        return cp + 32u32
-    }
-    cp
 }
 
 priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
@@ -225,7 +223,7 @@ pub fn normalize_eval_tag(raw: str) -> str fails { ImportError } {
             runes += 1u64
             need_space = false
         }
-        let lc = lower_scalar_basic(cp)
+        let lc = lower_unicode_scalar(cp)
         push_utf8_scalar(mut out, lc)
         runes += 1u64
         in_word = true

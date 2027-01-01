@@ -25,6 +25,7 @@ priv linear struct EvalBatchEmitter {
     coord: session.Coordinator
     policy: redaction.Policy
     budget: redaction.IngestBudget
+    sip_key: std.crypto.SipKey
     summary: ImportSummary
     seen_exp: std.SecureMap<ids.EntityUuid, bool>
     ingested_any: bool
@@ -34,11 +35,13 @@ priv fn new_eval_batch_emitter(
     move coord: session.Coordinator
     policy: redaction.Policy
     format: eval_import.SourceFormat
+    sip_key: std.crypto.SipKey
 ) -> EvalBatchEmitter {
     EvalBatchEmitter {
         coord: move coord
         policy: policy.clone()
         budget: redaction.IngestBudget.default()
+        sip_key: sip_key
         summary: ImportSummary {
             format: format
             experiment_ids: []
@@ -48,7 +51,7 @@ priv fn new_eval_batch_emitter(
             skipped_unchanged: 0u64
             rejected_results: 0u64
         }
-        seen_exp: std.SecureMap.with_key<ids.EntityUuid, bool>(eval_io_sip_key())
+        seen_exp: std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
         ingested_any: false
     }
 }
@@ -72,6 +75,7 @@ priv fn ingest_one_eval_batch(
         eval_import.UnredactedEvalBatch.wrap(move batch)
         now_ns
         em.budget
+        em.sip_key
     ) catch {
         e => {
             if !(e is .BudgetExceeded { .. }) {

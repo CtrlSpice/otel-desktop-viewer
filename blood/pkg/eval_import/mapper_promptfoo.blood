@@ -37,6 +37,7 @@ pub fn map_promptfoo_document(
     file_stem: str
     source_path: Option<str>
     observed_nanos: u64
+    sip_key: std.crypto.SipKey
 ) -> Vec<RawEvalBatch> fails { ImportError } {
     if !(doc is .Map(_)) {
         fail ImportError.InvalidContainer { message: "Promptfoo JSON root must be an object" }
@@ -60,7 +61,7 @@ pub fn map_promptfoo_document(
             result_items = move arr
             has_result_items = true
         } else {
-            let trows = extract_promptfoo_legacy_table_rows(results_container.field1("table"))
+            let trows = extract_promptfoo_legacy_table_rows(results_container.field1("table"), sip_key)
             if !trows.is_empty() {
                 result_items = move trows
                 has_result_items = true
@@ -71,7 +72,7 @@ pub fn map_promptfoo_document(
         result_items = move arr
         has_result_items = true
     } else {
-        let trows = extract_promptfoo_legacy_table_rows(doc.field1("table"))
+        let trows = extract_promptfoo_legacy_table_rows(doc.field1("table"), sip_key)
         if !trows.is_empty() {
             summary_obj = doc.clone()
             result_items = move trows
@@ -104,11 +105,11 @@ pub fn map_promptfoo_document(
     }
 
     let order: Vec<PromptfooGroupKey> = []
-    let group_idx: std.SecureMap<PromptfooGroupKey, u64> = std.SecureMap.with_key<PromptfooGroupKey, u64>(eval_sip_key())
+    let group_idx: std.SecureMap<PromptfooGroupKey, u64> = std.SecureMap.with_key<PromptfooGroupKey, u64>(sip_key)
     let groups: Vec<Vec<RawResultInput>> = []
 
     for idx in 0u64..result_items.len() {
-        let (key, res_input) = map_promptfoo_result_row(result_items.items.get(idx), idx, prompt_metas.view_of(), obs)
+        let (key, res_input) = map_promptfoo_result_row(result_items.items.get(idx), idx, prompt_metas.view_of(), obs, sip_key)
         match group_idx.get_cloned(key) {
             .Some(gidx) => groups[gidx].push(move res_input)
             .None => {
@@ -122,7 +123,7 @@ pub fn map_promptfoo_document(
     }
 
     build_promptfoo_grouped_batches(
-        evaluation, eval_id, source_path, config, meta_val, obs, created_nanos, prompt_metas.view_of(), planned_cases, order, move groups
+        evaluation, eval_id, source_path, config, meta_val, obs, created_nanos, prompt_metas.view_of(), planned_cases, order, move groups, sip_key
     )
 }
 
@@ -176,6 +177,7 @@ pub fn map_promptfoo_result_row(
     default_ordinal: u64
     prompt_metas: [PromptfooPromptMeta]
     default_obs: u64
+    sip_key: std.crypto.SipKey
 ) -> (PromptfooGroupKey, RawResultInput) {
     if !(row is .Map(_)) {
         return (
@@ -294,8 +296,8 @@ pub fn map_promptfoo_result_row(
         .Some("completed")
     }
 
-    let grades = extract_promptfoo_grades(row)
-    let steps = extract_promptfoo_steps(resp, row)
+    let grades = extract_promptfoo_grades(row, sip_key)
+    let steps = extract_promptfoo_steps(resp, row, sip_key)
 
     let row_meta = row.field1("metadata")
     let resp_meta = resp.field1("metadata")
@@ -388,7 +390,7 @@ pub fn map_promptfoo_result_row(
     )
 }
 
-priv fn extract_promptfoo_grades(row: EvalValue) -> Vec<RawGradeInput> {
+priv fn extract_promptfoo_grades(row: EvalValue, sip_key: std.crypto.SipKey) -> Vec<RawGradeInput> {
     let grades: Vec<RawGradeInput> = []
     let grading = row.field(["gradingResult", "grading_result"])
     let top_score = opt_float64(first_recorded([grading.non_null_field1("score"), row.non_null_field1("score")]))
@@ -417,7 +419,7 @@ priv fn extract_promptfoo_grades(row: EvalValue) -> Vec<RawGradeInput> {
         })
     }
 
-    let emitted: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    let emitted: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     if grading.field1("componentResults").as_array() is .Some(comps) {
         for idx in 0u64..comps.len() {
             let comp: view EvalValue = comps.items.get(idx)
@@ -460,7 +462,7 @@ priv fn extract_promptfoo_grades(row: EvalValue) -> Vec<RawGradeInput> {
     grades
 }
 
-priv fn extract_promptfoo_steps(resp: EvalValue, row: EvalValue) -> Vec<RawStepInput> {
+priv fn extract_promptfoo_steps(resp: EvalValue, row: EvalValue, sip_key: std.crypto.SipKey) -> Vec<RawStepInput> {
     let raw_calls_val = first_recorded([
         resp.field(["toolCalls", "tool_calls", "functionCall"]),
         row.field(["toolCalls", "tool_calls"]),
@@ -497,8 +499,8 @@ priv fn extract_promptfoo_steps(resp: EvalValue, row: EvalValue) -> Vec<RawStepI
     }
 
     let has_assistant_tool_calls = false
-    let tool_outputs: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(eval_sip_key())
-    let tool_errors: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_sip_key())
+    let tool_outputs: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(sip_key)
+    let tool_errors: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
     for i in 0u64..turns.len() {
         let msg: view EvalValue = turns.items.get(i)
         if !(msg is .Map(_)) { continue }
@@ -770,7 +772,7 @@ pub fn extract_promptfoo_metadata(doc: EvalValue, summary: EvalValue) -> EvalVal
     if entries.is_empty() { .Unrecorded } else { .Map(move entries) }
 }
 
-priv fn extract_promptfoo_legacy_table_rows(table_val: EvalValue) -> Vec<EvalValue> {
+priv fn extract_promptfoo_legacy_table_rows(table_val: EvalValue, sip_key: std.crypto.SipKey) -> Vec<EvalValue> {
     if !(table_val is .Map(_)) { return [] }
     let head = table_val.field1("head")
     let prompts = head.field1("prompts").as_array() ?? []
@@ -780,7 +782,7 @@ priv fn extract_promptfoo_legacy_table_rows(table_val: EvalValue) -> Vec<EvalVal
     for test_idx in 0u64..body.len() {
         let body_row: view EvalValue = body.items.get(test_idx)
         let .Some(outputs) = body_row.field1("outputs").as_array() else { continue }
-        let vars_entries: Vec<EvalMapEntry> = []
+        let vars_builder = EvalMapBuilder.new(sip_key)
         if body_row.field1("vars").as_array() is .Some(var_vals) {
             for v_idx in 0u64..var_vals.len() {
                 let k: str = if v_idx < var_names.len() {
@@ -788,9 +790,10 @@ priv fn extract_promptfoo_legacy_table_rows(table_val: EvalValue) -> Vec<EvalVal
                 } else {
                     "var_${v_idx}"
                 }
-                eval_map_set(mut vars_entries, k, var_vals.items.get(v_idx).clone())
+                vars_builder.set(k, var_vals.items.get(v_idx).clone())
             }
         }
+        let vars_entries = vars_builder.finish()
         for p_idx in 0u64..outputs.len() {
             let cell: view EvalValue = outputs.items.get(p_idx)
             let .Some(row_entries) = cell.as_map() else { continue }
@@ -903,8 +906,9 @@ pub fn build_promptfoo_grouped_batches(
     planned_cases: Vec<RawCaseInput>
     order: Vec<PromptfooGroupKey>
     move groups: Vec<Vec<RawResultInput>>
+    sip_key: std.crypto.SipKey
 ) -> Vec<RawEvalBatch> {
-    let providers: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_sip_key())
+    let providers: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     let distinct_providers: u64 = 0u64
     for i in 0u64..order.len() {
         let m: view str = order.items.get(i).model

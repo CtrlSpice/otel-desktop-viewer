@@ -177,7 +177,7 @@ priv fn is_evals_mutation_args(args: [str]) -> bool {
     while i < args.len {
         let a = args[i]
         if a == "--db" || a == "--sessions-dir" || a == "--ddl-dir" || a == "--policy"
-            || a == "--self-telemetry-endpoint" || a == "--dataset" || a == "--run"
+            || a == "--self-telemetry-endpoint" || a == "--dataset" || a == "--evaluation" || a == "--run"
             || a == "--run-id" || a == "--case" || a == "--case-id" || a == "--step-id"
             || a == "--kind" || a == "--limit" || a == "--format"
         {
@@ -388,7 +388,10 @@ pub fn run_evals_mutation_capture(
             }
         } else {
             match try { coord.delete_eval_experiments(run_ids.view_of())? } {
-                .Ok(gen) => (0u8, "{\"deleted\":true,\"count\":${run_ids.len()},\"commitGen\":${gen.value()}}", "")
+                .Ok((deleted_count, gen)) => {
+                    let deleted_str = if deleted_count > 0u64 { "true" } else { "false" }
+                    (0u8, "{\"deleted\":${deleted_str},\"count\":${deleted_count},\"commitGen\":${gen.value()}}", "")
+                }
                 .Err(e) => (1u8, "", "error: delete eval experiments failed: ${e}")
             }
         }

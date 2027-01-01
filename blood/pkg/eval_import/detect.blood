@@ -114,9 +114,9 @@ pub fn derive_display_stem(path: str) -> str {
 }
 
 /// Normalizes and validates an archive entry path against traversal, absolute paths,
-/// backslashes, Windows drive letters, NUL bytes, and empty segments.
-/// Exact parity with Go `sanitizeArchiveEntryPath`.
-pub fn sanitize_archive_entry_path(raw: str) -> str fails { ImportError } {
+/// backslashes, Windows drive letters, NUL bytes, and `.` / empty segments.
+/// Exact parity with Go `sanitizeArchiveEntryPath` (`containers.go:136-159`).
+pub fn sanitize_archive_entry_path_kind(raw: str, is_dir: bool) -> str fails { ImportError } {
     if raw.is_empty() {
         fail ImportError.InvalidContainer { message: "empty archive entry path" }
     }
@@ -133,22 +133,29 @@ pub fn sanitize_archive_entry_path(raw: str) -> str fails { ImportError } {
     if b.len >= 2u64 && b[1] == ':' {
         fail ImportError.InvalidContainer { message: "drive-prefixed archive entry path is not allowed" }
     }
+    let work: str = if is_dir && raw.ends_with("/") {
+        raw[0u64..(b.len - 1u64)].clone()
+    } else {
+        raw.clone()
+    }
+    if work.is_empty() {
+        fail ImportError.InvalidContainer { message: "unsafe archive directory path" }
+    }
+    let wb: [u8] = work
     let segs: Vec<str> = []
     let start: u64 = 0u64
-    for i in 0u64..(b.len + 1u64) {
-        if i == b.len || b[i] == '/' {
-            let seg = raw[start..i]
-            if seg == ".." {
-                fail ImportError.InvalidContainer { message: "archive entry path traversal is not allowed" }
+    for i in 0u64..(wb.len + 1u64) {
+        if i == wb.len || wb[i] == '/' {
+            let seg = work[start..i]
+            if seg.is_empty() || seg == "." || seg == ".." {
+                fail ImportError.InvalidContainer { message: "unsafe archive entry path" }
             }
-            if !seg.is_empty() && seg != "." {
-                segs.push(seg.clone())
-            }
+            segs.push(seg.clone())
             start = i + 1u64
         }
     }
     if segs.is_empty() {
-        return ""
+        fail ImportError.InvalidContainer { message: "unsafe archive entry path" }
     }
     let out: str = ""
     for i in 0u64..segs.len() {
@@ -160,17 +167,62 @@ pub fn sanitize_archive_entry_path(raw: str) -> str fails { ImportError } {
     out
 }
 
-/// Validates a relative Harbor subagent trajectory reference (`subagent_trajectory_ref`).
+pub fn sanitize_archive_entry_path(raw: str) -> str fails { ImportError } {
+    sanitize_archive_entry_path_kind(raw, false)?
+}
+
+/// Validates and normalizes a relative Harbor subagent trajectory reference (`subagent_trajectory_ref`),
+/// matching Go `sanitizeHarborSubagentRelPath` (`containers.go:1222`).
 pub fn sanitize_harbor_subagent_rel_path(raw: str) -> str fails { ImportError } {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
         fail ImportError.InvalidContainer { message: "empty subagent trajectory path" }
     }
-    let clean = sanitize_archive_entry_path(trimmed)?
-    if clean.is_empty() {
+    let tb: [u8] = trimmed
+    for i in 0u64..tb.len {
+        if tb[i] == 0u8 {
+            fail ImportError.InvalidContainer { message: "unsafe subagent trajectory path" }
+        }
+    }
+    if tb[0] == '/' || tb[0] == '\\' {
+        fail ImportError.InvalidContainer { message: "absolute subagent trajectory path is not allowed" }
+    }
+    if tb.len >= 2u64 && tb[1] == ':' {
+        fail ImportError.InvalidContainer { message: "drive-prefixed subagent trajectory path is not allowed" }
+    }
+    let slashed = trimmed.replace("\\", "/")
+    let sb: [u8] = slashed
+    let segs: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..(sb.len + 1u64) {
+        if i == sb.len || sb[i] == '/' {
+            let seg = slashed[start..i]
+            if seg == ".." {
+                if segs.is_empty() {
+                    fail ImportError.InvalidContainer { message: "subagent trajectory path traversal is not allowed" }
+                }
+                let _ = segs.pop() catch { _ => fail ImportError.InvalidContainer { message: "subagent trajectory path traversal is not allowed" } }
+            } else if !seg.is_empty() && seg != "." {
+                segs.push(seg.clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if segs.is_empty() {
         fail ImportError.InvalidContainer { message: "empty subagent trajectory path" }
     }
-    clean
+    let out: str = ""
+    for i in 0u64..segs.len() {
+        let seg = segs.items.get(i)
+        if seg.starts_with(".") {
+            fail ImportError.InvalidContainer { message: "hidden segment in subagent trajectory path is not allowed" }
+        }
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(seg)
+    }
+    out
 }
 
 /// Rejects NUL bytes, `file:` URI schemes, and `?` query strings on input file paths,
@@ -229,8 +281,7 @@ priv struct JsonObjSummary {
     schema_version_upper: str
 }
 
-priv fn new_json_obj_summary() -> JsonObjSummary {
-    let k = eval_sip_key()
+priv fn new_json_obj_summary(k: std.crypto.SipKey) -> JsonObjSummary {
     JsonObjSummary {
         has_otlp_wrapper: false
         fields: std.SecureMap.with_key<str, JsonFieldShape>(k)
@@ -322,11 +373,12 @@ priv fn scan_shallow_non_null(
 priv fn scan_json_obj_summary(
     mut p: std.json.Pull
     stop_on_otlp: bool
+    sip_key: std.crypto.SipKey
 ) -> JsonObjSummary fails { ImportError } {
     p.enter_object() catch {
         e => fail ImportError.InvalidContainer { message: "invalid JSON object: ${e.format()}" }
     }
-    let s = new_json_obj_summary()
+    let s = new_json_obj_summary(sip_key)
     let scratch = std.bytes.Bytes.new()
     loop {
         let next_k = p.next_field_key_bytes(mut scratch) catch {
@@ -573,7 +625,7 @@ pub fn peek_json_root_is_array(raw: [u8]) -> bool fails { ImportError } {
 
 /// Classifies a JSON or JSONL byte buffer into its exact Go `SourceFormat`.
 /// Exact parity with Go `detectJSONStreamFormatBounded`.
-pub fn detect_json_bytes_format(raw: [u8], ext: str) -> SourceFormat fails { ImportError } {
+pub fn detect_json_bytes_format(raw: [u8], ext: str, sip_key: std.crypto.SipKey) -> SourceFormat fails { ImportError } {
     let body = strip_utf8_bom(raw)
     let p = std.json.Pull.new(body)
     let root_kind = p.peek_kind() catch {
@@ -621,7 +673,7 @@ pub fn detect_json_bytes_format(raw: [u8], ext: str) -> SourceFormat fails { Imp
                         }
                         return .UnknownJSON
                     }
-                    let elem_sum = scan_json_obj_summary(mut p, false)?
+                    let elem_sum = scan_json_obj_summary(mut p, false, sip_key)?
                     if !elem_sum.has_otlp_wrapper
                         && (looks_like_generic_eval_summary(elem_sum)
                             || looks_like_promptfoo_row_summary(elem_sum)
@@ -651,7 +703,7 @@ pub fn detect_json_bytes_format(raw: [u8], ext: str) -> SourceFormat fails { Imp
             }
         }
         .Object => {
-            let summary = scan_json_obj_summary(mut p, true)?
+            let summary = scan_json_obj_summary(mut p, true, sip_key)?
             if summary.has_otlp_wrapper {
                 return .Otlp
             }

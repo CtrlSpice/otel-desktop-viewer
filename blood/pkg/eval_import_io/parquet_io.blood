@@ -7,10 +7,21 @@ priv fn read_le32(b: [u8], at: u64) -> u32 {
         | (b[at + 3u64].to_u32() << 24u32)
 }
 
+/// Overflow-safe Euclidean floor division for any `i64` dividend and divisor `d > 0` (`d >= 2`).
+priv fn div_mod_floor_i64(v: i64, d: i64) -> (i64, u64) {
+    let q = v / d
+    let r = v % d
+    if r < 0i64 {
+        (q - 1i64, (r + d).to_u64())
+    } else {
+        (q, r.to_u64())
+    }
+}
+
 priv fn civil_from_days(z_in: i64) -> (i64, u64, u64) {
+    // Caller supplies days from i32 or i64 seconds / 86400 (|z_in| <= 1.07e14 << i64::MAX).
     let z = z_in + 719_468i64
-    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
-    let doe = (z - era * 146_097i64).to_u64()
+    let (era, doe) = div_mod_floor_i64(z, 146_097i64)
     let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
     let y = yoe.to_i64() + era * 400i64
     let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
@@ -29,7 +40,7 @@ priv fn push_pad2(mut s: str, n: u64) {
 priv fn push_pad4_year(mut s: str, y: i64) {
     if y < 0i64 {
         s.push("-")
-        let ay = (-y).to_u64()
+        let ay: u64 = if y == std.i64.MIN { 9_223_372_036_854_775_808u64 } else { (-y).to_u64() }
         if ay < 1000u64 { s.push("0") }
         if ay < 100u64 { s.push("0") }
         if ay < 10u64 { s.push("0") }
@@ -55,8 +66,7 @@ priv fn format_date_days_iso(days: i32) -> str {
 }
 
 priv fn format_unix_ns_rfc3339(sec_in: i64, nsec_in: u64) -> str {
-    let days = if sec_in >= 0i64 { sec_in / 86_400i64 } else { (sec_in - 86_399i64) / 86_400i64 }
-    let rem = (sec_in - days * 86_400i64).to_u64()
+    let (days, rem) = div_mod_floor_i64(sec_in, 86_400i64)
     let hour = rem / 3600u64
     let minute = (rem % 3600u64) / 60u64
     let second = rem % 60u64
@@ -75,7 +85,6 @@ priv fn format_unix_ns_rfc3339(sec_in: i64, nsec_in: u64) -> str {
     push_pad2(mut out, second)
     if nsec_in > 0u64 {
         out.push(".")
-        let frac: str = ""
         let tmp = nsec_in
         let digits: [u8; 9] = [0u8; 9]
         for idx in 0u64..9u64 {
@@ -90,9 +99,7 @@ priv fn format_unix_ns_rfc3339(sec_in: i64, nsec_in: u64) -> str {
         for idx in 0u64..end_len {
             bytes.push_byte(digits[idx])
         }
-        let fstr = bytes.into_str_lossy()
-        frac.push(fstr)
-        out.push(frac)
+        out.push(bytes.into_str_lossy())
     }
     out.push("Z")
     out
@@ -110,19 +117,16 @@ priv fn nested_to_eval_value(v: duckdb_sys.NestedValue) -> eval_import.EvalValue
         .DateDays(d) => .String(format_date_days_iso(d))
         .TimestampS(s) => .String(format_unix_ns_rfc3339(s, 0u64))
         .TimestampMs(ms) => {
-            let sec = if ms >= 0i64 { ms / 1_000i64 } else { (ms - 999i64) / 1_000i64 }
-            let sub = (ms - sec * 1_000i64).to_u64() * 1_000_000u64
-            .String(format_unix_ns_rfc3339(sec, sub))
+            let (sec, rem) = div_mod_floor_i64(ms, 1_000i64)
+            .String(format_unix_ns_rfc3339(sec, rem * 1_000_000u64))
         }
         .TimestampUs(us) => {
-            let sec = if us >= 0i64 { us / 1_000_000i64 } else { (us - 999_999i64) / 1_000_000i64 }
-            let sub = (us - sec * 1_000_000i64).to_u64() * 1_000u64
-            .String(format_unix_ns_rfc3339(sec, sub))
+            let (sec, rem) = div_mod_floor_i64(us, 1_000_000i64)
+            .String(format_unix_ns_rfc3339(sec, rem * 1_000u64))
         }
         .TimestampNs(ns) => {
-            let sec = if ns >= 0i64 { ns / 1_000_000_000i64 } else { (ns - 999_999_999i64) / 1_000_000_000i64 }
-            let sub = (ns - sec * 1_000_000_000i64).to_u64()
-            .String(format_unix_ns_rfc3339(sec, sub))
+            let (sec, rem) = div_mod_floor_i64(ns, 1_000_000_000i64)
+            .String(format_unix_ns_rfc3339(sec, rem))
         }
         .List(items) => {
             let out: Vec<eval_import.EvalValue> = Vec.with_capacity<eval_import.EvalValue>(items.len())
@@ -162,6 +166,9 @@ priv fn convert_parquet_cell(
     col_name: str
     cell: duckdb_sys.NestedValue
     meta: Option<eval_import.ParquetColumnMeta>
+    mut used_bytes: u64
+    max_decoded_bytes: u64
+    sip_key: std.crypto.SipKey
 ) -> eval_import.EvalValue fails { IoImportError } {
     if cell is .Null {
         return .Null
@@ -171,9 +178,21 @@ priv fn convert_parquet_cell(
             if cell is .Struct(fields) {
                 if fields.len() >= 2u64 {
                     if (fields.items.get(0u64).value is .Blob(mb)) && (fields.items.get(1u64).value is .Blob(vb)) {
-                        return eval_import.decode_parquet_variant_to_eval_value(mb.view_of(), vb.view_of()) catch {
-                            e => fail from_eval_err(e)
+                        let rem = if used_bytes >= max_decoded_bytes { 0u64 } else { max_decoded_bytes - used_bytes }
+                        let vcap = if rem < eval_import.MAX_EVAL_VARIANT_DECODED_BYTES { rem } else { eval_import.MAX_EVAL_VARIANT_DECODED_BYTES }
+                        let val = eval_import.decode_parquet_variant_to_eval_value_bounded(
+                            mb.view_of()
+                            vb.view_of()
+                            eval_import.MAX_EVAL_VARIANT_NODES
+                            vcap
+                            sip_key
+                        ) catch { e => fail from_eval_err(e) }
+                        let approx = val.approx_decoded_bytes()
+                        if approx > max_decoded_bytes || used_bytes > max_decoded_bytes - approx {
+                            fail IoImportError.BudgetExceeded { message: "parquet variant expansion exceeds decoded byte limit" }
                         }
+                        used_bytes += approx
+                        return val
                     }
                 }
             }
@@ -241,104 +260,75 @@ priv fn sql_escape_single_quotes(s: str) -> str {
     s.replace("'", "''")
 }
 
-priv fn path_has_glob_meta(p: str) -> bool {
-    let b: [u8] = p
-    for i in 0u64..b.len {
-        let c = b[i]
-        if c == '*' || c == '?' || c == '[' || c == ']' {
-            return true
-        }
-    }
-    false
-}
-
-priv fn copy_fd_to_temp_parquet(
+priv fn validate_staged_parquet_fd(
     fd: std.os.Fd
-    total_len: u64
-) -> str needs { std.sys.Fs, std.sys.Random } fails { IoImportError } {
-    if total_len > MAX_PARQUET_UNCOMPRESSED_BYTES {
-        fail io_container_err("parquet file size ${total_len} exceeds limit")
+    file_len: u64
+) -> eval_import.ParquetBoundsReport needs { std.sys.Fs } fails { IoImportError } {
+    if file_len < 12u64 {
+        fail io_container_err("invalid parquet file: file shorter than 12 bytes")
     }
-    let rb = std.sys.Random.bytes(8u64) catch {
-        e => fail io_container_err("random temp parquet name: ${e}")
+    let head4 = read_fd_slice_at(fd, 0u64, 4u64)?
+    let has_leading = eval_import.has_parquet_magic(head4.view_of())
+    let tail8 = read_fd_slice_at(fd, file_len - 8u64, 8u64)?
+    if tail8.len() != 8u64 {
+        fail io_container_err("invalid parquet file: failed to read 8-byte trailer")
     }
-    let rnd: u64 = 0u64
-    for i in 0u64..rb.len() {
-        rnd = (rnd << 8u64) | rb.items.get(i).to_u64()
+    if !eval_import.has_parquet_magic(tail8.view_of()[4u64..8u64]) {
+        fail io_container_err("invalid parquet file: missing trailing PAR1 magic")
     }
-    let tmp_path = "/tmp/blood_eval_pq_${rnd}.parquet"
-    let data = read_fd_slice_at(fd, 0u64, total_len)?
-    std.sys.Fs.write(tmp_path, data) catch {
-        e => fail io_container_err("stage temp parquet file: ${e}")
+    let footer_len_u32 = read_le32(tail8.view_of(), 0u64)
+    if (footer_len_u32 & 0x8000_0000u32) != 0u32 {
+        fail io_container_err("invalid parquet file: negative footer length")
     }
-    tmp_path
+    let footer_len = footer_len_u32.to_u64()
+    if footer_len == 0u64 || footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12u64 > file_len {
+        fail io_container_err("invalid parquet file: footer length ${footer_len} out of bounds")
+    }
+    let footer_and_tail = read_fd_slice_at(fd, file_len - 8u64 - footer_len, footer_len + 8u64)?
+    eval_import.validate_parquet_footer_bytes(
+        footer_and_tail.view_of()
+        has_leading
+        MAX_PARQUET_COLUMNS
+        MAX_PARQUET_UNCOMPRESSED_BYTES
+    ) catch { e => fail from_eval_err(e) }
 }
 
-/// Validates a Parquet file footer via pure Thrift Compact Protocol bounds checking,
-/// then streams rows through an isolated in-memory DuckDB `ChunkStream` enforcing cumulative
-/// decoded-byte caps (matching Go `streamGenericParquet` + `containers_hardening_test.go`).
+/// Validates a Parquet file by streaming from its `O_NOFOLLOW` descriptor into a private `0700`
+/// staging directory (`0600` file), validating PAR1 magic + Thrift FileMetaData on that exact staged
+/// descriptor, and streaming rows through a hardened isolated in-memory DuckDB `ChunkStream`
+/// enforcing cumulative decoded-byte caps (zero TOCTOU, zero globbing, bounded memory/threads).
 priv fn stream_generic_parquet(
     mut em: EvalBatchEmitter
     raw_path: str
     file_stem: str
     source_path: Option<str>
 ) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
-    let (fd, info, abs_path) = open_regular_file(raw_path)?
-    let obs = mod_time_nanos(info.modified)
+    let sip_key = em.sip_key
+    let stage_dir = create_private_stage_dir()?
+    defer { let _ = try { std.sys.Fs.remove_tree(stage_dir)? } }
+    let staged_path = std.path.join(stage_dir, "input.parquet")
 
-    // Step 1: Validate PAR1 magic and Thrift FileMetaData BEFORE DuckDB touches the file.
-    // Also stage a glob-free temporary copy from the verified O_NOFOLLOW fd when the path
-    // contains glob metacharacters (`*`, `?`, `[`, `]`) so DuckDB reads only this exact file.
-    let staged_tmp: Option<str> = .None
-    let bounds_res: Result<eval_import.ParquetBoundsReport, IoImportError> = try {
+    let (bounds, obs): (eval_import.ParquetBoundsReport, u64) = {
+        let (src_fd, info, _abs_path) = open_regular_file(raw_path)?
+        defer std.sys.Fs.close_quiet(move src_fd)
         if info.len < 12u64 {
             fail io_container_err("invalid parquet file: file shorter than 12 bytes")
         }
-        let head4 = read_fd_slice_at(fd, 0u64, 4u64)?
-        let has_leading = eval_import.has_parquet_magic(head4.view_of())
-        let tail8 = read_fd_slice_at(fd, info.len - 8u64, 8u64)?
-        if tail8.len() != 8u64 {
-            fail io_container_err("invalid parquet file: failed to read 8-byte trailer")
+        if info.len > MAX_PARQUET_UNCOMPRESSED_BYTES {
+            fail io_container_err("parquet file size ${info.len} exceeds limit")
         }
-        if !eval_import.has_parquet_magic(tail8.view_of()[4u64..8u64]) {
-            fail io_container_err("invalid parquet file: missing trailing PAR1 magic")
-        }
-        let footer_len_u32 = read_le32(tail8.view_of(), 0u64)
-        // Guard against signed negative 32-bit footer length or huge footer exceeding file size.
-        if (footer_len_u32 & 0x8000_0000u32) != 0u32 {
-            fail io_container_err("invalid parquet file: negative footer length")
-        }
-        let footer_len = footer_len_u32.to_u64()
-        if footer_len == 0u64 || footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12u64 > info.len {
-            fail io_container_err("invalid parquet file: footer length ${footer_len} out of bounds")
-        }
-        let footer_and_tail = read_fd_slice_at(fd, info.len - 8u64 - footer_len, footer_len + 8u64)?
-        let report = eval_import.validate_parquet_footer_bytes(
-            footer_and_tail.view_of()
-            has_leading
-            MAX_PARQUET_COLUMNS
+        let (staged_fd, copied_len) = stage_fd_to_private_file(
+            src_fd
+            staged_path
             MAX_PARQUET_UNCOMPRESSED_BYTES
-        ) catch { e => fail from_eval_err(e) }
-        if path_has_glob_meta(abs_path) {
-            staged_tmp = .Some(copy_fd_to_temp_parquet(fd, info.len)?)
-        }
-        report
-    }
-    std.sys.Fs.close_quiet(move fd)
-    let bounds = match bounds_res {
-        .Err(e) => {
-            if staged_tmp is .Some(tp) { let _ = try { std.sys.Fs.remove(tp)? } }
-            fail e
-        }
-        .Ok(b) => move b
+            "parquet file"
+        )?
+        defer std.sys.Fs.close_quiet(move staged_fd)
+        let report = validate_staged_parquet_fd(staged_fd, copied_len)?
+        (move report, mod_time_nanos(info.modified))
     }
 
-    let read_path = match staged_tmp {
-        .Some(tp) => tp.clone()
-        .None => abs_path.clone()
-    }
-
-    let meta_by_name: std.SecureMap<str, eval_import.ParquetColumnMeta> = std.SecureMap.with_key<str, eval_import.ParquetColumnMeta>(eval_io_sip_key())
+    let meta_by_name: std.SecureMap<str, eval_import.ParquetColumnMeta> = std.SecureMap.with_key<str, eval_import.ParquetColumnMeta>(sip_key)
     for i in 0u64..bounds.column_metas.len() {
         let cm = bounds.column_metas.items.get(i)
         meta_by_name.insert(cm.name.clone(), cm.clone())
@@ -356,96 +346,89 @@ priv fn stream_generic_parquet(
         prompt_variant: ""
     }
 
-    // Step 2: Open an isolated in-memory DuckDB instance (never touching store DB) and stream chunks.
+    // Open an isolated, resource-bounded in-memory DuckDB instance pointing ONLY at the private staged copy.
     let db = duckdb_sys.Database.open_memory() catch {
-        e => {
-            if staged_tmp is .Some(tp) { let _ = try { std.sys.Fs.remove(tp)? } }
-            fail io_container_err("open isolated parquet DuckDB: ${e.message}")
-        }
+        e => fail io_container_err("open isolated parquet DuckDB: ${e.message}")
     }
-    let conn_res = try { duckdb_sys.Connection.connect(db)? }
-    let conn = match conn_res {
-        .Err(e) => {
-            duckdb_sys.Database.close(move db)
-            if staged_tmp is .Some(tp) { let _ = try { std.sys.Fs.remove(tp)? } }
-            fail io_container_err("connect isolated parquet DuckDB: ${e.message}")
-        }
-        .Ok(c) => move c
+    defer duckdb_sys.Database.close(move db)
+    let conn = duckdb_sys.Connection.connect(db) catch {
+        e => fail io_container_err("connect isolated parquet DuckDB: ${e.message}")
+    }
+    defer duckdb_sys.Connection.disconnect(move conn)
+
+    conn.exec("set memory_limit = '256MB'") catch {
+        e => fail io_container_err("harden parquet DuckDB memory_limit: ${e.message}")
+    }
+    conn.exec("set threads = 2") catch {
+        e => fail io_container_err("harden parquet DuckDB threads: ${e.message}")
+    }
+    conn.exec("set allow_community_extensions = false") catch {
+        e => fail io_container_err("harden parquet DuckDB allow_community_extensions: ${e.message}")
+    }
+    conn.exec("set autoinstall_known_extensions = false") catch {
+        e => fail io_container_err("harden parquet DuckDB autoinstall_known_extensions: ${e.message}")
     }
 
-    let escaped = sql_escape_single_quotes(read_path)
+    let escaped = sql_escape_single_quotes(staged_path)
     let sql = "select * from read_parquet('${escaped}', hive_partitioning=false)"
-    let stream_res = try { conn.query_stream(sql)? }
-    let stream = match stream_res {
-        .Err(e) => {
-            duckdb_sys.Connection.disconnect(move conn)
-            duckdb_sys.Database.close(move db)
-            if staged_tmp is .Some(tp) { let _ = try { std.sys.Fs.remove(tp)? } }
-            fail io_container_err("read_parquet: ${e.message}")
-        }
-        .Ok(s) => move s
+    let stream = conn.query_stream(sql) catch {
+        e => fail io_container_err("read_parquet: ${e.message}")
+    }
+    defer duckdb_sys.ChunkStream.destroy(move stream)
+
+    let ncols = stream.col_count()
+    if ncols > MAX_PARQUET_COLUMNS {
+        fail io_container_err("parquet schema exceeds ${MAX_PARQUET_COLUMNS} columns")
+    }
+    let col_names: Vec<str> = Vec.with_capacity<str>(ncols)
+    for c in 0u64..ncols {
+        col_names.push(stream.col_name(c))
     }
 
-    let read_res: Result<(), IoImportError> = try {
-        let ncols = stream.col_count()
-        if ncols > MAX_PARQUET_COLUMNS {
-            fail io_container_err("parquet schema exceeds ${MAX_PARQUET_COLUMNS} columns")
-        }
-        let col_names: Vec<str> = Vec.with_capacity<str>(ncols)
-        for c in 0u64..ncols {
-            col_names.push(stream.col_name(c))
-        }
+    let used_bytes: u64 = 0u64
+    let base_ord: u64 = 0u64
+    let emitted_any = false
+    let buf: Vec<eval_import.EvalValue> = Vec.with_capacity<eval_import.EvalValue>(store.MAX_EVAL_RESULTS_PER_RECORD)
 
-        let used_bytes: u64 = 0u64
-        let base_ord: u64 = 0u64
-        let emitted_any = false
-        let buf: Vec<eval_import.EvalValue> = Vec.with_capacity<eval_import.EvalValue>(store.MAX_EVAL_RESULTS_PER_RECORD)
-
-        loop {
-            let chunk_opt = stream.next_chunk(mut used_bytes, MAX_PARQUET_UNCOMPRESSED_BYTES) catch {
-                e => fail io_container_err("parquet stream exceeded budget or failed: ${e.message}")
-            }
-            let .Some(rows) = chunk_opt else { break }
-            for ri in 0u64..rows.len() {
-                let row = rows.items.get(ri)
-                let entries: Vec<eval_import.EvalMapEntry> = Vec.with_capacity<eval_import.EvalMapEntry>(ncols)
-                for ci in 0u64..ncols {
-                    let cname = col_names.items.get(ci)
-                    let cmeta = meta_by_name.get_cloned_str(cname)
-                    let val = convert_parquet_cell(cname, row.items.get(ci), cmeta)?
-                    entries.push(eval_import.EvalMapEntry { key: cname.clone(), value: move val })
-                }
-                buf.push(.Map(move entries))
-                if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
-                    emitted_any = true
-                    let batches = eval_import.map_tabular_values_to_batches(buf.view_of(), base_ord, defaults, source_path, obs)
-                    base_ord += buf.len()
-                    for bi in 0u64..batches.len() {
-                        emit_eval_batch(mut em, batches.items.get(bi).clone())?
-                    }
-                    buf = Vec.with_capacity<eval_import.EvalValue>(store.MAX_EVAL_RESULTS_PER_RECORD)
-                }
-            }
+    loop {
+        let chunk_opt = stream.next_chunk(mut used_bytes, MAX_PARQUET_UNCOMPRESSED_BYTES) catch {
+            e => fail io_container_err("parquet stream exceeded budget or failed: ${e.message}")
         }
-        if !buf.is_empty() {
-            emitted_any = true
-            let batches = eval_import.map_tabular_values_to_batches(buf.view_of(), base_ord, defaults, source_path, obs)
-            for bi in 0u64..batches.len() {
-                emit_eval_batch(mut em, batches.items.get(bi).clone())?
+        let .Some(rows) = chunk_opt else { break }
+        for ri in 0u64..rows.len() {
+            let row = rows.items.get(ri)
+            let entries: Vec<eval_import.EvalMapEntry> = Vec.with_capacity<eval_import.EvalMapEntry>(ncols)
+            for ci in 0u64..ncols {
+                let cname = col_names.items.get(ci)
+                let cmeta = meta_by_name.get_cloned_str(cname)
+                let val = convert_parquet_cell(cname, row.items.get(ci), cmeta, mut used_bytes, MAX_PARQUET_UNCOMPRESSED_BYTES, sip_key)?
+                entries.push(eval_import.EvalMapEntry { key: cname.clone(), value: move val })
             }
-        } else if !emitted_any {
-            emit_eval_batch(mut em, eval_import.RawEvalBatch {
-                evaluation: defaults.evaluation
-                name: defaults.name
-                source: defaults.source
-                source_path: source_path.clone()
-                observed_timestamp: obs
-            })?
+            buf.push(.Map(move entries))
+            if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+                emitted_any = true
+                let batches = eval_import.map_tabular_values_to_batches(buf.view_of(), base_ord, defaults, source_path, obs, sip_key)
+                base_ord += buf.len()
+                for bi in 0u64..batches.len() {
+                    emit_eval_batch(mut em, batches.items.get(bi).clone())?
+                }
+                buf = Vec.with_capacity<eval_import.EvalValue>(store.MAX_EVAL_RESULTS_PER_RECORD)
+            }
         }
     }
-    duckdb_sys.ChunkStream.destroy(move stream)
-    duckdb_sys.Connection.disconnect(move conn)
-    duckdb_sys.Database.close(move db)
-    if staged_tmp is .Some(tp) { let _ = try { std.sys.Fs.remove(tp)? } }
-    match read_res { .Err(e) => fail e, .Ok(_) => {} }
+    if !buf.is_empty() {
+        emitted_any = true
+        let batches = eval_import.map_tabular_values_to_batches(buf.view_of(), base_ord, defaults, source_path, obs, sip_key)
+        for bi in 0u64..batches.len() {
+            emit_eval_batch(mut em, batches.items.get(bi).clone())?
+        }
+    } else if !emitted_any {
+        emit_eval_batch(mut em, eval_import.RawEvalBatch {
+            evaluation: defaults.evaluation
+            name: defaults.name
+            source: defaults.source
+            source_path: source_path.clone()
+            observed_timestamp: obs
+        })?
+    }
 }

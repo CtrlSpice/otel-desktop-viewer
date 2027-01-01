@@ -1,66 +1,129 @@
 namespace eval_import_io
 
-priv fn verify_no_symlink_sqlite_sidecars(
+priv const SQLITE_PAGE_SIZE: u64 = 1_024u64
+priv const MAX_PROMPTFOO_SQLITE_EVAL_ROWS: u64 = 10_000u64
+priv const MAX_PROMPTFOO_SQLITE_DISTINCT_GROUPS: u64 = 10_000u64
+priv const MAX_INSPECT_SQLITE_LOG_ROWS: u64 = 10_000u64
+priv const MAX_SQLITE_HEADER_JSON_BYTES: u64 = 67_108_864u64 // 64 MiB
+priv const MAX_SQLITE_ROW_JSON_BYTES: u64 = 67_108_864u64 // 64 MiB
+
+/// Linear handle owning an opened read-only `bsqlite.Database` and its private `0700` staging directory.
+priv linear struct StagedSqlite {
+    db: bsqlite.Database
+    stage_dir: str
+}
+
+priv fn StagedSqlite.close(move s: StagedSqlite) needs { std.sys.Fs } {
+    let StagedSqlite { db, stage_dir } = s
+    bsqlite.Database.close(move db)
+    let _ = try { std.sys.Fs.remove_tree(stage_dir)? }
+}
+
+priv fn stage_sqlite_sidecar_if_regular(
     abs_path: str
+    suffix: str
+    dst_path: str
+    mut total_copied: u64
+    copy_if_present: bool
 ) needs { std.sys.Fs } fails { IoImportError } {
-    let suffixes: [str; 3] = ["-wal", "-shm", "-journal"]
-    for i in 0u64..3u64 {
-        let p = "${abs_path}${suffixes[i]}"
-        match try { std.sys.Fs.lstat(p)? } {
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue
-            .Err(e) => fail io_container_err("lstat sqlite sidecar ${p}: ${e}")
-            .Ok(st) => {
-                if !(st.kind is .File) {
-                    fail io_container_err("non-regular SQLite ${suffixes[i]} sidecar")
-                }
+    let side_path = "${abs_path}${suffix}"
+    match try { std.sys.Fs.lstat(side_path)? } {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return
+        .Err(e) => fail io_container_err("lstat sqlite sidecar ${side_path}: ${e}")
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                fail io_container_err("non-regular SQLite ${suffix} sidecar")
+            }
+            if !copy_if_present || st.len == 0u64 {
+                return
             }
         }
     }
+    let (sfd, sinfo, _sabs) = open_regular_file(side_path)?
+    defer std.sys.Fs.close_quiet(move sfd)
+    if sinfo.len == 0u64 {
+        return
+    }
+    if total_copied >= MAX_SQLITE_FILE_BYTES || sinfo.len > MAX_SQLITE_FILE_BYTES - total_copied {
+        fail io_container_err("SQLite database and ${suffix} sidecar exceed ${MAX_SQLITE_FILE_BYTES} bytes")
+    }
+    let rem = MAX_SQLITE_FILE_BYTES - total_copied
+    let (dst_fd, copied) = stage_fd_to_private_file(sfd, dst_path, rem, "SQLite ${suffix} sidecar")?
+    std.sys.Fs.close_quiet(move dst_fd)
+    total_copied += copied
 }
 
-/// Opens an external SQLite database file strictly read-only via pure-Blood `bsqlite`,
-/// verifying regular-file status, 16-byte SQLite 3 magic header, non-symlink sidecars,
-/// and post-open TOCTOU identity (matching Go `OpenSQLiteReadOnly`).
-priv fn open_sqlite_read_only(
+/// Stages an already-opened, `fstat`-verified SQLite file descriptor (and any verified regular
+/// non-empty `-wal`/`-journal` sidecars) into a private `0700` staging directory (`0600` files)
+/// under `MAX_SQLITE_FILE_BYTES`, then opens `bsqlite` ONLY on the isolated staged copy.
+/// Eliminates all path-reopen and sidecar-swap TOCTOU races.
+priv fn open_sqlite_staged_from_fd(
+    move fd: std.os.Fd
+    info: std.sys.Stat
+    abs_path: str
+    sip_key: std.crypto.SipKey
+) -> StagedSqlite needs { std.sys.Fs, std.sys.Random } fails { IoImportError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    let stage_dir = create_private_stage_dir()?
+    let staged_db_path = std.path.join(stage_dir, "db.sqlite")
+
+    let prep_res: Result<(), IoImportError> = try {
+        let head = read_fd_slice_at(fd, 0u64, 16u64)?
+        if !eval_import.has_sqlite_magic(head.view_of()) {
+            fail io_container_err("${abs_path} does not have a valid SQLite header")
+        }
+        if info.len > MAX_SQLITE_FILE_BYTES {
+            fail io_container_err("SQLite database exceeds ${MAX_SQLITE_FILE_BYTES} bytes")
+        }
+        let (dst_fd, total_copied) = stage_fd_to_private_file(fd, staged_db_path, MAX_SQLITE_FILE_BYTES, "SQLite database")?
+        std.sys.Fs.close_quiet(move dst_fd)
+
+        stage_sqlite_sidecar_if_regular(abs_path, "-shm", "", mut total_copied, false)?
+        stage_sqlite_sidecar_if_regular(abs_path, "-wal", "${staged_db_path}-wal", mut total_copied, true)?
+        stage_sqlite_sidecar_if_regular(abs_path, "-journal", "${staged_db_path}-journal", mut total_copied, true)?
+    }
+    if prep_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(stage_dir)? }
+        fail e
+    }
+
+    let db = bsqlite.Database.open_with_key(staged_db_path, sip_key) catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)? }
+            fail io_container_err("open SQLite ${abs_path}: ${bsqlite.error_text(e)}")
+        }
+    }
+    let probe = try {
+        let _ = db.query("select count(*) from sqlite_schema") catch {
+            e => fail io_container_err("probe SQLite schema ${abs_path}: ${bsqlite.error_text(e)}")
+        }
+    }
+    if probe is .Err(e) {
+        bsqlite.Database.close(move db)
+        let _ = try { std.sys.Fs.remove_tree(stage_dir)? }
+        fail e
+    }
+    StagedSqlite { db: move db, stage_dir: move stage_dir }
+}
+
+priv fn open_sqlite_staged(
     raw_path: str
-) -> (bsqlite.Database, std.sys.Stat, str) needs { std.sys.Fs } fails { IoImportError } {
+    sip_key: std.crypto.SipKey
+) -> (StagedSqlite, std.sys.Stat) needs { std.sys.Fs, std.sys.Random } fails { IoImportError } {
     let cleaned = eval_import.validate_sqlite_input_path(raw_path) catch { e => fail from_eval_err(e) }
     let (fd, info, abs_path) = open_regular_file(cleaned)?
-    let head_res = try { read_fd_slice_at(fd, 0u64, 16u64)? }
-    std.sys.Fs.close_quiet(move fd)
-    let head = match head_res {
-        .Err(e) => fail e
-        .Ok(h) => move h
-    }
-    if !eval_import.has_sqlite_magic(head.view_of()) {
-        fail io_container_err("${cleaned} does not have a valid SQLite header")
-    }
-    verify_no_symlink_sqlite_sidecars(abs_path)?
+    let staged = open_sqlite_staged_from_fd(move fd, info, abs_path, sip_key)?
+    (move staged, info)
+}
 
-    let db = bsqlite.Database.open_with_key(abs_path, eval_io_sip_key()) catch {
-        e => fail io_container_err("open SQLite ${cleaned}: ${bsqlite.error_text(e)}")
+priv fn safe_f64_to_i64(f: f64) -> Option<i64> {
+    if !eval_import.is_finite_f64(f) {
+        return .None
     }
-
-    // Verify readable SQLite schema and guard against post-open swap.
-    let probe_res: Result<(), IoImportError> = try {
-        let _ = db.query("select count(*) from sqlite_schema") catch {
-            e => fail io_container_err("probe SQLite schema ${cleaned}: ${bsqlite.error_text(e)}")
-        }
-        let post_info = std.sys.Fs.lstat(abs_path) catch {
-            e => fail io_container_err("post-open lstat ${abs_path}: ${e}")
-        }
-        if !(post_info.kind is .File) || post_info.file_id() != info.file_id() {
-            fail io_container_err("SQLite file changed during open")
-        }
-        verify_no_symlink_sqlite_sidecars(abs_path)?
+    if f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+        return .None
     }
-    match probe_res {
-        .Err(e) => {
-            bsqlite.Database.close(move db)
-            fail e
-        }
-        .Ok(_) => (move db, info, move abs_path)
-    }
+    .Some(f.to_i64())
 }
 
 priv fn bsqlite_cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
@@ -81,7 +144,7 @@ priv fn bsqlite_cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> 
     let .Some(v) = rs.cell(row, col) else { return .None }
     match v {
         .Int(n) => .Some(n)
-        .Real(f) => .Some(f.to_i64())
+        .Real(f) => safe_f64_to_i64(f)
         .Text(_) => match v.as_str() {
             .Some(s) => {
                 let tb: [u8] = s.trim()
@@ -155,8 +218,10 @@ priv fn bsqlite_cell_sample_id_key(rs: bsqlite.RowSet, row: u64, col: u64) -> st
         .Null => ""
         .Int(n) => "${n}"
         .Real(f) => {
-            let i = f.to_i64()
-            if i.to_f64() == f { "${i}" } else { "${f}" }
+            if safe_f64_to_i64(f) is .Some(i) {
+                if i.to_f64() == f { return "${i}" }
+            }
+            "${f}"
         }
         .Text(_) => match v.as_str() { .Some(s) => s.trim().clone(), .None => "" }
         .Blob(b) => match try { std.bytes.to_str(b.view_of())? } {
@@ -172,8 +237,10 @@ priv fn bsqlite_cell_sample_id_val(rs: bsqlite.RowSet, row: u64, col: u64) -> Op
         .Null => .None
         .Int(n) => .Some(.Int64(n))
         .Real(f) => {
-            let i = f.to_i64()
-            if i.to_f64() == f { .Some(.Int64(i)) } else { .Some(.Float64(f)) }
+            if safe_f64_to_i64(f) is .Some(i) {
+                if i.to_f64() == f { return .Some(.Int64(i)) }
+            }
+            .Some(.Float64(f))
         }
         .Text(_) => match v.as_str() { .Some(s) => .Some(.String(move s)), .None => .None }
         .Blob(b) => match try { std.bytes.to_str(b.view_of())? } {
@@ -191,18 +258,85 @@ priv fn bsqlite_cell_sample_id_val(rs: bsqlite.RowSet, row: u64, col: u64) -> Op
     }
 }
 
-/// Returns ordinary non-virtual B-tree table names in `sqlite_schema` (rejecting virtual tables).
+priv fn str_contains_nul(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if b[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn skip_sql_ws_and_comments(b: [u8], pos_in: u64) -> u64 {
+    let pos = pos_in
+    loop {
+        while pos < b.len && (b[pos] == ' ' || b[pos] == '\t' || b[pos] == '\r' || b[pos] == '\n' || b[pos] == 0x0Cu8) {
+            pos += 1u64
+        }
+        if pos + 1u64 < b.len && b[pos] == '-' && b[pos + 1u64] == '-' {
+            pos += 2u64
+            while pos < b.len && b[pos] != '\n' { pos += 1u64 }
+            continue
+        }
+        if pos + 1u64 < b.len && b[pos] == '/' && b[pos + 1u64] == '*' {
+            pos += 2u64
+            while pos + 1u64 < b.len && !(b[pos] == '*' && b[pos + 1u64] == '/') { pos += 1u64 }
+            if pos + 1u64 < b.len { pos += 2u64 } else { pos = b.len }
+            continue
+        }
+        break
+    }
+    pos
+}
+
+priv fn next_sql_ident_lower(b: [u8], pos_in: u64) -> (str, u64) {
+    let pos = skip_sql_ws_and_comments(b, pos_in)
+    let start = pos
+    while pos < b.len {
+        let c = b[pos]
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !is_alnum { break }
+        pos += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(pos - start)
+    for i in start..pos {
+        let c = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    (out.into_str_lossy(), pos)
+}
+
+/// Detects `CREATE [TEMP|TEMPORARY] VIRTUAL TABLE` even when prefixed with whitespace or SQL comments.
+priv fn is_virtual_table_ddl(sql: str) -> bool {
+    if str_contains_nul(sql) { return true }
+    let b: [u8] = sql
+    let (w1, p1) = next_sql_ident_lower(b, 0u64)
+    if w1 != "create" { return false }
+    let (w2, p2) = next_sql_ident_lower(b, p1)
+    let (w_next, p_next) = if w2 == "temp" || w2 == "temporary" {
+        next_sql_ident_lower(b, p2)
+    } else {
+        (move w2, p2)
+    }
+    if w_next != "virtual" { return false }
+    let (w_tbl, _) = next_sql_ident_lower(b, p_next)
+    w_tbl == "table"
+}
+
+/// Returns ordinary non-virtual B-tree table names in `sqlite_schema` (rejecting NUL names and virtual tables).
 priv fn sqlite_table_names(
     mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
 ) -> std.SecureMap<str, bool> needs { std.sys.Fs } fails { IoImportError } {
-    let rs = db.query("select name from sqlite_schema where type = 'table' and coalesce(rootpage, 0) > 0 and lower(coalesce(sql, '')) not like 'create virtual table%'") catch {
+    let rs = db.query("select name, coalesce(sql, '') from sqlite_schema where type = 'table' and coalesce(rootpage, 0) > 0") catch {
         e => fail io_container_err("query sqlite_schema: ${bsqlite.error_text(e)}")
     }
-    let out: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+    let out: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     for r in 0u64..rs.len() {
-        if bsqlite_cell_str(rs, r, 0u64) is .Some(name) {
-            out.insert(move name, true)
-        }
+        let .Some(name) = bsqlite_cell_str(rs, r, 0u64) else { continue }
+        if name.is_empty() || str_contains_nul(name) { continue }
+        let ddl = bsqlite_cell_str(rs, r, 1u64) ?? ""
+        if is_virtual_table_ddl(ddl) { continue }
+        out.insert(move name, true)
     }
     out
 }
@@ -211,19 +345,36 @@ priv fn sqlite_table_names(
 priv fn sqlite_table_columns(
     mut db: bsqlite.Database
     table_name: str
+    sip_key: std.crypto.SipKey
 ) -> std.SecureMap<str, bool> needs { std.sys.Fs } fails { IoImportError } {
+    if str_contains_nul(table_name) {
+        fail io_container_err("invalid SQLite table name containing NUL byte")
+    }
     let escaped = table_name.replace("\"", "\"\"")
     let rs = db.query("pragma table_info(\"${escaped}\")") catch {
         e => fail io_container_err("inspect columns of ${table_name}: ${bsqlite.error_text(e)}")
     }
-    let out: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+    let out: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     for r in 0u64..rs.len() {
-        // pragma table_info columns: (cid, name, type, notnull, dflt_value, pk)
         if bsqlite_cell_str(rs, r, 1u64) is .Some(col_name) {
-            out.insert(move col_name, true)
+            if !str_contains_nul(col_name) {
+                out.insert(move col_name, true)
+            }
         }
     }
     out
+}
+
+priv fn sqlite_table_has_rowid(
+    mut db: bsqlite.Database
+    table_name: str
+) -> bool needs { std.sys.Fs } {
+    if str_contains_nul(table_name) { return false }
+    let escaped = table_name.replace("\"", "\"\"")
+    match try { db.query("select rowid from \"${escaped}\" limit 1")? } {
+        .Ok(_) => true
+        .Err(_) => false
+    }
 }
 
 priv fn first_present_col(cols: std.SecureMap<str, bool>, candidates: [str]) -> str {
@@ -240,48 +391,66 @@ priv fn col_or_null(cols: std.SecureMap<str, bool>, candidates: [str]) -> str {
     if c.is_empty() { "null" } else { c }
 }
 
+priv fn detect_sqlite_format_on_db(
+    mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
+) -> eval_import.SourceFormat needs { std.sys.Fs } fails { IoImportError } {
+    let tables = sqlite_table_names(mut db, sip_key)?
+    let has_evals = tables.contains_str("evals")
+    let has_eval_results = tables.contains_str("eval_results")
+    let evals_legacy = false
+    if has_evals {
+        let ecols = sqlite_table_columns(mut db, "evals", sip_key)?
+        evals_legacy = ecols.contains_str("results") || ecols.contains_str("config") || ecols.contains_str("prompts")
+    }
+    let has_eval_logs = tables.contains_str("eval_logs")
+    let has_samples = tables.contains_str("samples")
+    let samples_inspect_shape = false
+    if has_samples {
+        let scols = sqlite_table_columns(mut db, "samples", sip_key)?
+        samples_inspect_shape = scols.contains_str("epoch") || scols.contains_str("scores") || scols.contains_str("data") || scols.contains_str("summary")
+    }
+    eval_import.classify_sqlite_schema(
+        has_evals
+        has_eval_results
+        evals_legacy
+        has_eval_logs
+        has_samples
+        samples_inspect_shape
+    ) catch { e => fail from_eval_err(e) }
+}
+
+/// Classifies an external SQLite database directly from an already-opened `O_NOFOLLOW` descriptor.
+priv fn detect_sqlite_format_from_fd(
+    move fd: std.os.Fd
+    info: std.sys.Stat
+    abs_path: str
+    sip_key: std.crypto.SipKey
+) -> eval_import.SourceFormat needs { std.sys.Fs, std.sys.Random } fails { IoImportError } {
+    let staged = open_sqlite_staged_from_fd(move fd, info, abs_path, sip_key)?
+    defer StagedSqlite.close(move staged)
+    detect_sqlite_format_on_db(mut staged.db, sip_key)?
+}
+
 /// Classifies an external SQLite database into `PromptfooSQLite` or `InspectSQLite`.
 pub fn detect_sqlite_format(
     abs_path: str
-) -> eval_import.SourceFormat needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { IoImportError } {
-    let (db, _info, _resolved) = open_sqlite_read_only(abs_path)?
-    let res: Result<eval_import.SourceFormat, IoImportError> = try {
-        let tables = sqlite_table_names(mut db)?
-        let has_evals = tables.contains_str("evals")
-        let has_eval_results = tables.contains_str("eval_results")
-        let evals_legacy = false
-        if has_evals {
-            let ecols = sqlite_table_columns(mut db, "evals")?
-            evals_legacy = ecols.contains_str("results") || ecols.contains_str("config") || ecols.contains_str("prompts")
-        }
-        let has_eval_logs = tables.contains_str("eval_logs")
-        let has_samples = tables.contains_str("samples")
-        let samples_inspect_shape = false
-        if has_samples {
-            let scols = sqlite_table_columns(mut db, "samples")?
-            samples_inspect_shape = scols.contains_str("epoch") || scols.contains_str("scores") || scols.contains_str("data") || scols.contains_str("summary")
-        }
-        eval_import.classify_sqlite_schema(
-            has_evals
-            has_eval_results
-            evals_legacy
-            has_eval_logs
-            has_samples
-            samples_inspect_shape
-        ) catch { e => fail from_eval_err(e) }
-    }
-    bsqlite.Database.close(move db)
-    match res { .Err(e) => fail e, .Ok(f) => f }
+) -> eval_import.SourceFormat needs { std.sys.Fs, std.sys.Random } fails { IoImportError } {
+    let sip_key = random_sip_key()?
+    let (staged, _info) = open_sqlite_staged(abs_path, sip_key)?
+    defer StagedSqlite.close(move staged)
+    detect_sqlite_format_on_db(mut staged.db, sip_key)?
 }
 
 // ============================================================================
-// Promptfoo SQLite Importer (exact Go `streamPromptfooSQLite` parity)
+// Promptfoo SQLite Importer (exact Go `streamPromptfooSQLite` parity, bounded & O(N))
 // ============================================================================
 
-priv fn decode_loose_json_or_str(raw_opt: Option<str>) -> eval_import.EvalValue {
+priv fn decode_loose_json_or_str(raw_opt: Option<str>, max_bytes: u64, sip_key: std.crypto.SipKey) -> eval_import.EvalValue {
     let .Some(s) = raw_opt else { return .Unrecorded }
     if s.trim().is_empty() { return .Unrecorded }
-    match try { eval_import.decode_json_str_eval_value(s)? } {
+    if s.len() > max_bytes { return .String(s.clone()) }
+    match try { eval_import.decode_json_str_eval_value_bounded(s, max_bytes * 2u64, sip_key)? } {
         .Ok(v) => move v
         .Err(_) => .String(s.clone())
     }
@@ -292,12 +461,20 @@ priv fn parse_sqlite_json_col(
     key: str
     raw_opt: Option<str>
     allow_plain_text: bool
+    max_bytes: u64
+    sip_key: std.crypto.SipKey
 ) fails { IoImportError } {
     let .Some(s) = raw_opt else { return }
     if s.trim().is_empty() { return }
-    match try { eval_import.decode_json_str_eval_value(s)? } {
+    if s.len() > max_bytes {
+        fail IoImportError.BudgetExceeded { message: "SQLite column ${key} exceeds ${max_bytes} bytes" }
+    }
+    match try { eval_import.decode_json_str_eval_value_bounded(s, max_bytes * 2u64, sip_key)? } {
         .Ok(v) => eval_import.eval_map_set(mut entries, key, move v)
         .Err(e) => {
+            if e is .BudgetExceeded { .. } {
+                fail from_eval_err(e)
+            }
             if allow_plain_text {
                 eval_import.eval_map_set(mut entries, key, .String(s.clone()))
             } else {
@@ -312,42 +489,57 @@ priv fn stream_promptfoo_sqlite(
     raw_path: str
     file_stem: str
     source_path: Option<str>
-) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { IoImportError } {
-    let (db, info, _abs) = open_sqlite_read_only(raw_path)?
+) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let sip_key = em.sip_key
+    let (staged, info) = open_sqlite_staged(raw_path, sip_key)?
+    defer StagedSqlite.close(move staged)
     let observed_nanos = mod_time_nanos(info.modified)
-    let res: Result<(), IoImportError> = try {
-        let tables = sqlite_table_names(mut db)?
-        if !tables.contains_str("evals") {
-            fail io_container_err("missing Promptfoo evals table")
-        }
-        let eval_cols = sqlite_table_columns(mut db, "evals")?
-        if !eval_cols.contains_str("id") {
-            fail io_container_err("Promptfoo evals table missing id column")
-        }
-        let has_eval_results = tables.contains_str("eval_results")
-        let res_cols: std.SecureMap<str, bool> = if has_eval_results {
-            sqlite_table_columns(mut db, "eval_results")?
-        } else {
-            std.SecureMap.with_key<str, bool>(eval_io_sip_key())
-        }
 
-        let c_created = col_or_null(eval_cols, ["created_at"])
-        let c_author = col_or_null(eval_cols, ["author"])
-        let c_desc = col_or_null(eval_cols, ["description"])
-        let c_cfg = col_or_null(eval_cols, ["config"])
-        let c_prompts = col_or_null(eval_cols, ["prompts"])
-        let c_results = col_or_null(eval_cols, ["results"])
-        let order_clause = if eval_cols.contains_str("created_at") {
-            "order by created_at asc, rowid asc"
-        } else {
-            "order by rowid asc"
-        }
-        let q = "select id, ${c_created}, ${c_author}, ${c_desc}, ${c_cfg}, ${c_prompts}, ${c_results} from evals ${order_clause}"
-        let headers = db.query(q) catch {
+    let tables = sqlite_table_names(mut staged.db, sip_key)?
+    if !tables.contains_str("evals") {
+        fail io_container_err("missing Promptfoo evals table")
+    }
+    let eval_cols = sqlite_table_columns(mut staged.db, "evals", sip_key)?
+    if !eval_cols.contains_str("id") {
+        fail io_container_err("Promptfoo evals table missing id column")
+    }
+    let has_eval_results = tables.contains_str("eval_results")
+    let res_cols: std.SecureMap<str, bool> = if has_eval_results {
+        sqlite_table_columns(mut staged.db, "eval_results", sip_key)?
+    } else {
+        std.SecureMap.with_key<str, bool>(sip_key)
+    }
+
+    let c_created = col_or_null(eval_cols, ["created_at"])
+    let c_author = col_or_null(eval_cols, ["author"])
+    let c_desc = col_or_null(eval_cols, ["description"])
+    let c_cfg = col_or_null(eval_cols, ["config"])
+    let c_prompts = col_or_null(eval_cols, ["prompts"])
+    let c_results = col_or_null(eval_cols, ["results"])
+    let has_rowid = sqlite_table_has_rowid(mut staged.db, "evals")
+    let order_clause = if eval_cols.contains_str("created_at") {
+        if has_rowid { "order by created_at asc, rowid asc" } else { "order by created_at asc, id asc" }
+    } else {
+        if has_rowid { "order by rowid asc" } else { "order by id asc" }
+    }
+
+    let eval_offset: u64 = 0u64
+    let eval_page_size: u64 = 256u64
+    let total_evals: u64 = 0u64
+
+    loop {
+        let q = "select id, ${c_created}, ${c_author}, ${c_desc}, ${c_cfg}, ${c_prompts}, ${c_results} from evals ${order_clause} limit ${eval_page_size} offset ${eval_offset}"
+        let headers = staged.db.query(q) catch {
             e => fail io_container_err("query Promptfoo evals: ${bsqlite.error_text(e)}")
         }
+        if headers.is_empty() { break }
+        eval_offset += headers.len()
 
         for r in 0u64..headers.len() {
+            total_evals += 1u64
+            if total_evals > MAX_PROMPTFOO_SQLITE_EVAL_ROWS {
+                fail IoImportError.BudgetExceeded { message: "Promptfoo evals table exceeds ${MAX_PROMPTFOO_SQLITE_EVAL_ROWS} rows" }
+            }
             let h_id = bsqlite_cell_str(headers, r, 0u64) ?? ""
             let created_nanos = bsqlite_cell_timestamp(headers, r, 1u64)
             let author_opt = bsqlite_cell_str(headers, r, 2u64)
@@ -359,7 +551,10 @@ priv fn stream_promptfoo_sqlite(
             let config_val: eval_import.EvalValue = .Unrecorded
             if cfg_raw is .Some(cs) {
                 if !cs.trim().is_empty() {
-                    config_val = eval_import.decode_json_str_eval_value(cs) catch {
+                    if cs.len() > MAX_SINGLE_JSON_FILE_BYTES {
+                        fail IoImportError.BudgetExceeded { message: "Promptfoo evals.config exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes" }
+                    }
+                    config_val = eval_import.decode_json_str_eval_value_bounded(cs, MAX_SINGLE_JSON_FILE_BYTES * 2u64, sip_key) catch {
                         e => fail io_container_err("decode Promptfoo evals.config for ${h_id}: ${e.message()}")
                     }
                 }
@@ -367,7 +562,10 @@ priv fn stream_promptfoo_sqlite(
             let prompts_val: eval_import.EvalValue = .Unrecorded
             if prompts_raw is .Some(ps) {
                 if !ps.trim().is_empty() {
-                    prompts_val = eval_import.decode_json_str_eval_value(ps) catch {
+                    if ps.len() > MAX_SINGLE_JSON_FILE_BYTES {
+                        fail IoImportError.BudgetExceeded { message: "Promptfoo evals.prompts exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes" }
+                    }
+                    prompts_val = eval_import.decode_json_str_eval_value_bounded(ps, MAX_SINGLE_JSON_FILE_BYTES * 2u64, sip_key) catch {
                         e => fail io_container_err("decode Promptfoo evals.prompts for ${h_id}: ${e.message()}")
                     }
                 }
@@ -375,7 +573,10 @@ priv fn stream_promptfoo_sqlite(
             let legacy_results_val: eval_import.EvalValue = .Unrecorded
             if results_raw is .Some(rs_s) {
                 if !rs_s.trim().is_empty() {
-                    legacy_results_val = eval_import.decode_json_str_eval_value(rs_s) catch {
+                    if rs_s.len() > MAX_SINGLE_JSON_FILE_BYTES {
+                        fail IoImportError.BudgetExceeded { message: "Promptfoo evals.results exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes" }
+                    }
+                    legacy_results_val = eval_import.decode_json_str_eval_value_bounded(rs_s, MAX_SINGLE_JSON_FILE_BYTES * 2u64, sip_key) catch {
                         e => fail io_container_err("decode Promptfoo evals.results for ${h_id}: ${e.message()}")
                     }
                 }
@@ -420,7 +621,7 @@ priv fn stream_promptfoo_sqlite(
             if has_eval_results && res_cols.contains_str("eval_id") {
                 let cnt = stream_promptfoo_normalized_results(
                     mut em
-                    mut db
+                    mut staged.db
                     res_cols
                     h_id
                     evaluation
@@ -446,7 +647,7 @@ priv fn stream_promptfoo_sqlite(
                 if prompts_val.is_recorded() { eval_import.eval_map_set(mut doc_entries, "prompts", prompts_val.clone()) }
                 if !evaluation.is_empty() { eval_import.eval_map_set(mut doc_entries, "description", .String(evaluation.clone())) }
                 if meta_val.is_recorded() { eval_import.eval_map_set(mut doc_entries, "metadata", meta_val.clone()) }
-                let batches = eval_import.map_promptfoo_document(.Map(move doc_entries), file_stem, source_path, obs) catch {
+                let batches = eval_import.map_promptfoo_document(.Map(move doc_entries), file_stem, source_path, obs, sip_key) catch {
                     e => fail from_eval_err(e)
                 }
                 for bi in 0u64..batches.len() {
@@ -474,9 +675,8 @@ priv fn stream_promptfoo_sqlite(
                 emit_eval_batch(mut em, hbatches.items.get(bi).clone())?
             }
         }
+        if headers.len() < eval_page_size { break }
     }
-    bsqlite.Database.close(move db)
-    match res { .Err(e) => fail e, .Ok(_) => {} }
 }
 
 priv fn pre_scan_promptfoo_sqlite_groups(
@@ -484,17 +684,22 @@ priv fn pre_scan_promptfoo_sqlite_groups(
     res_cols: std.SecureMap<str, bool>
     raw_eval_id: str
     prompt_metas: [eval_import.PromptfooPromptMeta]
+    sip_key: std.crypto.SipKey
 ) -> (bool, u64, Option<eval_import.PromptfooGroupKey>) needs { std.sys.Fs } fails { IoImportError } {
     let c0 = col_or_null(res_cols, ["prompt_idx"])
     let c1 = col_or_null(res_cols, ["prompt_id"])
     let c2 = col_or_null(res_cols, ["prompt"])
     let c3 = col_or_null(res_cols, ["provider"])
-    let q = "select distinct ${c0}, ${c1}, ${c2}, ${c3} from eval_results where eval_id = ?"
+    let limit_n = MAX_PROMPTFOO_SQLITE_DISTINCT_GROUPS + 1u64
+    let q = "select distinct ${c0}, ${c1}, ${c2}, ${c3} from eval_results where eval_id = ? limit ${limit_n}"
     let rs = db.query_params(q, [bsqlite.OwnedVal.text(raw_eval_id)]) catch {
         e => fail io_container_err("pre-scan Promptfoo eval_results groups: ${bsqlite.error_text(e)}")
     }
-    let groups: std.SecureMap<eval_import.PromptfooGroupKey, bool> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, bool>(eval_io_sip_key())
-    let providers: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(eval_io_sip_key())
+    if rs.len() > MAX_PROMPTFOO_SQLITE_DISTINCT_GROUPS {
+        fail IoImportError.BudgetExceeded { message: "Promptfoo eval_results exceeds ${MAX_PROMPTFOO_SQLITE_DISTINCT_GROUPS} distinct groups" }
+    }
+    let groups: std.SecureMap<eval_import.PromptfooGroupKey, bool> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, bool>(sip_key)
+    let providers: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
     let first_group: Option<eval_import.PromptfooGroupKey> = .None
 
     for r in 0u64..rs.len() {
@@ -503,9 +708,9 @@ priv fn pre_scan_promptfoo_sqlite_groups(
         if bsqlite_cell_str(rs, r, 1u64) is .Some(pid) {
             if !pid.trim().is_empty() { eval_import.eval_map_set(mut entries, "promptId", .String(move pid)) }
         }
-        let pv = decode_loose_json_or_str(bsqlite_cell_str(rs, r, 2u64))
+        let pv = decode_loose_json_or_str(bsqlite_cell_str(rs, r, 2u64), MAX_SQLITE_ROW_JSON_BYTES, sip_key)
         if pv.is_recorded() { eval_import.eval_map_set(mut entries, "prompt", move pv) }
-        let prov = decode_loose_json_or_str(bsqlite_cell_str(rs, r, 3u64))
+        let prov = decode_loose_json_or_str(bsqlite_cell_str(rs, r, 3u64), MAX_SQLITE_ROW_JSON_BYTES, sip_key)
         if prov.is_recorded() { eval_import.eval_map_set(mut entries, "provider", move prov) }
         let key = eval_import.extract_promptfoo_row_group_key(.Map(move entries), prompt_metas)
         if first_group is .None { first_group = .Some(key.clone()) }
@@ -531,7 +736,8 @@ priv fn stream_promptfoo_normalized_results(
     prompt_metas: [eval_import.PromptfooPromptMeta]
     planned_cases: Vec<eval_import.RawCaseInput>
 ) -> u64 needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
-    let (global_multi, distinct_providers, fallback_group) = pre_scan_promptfoo_sqlite_groups(mut db, res_cols, raw_eval_id, prompt_metas)?
+    let sip_key = em.sip_key
+    let (global_multi, distinct_providers, fallback_group) = pre_scan_promptfoo_sqlite_groups(mut db, res_cols, raw_eval_id, prompt_metas, sip_key)?
 
     let col_names: [str; 18] = [
         "id", "prompt_idx", "test_idx", "test_case", "prompt", "prompt_id",
@@ -545,87 +751,101 @@ priv fn stream_promptfoo_normalized_results(
         let expr = col_or_null(res_cols, [cname])
         sel.push(expr)
     }
+    let has_rowid = sqlite_table_has_rowid(mut db, "eval_results")
     let ord_str: str = ""
     if res_cols.contains_str("test_idx") { ord_str.push("test_idx asc, ") }
     if res_cols.contains_str("prompt_idx") { ord_str.push("prompt_idx asc, ") }
-    ord_str.push("rowid asc")
-
-    let q = "select ${sel} from eval_results where eval_id = ? order by ${ord_str}"
-    let rs = db.query_params(q, [bsqlite.OwnedVal.text(raw_eval_id)]) catch {
-        e => fail io_container_err("query Promptfoo eval_results: ${bsqlite.error_text(e)}")
-    }
+    if has_rowid { ord_str.push("rowid asc") } else { ord_str.push("id asc") }
 
     let total_rows: u64 = 0u64
-    let sent_header: std.SecureMap<eval_import.PromptfooGroupKey, bool> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, bool>(eval_io_sip_key())
+    let sent_header: std.SecureMap<eval_import.PromptfooGroupKey, bool> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, bool>(sip_key)
     let active_order: Vec<eval_import.PromptfooGroupKey> = []
-    let buffers: std.SecureMap<eval_import.PromptfooGroupKey, Vec<eval_import.RawResultInput>> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, Vec<eval_import.RawResultInput>>(eval_io_sip_key())
+    let buf_slots: std.SecureMap<eval_import.PromptfooGroupKey, u64> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, u64>(sip_key)
+    let buf_arena: Vec<Vec<eval_import.RawResultInput>> = []
 
-    for r in 0u64..rs.len() {
-        let ord = match bsqlite_cell_i64(rs, r, 2u64) {
-            .Some(ti) => if ti >= 0i64 { ti.to_u64() } else { total_rows }
-            .None => total_rows
+    let row_offset: u64 = 0u64
+    let page_size: u64 = store.MAX_EVAL_RESULTS_PER_RECORD
+
+    loop {
+        let q = "select ${sel} from eval_results where eval_id = ? order by ${ord_str} limit ${page_size} offset ${row_offset}"
+        let rs = db.query_params(q, [bsqlite.OwnedVal.text(raw_eval_id)]) catch {
+            e => fail io_container_err("query Promptfoo eval_results: ${bsqlite.error_text(e)}")
         }
-        total_rows += 1u64
+        if rs.is_empty() { break }
+        row_offset += rs.len()
 
-        let row_res: Result<eval_import.EvalValue, IoImportError> = try {
-            let entries: Vec<eval_import.EvalMapEntry> = []
-            if bsqlite_cell_str(rs, r, 0u64) is .Some(s) { if !s.trim().is_empty() { eval_import.eval_map_set(mut entries, "id", .String(move s)) } }
-            if bsqlite_cell_i64(rs, r, 1u64) is .Some(n) { eval_import.eval_map_set(mut entries, "promptIdx", .Int64(n)) }
-            if bsqlite_cell_i64(rs, r, 2u64) is .Some(n) { eval_import.eval_map_set(mut entries, "testIdx", .Int64(n)) }
-            if bsqlite_cell_str(rs, r, 5u64) is .Some(s) { if !s.trim().is_empty() { eval_import.eval_map_set(mut entries, "promptId", .String(move s)) } }
-            if bsqlite_cell_f64(rs, r, 7u64) is .Some(f) { eval_import.eval_map_set(mut entries, "latencyMs", .Float64(f)) }
-            if bsqlite_cell_f64(rs, r, 8u64) is .Some(f) { eval_import.eval_map_set(mut entries, "cost", .Float64(f)) }
-            if bsqlite_cell_str(rs, r, 10u64) is .Some(s) { if !s.trim().is_empty() { eval_import.eval_map_set(mut entries, "error", .String(move s)) } }
-            if bsqlite_cell_f64(rs, r, 13u64) is .Some(f) { eval_import.eval_map_set(mut entries, "score", .Float64(f)) }
-            if bsqlite_cell_bool(rs, r, 12u64) is .Some(b) { eval_import.eval_map_set(mut entries, "success", .Bool(b)) }
-            if bsqlite_cell_i64(rs, r, 11u64) is .Some(fr) { eval_import.eval_map_set(mut entries, "failureReason", .Int64(fr)) }
-            if bsqlite_cell_timestamp(rs, r, 17u64) is .Some(ts) { eval_import.eval_map_set(mut entries, "createdAt", eval_import.EvalValue.uint64(ts)) }
-
-            parse_sqlite_json_col(mut entries, "testCase", bsqlite_cell_str(rs, r, 3u64), false)?
-            parse_sqlite_json_col(mut entries, "prompt", bsqlite_cell_str(rs, r, 4u64), true)?
-            parse_sqlite_json_col(mut entries, "provider", bsqlite_cell_str(rs, r, 6u64), true)?
-            parse_sqlite_json_col(mut entries, "response", bsqlite_cell_str(rs, r, 9u64), true)?
-            parse_sqlite_json_col(mut entries, "gradingResult", bsqlite_cell_str(rs, r, 14u64), false)?
-            parse_sqlite_json_col(mut entries, "namedScores", bsqlite_cell_str(rs, r, 15u64), false)?
-            parse_sqlite_json_col(mut entries, "metadata", bsqlite_cell_str(rs, r, 16u64), false)?
-            eval_import.EvalValue.map(move entries)
-        }
-
-        let (key, res_input) = match row_res {
-            .Err(e) => {
-                let k = if !active_order.is_empty() {
-                    active_order.items.get(0u64).clone()
-                } else if fallback_group is .Some(fg) {
-                    fg.clone()
-                } else {
-                    eval_import.PromptfooGroupKey { model: "", prompt_variant: "" }
-                }
-                (move k, eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(e.message()) })
+        for r in 0u64..rs.len() {
+            let ord = match bsqlite_cell_i64(rs, r, 2u64) {
+                .Some(ti) => if ti >= 0i64 { ti.to_u64() } else { total_rows }
+                .None => total_rows
             }
-            .Ok(row_val) => eval_import.map_promptfoo_result_row(row_val, ord, prompt_metas, obs)
-        }
+            total_rows += 1u64
 
-        if !buffers.contains(key) {
-            active_order.push(key.clone())
-            buffers.insert(key.clone(), [])
+            let row_res: Result<eval_import.EvalValue, IoImportError> = try {
+                let entries: Vec<eval_import.EvalMapEntry> = []
+                if bsqlite_cell_str(rs, r, 0u64) is .Some(s) { if !s.trim().is_empty() { eval_import.eval_map_set(mut entries, "id", .String(move s)) } }
+                if bsqlite_cell_i64(rs, r, 1u64) is .Some(n) { eval_import.eval_map_set(mut entries, "promptIdx", .Int64(n)) }
+                if bsqlite_cell_i64(rs, r, 2u64) is .Some(n) { eval_import.eval_map_set(mut entries, "testIdx", .Int64(n)) }
+                if bsqlite_cell_str(rs, r, 5u64) is .Some(s) { if !s.trim().is_empty() { eval_import.eval_map_set(mut entries, "promptId", .String(move s)) } }
+                if bsqlite_cell_f64(rs, r, 7u64) is .Some(f) { eval_import.eval_map_set(mut entries, "latencyMs", .Float64(f)) }
+                if bsqlite_cell_f64(rs, r, 8u64) is .Some(f) { eval_import.eval_map_set(mut entries, "cost", .Float64(f)) }
+                if bsqlite_cell_str(rs, r, 10u64) is .Some(s) { if !s.trim().is_empty() { eval_import.eval_map_set(mut entries, "error", .String(move s)) } }
+                if bsqlite_cell_f64(rs, r, 13u64) is .Some(f) { eval_import.eval_map_set(mut entries, "score", .Float64(f)) }
+                if bsqlite_cell_bool(rs, r, 12u64) is .Some(b) { eval_import.eval_map_set(mut entries, "success", .Bool(b)) }
+                if bsqlite_cell_i64(rs, r, 11u64) is .Some(fr) { eval_import.eval_map_set(mut entries, "failureReason", .Int64(fr)) }
+                if bsqlite_cell_timestamp(rs, r, 17u64) is .Some(ts) { eval_import.eval_map_set(mut entries, "createdAt", eval_import.EvalValue.uint64(ts)) }
+
+                parse_sqlite_json_col(mut entries, "testCase", bsqlite_cell_str(rs, r, 3u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+                parse_sqlite_json_col(mut entries, "prompt", bsqlite_cell_str(rs, r, 4u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+                parse_sqlite_json_col(mut entries, "provider", bsqlite_cell_str(rs, r, 6u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+                parse_sqlite_json_col(mut entries, "response", bsqlite_cell_str(rs, r, 9u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+                parse_sqlite_json_col(mut entries, "gradingResult", bsqlite_cell_str(rs, r, 14u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+                parse_sqlite_json_col(mut entries, "namedScores", bsqlite_cell_str(rs, r, 15u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+                parse_sqlite_json_col(mut entries, "metadata", bsqlite_cell_str(rs, r, 16u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+                eval_import.EvalValue.map(move entries)
+            }
+
+            let (key, res_input) = match row_res {
+                .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
+                .Err(e) => {
+                    let k = if !active_order.is_empty() {
+                        active_order.items.get(0u64).clone()
+                    } else if fallback_group is .Some(fg) {
+                        fg.clone()
+                    } else {
+                        eval_import.PromptfooGroupKey { model: "", prompt_variant: "" }
+                    }
+                    (move k, eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(e.message()) })
+                }
+                .Ok(row_val) => eval_import.map_promptfoo_result_row(row_val, ord, prompt_metas, obs, sip_key)
+            }
+
+            let slot = match buf_slots.get_cloned(key) {
+                .Some(s) => s
+                .None => {
+                    let s = buf_arena.len()
+                    active_order.push(key.clone())
+                    buf_slots.insert(key.clone(), s)
+                    buf_arena.push([])
+                    s
+                }
+            }
+            buf_arena[slot].push(move res_input)
+            if buf_arena.items.get(slot).len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+                flush_promptfoo_sqlite_group(
+                    mut em, mut sent_header, mut buf_arena, slot, key, evaluation, eval_id, source_path,
+                    config_val, meta_val, obs, created_nanos, prompt_metas, planned_cases,
+                    global_multi, distinct_providers
+                )?
+            }
         }
-        let cur = buffers.get_cloned(key) ?? []
-        cur.push(move res_input)
-        let should_flush = cur.len() >= store.MAX_EVAL_RESULTS_PER_RECORD
-        buffers.insert(key.clone(), move cur)
-        if should_flush {
-            flush_promptfoo_sqlite_group(
-                mut em, mut sent_header, mut buffers, key, evaluation, eval_id, source_path,
-                config_val, meta_val, obs, created_nanos, prompt_metas, planned_cases,
-                global_multi, distinct_providers
-            )?
-        }
+        if rs.len() < page_size { break }
     }
 
     for i in 0u64..active_order.len() {
         let key = active_order.items.get(i).clone()
         flush_promptfoo_sqlite_group(
-            mut em, mut sent_header, mut buffers, key, evaluation, eval_id, source_path,
+            mut em, mut sent_header, mut buf_arena, i, key, evaluation, eval_id, source_path,
             config_val, meta_val, obs, created_nanos, prompt_metas, planned_cases,
             global_multi, distinct_providers
         )?
@@ -636,7 +856,8 @@ priv fn stream_promptfoo_normalized_results(
 priv fn flush_promptfoo_sqlite_group(
     mut em: EvalBatchEmitter
     mut sent_header: std.SecureMap<eval_import.PromptfooGroupKey, bool>
-    mut buffers: std.SecureMap<eval_import.PromptfooGroupKey, Vec<eval_import.RawResultInput>>
+    mut buf_arena: Vec<Vec<eval_import.RawResultInput>>
+    slot: u64
     key: eval_import.PromptfooGroupKey
     evaluation: str
     eval_id: Option<str>
@@ -650,9 +871,9 @@ priv fn flush_promptfoo_sqlite_group(
     global_multi: bool
     distinct_providers: u64
 ) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
-    let chunk = buffers.get_cloned(key) ?? []
-    if chunk.is_empty() { return }
-    buffers.insert(key.clone(), [])
+    if buf_arena.items.get(slot).is_empty() { return }
+    let chunk = buf_arena.items.get(slot).clone()
+    buf_arena[slot] = []
     let first_for_group = !sent_header.contains(key)
     sent_header.insert(key.clone(), true)
 
@@ -680,151 +901,312 @@ priv fn flush_promptfoo_sqlite_group(
 }
 
 // ============================================================================
-// Inspect AI SQLite Importer (exact Go `streamInspectSQLite` parity)
+// Inspect AI SQLite Importer (exact Go `streamInspectSQLite` parity, bounded & O(N))
 // ============================================================================
+
+priv fn load_inspect_sqlite_attachments(
+    mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
+) -> std.SecureMap<str, str> needs { std.sys.Fs } fails { IoImportError } {
+    let attachments: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    let acols = sqlite_table_columns(mut db, "attachments", sip_key)?
+    if !acols.contains_str("id") || !acols.contains_str("content") {
+        return attachments
+    }
+    let has_rowid = sqlite_table_has_rowid(mut db, "attachments")
+    let total_rows: u64 = 0u64
+    let tot_att_bytes: u64 = 0u64
+    let first_page = true
+    let last_rowid: i64 = 0i64
+    let row_offset: u64 = 0u64
+
+    loop {
+        let ars = if has_rowid {
+            if first_page {
+                first_page = false
+                db.query("select id, content, rowid from attachments order by rowid asc limit ${SQLITE_PAGE_SIZE}") catch {
+                    e => fail io_container_err("query Inspect attachments: ${bsqlite.error_text(e)}")
+                }
+            } else {
+                db.query_params(
+                    "select id, content, rowid from attachments where rowid > ? order by rowid asc limit ${SQLITE_PAGE_SIZE}"
+                    [bsqlite.OwnedVal.Int(last_rowid)]
+                ) catch {
+                    e => fail io_container_err("query Inspect attachments: ${bsqlite.error_text(e)}")
+                }
+            }
+        } else {
+            db.query("select id, content from attachments limit ${SQLITE_PAGE_SIZE} offset ${row_offset}") catch {
+                e => fail io_container_err("query Inspect attachments: ${bsqlite.error_text(e)}")
+            }
+        }
+        if ars.is_empty() { break }
+        row_offset += ars.len()
+
+        for r in 0u64..ars.len() {
+            total_rows += 1u64
+            if total_rows > MAX_INSPECT_SQLITE_ATTACHMENT_ROWS {
+                fail io_container_err("Inspect attachments table exceeds ${MAX_INSPECT_SQLITE_ATTACHMENT_ROWS} rows")
+            }
+            if has_rowid {
+                if bsqlite_cell_i64(ars, r, 2u64) is .Some(rid) { last_rowid = rid }
+            }
+            if (bsqlite_cell_str(ars, r, 0u64) is .Some(aid)) && (bsqlite_cell_str(ars, r, 1u64) is .Some(content)) {
+                let delta = aid.len().saturating_add(content.len())
+                if delta > MAX_INSPECT_SQLITE_ATTACHMENT_BYTES || tot_att_bytes > MAX_INSPECT_SQLITE_ATTACHMENT_BYTES - delta {
+                    fail io_container_err("Inspect attachments table exceeds ${MAX_INSPECT_SQLITE_ATTACHMENT_BYTES} bytes")
+                }
+                tot_att_bytes += delta
+                attachments.insert(move aid, move content)
+            }
+        }
+        if ars.len() < SQLITE_PAGE_SIZE { break }
+    }
+    attachments
+}
+
+priv fn load_inspect_sqlite_events(
+    mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
+) -> (std.SecureMap<str, u64>, Vec<Vec<eval_import.EvalValue>>) needs { std.sys.Fs } fails { IoImportError } {
+    let event_slots: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let event_arena: Vec<Vec<eval_import.EvalValue>> = []
+    let ecols = sqlite_table_columns(mut db, "events", sip_key)?
+    let sref_col = first_present_col(ecols, ["sample_id", "id"])
+    let data_col = first_present_col(ecols, ["data", "event", "json", "payload"])
+    if sref_col.is_empty() || data_col.is_empty() {
+        return (move event_slots, move event_arena)
+    }
+    let epoch_expr = if ecols.contains_str("epoch") { "coalesce(epoch, 1)" } else { "1" }
+    let has_rowid = sqlite_table_has_rowid(mut db, "events")
+    let total_rows: u64 = 0u64
+    let tot_ev_bytes: u64 = 0u64
+    let first_page = true
+    let last_rowid: i64 = 0i64
+    let row_offset: u64 = 0u64
+
+    loop {
+        let ers = if has_rowid {
+            if first_page {
+                first_page = false
+                db.query("select ${sref_col}, ${epoch_expr}, ${data_col}, rowid from events order by rowid asc limit ${SQLITE_PAGE_SIZE}") catch {
+                    e => fail io_container_err("query Inspect events: ${bsqlite.error_text(e)}")
+                }
+            } else {
+                db.query_params(
+                    "select ${sref_col}, ${epoch_expr}, ${data_col}, rowid from events where rowid > ? order by rowid asc limit ${SQLITE_PAGE_SIZE}"
+                    [bsqlite.OwnedVal.Int(last_rowid)]
+                ) catch {
+                    e => fail io_container_err("query Inspect events: ${bsqlite.error_text(e)}")
+                }
+            }
+        } else {
+            db.query("select ${sref_col}, ${epoch_expr}, ${data_col} from events limit ${SQLITE_PAGE_SIZE} offset ${row_offset}") catch {
+                e => fail io_container_err("query Inspect events: ${bsqlite.error_text(e)}")
+            }
+        }
+        if ers.is_empty() { break }
+        row_offset += ers.len()
+
+        for r in 0u64..ers.len() {
+            total_rows += 1u64
+            if total_rows > MAX_INSPECT_SQLITE_EVENT_ROWS {
+                fail io_container_err("Inspect events table exceeds ${MAX_INSPECT_SQLITE_EVENT_ROWS} rows")
+            }
+            if has_rowid {
+                if bsqlite_cell_i64(ers, r, 3u64) is .Some(rid) { last_rowid = rid }
+            }
+            let .Some(raw_ev) = bsqlite_cell_str(ers, r, 2u64) else { continue }
+            if raw_ev.trim().is_empty() { continue }
+            if raw_ev.len() > MAX_INSPECT_SQLITE_EVENT_BYTES || tot_ev_bytes > MAX_INSPECT_SQLITE_EVENT_BYTES - raw_ev.len() {
+                fail io_container_err("Inspect events table exceeds ${MAX_INSPECT_SQLITE_EVENT_BYTES} bytes")
+            }
+            let rem_budget = (MAX_INSPECT_SQLITE_EVENT_BYTES - tot_ev_bytes) * 2u64
+            tot_ev_bytes += raw_ev.len()
+            let ev_val = eval_import.decode_json_str_eval_value_bounded(raw_ev, rem_budget, sip_key) catch {
+                e => fail io_container_err("decode Inspect event JSON: ${e.message()}")
+            }
+            let sid_key = bsqlite_cell_sample_id_key(ers, r, 0u64)
+            let epoch = bsqlite_cell_i64(ers, r, 1u64) ?? 1i64
+            if !sid_key.is_empty() {
+                let k = "${sid_key}#${epoch}"
+                let slot = match event_slots.get_cloned_str(k) {
+                    .Some(s) => s
+                    .None => {
+                        let s = event_arena.len()
+                        event_slots.insert(move k, s)
+                        event_arena.push([])
+                        s
+                    }
+                }
+                event_arena[slot].push(move ev_val)
+            }
+        }
+        if ers.len() < SQLITE_PAGE_SIZE { break }
+    }
+    (move event_slots, move event_arena)
+}
 
 priv fn stream_inspect_sqlite(
     mut em: EvalBatchEmitter
     raw_path: str
     file_stem: str
     source_path: Option<str>
-) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { IoImportError } {
-    let (db, info, _abs) = open_sqlite_read_only(raw_path)?
+) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let sip_key = em.sip_key
+    let (staged, info) = open_sqlite_staged(raw_path, sip_key)?
+    defer StagedSqlite.close(move staged)
     let observed_nanos = mod_time_nanos(info.modified)
-    let res: Result<(), IoImportError> = try {
-        let tables = sqlite_table_names(mut db)?
-        if tables.contains_str("eval_logs") {
-            let cols = sqlite_table_columns(mut db, "eval_logs")?
-            let jcol = first_present_col(cols, ["data", "log", "json", "payload", "header"])
-            if jcol.is_empty() {
-                fail io_container_err("Inspect eval_logs table has no JSON column")
+
+    let tables = sqlite_table_names(mut staged.db, sip_key)?
+    if tables.contains_str("eval_logs") {
+        let cols = sqlite_table_columns(mut staged.db, "eval_logs", sip_key)?
+        let jcol = first_present_col(cols, ["data", "log", "json", "payload", "header"])
+        if jcol.is_empty() {
+            fail io_container_err("Inspect eval_logs table has no JSON column")
+        }
+        let has_rowid = sqlite_table_has_rowid(mut staged.db, "eval_logs")
+        let log_page: u64 = 64u64
+        let total_logs: u64 = 0u64
+        let first_page = true
+        let last_rowid: i64 = 0i64
+        let row_offset: u64 = 0u64
+
+        loop {
+            let rs = if has_rowid {
+                if first_page {
+                    first_page = false
+                    staged.db.query("select ${jcol}, rowid from eval_logs order by rowid asc limit ${log_page}") catch {
+                        e => fail io_container_err("query eval_logs: ${bsqlite.error_text(e)}")
+                    }
+                } else {
+                    staged.db.query_params(
+                        "select ${jcol}, rowid from eval_logs where rowid > ? order by rowid asc limit ${log_page}"
+                        [bsqlite.OwnedVal.Int(last_rowid)]
+                    ) catch {
+                        e => fail io_container_err("query eval_logs: ${bsqlite.error_text(e)}")
+                    }
+                }
+            } else {
+                staged.db.query("select ${jcol} from eval_logs limit ${log_page} offset ${row_offset}") catch {
+                    e => fail io_container_err("query eval_logs: ${bsqlite.error_text(e)}")
+                }
             }
-            let rs = db.query("select ${jcol} from eval_logs order by rowid asc") catch {
-                e => fail io_container_err("query eval_logs: ${bsqlite.error_text(e)}")
-            }
+            if rs.is_empty() { break }
+            row_offset += rs.len()
             for r in 0u64..rs.len() {
+                total_logs += 1u64
+                if total_logs > MAX_INSPECT_SQLITE_LOG_ROWS {
+                    fail IoImportError.BudgetExceeded { message: "Inspect eval_logs table exceeds ${MAX_INSPECT_SQLITE_LOG_ROWS} rows" }
+                }
+                if has_rowid {
+                    if bsqlite_cell_i64(rs, r, 1u64) is .Some(rid) { last_rowid = rid }
+                }
                 let .Some(raw_s) = bsqlite_cell_str(rs, r, 0u64) else { continue }
                 if raw_s.trim().is_empty() { continue }
                 if raw_s.len() > MAX_SINGLE_JSON_FILE_BYTES {
                     fail io_container_err("eval_logs row exceeds ${MAX_SINGLE_JSON_FILE_BYTES} bytes")
                 }
-                let doc = eval_import.decode_json_str_eval_value(raw_s) catch {
+                let doc = eval_import.decode_json_str_eval_value_bounded(raw_s, MAX_SINGLE_JSON_FILE_BYTES * 2u64, sip_key) catch {
                     e => fail io_container_err("decode eval_logs row: ${e.message()}")
                 }
-                let batch = eval_import.map_inspect_document(doc, file_stem, source_path, observed_nanos) catch {
+                let batch = eval_import.map_inspect_document(doc, file_stem, source_path, observed_nanos, sip_key) catch {
                     e => fail from_eval_err(e)
                 }
                 emit_eval_batch(mut em, move batch)?
             }
+            if rs.len() < log_page { break }
+        }
+        return
+    }
+
+    if !tables.contains_str("samples") {
+        fail io_container_err("Inspect SQLite database missing samples table")
+    }
+    let base_header = read_inspect_sqlite_header(mut staged.db, tables, file_stem, source_path, observed_nanos, sip_key)?
+
+    let attachments: std.SecureMap<str, str> = if tables.contains_str("attachments") {
+        load_inspect_sqlite_attachments(mut staged.db, sip_key)?
+    } else {
+        std.SecureMap.with_key<str, str>(sip_key)
+    }
+
+    let (event_slots, event_arena): (std.SecureMap<str, u64>, Vec<Vec<eval_import.EvalValue>>) = if tables.contains_str("events") {
+        load_inspect_sqlite_events(mut staged.db, sip_key)?
+    } else {
+        (std.SecureMap.with_key<str, u64>(sip_key), [])
+    }
+
+    // Stream samples table incrementally in bounded 512-row pages (zero full-table materialization).
+    let scols = sqlite_table_columns(mut staged.db, "samples", sip_key)?
+    let c0 = col_or_null(scols, ["id", "sample_id"])
+    let c1 = col_or_null(scols, ["epoch"])
+    let c2 = col_or_null(scols, ["data", "sample", "json"])
+    let c3 = col_or_null(scols, ["summary"])
+    let c4 = col_or_null(scols, ["input"])
+    let c5 = col_or_null(scols, ["target"])
+    let c6 = col_or_null(scols, ["output"])
+    let c7 = col_or_null(scols, ["scores", "score"])
+    let c8 = col_or_null(scols, ["metadata"])
+    let c9 = col_or_null(scols, ["error"])
+    let has_rowid = sqlite_table_has_rowid(mut staged.db, "samples")
+    let sample_page: u64 = store.MAX_EVAL_RESULTS_PER_RECORD
+
+    let sent_header = false
+    let buf: Vec<eval_import.RawResultInput> = Vec.with_capacity<eval_import.RawResultInput>(store.MAX_EVAL_RESULTS_PER_RECORD)
+    let run_budget: i64 = MAX_ARCHIVE_ATTACHMENT_EXP_BYTES
+    let next_ord: u64 = 0u64
+    let first_page = true
+    let last_rowid: i64 = 0i64
+    let row_offset: u64 = 0u64
+
+    loop {
+        let srs = if has_rowid {
+            if first_page {
+                first_page = false
+                staged.db.query("select ${c0}, ${c1}, ${c2}, ${c3}, ${c4}, ${c5}, ${c6}, ${c7}, ${c8}, ${c9}, rowid from samples order by rowid asc limit ${sample_page}") catch {
+                    e => fail io_container_err("query Inspect samples: ${bsqlite.error_text(e)}")
+                }
+            } else {
+                staged.db.query_params(
+                    "select ${c0}, ${c1}, ${c2}, ${c3}, ${c4}, ${c5}, ${c6}, ${c7}, ${c8}, ${c9}, rowid from samples where rowid > ? order by rowid asc limit ${sample_page}"
+                    [bsqlite.OwnedVal.Int(last_rowid)]
+                ) catch {
+                    e => fail io_container_err("query Inspect samples: ${bsqlite.error_text(e)}")
+                }
+            }
         } else {
-            if !tables.contains_str("samples") {
-                fail io_container_err("Inspect SQLite database missing samples table")
-            }
-            let base_header = read_inspect_sqlite_header(mut db, tables, file_stem, source_path, observed_nanos)?
-
-            // Attachments table (bounded 50,000 rows / 32 MiB)
-            let attachments: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(eval_io_sip_key())
-            if tables.contains_str("attachments") {
-                let acols = sqlite_table_columns(mut db, "attachments")?
-                if acols.contains_str("id") && acols.contains_str("content") {
-                    let ars = db.query("select id, content from attachments") catch {
-                        e => fail io_container_err("query Inspect attachments: ${bsqlite.error_text(e)}")
-                    }
-                    if ars.len() > MAX_INSPECT_SQLITE_ATTACHMENT_ROWS {
-                        fail io_container_err("Inspect attachments table exceeds ${MAX_INSPECT_SQLITE_ATTACHMENT_ROWS} rows")
-                    }
-                    let tot_att_bytes: u64 = 0u64
-                    for r in 0u64..ars.len() {
-                        if (bsqlite_cell_str(ars, r, 0u64) is .Some(aid)) && (bsqlite_cell_str(ars, r, 1u64) is .Some(content)) {
-                            tot_att_bytes += aid.len() + content.len()
-                            if tot_att_bytes > MAX_INSPECT_SQLITE_ATTACHMENT_BYTES {
-                                fail io_container_err("Inspect attachments table exceeds ${MAX_INSPECT_SQLITE_ATTACHMENT_BYTES} bytes")
-                            }
-                            attachments.insert(move aid, move content)
-                        }
-                    }
-                }
-            }
-
-            // Events table (bounded 200,000 rows / 128 MiB)
-            let events_by_sample: std.SecureMap<str, Vec<eval_import.EvalValue>> = std.SecureMap.with_key<str, Vec<eval_import.EvalValue>>(eval_io_sip_key())
-            if tables.contains_str("events") {
-                let ecols = sqlite_table_columns(mut db, "events")?
-                let sref_col = first_present_col(ecols, ["sample_id", "id"])
-                let data_col = first_present_col(ecols, ["data", "event", "json", "payload"])
-                let epoch_expr = if ecols.contains_str("epoch") { "coalesce(epoch, 1)" } else { "1" }
-                if !sref_col.is_empty() && !data_col.is_empty() {
-                    let ers = db.query("select ${sref_col}, ${epoch_expr}, ${data_col} from events order by rowid asc") catch {
-                        e => fail io_container_err("query Inspect events: ${bsqlite.error_text(e)}")
-                    }
-                    if ers.len() > MAX_INSPECT_SQLITE_EVENT_ROWS {
-                        fail io_container_err("Inspect events table exceeds ${MAX_INSPECT_SQLITE_EVENT_ROWS} rows")
-                    }
-                    let tot_ev_bytes: u64 = 0u64
-                    for r in 0u64..ers.len() {
-                        let .Some(raw_ev) = bsqlite_cell_str(ers, r, 2u64) else { continue }
-                        if raw_ev.trim().is_empty() { continue }
-                        tot_ev_bytes += raw_ev.len()
-                        if tot_ev_bytes > MAX_INSPECT_SQLITE_EVENT_BYTES {
-                            fail io_container_err("Inspect events table exceeds ${MAX_INSPECT_SQLITE_EVENT_BYTES} bytes")
-                        }
-                        let ev_val = eval_import.decode_json_str_eval_value(raw_ev) catch {
-                            e => fail io_container_err("decode Inspect event JSON: ${e.message()}")
-                        }
-                        let sid_key = bsqlite_cell_sample_id_key(ers, r, 0u64)
-                        let epoch = bsqlite_cell_i64(ers, r, 1u64) ?? 1i64
-                        if !sid_key.is_empty() {
-                            let k = "${sid_key}#${epoch}"
-                            let cur = events_by_sample.get_cloned_str(k) ?? []
-                            cur.push(move ev_val)
-                            events_by_sample.insert(move k, move cur)
-                        }
-                    }
-                }
-            }
-
-            // Samples table
-            let scols = sqlite_table_columns(mut db, "samples")?
-            let c0 = col_or_null(scols, ["id", "sample_id"])
-            let c1 = col_or_null(scols, ["epoch"])
-            let c2 = col_or_null(scols, ["data", "sample", "json"])
-            let c3 = col_or_null(scols, ["summary"])
-            let c4 = col_or_null(scols, ["input"])
-            let c5 = col_or_null(scols, ["target"])
-            let c6 = col_or_null(scols, ["output"])
-            let c7 = col_or_null(scols, ["scores", "score"])
-            let c8 = col_or_null(scols, ["metadata"])
-            let c9 = col_or_null(scols, ["error"])
-            let srs = db.query("select ${c0}, ${c1}, ${c2}, ${c3}, ${c4}, ${c5}, ${c6}, ${c7}, ${c8}, ${c9} from samples order by rowid asc") catch {
+            staged.db.query("select ${c0}, ${c1}, ${c2}, ${c3}, ${c4}, ${c5}, ${c6}, ${c7}, ${c8}, ${c9} from samples limit ${sample_page} offset ${row_offset}") catch {
                 e => fail io_container_err("query Inspect samples: ${bsqlite.error_text(e)}")
             }
+        }
+        if srs.is_empty() { break }
+        row_offset += srs.len()
 
-            let sent_header = false
-            let buf: Vec<eval_import.RawResultInput> = Vec.with_capacity<eval_import.RawResultInput>(store.MAX_EVAL_RESULTS_PER_RECORD)
-            let run_budget: i64 = MAX_ARCHIVE_ATTACHMENT_EXP_BYTES
-
-            for r in 0u64..srs.len() {
-                let ord = r
-                match try {
-                    build_inspect_sample_from_sqlite_row(srs, r, events_by_sample, attachments, mut run_budget)?
-                } {
-                    .Err(e) => {
-                        if run_budget < 0i64 { fail e }
-                        buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(e.message()) })
-                    }
-                    .Ok((sval, ex_evs)) => {
-                        buf.push(eval_import.map_inspect_sample(sval, ex_evs.view_of(), ord, base_header.observed_timestamp))
-                    }
+        for r in 0u64..srs.len() {
+            let ord = next_ord
+            next_ord += 1u64
+            if has_rowid {
+                if bsqlite_cell_i64(srs, r, 10u64) is .Some(rid) { last_rowid = rid }
+            }
+            match try {
+                build_inspect_sample_from_sqlite_row(srs, r, event_slots, event_arena, attachments, mut run_budget, sip_key)?
+            } {
+                .Err(e) => {
+                    if run_budget < 0i64 || (e is .BudgetExceeded { .. }) { fail e }
+                    buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(e.message()) })
                 }
-                if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
-                    flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, false)?
+                .Ok((sval, ex_evs)) => {
+                    buf.push(eval_import.map_inspect_sample(sval, ex_evs.view_of(), ord, base_header.observed_timestamp, sip_key))
                 }
             }
-            flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, true)?
+            if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+                flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, false)?
+            }
         }
+        if srs.len() < sample_page { break }
     }
-    bsqlite.Database.close(move db)
-    match res { .Err(e) => fail e, .Ok(_) => {} }
+    flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, true)?
 }
 
 priv fn read_inspect_sqlite_header(
@@ -833,12 +1215,13 @@ priv fn read_inspect_sqlite_header(
     file_stem: str
     source_path: Option<str>
     observed_nanos: u64
+    sip_key: std.crypto.SipKey
 ) -> eval_import.RawEvalBatch needs { std.sys.Fs } fails { IoImportError } {
     let candidates: [str; 5] = ["header", "eval", "start", "meta", "metadata"]
     for i in 0u64..5u64 {
         let tbl = candidates[i]
         if !tables.contains_str(tbl) { continue }
-        let cols = sqlite_table_columns(mut db, tbl)?
+        let cols = sqlite_table_columns(mut db, tbl, sip_key)?
         let jcol = first_present_col(cols, ["data", "header", "json", "value", "eval"])
         if jcol.is_empty() { continue }
         let rs = db.query("select ${jcol} from ${tbl} limit 1") catch {
@@ -847,7 +1230,10 @@ priv fn read_inspect_sqlite_header(
         if rs.len() == 0u64 { continue }
         let .Some(raw_s) = bsqlite_cell_str(rs, 0u64, 0u64) else { continue }
         if raw_s.trim().is_empty() { continue }
-        let val = eval_import.decode_json_str_eval_value(raw_s) catch {
+        if raw_s.len() > MAX_SQLITE_HEADER_JSON_BYTES {
+            fail IoImportError.BudgetExceeded { message: "Inspect ${tbl} header exceeds ${MAX_SQLITE_HEADER_JSON_BYTES} bytes" }
+        }
+        let val = eval_import.decode_json_str_eval_value_bounded(raw_s, MAX_SQLITE_HEADER_JSON_BYTES * 2u64, sip_key) catch {
             e => fail io_container_err("invalid Inspect ${tbl} JSON: ${e.message()}")
         }
         if !(val is .Map(_)) {
@@ -876,20 +1262,28 @@ priv fn read_inspect_sqlite_header(
 priv fn build_inspect_sample_from_sqlite_row(
     rs: bsqlite.RowSet
     row: u64
-    events_by_sample: std.SecureMap<str, Vec<eval_import.EvalValue>>
+    event_slots: std.SecureMap<str, u64>
+    event_arena: Vec<Vec<eval_import.EvalValue>>
     attachments: std.SecureMap<str, str>
     mut run_budget: i64
+    sip_key: std.crypto.SipKey
 ) -> (eval_import.EvalValue, Vec<eval_import.EvalValue>) fails { IoImportError } {
     let entries: Vec<eval_import.EvalMapEntry> = []
     if bsqlite_cell_str(rs, row, 2u64) is .Some(ds) {
         if !ds.trim().is_empty() {
-            let v = eval_import.decode_json_str_eval_value(ds) catch { e => fail from_eval_err(e) }
+            if ds.len() > MAX_SQLITE_ROW_JSON_BYTES {
+                fail IoImportError.BudgetExceeded { message: "Inspect sample data exceeds ${MAX_SQLITE_ROW_JSON_BYTES} bytes" }
+            }
+            let v = eval_import.decode_json_str_eval_value_bounded(ds, MAX_SQLITE_ROW_JSON_BYTES * 2u64, sip_key) catch { e => fail from_eval_err(e) }
             let .Some(m) = v.as_map() else { fail io_container_err("sample data column is not a JSON object") }
             entries = move m
         }
     } else if bsqlite_cell_str(rs, row, 3u64) is .Some(ss) {
         if !ss.trim().is_empty() {
-            let v = eval_import.decode_json_str_eval_value(ss) catch { e => fail from_eval_err(e) }
+            if ss.len() > MAX_SQLITE_ROW_JSON_BYTES {
+                fail IoImportError.BudgetExceeded { message: "Inspect sample summary exceeds ${MAX_SQLITE_ROW_JSON_BYTES} bytes" }
+            }
+            let v = eval_import.decode_json_str_eval_value_bounded(ss, MAX_SQLITE_ROW_JSON_BYTES * 2u64, sip_key) catch { e => fail from_eval_err(e) }
             let .Some(m) = v.as_map() else { fail io_container_err("sample summary column is not a JSON object") }
             entries = move m
         }
@@ -911,22 +1305,22 @@ priv fn build_inspect_sample_from_sqlite_row(
     }
 
     if !eval_import.eval_map_get(entries.view_of(), "input").is_recorded() {
-        parse_sqlite_json_col(mut entries, "input", bsqlite_cell_str(rs, row, 4u64), true)?
+        parse_sqlite_json_col(mut entries, "input", bsqlite_cell_str(rs, row, 4u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
     }
     if !eval_import.eval_map_get(entries.view_of(), "target").is_recorded() {
-        parse_sqlite_json_col(mut entries, "target", bsqlite_cell_str(rs, row, 5u64), true)?
+        parse_sqlite_json_col(mut entries, "target", bsqlite_cell_str(rs, row, 5u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
     }
     if !eval_import.eval_map_get(entries.view_of(), "output").is_recorded() {
-        parse_sqlite_json_col(mut entries, "output", bsqlite_cell_str(rs, row, 6u64), true)?
+        parse_sqlite_json_col(mut entries, "output", bsqlite_cell_str(rs, row, 6u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
     }
     if !eval_import.eval_map_get(entries.view_of(), "scores").is_recorded() {
-        parse_sqlite_json_col(mut entries, "scores", bsqlite_cell_str(rs, row, 7u64), false)?
+        parse_sqlite_json_col(mut entries, "scores", bsqlite_cell_str(rs, row, 7u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
     }
     if !eval_import.eval_map_get(entries.view_of(), "metadata").is_recorded() {
-        parse_sqlite_json_col(mut entries, "metadata", bsqlite_cell_str(rs, row, 8u64), false)?
+        parse_sqlite_json_col(mut entries, "metadata", bsqlite_cell_str(rs, row, 8u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
     }
     if !eval_import.eval_map_get(entries.view_of(), "error").is_recorded() {
-        parse_sqlite_json_col(mut entries, "error", bsqlite_cell_str(rs, row, 9u64), true)?
+        parse_sqlite_json_col(mut entries, "error", bsqlite_cell_str(rs, row, 9u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
     }
 
     let sid_key = bsqlite_cell_sample_id_key(rs, row, 0u64)
@@ -934,8 +1328,11 @@ priv fn build_inspect_sample_from_sqlite_row(
         sid_key = eval_import.scalar_to_opt_string(eval_import.eval_map_get(entries.view_of(), "id")) ?? ""
         sid_key = sid_key.trim().clone()
     }
-    let raw_evs: Vec<eval_import.EvalValue> = if !sid_key.is_empty() {
-        events_by_sample.get_cloned_str("${sid_key}#${epoch}") ?? []
+    let ev_slice: [eval_import.EvalValue] = if !sid_key.is_empty() {
+        match event_slots.get_cloned_str("${sid_key}#${epoch}") {
+            .Some(slot) => event_arena.items.get(slot).view_of()
+            .None => []
+        }
     } else {
         []
     }
@@ -943,7 +1340,8 @@ priv fn build_inspect_sample_from_sqlite_row(
     eval_import.resolve_inspect_sample_attachments(
         eval_import.EvalValue.map(move entries)
         attachments
-        raw_evs.view_of()
+        ev_slice
         mut run_budget
+        sip_key
     ) catch { e => fail from_eval_err(e) }
 }

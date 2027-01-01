@@ -128,6 +128,7 @@ pub fn map_generic_json_document(
     file_stem: str
     source_path: Option<str>
     observed_nanos: u64
+    sip_key: std.crypto.SipKey
 ) -> Vec<RawEvalBatch> fails { ImportError } {
     if !(doc is .Map(_)) {
         fail ImportError.InvalidContainer { message: "expected JSON object" }
@@ -208,7 +209,7 @@ pub fn map_generic_json_document(
             agent: deref_trim_opt(agent)
             prompt_variant: deref_trim_opt(variant)
         }
-        let batches = map_tabular_values_to_batches(items.view_of(), 0u64, defaults, source_path, obs)
+        let batches = map_tabular_values_to_batches(items.view_of(), 0u64, defaults, source_path, obs, sip_key)
         for i in 0u64..batches.len() {
             batches[i].config = config.clone()
             batches[i].metadata = meta.clone()
@@ -270,7 +271,7 @@ pub fn map_generic_json_document(
         agent: deref_trim_opt(agent)
         prompt_variant: deref_trim_opt(variant)
     }
-    map_tabular_values_to_batches([doc.clone()], 0u64, defaults, source_path, obs)
+    map_tabular_values_to_batches([doc.clone()], 0u64, defaults, source_path, obs, sip_key)
 }
 
 pub fn map_tabular_values_to_batches(
@@ -279,13 +280,14 @@ pub fn map_tabular_values_to_batches(
     defaults: TabularExpGroupKey
     source_path: Option<str>
     obs: u64
+    sip_key: std.crypto.SipKey
 ) -> Vec<RawEvalBatch> {
     let order: Vec<TabularExpGroupKey> = []
-    let group_idx: std.SecureMap<TabularExpGroupKey, u64> = std.SecureMap.with_key<TabularExpGroupKey, u64>(eval_sip_key())
+    let group_idx: std.SecureMap<TabularExpGroupKey, u64> = std.SecureMap.with_key<TabularExpGroupKey, u64>(sip_key)
     let groups: Vec<Vec<RawResultInput>> = []
     for i in 0u64..items.len {
         let ord = base_ord + i
-        let (key, res) = map_tabular_row(items[i], ord, defaults, obs)
+        let (key, res) = map_tabular_row(items[i], ord, defaults, obs, sip_key)
         match group_idx.get_cloned(key) {
             .Some(gidx) => {
                 groups[gidx].push(move res)
@@ -324,6 +326,7 @@ pub fn map_tabular_row(
     default_ord: u64
     defaults: TabularExpGroupKey
     default_obs: u64
+    sip_key: std.crypto.SipKey
 ) -> (TabularExpGroupKey, RawResultInput) {
     if !(row is .Map(_)) {
         return (defaults.clone(), RawResultInput {
@@ -424,11 +427,11 @@ pub fn map_tabular_row(
     let steps = extract_tabular_row_steps(row.field(["steps", "tool_calls"]))
     let (span_hex, span_num) = extract_span_link(row.non_null_field1("span_id"))
 
-    let extra_entries: Vec<EvalMapEntry> = []
+    let extra_builder = EvalMapBuilder.new(sip_key)
     if row.field1("extras").as_map() is .Some(exp_ex) {
         for i in 0u64..exp_ex.len() {
             let e: view EvalMapEntry = exp_ex.items.get(i)
-            eval_map_set(mut extra_entries, e.key, e.value.clone())
+            extra_builder.set(e.key, e.value.clone())
         }
     }
     if row.as_map() is .Some(rmap) {
@@ -438,9 +441,10 @@ pub fn map_tabular_row(
             if is_reserved_tabular_row_key(e.key) || !e.value.is_recorded() || e.value.is_null() {
                 continue
             }
-            eval_map_set(mut extra_entries, e.key, e.value.clone())
+            extra_builder.set(e.key, e.value.clone())
         }
     }
+    let extra_entries = extra_builder.finish()
     let extras: EvalValue = if extra_entries.is_empty() { .Unrecorded } else { .Map(move extra_entries) }
 
     (

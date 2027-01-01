@@ -257,10 +257,11 @@ priv fn build_prepared_case(
     exp_ref: str
     cid: ids.EntityUuid
     move c: RedactedCaseInput
+    sip_key: std.crypto.SipKey
 ) -> PreparedCase fails { ImportError } {
-    let in_bytes = encode_eval_variant(c.input)?
-    let target_bytes = encode_eval_variant(c.target)?
-    let meta_bytes = encode_eval_variant(c.metadata)?
+    let in_bytes = encode_eval_variant(c.input, sip_key)?
+    let target_bytes = encode_eval_variant(c.target, sip_key)?
+    let meta_bytes = encode_eval_variant(c.metadata, sip_key)?
     let dummy_obj = searchindex.EvalSearchObject.new("", "case", exp_id, "", exp_ref)
     let pc = PreparedCase {
         id: cid
@@ -282,6 +283,7 @@ priv fn prepare_grade(
     parent_ref: str
     gid: ids.EntityUuid
     move g: RawGradeInput
+    sip_key: std.crypto.SipKey
 ) -> PreparedGrade fails { ImportError } {
     validate_opt_utf8("source_grade_id", g.source_grade_id)?
     validate_opt_utf8("grade name", g.name)?
@@ -296,7 +298,7 @@ priv fn prepare_grade(
     let grader = seal_opt_string(p, g.grader)
     let explanation = seal_opt_string(p, g.explanation)
     let extras_val = redact_eval_value(p, UnredactedEvalValue.wrap(move g.extras))
-    let extras_bytes = encode_eval_variant(extras_val)?
+    let extras_bytes = encode_eval_variant(extras_val, sip_key)?
 
     let dummy_obj = searchindex.EvalSearchObject.new("", "grade", exp_id, "", parent_ref)
     let pg = PreparedGrade {
@@ -358,6 +360,7 @@ priv fn prepare_step(
     res_id: ids.EntityUuid
     slice_index: u64
     move s: RawStepInput
+    sip_key: std.crypto.SipKey
 ) -> PreparedStep fails { ImportError } {
     validate_opt_utf8("source_step_id", s.source_step_id)?
     validate_opt_utf8("parent_step_id", s.parent_step_id)?
@@ -380,11 +383,11 @@ priv fn prepare_step(
     let cost_currency = seal_opt_string(p, s.cost_currency)
 
     let in_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.input))
-    let in_bytes = encode_eval_variant(in_val)?
+    let in_bytes = encode_eval_variant(in_val, sip_key)?
     let out_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.output))
-    let out_bytes = encode_eval_variant(out_val)?
+    let out_bytes = encode_eval_variant(out_val, sip_key)?
     let extras_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.extras))
-    let extras_bytes = encode_eval_variant(extras_val)?
+    let extras_bytes = encode_eval_variant(extras_val, sip_key)?
     let (extra_parent, extra_turn, cache_tokens, reasoning_tokens) = extract_step_scalar_extras(extras_val)
 
     let parent_link: Option<StepLink> = match seal_clean_optional_id(p, s.parent_step_id) {
@@ -478,9 +481,9 @@ priv fn prepare_step(
     }
 }
 
-priv fn dedup_grades_last_wins(move raw: Vec<PreparedGrade>) -> Vec<PreparedGrade> {
+priv fn dedup_grades_last_wins(move raw: Vec<PreparedGrade>, sip_key: std.crypto.SipKey) -> Vec<PreparedGrade> {
     if raw.len() <= 1u64 { return raw }
-    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(eval_sip_key(), raw.len())
+    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(sip_key, raw.len())
     for i in 0u64..raw.len() {
         last.insert(raw.items.get(i).id, i)
     }
@@ -497,9 +500,9 @@ priv fn dedup_grades_last_wins(move raw: Vec<PreparedGrade>) -> Vec<PreparedGrad
     out
 }
 
-priv fn dedup_steps_last_wins(move raw: Vec<PreparedStep>) -> Vec<PreparedStep> {
+priv fn dedup_steps_last_wins(move raw: Vec<PreparedStep>, sip_key: std.crypto.SipKey) -> Vec<PreparedStep> {
     if raw.len() <= 1u64 { return raw }
-    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(eval_sip_key(), raw.len())
+    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(sip_key, raw.len())
     for i in 0u64..raw.len() {
         last.insert(raw.items.get(i).id, i)
     }
@@ -517,13 +520,12 @@ priv fn dedup_steps_last_wins(move raw: Vec<PreparedStep>) -> Vec<PreparedStep> 
 }
 
 /// 3-pass step link resolution matching Go `evals/ingest.go` `resolveStepLinks` 100%.
-priv fn resolve_step_links(mut steps: Vec<PreparedStep>) {
+priv fn resolve_step_links(mut steps: Vec<PreparedStep>, sip_key: std.crypto.SipKey) {
     if steps.is_empty() { return }
-    let k = eval_sip_key()
-    let by_uuid: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(k)
-    let idx_by_uuid: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(k)
-    let by_source: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(k)
-    let by_local: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(k)
+    let by_uuid: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(sip_key)
+    let idx_by_uuid: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let by_source: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(sip_key)
+    let by_local: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(sip_key)
 
     for i in 0u64..steps.len() {
         let st: view PreparedStep = steps.items.get(i)
@@ -679,6 +681,7 @@ priv fn prepare_result(
     cid: ids.EntityUuid
     case_ref: str
     move item: RawResultInput
+    sip_key: std.crypto.SipKey
 ) -> PreparedResult fails { ImportError } {
     validate_opt_utf8("source_result_id", item.source_result_id)?
     validate_opt_utf8("status", item.status)?
@@ -695,9 +698,9 @@ priv fn prepare_result(
     let cost_currency = seal_opt_string(p, item.cost_currency)
 
     let out_val = redact_eval_value(p, UnredactedEvalValue.wrap(move item.output))
-    let out_bytes = encode_eval_variant(out_val)?
+    let out_bytes = encode_eval_variant(out_val, sip_key)?
     let extras_val = redact_eval_value(p, UnredactedEvalValue.wrap(move item.extras))
-    let extras_bytes = encode_eval_variant(extras_val)?
+    let extras_bytes = encode_eval_variant(extras_val, sip_key)?
 
     let res_ref = "experiment:result:${res_id.to_uuid()}"
     let obs = default_observed
@@ -713,17 +716,17 @@ priv fn prepare_result(
     for i in 0u64..item.grades.len() {
         let g = item.grades.items.get(i).clone()
         let gid = result_grade_id(res_id, g.source_grade_id.clone(), g.name.clone(), g.grader.clone(), i)
-        raw_grades.push(prepare_grade(p, exp_id, res_ref, gid, move g)?)
+        raw_grades.push(prepare_grade(p, exp_id, res_ref, gid, move g, sip_key)?)
     }
-    let grades = dedup_grades_last_wins(move raw_grades)
+    let grades = dedup_grades_last_wins(move raw_grades, sip_key)
 
     let raw_steps: Vec<PreparedStep> = Vec.with_capacity<PreparedStep>(item.steps.len())
     for i in 0u64..item.steps.len() {
         let st = item.steps.items.get(i).clone()
-        raw_steps.push(prepare_step(p, exp_id, res_ref, res_id, i, move st)?)
+        raw_steps.push(prepare_step(p, exp_id, res_ref, res_id, i, move st, sip_key)?)
     }
-    let steps = dedup_steps_last_wins(move raw_steps)
-    resolve_step_links(mut steps)
+    let steps = dedup_steps_last_wins(move raw_steps, sip_key)
+    resolve_step_links(mut steps, sip_key)
 
     let placeholder_case = PreparedCase {
         id: cid
@@ -767,6 +770,11 @@ priv fn prepare_result(
     pr
 }
 
+priv enum RowPrepOutcome {
+    Valid { result: PreparedResult, case_input: RedactedCaseInput }
+    Skipped { reason: str }
+}
+
 /// Pure consuming preparation pipeline: takes a linear `UnredactedEvalBatch`, derives raw IDs
 /// BEFORE redaction, seals every string and Variant payload through `policy`, deduplicates
 /// last-valid-wins while preserving skipped row errors, reconciles canonical Cases, and returns
@@ -776,6 +784,7 @@ pub fn prepare_eval_batch(
     move raw: UnredactedEvalBatch
     default_now_ns: u64
     budget: redaction.IngestBudget
+    sip_key: std.crypto.SipKey
 ) -> PreparedEvalBatch fails { ImportError } {
     let UnredactedEvalBatch { inner: batch } = move raw
     let tracker = redaction.BudgetTracker.new(budget)
@@ -818,9 +827,9 @@ pub fn prepare_eval_batch(
     let span_id = normalize_span_id(batch.span_id_hex, batch.span_id)?
 
     let cfg_val = redact_eval_value(policy, UnredactedEvalValue.wrap(batch.config))
-    let cfg_bytes = encode_eval_variant(cfg_val)?
+    let cfg_bytes = encode_eval_variant(cfg_val, sip_key)?
     let meta_val = redact_eval_value(policy, UnredactedEvalValue.wrap(batch.metadata))
-    let meta_bytes = encode_eval_variant(meta_val)?
+    let meta_bytes = encode_eval_variant(meta_val, sip_key)?
 
     let explicit_obs = batch.observed_timestamp != 0u64
     let observed = if explicit_obs { batch.observed_timestamp } else { default_now_ns }
@@ -842,14 +851,13 @@ pub fn prepare_eval_batch(
     for i in 0u64..batch.summary_grades.len() {
         let g = batch.summary_grades.items.get(i).clone()
         let gid = summary_grade_id(exp_id, g.source_grade_id.clone(), g.name.clone(), g.grader.clone(), i)
-        raw_summary_grades.push(prepare_grade(policy, exp_id, exp_ref, gid, move g)?)
+        raw_summary_grades.push(prepare_grade(policy, exp_id, exp_ref, gid, move g, sip_key)?)
     }
-    let summary_grades = dedup_grades_last_wins(move raw_summary_grades)
+    let summary_grades = dedup_grades_last_wins(move raw_summary_grades, sip_key)
 
-    let k = eval_sip_key()
-    let canonical_inputs: std.SecureMap<ids.EntityUuid, RedactedCaseInput> = std.SecureMap.with_key<ids.EntityUuid, RedactedCaseInput>(k)
+    let canonical_inputs: std.SecureMap<ids.EntityUuid, RedactedCaseInput> = std.SecureMap.with_key<ids.EntityUuid, RedactedCaseInput>(sip_key)
     let planned_order: Vec<ids.EntityUuid> = Vec.with_capacity<ids.EntityUuid>(batch.cases.len())
-    let seen_planned: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(k)
+    let seen_planned: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
 
     for i in 0u64..batch.cases.len() {
         tracker.charge_item() catch {
@@ -867,83 +875,62 @@ pub fn prepare_eval_batch(
         }
     }
 
-    let raw_results: Vec<Option<PreparedResult>> = Vec.with_capacity<Option<PreparedResult>>(batch.results.len())
-    let raw_cases: Vec<Option<RedactedCaseInput>> = Vec.with_capacity<Option<RedactedCaseInput>>(batch.results.len())
-    let raw_skip: Vec<Option<str>> = Vec.with_capacity<Option<str>>(batch.results.len())
-
+    let outcomes: Vec<RowPrepOutcome> = Vec.with_capacity<RowPrepOutcome>(batch.results.len())
     for i in 0u64..batch.results.len() {
         tracker.charge_item() catch {
             e => fail ImportError.BudgetExceeded { message: "eval ingest budget exceeded: ${e}" }
         }
         let item = batch.results.items.get(i).clone()
         if item.row_error is .Some(re) {
-            raw_results.push(.None)
-            raw_cases.push(.None)
-            raw_skip.push(.Some(re.clone()))
+            outcomes.push(.Skipped { reason: re.clone() })
             continue
         }
-        let case_res = try { redact_and_identify_case(policy, item.case_input.clone())? }
-        match case_res {
-            .Err(e) => {
-                raw_results.push(.None)
-                raw_cases.push(.None)
-                raw_skip.push(.Some(e.message()))
-                continue
-            }
+        match try { redact_and_identify_case(policy, item.case_input.clone())? } {
+            .Err(e) => outcomes.push(.Skipped { reason: e.message() })
             .Ok((cid, red_case)) => {
                 let case_ref = "experiment:case:${root_key}:${cid.to_uuid()}"
-                let res_try = try { prepare_result(policy, exp_id, observed, cid, case_ref, move item)? }
-                match res_try {
-                    .Err(e) => {
-                        raw_results.push(.None)
-                        raw_cases.push(.None)
-                        raw_skip.push(.Some(e.message()))
-                    }
-                    .Ok(pr) => {
-                        raw_results.push(.Some(move pr))
-                        raw_cases.push(.Some(move red_case))
-                        raw_skip.push(.None)
-                    }
+                match try { prepare_result(policy, exp_id, observed, cid, case_ref, move item, sip_key)? } {
+                    .Err(e) => outcomes.push(.Skipped { reason: e.message() })
+                    .Ok(pr) => outcomes.push(.Valid { result: move pr, case_input: move red_case })
                 }
             }
         }
     }
 
     // Last-valid-wins dedupe by ResultID while preserving every skipped row error.
-    let last_valid: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key<ids.EntityUuid, u64>(k)
-    for i in 0u64..raw_results.len() {
-        if raw_skip.items.get(i) is .Some(_) { continue }
-        if raw_results.items.get(i) is .Some(pr) {
-            last_valid.insert(pr.id, i)
+    let last_valid: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key<ids.EntityUuid, u64>(sip_key)
+    for i in 0u64..outcomes.len() {
+        if outcomes.items.get(i) is .Valid { result, .. } {
+            last_valid.insert(result.id, i)
         }
     }
 
     let kept_results: Vec<PreparedResult> = []
     let skipped: Vec<SkippedRow> = []
-    for i in 0u64..raw_results.len() {
-        if raw_skip.items.get(i) is .Some(reason) {
-            skipped.push(SkippedRow { ordinal: i, reason: reason.clone() })
-            continue
-        }
-        if raw_results.items.get(i) is .Some(pr) {
-            if last_valid.get_cloned(pr.id) is .Some(li) {
-                if li != i { continue }
-            }
-            if raw_cases.items.get(i) is .Some(rc) {
-                let merged = match canonical_inputs.get_cloned(pr.case_id) {
-                    .Some(base) => merge_redacted_case_input(move base, rc.clone())
-                    .None => rc.clone()
+    let row_idx: u64 = 0u64
+    outcomes.drain_with(|move outcome: RowPrepOutcome| {
+        let cur_idx = row_idx
+        row_idx += 1u64
+        match move outcome {
+            .Skipped { reason } => skipped.push(SkippedRow { ordinal: cur_idx, reason: move reason })
+            .Valid { result, case_input } => {
+                if last_valid.get_cloned(result.id) is .Some(li) {
+                    if li != cur_idx { return }
                 }
-                canonical_inputs.insert(pr.case_id, move merged)
+                let merged = match canonical_inputs.get_cloned(result.case_id) {
+                    .Some(base) => merge_redacted_case_input(move base, move case_input)
+                    .None => move case_input
+                }
+                canonical_inputs.insert(result.case_id, move merged)
+                kept_results.push(move result)
             }
-            kept_results.push(pr.clone())
         }
-    }
+    })
 
     // Build canonical PreparedCases for all planned + surviving result CaseIDs.
-    let canonical_cases: std.SecureMap<ids.EntityUuid, PreparedCase> = std.SecureMap.with_key<ids.EntityUuid, PreparedCase>(k)
+    let canonical_cases: std.SecureMap<ids.EntityUuid, PreparedCase> = std.SecureMap.with_key<ids.EntityUuid, PreparedCase>(sip_key)
     let all_case_ids: Vec<ids.EntityUuid> = []
-    let seen_cids: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(k)
+    let seen_cids: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
     for i in 0u64..planned_order.len() {
         let cid = planned_order.items.get(i)
         if !seen_cids.contains(cid) {
@@ -961,7 +948,7 @@ pub fn prepare_eval_batch(
     for i in 0u64..all_case_ids.len() {
         let cid = all_case_ids.items.get(i)
         if canonical_inputs.get_cloned(cid) is .Some(merged) {
-            let pc = build_prepared_case(exp_id, exp_ref, cid, move merged)?
+            let pc = build_prepared_case(exp_id, exp_ref, cid, move merged, sip_key)?
             canonical_cases.insert(cid, move pc)
         }
     }
@@ -1015,192 +1002,5 @@ pub fn prepare_eval_batch(
         experiment: move exp
         results: move kept_results
         skipped: move skipped
-    }
-}
-
-// ============================================================================
-// Stored-State Hydration & Partial-Revision Inheritance Helpers (for `pkg/store`)
-// ============================================================================
-
-/// Stored case metadata loaded from DuckDB for inheriting missing fields on partial revisions.
-pub struct StoredCaseFields {
-    pub source_case_id: Option<StoredString>
-    pub ordinal: Option<u64>
-    pub name: Option<StoredString>
-    pub metadata_bytes: Option<Vec<u8>>
-}
-
-/// Stored experiment state loaded from DuckDB for partial-revision inheritance.
-pub struct StoredExperimentFields {
-    pub source_path: Option<StoredString>
-    pub config_bytes: Option<Vec<u8>>
-    pub metadata_bytes: Option<Vec<u8>>
-    pub observed_timestamp: u64
-    pub start_time: Option<u64>
-    pub end_time: Option<u64>
-    pub duration: Option<u64>
-    pub input_tokens: Option<u64>
-    pub output_tokens: Option<u64>
-    pub total_tokens: Option<u64>
-    pub cost: Option<f64>
-    pub cost_currency: Option<StoredString>
-    pub trace_id: Option<ids.EntityUuid>
-    pub span_id: Option<u64>
-    pub summary_grades: Vec<PreparedGrade>
-}
-
-/// Reconstructs a `PreparedGrade` strictly from already-persisted DuckDB `eval_experiments.summary_grades` columns.
-pub fn hydrate_stored_summary_grade(
-    exp_id: ids.EntityUuid
-    gid: ids.EntityUuid
-    source_grade_id: Option<StoredString>
-    name: Option<StoredString>
-    grader: Option<StoredString>
-    passed: Option<bool>
-    score: Option<f64>
-    explanation: Option<StoredString>
-    trace_id: Option<ids.EntityUuid>
-    span_id: Option<u64>
-    observed_timestamp: Option<u64>
-    extras_bytes: Option<Vec<u8>>
-) -> PreparedGrade fails { ImportError } {
-    let exp_ref = "experiment:experiment:${exp_id.to_uuid()}"
-    let dummy_obj = searchindex.EvalSearchObject.new("", "grade", exp_id, "", exp_ref)
-    let pg = PreparedGrade {
-        id: gid
-        source_grade_id: source_grade_id.clone()
-        name: name.clone()
-        grader: grader.clone()
-        passed: passed
-        score: score
-        explanation: explanation.clone()
-        trace_id: trace_id
-        span_id: span_id
-        observed_timestamp: observed_timestamp
-        extras_bytes: extras_bytes.clone()
-        search_obj: move dummy_obj
-    }
-    pg.search_obj = build_grade_search_obj(exp_id, exp_ref, pg)?
-    pg
-}
-
-/// Applies Go `inheritStoredExperimentState` + `inheritStoredCaseState` onto a `PreparedEvalBatch`
-/// when updating an existing Experiment in DuckDB, rebuilding affected search objects deterministically.
-pub fn apply_stored_state_to_batch(
-    mut batch: PreparedEvalBatch
-    stored: StoredExperimentFields
-    stored_cases: std.SecureMap<ids.EntityUuid, StoredCaseFields>
-) fails { ImportError } {
-    let exp_id = batch.experiment.id
-    let exp_ref = "experiment:experiment:${exp_id.to_uuid()}"
-    let exp_changed = false
-
-    if !batch.experiment.explicit_observed && stored.observed_timestamp > 0u64 {
-        batch.experiment.observed_timestamp = stored.observed_timestamp
-        exp_changed = true
-    }
-    if (batch.experiment.source_path is .None) && (stored.source_path is .Some(_)) {
-        batch.experiment.source_path = stored.source_path.clone()
-        exp_changed = true
-    }
-    if (batch.experiment.config_bytes is .None) && (stored.config_bytes is .Some(_)) {
-        batch.experiment.config_bytes = stored.config_bytes.clone()
-        exp_changed = true
-    }
-    if (batch.experiment.metadata_bytes is .None) && (stored.metadata_bytes is .Some(_)) {
-        batch.experiment.metadata_bytes = stored.metadata_bytes.clone()
-        exp_changed = true
-    }
-    if (batch.experiment.start_time is .None) && (stored.start_time is .Some(_)) {
-        batch.experiment.start_time = stored.start_time
-        exp_changed = true
-    }
-    if (batch.experiment.end_time is .None) && (stored.end_time is .Some(_)) {
-        batch.experiment.end_time = stored.end_time
-        exp_changed = true
-    }
-    if (batch.experiment.duration is .None) && (stored.duration is .Some(_)) {
-        batch.experiment.duration = stored.duration
-        exp_changed = true
-    }
-    if (batch.experiment.input_tokens is .None) && (stored.input_tokens is .Some(_)) {
-        batch.experiment.input_tokens = stored.input_tokens
-        exp_changed = true
-    }
-    if (batch.experiment.output_tokens is .None) && (stored.output_tokens is .Some(_)) {
-        batch.experiment.output_tokens = stored.output_tokens
-        exp_changed = true
-    }
-    if (batch.experiment.total_tokens is .None) && (stored.total_tokens is .Some(_)) {
-        batch.experiment.total_tokens = stored.total_tokens
-        exp_changed = true
-    }
-    if (batch.experiment.cost is .None) && (stored.cost is .Some(_)) {
-        batch.experiment.cost = stored.cost
-        exp_changed = true
-    }
-    if (batch.experiment.cost_currency is .None) && (stored.cost_currency is .Some(_)) {
-        batch.experiment.cost_currency = stored.cost_currency.clone()
-        exp_changed = true
-    }
-    if (batch.experiment.trace_id is .None) && (stored.trace_id is .Some(_)) {
-        batch.experiment.trace_id = stored.trace_id
-        exp_changed = true
-    }
-    if (batch.experiment.span_id is .None) && (stored.span_id is .Some(_)) {
-        batch.experiment.span_id = stored.span_id
-        exp_changed = true
-    }
-    if batch.experiment.summary_grades.is_empty() && !stored.summary_grades.is_empty() {
-        batch.experiment.summary_grades = stored.summary_grades.clone()
-    }
-    if exp_changed {
-        batch.experiment.search_obj = build_experiment_search_obj(batch.experiment)?
-    }
-
-    for i in 0u64..batch.experiment.planned_cases.len() {
-        let cid = batch.experiment.planned_cases.items.get(i).id
-        if stored_cases.get_cloned(cid) is .Some(sc) {
-            inherit_stored_case(exp_id, exp_ref, mut batch.experiment.planned_cases[i], sc)?
-        }
-    }
-    for i in 0u64..batch.results.len() {
-        if !batch.results.items.get(i).explicit_observed && stored.observed_timestamp > 0u64 {
-            batch.results[i].observed_timestamp = batch.experiment.observed_timestamp
-            let case_ref = "experiment:case:${exp_id.to_uuid()}:${batch.results.items.get(i).case_id.to_uuid()}"
-            batch.results[i].search_obj = build_result_search_obj(exp_id, case_ref, batch.results.items.get(i))?
-        }
-        let cid = batch.results.items.get(i).case_id
-        if stored_cases.get_cloned(cid) is .Some(sc) {
-            inherit_stored_case(exp_id, exp_ref, mut batch.results[i].case_item, sc)?
-        }
-    }
-}
-
-priv fn inherit_stored_case(
-    exp_id: ids.EntityUuid
-    exp_ref: str
-    mut pc: PreparedCase
-    sc: StoredCaseFields
-) fails { ImportError } {
-    let changed = false
-    if (pc.source_case_id is .None) && (sc.source_case_id is .Some(_)) {
-        pc.source_case_id = sc.source_case_id.clone()
-        changed = true
-    }
-    if (pc.ordinal is .None) && (sc.ordinal is .Some(_)) {
-        pc.ordinal = sc.ordinal
-        changed = true
-    }
-    if (pc.name is .None) && (sc.name is .Some(_)) {
-        pc.name = sc.name.clone()
-        changed = true
-    }
-    if (pc.metadata_bytes is .None) && (sc.metadata_bytes is .Some(_)) {
-        pc.metadata_bytes = sc.metadata_bytes.clone()
-        changed = true
-    }
-    if changed {
-        pc.search_obj = build_case_search_obj(exp_id, exp_ref, pc)?
     }
 }

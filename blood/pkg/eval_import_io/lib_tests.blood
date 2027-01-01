@@ -279,3 +279,66 @@ test "eval_import_io: inspect .eval zip (stored+deflate+zstd), corrupt summaries
         }
     }
 }
+
+test "eval_import_io: parquet timestamp bounds, sqlite virtual table trick, and high-event sqlite" {
+    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        // Extreme i64 timestamp values must never overflow signed subtraction or negation.
+        let s_min = format_unix_ns_rfc3339(-62_135_596_800i64, 0u64)
+        assert s_min == "0001-01-01T00:00:00Z"
+        let (q_min, r_min) = div_mod_floor_i64(std.i64.MIN, 1_000i64)
+        assert r_min < 1_000u64
+        assert q_min < 0i64
+
+        // Comment/whitespace-prefixed CREATE VIRTUAL TABLE must be rejected.
+        assert is_virtual_table_ddl("  /* comment */ -- line\n  CREATE  VIRTUAL TABLE evil USING fts5(x)")
+        assert is_virtual_table_ddl("CREATE TEMPORARY VIRTUAL TABLE v USING rtree(id, x0, x1)")
+        assert !is_virtual_table_ddl("CREATE TABLE samples (id TEXT)")
+
+        // Safe f64->i64 rejects NaN, Inf, and out-of-range floats cleanly.
+        assert safe_f64_to_i64(eval_import.make_nan_f64()) is .None
+        assert safe_f64_to_i64(1.0e25) is .None
+        assert safe_f64_to_i64(42.0) == .Some(42i64)
+
+        // High-event Inspect SQLite imports cleanly in linear time via arena + keyset pagination.
+        let dir = make_temp_dir("sqlite_scale")?
+        let policy = redaction.Policy.default()?
+        let coord = session.Coordinator.open_pinned(":memory:", "../desktopexporter/internal/store/queries/ddl")?
+        let body: Result<(), IoImportError> = try {
+            let db_p = std.path.join(dir, "many_events.db")
+            let scratch = std.path.join(dir, "scratch")
+            let db = bsqlite.Database.open_writer(db_p, scratch) catch {
+                e => fail io_container_err(bsqlite.error_text(e))
+            }
+            let setup: Result<(), IoImportError> = try {
+                let _ = db.exec("create table eval (data text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = db.exec("create table samples (id text, epoch integer, input text, target text, output text, scores text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = db.exec("create table events (sample_id text, epoch integer, data text)") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = db.exec("insert into eval values ('{\"eval_id\":\"scale-1\",\"task\":\"scale-bench\",\"model\":\"m\"}')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = db.exec("insert into samples values ('s1', 1, 'q', 'a', '{\"completion\":\"a\"}', '{\"exact\":{\"value\":\"C\"}}')") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                let _ = db.exec("begin") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                for i in 0u64..1_200u64 {
+                    let _ = db.exec_params(
+                        "insert into events values ('s1', 1, ?)"
+                        [bsqlite.OwnedVal.text("{\"event\":\"info\",\"data\":\"ev-${i}\"}")]
+                    ) catch { e => fail io_container_err(bsqlite.error_text(e)) }
+                }
+                let _ = db.exec("commit") catch { e => fail io_container_err(bsqlite.error_text(e)) }
+            }
+            bsqlite.Database.close(move db)
+            match setup { .Err(e) => fail e, .Ok(_) => {} }
+
+            let sum = import_path(coord, db_p, policy, ImportOptions {})?
+            assert sum.format == .InspectSQLite
+            assert sum.written_results == 1u64
+        }
+        session.Coordinator.close(move coord)
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        match body {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("eval_import_io sqlite_scale failed: ${e.message()}")
+                assert false
+            }
+            .Ok(_) => {}
+        }
+    }
+}
