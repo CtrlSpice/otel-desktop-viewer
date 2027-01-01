@@ -1,0 +1,774 @@
+namespace cli_views
+
+// Pure caps:[] Parquet VARIANT v1 decoder + OTel AnyValue / Tagged Detail Value AST + JSON writer.
+// Preserves exact int64, IEEE-754 double bits (-0.0, NaN, +/-Infinity), bytes, bool, string,
+// arrays, and maps with zero FFI and zero SQL JSON-wrapping macros.
+
+priv const VAR_VERSION: u8 = 1u8
+priv const VAR_BASIC_PRIMITIVE: u8 = 0u8
+priv const VAR_BASIC_SHORT_STR: u8 = 1u8
+priv const VAR_BASIC_OBJECT: u8 = 2u8
+priv const VAR_BASIC_ARRAY: u8 = 3u8
+
+priv const VAR_PRIM_NULL: u8 = 0u8
+priv const VAR_PRIM_TRUE: u8 = 1u8
+priv const VAR_PRIM_FALSE: u8 = 2u8
+priv const VAR_PRIM_INT8: u8 = 3u8
+priv const VAR_PRIM_INT16: u8 = 4u8
+priv const VAR_PRIM_INT32: u8 = 5u8
+priv const VAR_PRIM_INT64: u8 = 6u8
+priv const VAR_PRIM_DOUBLE: u8 = 7u8
+priv const VAR_PRIM_FLOAT: u8 = 14u8
+priv const VAR_PRIM_BINARY: u8 = 15u8
+priv const VAR_PRIM_STRING: u8 = 16u8
+priv const VAR_MAX_DEPTH: u64 = 128u64
+
+priv const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000u64
+priv const MAX_SAFE_JS_UINT: u64 = 9_007_199_254_740_991u64
+
+/// Lossless OpenTelemetry `AnyValue` domain type preserving exact received types
+/// and IEEE-754 bit patterns (including `-0.0`, `NaN`, `+Infinity`, `-Infinity`).
+@derive(Eq, Show)
+pub enum OtelValue {
+    Empty
+    Str(str)
+    Bool(bool)
+    Int64(i64)
+    Double { bits: u64 }
+    Bytes(Vec<u8>)
+    Array(Vec<OtelValue>)
+    KvList(Vec<OtelKv>)
+}
+
+@derive(Eq, Show)
+pub struct OtelKv {
+    pub key: str
+    pub value: OtelValue
+}
+
+pub fn OtelValue.double_from_f64(v: f64) -> OtelValue {
+    .Double { bits: std.f64.to_bits(v) }
+}
+
+pub fn OtelValue.kind_label(v: OtelValue) -> str {
+    match v {
+        .Empty => "empty"
+        .Str(_) => "string"
+        .Bool(_) => "bool"
+        .Int64(_) => "int64"
+        .Double { .. } => "double"
+        .Bytes(_) => "bytes"
+        .Array(_) => "array"
+        .KvList(_) => "map"
+    }
+}
+
+/// Converts a double's exact IEEE-754 bits to Go `double_wire_json` representation:
+/// finite non-negative-zero values encode as JSON numbers, while `-0.0`, `NaN`, and `±Inf`
+/// encode as `"0x<16-hex>"` strings so precision and sign are never lost.
+pub fn push_detail_double_json(mut b: std.bytes.Bytes, bits: u64) {
+    let d = std.f64.from_bits(bits)
+    if std.f64.is_nan(d) || std.f64.is_infinite(d) || bits == NEG_ZERO_BITS {
+        b.push_str("\"0x")
+        b.push_hex(bits, 16u64, .Lower)
+        b.push_byte('"')
+    } else {
+        push_clean_f64(mut b, d)
+    }
+}
+
+/// Encodes a double for standard OTLP ProtoJSON (`otlp_double_json.sql`):
+/// `NaN`, `Infinity`, `-Infinity` as quoted names, `-0.0` as `-0` / `-0.0`, finite doubles as numbers.
+pub fn push_otlp_double_json(mut b: std.bytes.Bytes, bits: u64) {
+    let d = std.f64.from_bits(bits)
+    if std.f64.is_nan(d) {
+        b.push_str("\"NaN\"")
+    } else if std.f64.is_infinite(d) {
+        if d < 0.0 {
+            b.push_str("\"-Infinity\"")
+        } else {
+            b.push_str("\"Infinity\"")
+        }
+    } else if bits == NEG_ZERO_BITS {
+        b.push_str("-0")
+    } else {
+        push_clean_f64(mut b, d)
+    }
+}
+
+/// Formats finite `f64` cleanly (omitting redundant `.0` only when whole? No, Blood `${d}` is clean).
+pub fn push_clean_f64(mut b: std.bytes.Bytes, d: f64) {
+    if std.f64.is_nan(d) {
+        b.push_str("\"NaN\"")
+    } else if std.f64.is_infinite(d) {
+        if d < 0.0 {
+            b.push_str("\"-Infinity\"")
+        } else {
+            b.push_str("\"Infinity\"")
+        }
+    } else {
+        b.push_str("${d}")
+    }
+}
+
+/// Decodes an 8-byte IEEE-754 big-endian hex string (`"0x..."` or 16 hex chars) into `u64` bits.
+pub fn parse_double_bits_hex(raw: str) -> Option<u64> {
+    let s = if raw.starts_with("0x") || raw.starts_with("0X") {
+        slice_from(raw, 2u64)
+    } else {
+        raw.clone()
+    }
+    let b: [u8] = s
+    if b.len != 16u64 {
+        return .None
+    }
+    parse_hex_u64_range(b, 0u64, 16u64)
+}
+
+/// Decodes `"0x<hex>"` or plain hex string into raw bytes (used for reading DuckDB `Cell.Blob`
+/// over `/mcp` `query_telemetry` JSON).
+pub fn decode_hex_blob(raw: str) -> Result<Vec<u8>, CliViewError> {
+    let s = if raw.starts_with("0x") || raw.starts_with("0X") {
+        slice_from(raw, 2u64)
+    } else {
+        raw.clone()
+    }
+    let b: [u8] = s
+    if (b.len & 1u64) != 0u64 {
+        return .Err(CliViewError.invalid("invalid_hex_blob", "odd-length hex blob"))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len / 2u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        let .Some(hi) = std.enc.hex_nibble(b[i]) else {
+            return .Err(CliViewError.invalid("invalid_hex_blob", "invalid hex digit"))
+        }
+        let .Some(lo) = std.enc.hex_nibble(b[i + 1u64]) else {
+            return .Err(CliViewError.invalid("invalid_hex_blob", "invalid hex digit"))
+        }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// Pure Parquet VARIANT v1 Decoder (zero FFI, bounds-checked, depth-bounded)
+// ============================================================================
+
+@derive(Copy)
+priv struct PvMeta {
+    offset_size: u64
+    dict_size: u64
+    offsets_start: u64
+    strings_start: u64
+}
+
+priv fn pv_read_le_uint(buf: [u8], pos: u64, width: u64) -> Result<u64, CliViewError> {
+    if pos > buf.len || width > buf.len - pos {
+        return .Err(CliViewError.invalid("variant_decode", "truncated variant integer"))
+    }
+    let out: u64 = 0u64
+    for i in 0u64..width {
+        out = out | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    .Ok(out)
+}
+
+priv fn pv_parse_meta(meta: [u8]) -> Result<PvMeta, CliViewError> {
+    if meta.len < 3u64 {
+        return .Err(CliViewError.invalid("variant_decode", "variant metadata too short"))
+    }
+    let header = meta[0]
+    if (header & 0x0Fu8) != VAR_VERSION {
+        return .Err(CliViewError.invalid("variant_decode", "unsupported variant version"))
+    }
+    let offset_size = ((header >> 6u8) & 3u8).to_u64() + 1u64
+    let dict_size = match pv_read_le_uint(meta, 1u64, offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if dict_size > 1_048_576u64 {
+        return .Err(CliViewError.invalid("variant_decode", "variant dictionary too large"))
+    }
+    let offsets_start = 1u64 + offset_size
+    let offsets_bytes = (dict_size + 1u64) * offset_size
+    if offsets_start > meta.len || offsets_bytes > meta.len - offsets_start {
+        return .Err(CliViewError.invalid("variant_decode", "variant offsets truncated"))
+    }
+    let strings_start = offsets_start + offsets_bytes
+    let last_off = match pv_read_le_uint(meta, offsets_start + dict_size * offset_size, offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if last_off > meta.len - strings_start {
+        return .Err(CliViewError.invalid("variant_decode", "variant string table out of bounds"))
+    }
+    .Ok(PvMeta { offset_size, dict_size, offsets_start, strings_start })
+}
+
+priv fn pv_meta_key(meta: [u8], vm: PvMeta, id: u64) -> Result<str, CliViewError> {
+    if id >= vm.dict_size {
+        return .Err(CliViewError.invalid("variant_decode", "variant key id out of range"))
+    }
+    let o0 = match pv_read_le_uint(meta, vm.offsets_start + id * vm.offset_size, vm.offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let o1 = match pv_read_le_uint(meta, vm.offsets_start + (id + 1u64) * vm.offset_size, vm.offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if o1 < o0 || o1 > meta.len - vm.strings_start {
+        return .Err(CliViewError.invalid("variant_decode", "variant key slice out of bounds"))
+    }
+    let s = std.text.from_utf8_slice(meta[(vm.strings_start + o0)..(vm.strings_start + o1)]) catch {
+        std.Malformed { .. } => return .Err(CliViewError.invalid("variant_decode", "invalid UTF-8 in variant key"))
+    }
+    .Ok(move s)
+}
+
+priv fn cmp_otel_kv(a: OtelKv, b: OtelKv) -> std.Ordering {
+    std.Ord.cmp(a.key, b.key)
+}
+
+priv fn pv_decode_node(
+    meta: [u8]
+    vm: PvMeta
+    val: [u8]
+    pos: u64
+    depth: u64
+) -> Result<OtelValue, CliViewError> {
+    if depth > VAR_MAX_DEPTH {
+        return .Err(CliViewError.invalid("variant_decode", "variant nesting depth exceeded"))
+    }
+    if pos >= val.len {
+        return .Err(CliViewError.invalid("variant_decode", "empty variant value"))
+    }
+    let header = val[pos]
+    let basic = header & 0x03u8
+    let vh = header >> 2u8
+
+    if basic == VAR_BASIC_SHORT_STR {
+        let slen = vh.to_u64()
+        if 1u64 + slen > val.len - pos {
+            return .Err(CliViewError.invalid("variant_decode", "truncated short string"))
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 1u64)..(pos + 1u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err(CliViewError.invalid("variant_decode", "invalid UTF-8 string"))
+        }
+        return .Ok(.Str(move s))
+    }
+
+    if basic == VAR_BASIC_ARRAY {
+        let offset_size = (vh & 0x03u8).to_u64() + 1u64
+        let is_large = ((vh >> 2u8) & 0x01u8) != 0u8
+        let count_width: u64 = if is_large { 4u64 } else { 1u64 }
+        let num_elems = match pv_read_le_uint(val, pos + 1u64, count_width) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if num_elems > 1_048_576u64 {
+            return .Err(CliViewError.invalid("variant_decode", "variant array too large"))
+        }
+        let offset_start = pos + 1u64 + count_width
+        let offsets_bytes = (num_elems + 1u64) * offset_size
+        if offset_start > val.len || offsets_bytes > val.len - offset_start {
+            return .Err(CliViewError.invalid("variant_decode", "variant array offsets truncated"))
+        }
+        let data_start = offset_start + offsets_bytes
+        let payload_size = match pv_read_le_uint(val, offset_start + num_elems * offset_size, offset_size) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if data_start > val.len || payload_size > val.len - data_start {
+            return .Err(CliViewError.invalid("variant_decode", "variant array data out of bounds"))
+        }
+        let elems: Vec<OtelValue> = Vec.with_capacity<OtelValue>(num_elems)
+        for i in 0u64..num_elems {
+            let elem_off = match pv_read_le_uint(val, offset_start + i * offset_size, offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if elem_off > val.len - data_start {
+                return .Err(CliViewError.invalid("variant_decode", "variant array element offset out of bounds"))
+            }
+            match pv_decode_node(meta, vm, val, data_start + elem_off, depth + 1u64) {
+                .Ok(v) => elems.push(move v)
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(.Array(move elems))
+    }
+
+    if basic == VAR_BASIC_OBJECT {
+        let offset_size = (vh & 0x03u8).to_u64() + 1u64
+        let id_size = ((vh >> 2u8) & 0x03u8).to_u64() + 1u64
+        let is_large = ((vh >> 4u8) & 0x01u8) != 0u8
+        let count_width: u64 = if is_large { 4u64 } else { 1u64 }
+        let num_elems = match pv_read_le_uint(val, pos + 1u64, count_width) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if num_elems > 1_048_576u64 {
+            return .Err(CliViewError.invalid("variant_decode", "variant object too large"))
+        }
+        let id_start = pos + 1u64 + count_width
+        let ids_bytes = num_elems * id_size
+        if id_start > val.len || ids_bytes > val.len - id_start {
+            return .Err(CliViewError.invalid("variant_decode", "variant object ids truncated"))
+        }
+        let offset_start = id_start + ids_bytes
+        let offsets_bytes = (num_elems + 1u64) * offset_size
+        if offset_start > val.len || offsets_bytes > val.len - offset_start {
+            return .Err(CliViewError.invalid("variant_decode", "variant object offsets truncated"))
+        }
+        let data_start = offset_start + offsets_bytes
+        let payload_size = match pv_read_le_uint(val, offset_start + num_elems * offset_size, offset_size) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if data_start > val.len || payload_size > val.len - data_start {
+            return .Err(CliViewError.invalid("variant_decode", "variant object data out of bounds"))
+        }
+        let kvs: Vec<OtelKv> = Vec.with_capacity<OtelKv>(num_elems)
+        for i in 0u64..num_elems {
+            let fid = match pv_read_le_uint(val, id_start + i * id_size, id_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let key = match pv_meta_key(meta, vm, fid) {
+                .Ok(k) => move k
+                .Err(e) => return .Err(e)
+            }
+            let foff = match pv_read_le_uint(val, offset_start + i * offset_size, offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if foff > val.len - data_start {
+                return .Err(CliViewError.invalid("variant_decode", "variant field offset out of bounds"))
+            }
+            let fval = match pv_decode_node(meta, vm, val, data_start + foff, depth + 1u64) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            kvs.push(OtelKv { key: move key, value: move fval })
+        }
+        if kvs.len() > 1u64 {
+            kvs.sort_by(cmp_otel_kv)
+        }
+        return .Ok(.KvList(move kvs))
+    }
+
+    // Primitive types
+    if vh == VAR_PRIM_NULL {
+        return .Ok(.Empty)
+    }
+    if vh == VAR_PRIM_TRUE {
+        return .Ok(.Bool(true))
+    }
+    if vh == VAR_PRIM_FALSE {
+        return .Ok(.Bool(false))
+    }
+    if vh == VAR_PRIM_INT8 {
+        if pos + 2u64 > val.len {
+            return .Err(CliViewError.invalid("variant_decode", "truncated int8"))
+        }
+        return .Ok(.Int64(val[pos + 1u64].to_i8().to_i64()))
+    }
+    if vh == VAR_PRIM_INT16 {
+        let raw = match pv_read_le_uint(val, pos + 1u64, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Int64(raw.to_u16().to_i16().to_i64()))
+    }
+    if vh == VAR_PRIM_INT32 {
+        let raw = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Int64(raw.to_u32().to_i32().to_i64()))
+    }
+    if vh == VAR_PRIM_INT64 {
+        let raw = match pv_read_le_uint(val, pos + 1u64, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Int64(raw.to_i64()))
+    }
+    if vh == VAR_PRIM_FLOAT {
+        let raw = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let f = std.f32.from_bits(raw.to_u32()).to_f64()
+        return .Ok(.Double { bits: std.f64.to_bits(f) })
+    }
+    if vh == VAR_PRIM_DOUBLE {
+        let bits = match pv_read_le_uint(val, pos + 1u64, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(.Double { bits: bits })
+    }
+    if vh == VAR_PRIM_BINARY {
+        let blen = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + blen > val.len - pos {
+            return .Err(CliViewError.invalid("variant_decode", "truncated binary"))
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(blen)
+        for i in 0u64..blen {
+            out.push(val[pos + 5u64 + i])
+        }
+        return .Ok(.Bytes(move out))
+    }
+    if vh == VAR_PRIM_STRING {
+        let slen = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + slen > val.len - pos {
+            return .Err(CliViewError.invalid("variant_decode", "truncated string"))
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 5u64)..(pos + 5u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err(CliViewError.invalid("variant_decode", "invalid UTF-8 string"))
+        }
+        return .Ok(.Str(move s))
+    }
+    .Err(CliViewError.invalid("variant_decode", "unsupported variant primitive type"))
+}
+
+/// Decodes a Parquet VARIANT `(metadata, value)` pair into a lossless `OtelValue`.
+/// Empty slices decode as `OtelValue.Empty`.
+pub fn decode_parquet_variant(meta: [u8], val: [u8]) -> Result<OtelValue, CliViewError> {
+    if meta.len == 0u64 && val.len == 0u64 {
+        return .Ok(.Empty)
+    }
+    let vm = match pv_parse_meta(meta) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    pv_decode_node(meta, vm, val, 0u64, 0u64)
+}
+
+/// Decodes a Parquet VARIANT map into a sorted list of `OtelKv` attributes.
+pub fn decode_parquet_attrs(meta: [u8], val: [u8]) -> Result<Vec<OtelKv>, CliViewError> {
+    match decode_parquet_variant(meta, val) {
+        .Ok(.KvList(kvs)) => .Ok(move kvs)
+        .Ok(.Empty) => .Ok([])
+        .Ok(_) => .Err(CliViewError.invalid("variant_decode", "expected object variant for attributes"))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Extracts string text of `OtelValue` matching Go `pcommon.Value.AsString` / `otel_value_text`.
+pub fn otel_value_as_text(v: OtelValue) -> str {
+    let b = std.bytes.Bytes.new()
+    push_otel_value_text(mut b, v)
+    b.into_str_lossy()
+}
+
+priv fn push_otel_value_text(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => {}
+        .Str(s) => b.push_str(s)
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" })
+        .Int64(n) => b.push_i64(n)
+        .Double { bits } => {
+            let d = std.f64.from_bits(bits)
+            if std.f64.is_nan(d) {
+                b.push_str("NaN")
+            } else if std.f64.is_infinite(d) {
+                b.push_str(if d < 0.0 { "-Inf" } else { "+Inf" })
+            } else if bits == NEG_ZERO_BITS {
+                b.push_str("-0")
+            } else {
+                b.push_str("${d}")
+            }
+        }
+        .Bytes(bs) => {
+            let s: str = ""
+            std.enc.push_base64(mut s, bs.view_of(), bs.len(), std.enc.Base64.Standard)
+            b.push_str(s)
+        }
+        .Array(_) | .KvList(_) => {
+            push_otel_value_plain_json(mut b, v)
+        }
+    }
+}
+
+priv fn push_otel_value_plain_json(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => b.push_str("null")
+        .Str(s) => std.json.push_str(mut b, s)
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" })
+        .Int64(n) => b.push_i64(n)
+        .Double { bits } => push_otlp_double_json(mut b, bits)
+        .Bytes(bs) => {
+            let s: str = ""
+            std.enc.push_base64(mut s, bs.view_of(), bs.len(), std.enc.Base64.Standard)
+            std.json.push_str(mut b, s)
+        }
+        .Array(items) => {
+            b.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_otel_value_plain_json(mut b, items[i])
+            }
+            b.push_byte(']')
+        }
+        .KvList(kvs) => {
+            b.push_byte('{')
+            for i in 0u64..kvs.len() {
+                if i > 0u64 { b.push_byte(',') }
+                std.json.push_str(mut b, kvs[i].key)
+                b.push_byte(':')
+                push_otel_value_plain_json(mut b, kvs[i].value)
+            }
+            b.push_byte('}')
+        }
+    }
+}
+
+// ============================================================================
+// Tagged Detail JSON & Compact Human Display Formatters (matching Go detail CLI)
+// ============================================================================
+
+/// Encodes `OtelValue` as Go's tagged detail JSON `{"kind":"...","value":...}`
+/// (matching `otel_value_json.sql` & `detail_validation.go`).
+pub fn push_tagged_value_json(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => b.push_str("{\"kind\":\"empty\",\"value\":null}")
+        .Str(s) => {
+            b.push_str("{\"kind\":\"string\",\"value\":")
+            std.json.push_str(mut b, s)
+            b.push_byte('}')
+        }
+        .Bool(flag) => {
+            b.push_str("{\"kind\":\"bool\",\"value\":")
+            b.push_str(if flag { "true" } else { "false" })
+            b.push_byte('}')
+        }
+        .Int64(n) => {
+            b.push_str("{\"kind\":\"int64\",\"value\":\"")
+            b.push_i64(n)
+            b.push_str("\"}")
+        }
+        .Double { bits } => {
+            b.push_str("{\"kind\":\"double\",\"value\":")
+            push_detail_double_json(mut b, bits)
+            b.push_byte('}')
+        }
+        .Bytes(bs) => {
+            let s: str = ""
+            std.enc.push_base64(mut s, bs.view_of(), bs.len(), std.enc.Base64.Standard)
+            b.push_str("{\"kind\":\"bytes\",\"value\":")
+            std.json.push_str(mut b, s)
+            b.push_byte('}')
+        }
+        .Array(items) => {
+            b.push_str("{\"kind\":\"array\",\"value\":[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_tagged_value_json(mut b, items[i])
+            }
+            b.push_str("]}")
+        }
+        .KvList(kvs) => {
+            b.push_str("{\"kind\":\"map\",\"value\":")
+            push_tagged_attrs_json(mut b, kvs.view_of())
+            b.push_byte('}')
+        }
+    }
+}
+
+pub fn format_tagged_value_json(v: OtelValue) -> str {
+    let b = std.bytes.Bytes.new()
+    push_tagged_value_json(mut b, v)
+    b.into_str_lossy()
+}
+
+/// Encodes attribute array as `[{"key":"...","value":{"kind":"...","value":...}}]`.
+pub fn push_tagged_attrs_json(mut b: std.bytes.Bytes, attrs: [OtelKv]) {
+    b.push_byte('[')
+    for i in 0u64..attrs.len {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"key\":")
+        std.json.push_str(mut b, attrs[i].key)
+        b.push_str(",\"value\":")
+        push_tagged_value_json(mut b, attrs[i].value)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+/// Formats the display payload of a tagged value matching Go's `compactTaggedValue` / `formatQueryValue`.
+pub fn format_tagged_display_value(v: OtelValue) -> str {
+    let b = std.bytes.Bytes.new()
+    match v {
+        .Empty => b.push_str("null")
+        .Str(s) => b.push_str(s)
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" })
+        .Int64(n) => b.push_i64(n)
+        .Double { bits } => {
+            let d = std.f64.from_bits(bits)
+            if std.f64.is_nan(d) || std.f64.is_infinite(d) || bits == NEG_ZERO_BITS {
+                b.push_str("0x")
+                b.push_hex(bits, 16u64, .Lower)
+            } else {
+                b.push_str("${d}")
+            }
+        }
+        .Bytes(bs) => {
+            let s: str = ""
+            std.enc.push_base64(mut s, bs.view_of(), bs.len(), std.enc.Base64.Standard)
+            b.push_str(s)
+        }
+        .Array(items) => {
+            b.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_tagged_value_json(mut b, items[i])
+            }
+            b.push_byte(']')
+        }
+        .KvList(kvs) => push_tagged_attrs_json(mut b, kvs.view_of())
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_attrs_table(attrs: [OtelKv]) -> str {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(attrs.len)
+    for i in 0u64..attrs.len {
+        let kv = attrs[i]
+        rows.push([kv.key.clone(), kv.value.kind_label(), format_tagged_display_value(kv.value)])
+    }
+    format_detail_table(["key", "kind", "value"], rows.view_of())
+}
+
+pub fn format_compact_attrs(attrs: [OtelKv]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0u64..attrs.len {
+        if i > 0u64 { b.push_str(", ") }
+        let kv = attrs[i]
+        b.push_str(kv.key)
+        b.push_str(" (")
+        b.push_str(kv.value.kind_label())
+        b.push_str(")=")
+        b.push_str(format_tagged_display_value(kv.value))
+    }
+    b.push_byte(']')
+    b.into_str_lossy()
+}
+
+pub fn lookup_attr_text(attrs: [OtelKv], key: view str) -> Option<str> {
+    for i in 0u64..attrs.len {
+        if attrs[i].key == key {
+            return .Some(format_tagged_display_value(attrs[i].value))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Standard OTLP ProtoJSON AnyValue & KeyValue Encoders (matching otlp_*.sql)
+// ============================================================================
+
+/// Encodes `OtelValue` as standard OTLP/HTTP JSON `AnyValue`:
+/// `{"stringValue": ...}`, `{"boolValue": ...}`, `{"intValue": "123"}`, `{"doubleValue": ...}`,
+/// `{"bytesValue": "<base64>"}`, `{"arrayValue": {"values": [...]}}`, `{"kvlistValue": {"values": [...]}}`, or `{}`.
+pub fn push_otlp_any_value_json(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => b.push_str("{}")
+        .Str(s) => {
+            b.push_str("{\"stringValue\":")
+            std.json.push_str(mut b, s)
+            b.push_byte('}')
+        }
+        .Bool(flag) => {
+            b.push_str("{\"boolValue\":")
+            b.push_str(if flag { "true" } else { "false" })
+            b.push_byte('}')
+        }
+        .Int64(n) => {
+            b.push_str("{\"intValue\":\"")
+            b.push_i64(n)
+            b.push_str("\"}")
+        }
+        .Double { bits } => {
+            b.push_str("{\"doubleValue\":")
+            push_otlp_double_json(mut b, bits)
+            b.push_byte('}')
+        }
+        .Bytes(bs) => {
+            let s: str = ""
+            std.enc.push_base64(mut s, bs.view_of(), bs.len(), std.enc.Base64.Standard)
+            b.push_str("{\"bytesValue\":")
+            std.json.push_str(mut b, s)
+            b.push_byte('}')
+        }
+        .Array(items) => {
+            b.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_otlp_any_value_json(mut b, items[i])
+            }
+            b.push_str("]}}")
+        }
+        .KvList(kvs) => {
+            b.push_str("{\"kvlistValue\":{\"values\":")
+            push_otlp_attrs_json(mut b, kvs.view_of())
+            b.push_str("}}")
+        }
+    }
+}
+
+/// Encodes `OtelKv` slice as standard OTLP/HTTP JSON `KeyValue[]`:
+/// `[{"key":"...","value":{...}}]`.
+pub fn push_otlp_attrs_json(mut b: std.bytes.Bytes, attrs: [OtelKv]) {
+    b.push_byte('[')
+    for i in 0u64..attrs.len {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"key\":")
+        std.json.push_str(mut b, attrs[i].key)
+        b.push_str(",\"value\":")
+        push_otlp_any_value_json(mut b, attrs[i].value)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+// ============================================================================
+// Shared JSON Writing Helpers for View Encoders
+// ============================================================================
+
+pub fn push_json_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut b, s)
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_u64_str(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => {
+            b.push_byte('"')
+            b.push_u64(n)
+            b.push_byte('"')
+        }
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_u64_num(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => {
+            if n <= MAX_SAFE_JS_UINT {
+                b.push_u64(n)
+            } else {
+                b.push_byte('"')
+                b.push_u64(n)
+                b.push_byte('"')
+            }
+        }
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_f64(mut b: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(x) => push_clean_f64(mut b, x)
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(flag) => b.push_str(if flag { "true" } else { "false" })
+        .None => b.push_str("null")
+    }
+}

@@ -1,0 +1,688 @@
+namespace cli_views
+
+// Pure caps:[] OTLP/HTTP JSON export encoders matching Go's:
+//   - desktopexporter/internal/store/queries/spans/get_trace_otlp.sql
+//   - desktopexporter/internal/store/queries/logs/get_log_otlp.sql
+//   - desktopexporter/internal/store/queries/metrics/get_metric_otlp.sql
+
+@derive(Eq, Show)
+pub struct OtlpResourceRecord {
+    pub id: str
+    pub schema_url: str
+    pub attributes: Vec<OtelKv>
+    pub dropped_attributes_count: u32
+}
+
+@derive(Eq, Show)
+pub struct OtlpScopeRecord {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub schema_url: str
+    pub attributes: Vec<OtelKv>
+    pub dropped_attributes_count: u32
+}
+
+@derive(Eq, Show)
+pub struct OtlpEventRecord {
+    pub timestamp_ns: u64
+    pub name: str
+    pub attributes: Vec<OtelKv>
+    pub dropped_attributes_count: u32
+}
+
+@derive(Eq, Show)
+pub struct OtlpLinkRecord {
+    pub trace_id_hex: Option<str>
+    pub span_id_hex: Option<str>
+    pub trace_state: str
+    pub attributes: Vec<OtelKv>
+    pub dropped_attributes_count: u32
+    pub flags: u32
+}
+
+@derive(Eq, Show)
+pub struct OtlpSpanRecord {
+    pub trace_id_hex: str
+    pub span_id_hex: str
+    pub parent_span_id_hex: Option<str>
+    pub trace_state: str
+    pub name: str
+    pub kind: i32
+    pub start_time_ns: u64
+    pub end_time_ns: u64
+    pub attributes: Vec<OtelKv>
+    pub dropped_attributes_count: u32
+    pub events: Vec<OtlpEventRecord>
+    pub dropped_events_count: u32
+    pub links: Vec<OtlpLinkRecord>
+    pub dropped_links_count: u32
+    pub status_code: i32
+    pub status_message: str
+    pub flags: u32
+    pub resource: OtlpResourceRecord
+    pub scope: OtlpScopeRecord
+}
+
+@derive(Eq, Show)
+pub struct OtlpLogRecord {
+    pub timestamp_ns: u64
+    pub observed_timestamp_ns: u64
+    pub severity_number: i32
+    pub severity_text: str
+    pub body: OtelValue
+    pub attributes: Vec<OtelKv>
+    pub dropped_attributes_count: u32
+    pub flags: u32
+    pub event_name: str
+    pub trace_id_hex: Option<str>
+    pub span_id_hex: Option<str>
+    pub resource: OtlpResourceRecord
+    pub scope: OtlpScopeRecord
+}
+
+@derive(Copy, Eq, Show)
+pub enum OtlpNumberValue {
+    Empty
+    Int(i64)
+    Double { bits: u64 }
+}
+
+@derive(Eq, Show)
+pub struct OtlpExemplarRecord {
+    pub timestamp_ns: u64
+    pub value: OtlpNumberValue
+    pub trace_id_hex: Option<str>
+    pub span_id_hex: Option<str>
+    pub filtered_attributes: Vec<OtelKv>
+}
+
+@derive(Eq, Show)
+pub struct OtlpMetricDatapointRecord {
+    pub id: str
+    pub record_id: str
+    pub timestamp_ns: u64
+    pub start_time_ns: u64
+    pub flags: u32
+    pub attributes: Vec<OtelKv>
+    pub exemplars: Vec<OtlpExemplarRecord>
+    // Gauge / Sum scalar value
+    pub number_value: OtlpNumberValue
+    // Histogram / ExponentialHistogram fields
+    pub count: u64
+    pub sum_bits: Option<u64>
+    pub min_bits: Option<u64>
+    pub max_bits: Option<u64>
+    pub bucket_counts: Vec<u64>
+    pub explicit_bounds_bits: Vec<u64>
+    pub scale: i32
+    pub zero_count: u64
+    pub zero_threshold_bits: u64
+    pub positive_offset: i32
+    pub positive_counts: Vec<u64>
+    pub negative_offset: i32
+    pub negative_counts: Vec<u64>
+}
+
+@derive(Eq, Show)
+pub struct OtlpMetricRecord {
+    pub record_id: str
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub metadata: Vec<OtelKv>
+    pub metric_type: str
+    pub aggregation_temporality: i32
+    pub is_monotonic: bool
+    pub resource: OtlpResourceRecord
+    pub scope: OtlpScopeRecord
+    pub datapoints: Vec<OtlpMetricDatapointRecord>
+    pub include_datapoints: bool
+}
+
+priv fn push_otlp_resource_obj(mut b: std.bytes.Bytes, r: OtlpResourceRecord) {
+    b.push_str("{\"attributes\":")
+    push_otlp_attrs_json(mut b, r.attributes.view_of())
+    b.push_str(",\"droppedAttributesCount\":")
+    b.push_u64(r.dropped_attributes_count.to_u64())
+    b.push_byte('}')
+}
+
+priv fn push_otlp_scope_obj(mut b: std.bytes.Bytes, s: OtlpScopeRecord) {
+    b.push_str("{\"name\":")
+    std.json.push_str(mut b, s.name)
+    b.push_str(",\"version\":")
+    std.json.push_str(mut b, s.version)
+    b.push_str(",\"attributes\":")
+    push_otlp_attrs_json(mut b, s.attributes.view_of())
+    b.push_str(",\"droppedAttributesCount\":")
+    b.push_u64(s.dropped_attributes_count.to_u64())
+    b.push_byte('}')
+}
+
+priv fn push_otlp_span_obj(mut b: std.bytes.Bytes, sp: OtlpSpanRecord) {
+    b.push_str("{\"traceId\":")
+    std.json.push_str(mut b, sp.trace_id_hex)
+    b.push_str(",\"spanId\":")
+    std.json.push_str(mut b, sp.span_id_hex)
+    if sp.parent_span_id_hex is .Some(pid) {
+        b.push_str(",\"parentSpanId\":")
+        std.json.push_str(mut b, pid)
+    }
+    b.push_str(",\"traceState\":")
+    std.json.push_str(mut b, sp.trace_state)
+    b.push_str(",\"name\":")
+    std.json.push_str(mut b, sp.name)
+    b.push_str(",\"kind\":")
+    b.push_i64(sp.kind.to_i64())
+    b.push_str(",\"startTimeUnixNano\":\"")
+    b.push_u64(sp.start_time_ns)
+    b.push_str("\",\"endTimeUnixNano\":\"")
+    b.push_u64(sp.end_time_ns)
+    b.push_str("\",\"attributes\":")
+    push_otlp_attrs_json(mut b, sp.attributes.view_of())
+    b.push_str(",\"droppedAttributesCount\":")
+    b.push_u64(sp.dropped_attributes_count.to_u64())
+    b.push_str(",\"events\":[")
+    for ei in 0u64..sp.events.len() {
+        if ei > 0u64 { b.push_byte(',') }
+        let ev = sp.events[ei]
+        b.push_str("{\"timeUnixNano\":\"")
+        b.push_u64(ev.timestamp_ns)
+        b.push_str("\",\"name\":")
+        std.json.push_str(mut b, ev.name)
+        b.push_str(",\"attributes\":")
+        push_otlp_attrs_json(mut b, ev.attributes.view_of())
+        b.push_str(",\"droppedAttributesCount\":")
+        b.push_u64(ev.dropped_attributes_count.to_u64())
+        b.push_byte('}')
+    }
+    b.push_str("],\"droppedEventsCount\":")
+    b.push_u64(sp.dropped_events_count.to_u64())
+    b.push_str(",\"links\":[")
+    for li in 0u64..sp.links.len() {
+        if li > 0u64 { b.push_byte(',') }
+        let lk = sp.links[li]
+        b.push_str("{\"traceState\":")
+        std.json.push_str(mut b, lk.trace_state)
+        b.push_str(",\"attributes\":")
+        push_otlp_attrs_json(mut b, lk.attributes.view_of())
+        b.push_str(",\"droppedAttributesCount\":")
+        b.push_u64(lk.dropped_attributes_count.to_u64())
+        b.push_str(",\"flags\":")
+        b.push_u64(lk.flags.to_u64())
+        if lk.trace_id_hex is .Some(tid) {
+            b.push_str(",\"traceId\":")
+            std.json.push_str(mut b, tid)
+        }
+        if lk.span_id_hex is .Some(sid) {
+            b.push_str(",\"spanId\":")
+            std.json.push_str(mut b, sid)
+        }
+        b.push_byte('}')
+    }
+    b.push_str("],\"droppedLinksCount\":")
+    b.push_u64(sp.dropped_links_count.to_u64())
+    b.push_str(",\"status\":{\"message\":")
+    std.json.push_str(mut b, sp.status_message)
+    b.push_str(",\"code\":")
+    b.push_i64(sp.status_code.to_i64())
+    b.push_str("},\"flags\":")
+    b.push_u64(sp.flags.to_u64())
+    b.push_byte('}')
+}
+
+priv struct ScopeSpansGroup {
+    scope: OtlpScopeRecord
+    spans: Vec<OtlpSpanRecord>
+}
+
+priv struct ResourceSpansGroup {
+    resource: OtlpResourceRecord
+    scopes: Vec<ScopeSpansGroup>
+}
+
+priv fn cmp_scope_spans_group(a: ScopeSpansGroup, b: ScopeSpansGroup) -> std.Ordering {
+    let c = std.Ord.cmp(a.scope.schema_url, b.scope.schema_url)
+    if c != .Equal { return c }
+    std.Ord.cmp(a.scope.id, b.scope.id)
+}
+
+priv fn cmp_resource_spans_group(a: ResourceSpansGroup, b: ResourceSpansGroup) -> std.Ordering {
+    let c = std.Ord.cmp(a.resource.schema_url, b.resource.schema_url)
+    if c != .Equal { return c }
+    std.Ord.cmp(a.resource.id, b.resource.id)
+}
+
+priv fn cmp_otlp_span(a: OtlpSpanRecord, b: OtlpSpanRecord) -> std.Ordering {
+    if a.start_time_ns < b.start_time_ns { return .Less }
+    if a.start_time_ns > b.start_time_ns { return .Greater }
+    std.Ord.cmp(a.span_id_hex, b.span_id_hex)
+}
+
+/// Formats stored spans into standard OTLP/HTTP JSON `{"resourceSpans":[...]}` grouped by
+/// `(resource.id, resource.schema_url)` and `(scope.id, scope.schema_url)` matching `get_trace_otlp.sql`.
+pub fn format_export_trace_otlp_json(spans: [OtlpSpanRecord]) -> str {
+    let groups: Vec<ResourceSpansGroup> = []
+    for i in 0u64..spans.len {
+        let sp = spans[i]
+        let r_idx: Option<u64> = .None
+        for ri in 0u64..groups.len() {
+            if groups[ri].resource.id == sp.resource.id && groups[ri].resource.schema_url == sp.resource.schema_url {
+                r_idx = .Some(ri)
+                break
+            }
+        }
+        let rpos = match r_idx {
+            .Some(idx) => idx
+            .None => {
+                let idx = groups.len()
+                groups.push(ResourceSpansGroup { resource: sp.resource.clone(), scopes: [] })
+                idx
+            }
+        }
+        let s_idx: Option<u64> = .None
+        for si in 0u64..groups[rpos].scopes.len() {
+            if groups[rpos].scopes[si].scope.id == sp.scope.id && groups[rpos].scopes[si].scope.schema_url == sp.scope.schema_url {
+                s_idx = .Some(si)
+                break
+            }
+        }
+        let spos = match s_idx {
+            .Some(idx) => idx
+            .None => {
+                let idx = groups[rpos].scopes.len()
+                groups[rpos].scopes.push(ScopeSpansGroup { scope: sp.scope.clone(), spans: [] })
+                idx
+            }
+        }
+        groups[rpos].scopes[spos].spans.push(sp.clone())
+    }
+
+    if groups.len() > 1u64 {
+        groups.sort_by(cmp_resource_spans_group)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"resourceSpans\":[")
+    for ri in 0u64..groups.len() {
+        if ri > 0u64 { b.push_byte(',') }
+        let rg = groups[ri].clone()
+        if rg.scopes.len() > 1u64 {
+            rg.scopes.sort_by(cmp_scope_spans_group)
+        }
+        b.push_str("{\"resource\":")
+        push_otlp_resource_obj(mut b, rg.resource)
+        b.push_str(",\"scopeSpans\":[")
+        for si in 0u64..rg.scopes.len() {
+            if si > 0u64 { b.push_byte(',') }
+            let sg = rg.scopes[si].clone()
+            if sg.spans.len() > 1u64 {
+                sg.spans.sort_by(cmp_otlp_span)
+            }
+            b.push_str("{\"scope\":")
+            push_otlp_scope_obj(mut b, sg.scope)
+            b.push_str(",\"spans\":[")
+            for k in 0u64..sg.spans.len() {
+                if k > 0u64 { b.push_byte(',') }
+                push_otlp_span_obj(mut b, sg.spans[k])
+            }
+            b.push_str("],\"schemaUrl\":")
+            std.json.push_str(mut b, sg.scope.schema_url)
+            b.push_byte('}')
+        }
+        b.push_str("],\"schemaUrl\":")
+        std.json.push_str(mut b, rg.resource.schema_url)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+/// Formats one stored log into standard OTLP/HTTP JSON `{"resourceLogs":[...]}`
+/// matching `get_log_otlp.sql`.
+pub fn format_export_log_otlp_json(lg: OtlpLogRecord) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"resourceLogs\":[{\"resource\":")
+    push_otlp_resource_obj(mut b, lg.resource)
+    b.push_str(",\"schemaUrl\":")
+    std.json.push_str(mut b, lg.resource.schema_url)
+    b.push_str(",\"scopeLogs\":[{\"scope\":")
+    push_otlp_scope_obj(mut b, lg.scope)
+    b.push_str(",\"schemaUrl\":")
+    std.json.push_str(mut b, lg.scope.schema_url)
+    b.push_str(",\"logRecords\":[{\"timeUnixNano\":\"")
+    b.push_u64(lg.timestamp_ns)
+    b.push_str("\",\"observedTimeUnixNano\":\"")
+    b.push_u64(lg.observed_timestamp_ns)
+    b.push_str("\",\"severityNumber\":")
+    b.push_i64(lg.severity_number.to_i64())
+    b.push_str(",\"severityText\":")
+    std.json.push_str(mut b, lg.severity_text)
+    b.push_str(",\"body\":")
+    push_otlp_any_value_json(mut b, lg.body)
+    b.push_str(",\"attributes\":")
+    push_otlp_attrs_json(mut b, lg.attributes.view_of())
+    b.push_str(",\"droppedAttributesCount\":")
+    b.push_u64(lg.dropped_attributes_count.to_u64())
+    b.push_str(",\"flags\":")
+    b.push_u64(lg.flags.to_u64())
+    b.push_str(",\"eventName\":")
+    std.json.push_str(mut b, lg.event_name)
+    if lg.trace_id_hex is .Some(tid) {
+        b.push_str(",\"traceId\":")
+        std.json.push_str(mut b, tid)
+    }
+    if lg.span_id_hex is .Some(sid) {
+        b.push_str(",\"spanId\":")
+        std.json.push_str(mut b, sid)
+    }
+    b.push_str("}]}]}]}")
+    b.into_str_lossy()
+}
+
+priv fn push_otlp_exemplars_json(mut b: std.bytes.Bytes, exemplars: [OtlpExemplarRecord]) {
+    b.push_byte('[')
+    for i in 0u64..exemplars.len {
+        if i > 0u64 { b.push_byte(',') }
+        let ex = exemplars[i]
+        b.push_str("{\"filteredAttributes\":")
+        push_otlp_attrs_json(mut b, ex.filtered_attributes.view_of())
+        b.push_str(",\"timeUnixNano\":\"")
+        b.push_u64(ex.timestamp_ns)
+        b.push_byte('"')
+        match ex.value {
+            .Int(n) => {
+                b.push_str(",\"asInt\":\"")
+                b.push_i64(n)
+                b.push_byte('"')
+            }
+            .Double { bits } => {
+                b.push_str(",\"asDouble\":")
+                push_otlp_double_json(mut b, bits)
+            }
+            .Empty => {}
+        }
+        if ex.trace_id_hex is .Some(tid) {
+            b.push_str(",\"traceId\":")
+            std.json.push_str(mut b, tid)
+        }
+        if ex.span_id_hex is .Some(sid) {
+            b.push_str(",\"spanId\":")
+            std.json.push_str(mut b, sid)
+        }
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+priv fn push_otlp_datapoint_json(mut b: std.bytes.Bytes, metric_type: str, dp: OtlpMetricDatapointRecord) {
+    b.push_str("{\"attributes\":")
+    push_otlp_attrs_json(mut b, dp.attributes.view_of())
+    b.push_str(",\"startTimeUnixNano\":\"")
+    b.push_u64(dp.start_time_ns)
+    b.push_str("\",\"timeUnixNano\":\"")
+    b.push_u64(dp.timestamp_ns)
+    b.push_byte('"')
+    if metric_type == "Gauge" || metric_type == "Sum" {
+        match dp.number_value {
+            .Int(n) => {
+                b.push_str(",\"asInt\":\"")
+                b.push_i64(n)
+                b.push_byte('"')
+            }
+            .Double { bits } => {
+                b.push_str(",\"asDouble\":")
+                push_otlp_double_json(mut b, bits)
+            }
+            .Empty => {}
+        }
+    } else if metric_type == "Histogram" {
+        b.push_str(",\"count\":\"")
+        b.push_u64(dp.count)
+        b.push_str("\",\"bucketCounts\":[")
+        for i in 0u64..dp.bucket_counts.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_byte('"')
+            b.push_u64(dp.bucket_counts[i])
+            b.push_byte('"')
+        }
+        b.push_str("],\"explicitBounds\":[")
+        for i in 0u64..dp.explicit_bounds_bits.len() {
+            if i > 0u64 { b.push_byte(',') }
+            push_otlp_double_json(mut b, dp.explicit_bounds_bits[i])
+        }
+        b.push_byte(']')
+        if dp.sum_bits is .Some(sb) {
+            b.push_str(",\"sum\":")
+            push_otlp_double_json(mut b, sb)
+        }
+        if dp.min_bits is .Some(mb) {
+            b.push_str(",\"min\":")
+            push_otlp_double_json(mut b, mb)
+        }
+        if dp.max_bits is .Some(xb) {
+            b.push_str(",\"max\":")
+            push_otlp_double_json(mut b, xb)
+        }
+    } else if metric_type == "ExponentialHistogram" {
+        b.push_str(",\"count\":\"")
+        b.push_u64(dp.count)
+        b.push_str("\",\"scale\":")
+        b.push_i64(dp.scale.to_i64())
+        b.push_str(",\"zeroCount\":\"")
+        b.push_u64(dp.zero_count)
+        b.push_str("\",\"positive\":{\"offset\":")
+        b.push_i64(dp.positive_offset.to_i64())
+        b.push_str(",\"bucketCounts\":[")
+        for i in 0u64..dp.positive_counts.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_byte('"')
+            b.push_u64(dp.positive_counts[i])
+            b.push_byte('"')
+        }
+        b.push_str("]},\"negative\":{\"offset\":")
+        b.push_i64(dp.negative_offset.to_i64())
+        b.push_str(",\"bucketCounts\":[")
+        for i in 0u64..dp.negative_counts.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_byte('"')
+            b.push_u64(dp.negative_counts[i])
+            b.push_byte('"')
+        }
+        b.push_str("]},\"zeroThreshold\":")
+        push_otlp_double_json(mut b, dp.zero_threshold_bits)
+        if dp.sum_bits is .Some(sb) {
+            b.push_str(",\"sum\":")
+            push_otlp_double_json(mut b, sb)
+        }
+        if dp.min_bits is .Some(mb) {
+            b.push_str(",\"min\":")
+            push_otlp_double_json(mut b, mb)
+        }
+        if dp.max_bits is .Some(xb) {
+            b.push_str(",\"max\":")
+            push_otlp_double_json(mut b, xb)
+        }
+    }
+    b.push_str(",\"exemplars\":")
+    push_otlp_exemplars_json(mut b, dp.exemplars.view_of())
+    b.push_str(",\"flags\":")
+    b.push_u64(dp.flags.to_u64())
+    b.push_byte('}')
+}
+
+priv struct ScopeMetricsGroup {
+    scope: OtlpScopeRecord
+    metrics: Vec<OtlpMetricRecord>
+}
+
+priv struct ResourceMetricsGroup {
+    resource: OtlpResourceRecord
+    scopes: Vec<ScopeMetricsGroup>
+}
+
+priv fn cmp_scope_metrics_group(a: ScopeMetricsGroup, b: ScopeMetricsGroup) -> std.Ordering {
+    let c = std.Ord.cmp(a.scope.id, b.scope.id)
+    if c != .Equal { return c }
+    std.Ord.cmp(a.scope.schema_url, b.scope.schema_url)
+}
+
+priv fn cmp_resource_metrics_group(a: ResourceMetricsGroup, b: ResourceMetricsGroup) -> std.Ordering {
+    let c = std.Ord.cmp(a.resource.id, b.resource.id)
+    if c != .Equal { return c }
+    std.Ord.cmp(a.resource.schema_url, b.resource.schema_url)
+}
+
+priv fn cmp_otlp_metric_dp(a: OtlpMetricDatapointRecord, b: OtlpMetricDatapointRecord) -> std.Ordering {
+    if a.timestamp_ns < b.timestamp_ns { return .Less }
+    if a.timestamp_ns > b.timestamp_ns { return .Greater }
+    std.Ord.cmp(a.id, b.id)
+}
+
+/// Formats stored metric records into standard OTLP/HTTP JSON `{"resourceMetrics":[...]}`
+/// matching `get_metric_otlp.sql`.
+pub fn format_export_metric_otlp_json(records: [OtlpMetricRecord]) -> str fails { CliViewError } {
+    let groups: Vec<ResourceMetricsGroup> = []
+    for i in 0u64..records.len {
+        let rec = records[i]
+        if rec.metric_type != "Gauge"
+            && rec.metric_type != "Sum"
+            && rec.metric_type != "Histogram"
+            && rec.metric_type != "ExponentialHistogram"
+        {
+            fail CliViewError.invalid("unsupported_metric_type", "unsupported stored Metric type: ${rec.metric_type}")
+        }
+        let r_idx: Option<u64> = .None
+        for ri in 0u64..groups.len() {
+            if groups[ri].resource.id == rec.resource.id && groups[ri].resource.schema_url == rec.resource.schema_url {
+                r_idx = .Some(ri)
+                break
+            }
+        }
+        let rpos = match r_idx {
+            .Some(idx) => idx
+            .None => {
+                let idx = groups.len()
+                groups.push(ResourceMetricsGroup { resource: rec.resource.clone(), scopes: [] })
+                idx
+            }
+        }
+        let s_idx: Option<u64> = .None
+        for si in 0u64..groups[rpos].scopes.len() {
+            if groups[rpos].scopes[si].scope.id == rec.scope.id && groups[rpos].scopes[si].scope.schema_url == rec.scope.schema_url {
+                s_idx = .Some(si)
+                break
+            }
+        }
+        let spos = match s_idx {
+            .Some(idx) => idx
+            .None => {
+                let idx = groups[rpos].scopes.len()
+                groups[rpos].scopes.push(ScopeMetricsGroup { scope: rec.scope.clone(), metrics: [] })
+                idx
+            }
+        }
+        groups[rpos].scopes[spos].metrics.push(rec.clone())
+    }
+
+    if groups.len() > 1u64 {
+        groups.sort_by(cmp_resource_metrics_group)
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"resourceMetrics\":[")
+    for ri in 0u64..groups.len() {
+        if ri > 0u64 { b.push_byte(',') }
+        let rg = groups[ri].clone()
+        if rg.scopes.len() > 1u64 {
+            rg.scopes.sort_by(cmp_scope_metrics_group)
+        }
+        b.push_str("{\"resource\":")
+        push_otlp_resource_obj(mut b, rg.resource)
+        b.push_str(",\"scopeMetrics\":[")
+        for si in 0u64..rg.scopes.len() {
+            if si > 0u64 { b.push_byte(',') }
+            let sg = rg.scopes[si].clone()
+            b.push_str("{\"scope\":")
+            push_otlp_scope_obj(mut b, sg.scope)
+            b.push_str(",\"metrics\":[")
+            for mi in 0u64..sg.metrics.len() {
+                if mi > 0u64 { b.push_byte(',') }
+                let mr = sg.metrics[mi].clone()
+                if mr.datapoints.len() > 1u64 {
+                    mr.datapoints.sort_by(cmp_otlp_metric_dp)
+                }
+                b.push_str("{\"name\":")
+                std.json.push_str(mut b, mr.name)
+                b.push_str(",\"description\":")
+                std.json.push_str(mut b, mr.description)
+                b.push_str(",\"unit\":")
+                std.json.push_str(mut b, mr.unit)
+                b.push_str(",\"metadata\":")
+                push_otlp_attrs_json(mut b, mr.metadata.view_of())
+                if mr.metric_type == "Gauge" {
+                    b.push_str(",\"gauge\":{")
+                    if mr.include_datapoints {
+                        b.push_str("\"dataPoints\":[")
+                        for di in 0u64..mr.datapoints.len() {
+                            if di > 0u64 { b.push_byte(',') }
+                            push_otlp_datapoint_json(mut b, mr.metric_type, mr.datapoints[di])
+                        }
+                        b.push_byte(']')
+                    }
+                    b.push_byte('}')
+                } else if mr.metric_type == "Sum" {
+                    b.push_str(",\"sum\":{")
+                    if mr.include_datapoints {
+                        b.push_str("\"dataPoints\":[")
+                        for di in 0u64..mr.datapoints.len() {
+                            if di > 0u64 { b.push_byte(',') }
+                            push_otlp_datapoint_json(mut b, mr.metric_type, mr.datapoints[di])
+                        }
+                        b.push_str("],")
+                    }
+                    b.push_str("\"aggregationTemporality\":")
+                    b.push_i64(mr.aggregation_temporality.to_i64())
+                    b.push_str(",\"isMonotonic\":")
+                    b.push_str(if mr.is_monotonic { "true" } else { "false" })
+                    b.push_byte('}')
+                } else if mr.metric_type == "Histogram" {
+                    b.push_str(",\"histogram\":{")
+                    if mr.include_datapoints {
+                        b.push_str("\"dataPoints\":[")
+                        for di in 0u64..mr.datapoints.len() {
+                            if di > 0u64 { b.push_byte(',') }
+                            push_otlp_datapoint_json(mut b, mr.metric_type, mr.datapoints[di])
+                        }
+                        b.push_str("],")
+                    }
+                    b.push_str("\"aggregationTemporality\":")
+                    b.push_i64(mr.aggregation_temporality.to_i64())
+                    b.push_byte('}')
+                } else if mr.metric_type == "ExponentialHistogram" {
+                    b.push_str(",\"exponentialHistogram\":{")
+                    if mr.include_datapoints {
+                        b.push_str("\"dataPoints\":[")
+                        for di in 0u64..mr.datapoints.len() {
+                            if di > 0u64 { b.push_byte(',') }
+                            push_otlp_datapoint_json(mut b, mr.metric_type, mr.datapoints[di])
+                        }
+                        b.push_str("],")
+                    }
+                    b.push_str("\"aggregationTemporality\":")
+                    b.push_i64(mr.aggregation_temporality.to_i64())
+                    b.push_byte('}')
+                }
+                b.push_byte('}')
+            }
+            b.push_str("],\"schemaUrl\":")
+            std.json.push_str(mut b, sg.scope.schema_url)
+            b.push_byte('}')
+        }
+        b.push_str("],\"schemaUrl\":")
+        std.json.push_str(mut b, rg.resource.schema_url)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}

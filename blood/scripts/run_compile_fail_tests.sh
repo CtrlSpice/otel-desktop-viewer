@@ -91,6 +91,9 @@ fi
 if [ -d "$ROOT/pkg/shell_state" ]; then
   copy_pkg "pkg/shell_state"
 fi
+if [ -d "$ROOT/pkg/cli_views" ]; then
+  copy_pkg "pkg/cli_views"
+fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
 fi
@@ -376,6 +379,12 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_c1.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_c1.sh"
+fi
+
+# cli_views compile-fail proofs (structured blood check --json + jq).
+if [ -f "$ROOT/scripts/compile_fail_cli_views.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_cli_views.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

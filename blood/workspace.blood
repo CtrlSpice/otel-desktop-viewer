@@ -21,6 +21,7 @@ Workspace {
         "pkg/read_state"
         "pkg/query_ast"
         "pkg/shell_state"
+        "pkg/cli_views"
         "app/otel_blood_ingest"
     ]
     grants: [

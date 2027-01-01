@@ -1,0 +1,309 @@
+namespace cli_views
+
+// ============================================================================
+// Zero-Allocation @budget Test Wrappers (strictly on priv test helpers, never pub fn leaves)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_display_width(s: view str) -> u64 {
+    display_width(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compute_step_buckets(span_ns: u64, step_ns: u64) -> u64 {
+    compute_step_buckets(span_ns, step_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sat_sub_u64(a: u64, b: u64) -> u64 {
+    sat_sub_u64(a, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_signed_ns_diff(end_ns: u64, start_ns: u64) -> i64 {
+    signed_ns_diff(end_ns, start_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_duckdb_lock_error(msg: view str) -> bool {
+    is_duckdb_lock_error(msg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_histogram_metric_type(t: view str) -> bool {
+    is_histogram_metric_type(t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_duration_ok(s: str) -> u64 fails { CliViewError } {
+    parse_duration_ns(s)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_rfc3339_ok(s: str) -> u64 fails { CliViewError } {
+    parse_rfc3339_ns(s)?
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "zero-alloc hot leaves satisfy @budget(max_heap_allocs: 0)" {
+    assert zero_alloc_display_width("hello") == 5u64
+    assert zero_alloc_display_width("a…b") == 3u64
+    assert zero_alloc_compute_step_buckets(3_600_000_000_000u64, 300_000_000_000u64) == 12u64
+    assert zero_alloc_compute_step_buckets(0u64, 1000u64) == 1u64
+    assert zero_alloc_compute_step_buckets(10_000_000u64, 1u64) == 1000u64
+    assert zero_alloc_sat_sub_u64(10u64, 25u64) == 0u64
+    assert zero_alloc_sat_sub_u64(25u64, 10u64) == 15u64
+    assert zero_alloc_signed_ns_diff(100u64, 150u64) == -50i64
+    assert zero_alloc_signed_ns_diff(150u64, 100u64) == 50i64
+    assert zero_alloc_is_duckdb_lock_error("IO Error: Could not set lock on file \"/tmp/a.duckdb\"")
+    assert !zero_alloc_is_duckdb_lock_error("table not found")
+    assert zero_alloc_is_histogram_metric_type("Histogram")
+    assert zero_alloc_is_histogram_metric_type("ExponentialHistogram")
+    assert !zero_alloc_is_histogram_metric_type("Gauge")
+    let d_ok = try { zero_alloc_parse_duration_ok("1h30m")? }
+    assert d_ok == .Ok(5_400_000_000_000u64)
+    let ts_ok = try { zero_alloc_parse_rfc3339_ok("2026-10-02T08:00:00Z")? }
+    assert ts_ok == .Ok(1_790_928_000_000_000_000u64)
+}
+
+test "trace, span, detail ref, service identity, and endpoint parsers normalize and reject bad inputs" {
+    let tid1 = NormalizedTraceId.parse("0123456789ABCDEF0123456789abcdef")?
+    let tid2 = NormalizedTraceId.parse("01234567-89ab-cdef-0123-456789abcdef")?
+    assert tid1 == tid2
+    assert tid1.hex() == "0123456789abcdef0123456789abcdef"
+    assert tid1.uuid() == "01234567-89ab-cdef-0123-456789abcdef"
+    assert (try { NormalizedTraceId.parse("00000000000000000000000000000000")? }).is_err()
+    assert (try { NormalizedTraceId.parse("short")? }).is_err()
+
+    let sid = NormalizedSpanId.parse("000000000000002A")?
+    assert sid.hex() == "000000000000002a"
+    assert sid.u64() == 42u64
+    assert (try { NormalizedSpanId.parse("0000000000000000")? }).is_err()
+    assert (try { NormalizedSpanId.parse("1234")? }).is_err()
+
+    let dref = DetailRef.parse("018f0000000070008000000000000001", "log")?
+    assert dref.uuid() == "018f0000-0000-7000-8000-000000000001"
+    assert (try { DetailRef.parse("not-a-uuid", "log")? }).is_err()
+
+    let sref = ServiceIdentityRef.parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF")?
+    assert sref.as_str() == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert (try { ServiceIdentityRef.parse("short")? }).is_err()
+
+    let ep = ViewerEndpoint.parse("http://127.0.0.1:4318///")?
+    assert ep.base_url() == "http://127.0.0.1:4318"
+    assert ep.mcp_url() == "http://127.0.0.1:4318/mcp"
+    assert ep.is_http()
+    assert (try { ViewerEndpoint.parse("ftp://127.0.0.1:4318")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://user:pass@127.0.0.1:4318")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://127.0.0.1:4318?x=1")? }).is_err()
+}
+
+test "RFC3339 roundtrip, duration parsing, anchors, and window resolution match Go semantics" {
+    let ts_str = "2026-10-02T09:30:00.123456789Z"
+    let ns = parse_rfc3339_ns(ts_str)?
+    assert format_unix_nano_utc(ns) == ts_str
+
+    let tz_ns = parse_rfc3339_ns("2026-10-02T11:30:00+02:00")?
+    assert format_unix_nano_utc(tz_ns) == "2026-10-02T09:30:00Z"
+
+    let a1 = parse_anchor("latest-1h")?
+    assert a1 == AnchorSpec.Latest { offset_ns: 3_600_000_000_000u64 }
+    assert (try { parse_anchor("latest-0s")? }).is_err()
+    assert (try { parse_anchor("bogus")? }).is_err()
+
+    let w_latest = resolve_time_window(
+        WindowInput { since_raw: .Some("5m"), anchor_raw: .Some("latest") }
+        2_000_000_000_000_000_000u64
+        .Some(1_700_000_000_000_000_000u64)
+    )?
+    assert w_latest == TimeWindow.Bounded {
+        start_ns: .Some(1_699_999_700_000_000_000u64)
+        end_ns: .Some(1_700_000_000_000_000_000u64)
+    }
+
+    // Conflicting window flags fail clearly.
+    assert (try {
+        resolve_time_window(
+            WindowInput { all_time: true, since_raw: .Some("5m") }
+            1_000_000u64
+            .None
+        )?
+    }).is_err()
+}
+
+test "compute_trace_self_durations merges overlapping direct-child intervals like Go" {
+    // Parent [0, 100]: child A [10, 50], child B [30, 70] -> union is [10, 70] = 60 -> self = 40.
+    // Grandchild C [20, 40] under child A -> A self = 40 - 20 = 20; parent still only subtracts direct children!
+    let spans: Vec<TraceOverviewSpan> = [
+        TraceOverviewSpan {
+            span_id: "0000000000000001", parent_span_id: .None, service: "gw", name: "root", status_code: "Ok"
+            start_time_ns: 1000u64, end_time_ns: 1100u64, start_offset_ns: 0i64, duration_ns: 100i64, self_duration_ns: .None
+        }
+        TraceOverviewSpan {
+            span_id: "0000000000000002", parent_span_id: .Some("0000000000000001"), service: "svc-a", name: "a", status_code: "Ok"
+            start_time_ns: 1010u64, end_time_ns: 1050u64, start_offset_ns: 10i64, duration_ns: 40i64, self_duration_ns: .None
+        }
+        TraceOverviewSpan {
+            span_id: "0000000000000003", parent_span_id: .Some("0000000000000001"), service: "svc-b", name: "b", status_code: "Ok"
+            start_time_ns: 1030u64, end_time_ns: 1070u64, start_offset_ns: 30i64, duration_ns: 40i64, self_duration_ns: .None
+        }
+        TraceOverviewSpan {
+            span_id: "0000000000000004", parent_span_id: .Some("0000000000000002"), service: "db", name: "c", status_code: "Ok"
+            start_time_ns: 1020u64, end_time_ns: 1040u64, start_offset_ns: 20i64, duration_ns: 20i64, self_duration_ns: .None
+        }
+        TraceOverviewSpan {
+            span_id: "0000000000000005", parent_span_id: .Some("0000000000000001"), service: "skew", name: "neg", status_code: "Ok"
+            start_time_ns: 1050u64, end_time_ns: 1040u64, start_offset_ns: 50i64, duration_ns: -10i64, self_duration_ns: .None
+        }
+    ]
+    compute_trace_self_durations(mut spans)
+    assert spans[0u64].self_duration_ns == .Some(40i64)
+    assert spans[1u64].self_duration_ns == .Some(20i64)
+    assert spans[2u64].self_duration_ns == .Some(40i64)
+    assert spans[3u64].self_duration_ns == .Some(20i64)
+    assert spans[4u64].self_duration_ns == .None
+}
+
+test "normalize_eval_error_pattern normalizes timestamps, UUIDs, IPv4, durations, ints, hex, and empty fallback" {
+    let p1 = normalize_eval_error_pattern(
+        "2026-10-02T09:30:00Z failed connecting to 10.0.0.5:8080 after 250ms for req 018f0000-0000-7000-8000-000000000001 pid 12345 hash deadbeef01234567\nstack trace line 2"
+        "error"
+    )
+    assert p1.canonical_pattern == "<ts> failed connecting to <addr> after <dur> for req <uuid> pid <n> hash <hex>"
+    assert p1.pattern_key.len() == 16u64
+
+    let p2 = normalize_eval_error_pattern(
+        "2026-11-05T12:00:00Z failed connecting to 192.168.1.9:9000 after 99ms for req ffffffff-ffff-4fff-8fff-ffffffffffff pid 99999 hash 0123456789abcdef"
+        "error"
+    )
+    assert p1.pattern_key == p2.pattern_key
+
+    let p_host = normalize_eval_error_pattern("dial tcp localhost:8080 and api.example.com:443 failed", "error")
+    assert p_host.canonical_pattern == "dial tcp localhost:<port> and api.example.com:<port> failed"
+
+    let p_empty = normalize_eval_error_pattern("   ", "TIMEOUT")
+    assert p_empty.pattern_key == "__status:timeout"
+    assert p_empty.display_pattern == "Status: timeout"
+}
+
+test "table formatter escapes control characters and pads aligned columns" {
+    let tbl = format_table(
+        ["key", "value"]
+        [["a", "line1\nline2\t\x1b"], ["longer_key", "ok"]]
+        TableOptions { truncated: true }
+    )
+    assert tbl.contains("key         value")
+    assert tbl.contains("----------  ")
+    assert tbl.contains("line1\\nline2\\t\\u001b")
+    assert tbl.contains("[2 rows shown; more rows available; use --limit to return more]")
+}
+
+test "OTLP JSON encoders produce valid canonical trace, log, and metric JSON including -0.0 and NaN" {
+    let res = OtlpResourceRecord {
+        id: "r1"
+        schema_url: "https://opentelemetry.io/schemas/1.24.0"
+        attributes: [OtelKv { key: "service.name", value: .Str("checkout") }]
+        dropped_attributes_count: 0u32
+    }
+    let sc = OtlpScopeRecord {
+        id: "s1"
+        name: "app.tracer"
+        version: "1.0"
+        schema_url: ""
+        attributes: []
+        dropped_attributes_count: 0u32
+    }
+    let sp = OtlpSpanRecord {
+        trace_id_hex: "0123456789abcdef0123456789abcdef"
+        span_id_hex: "0000000000000001"
+        parent_span_id_hex: .None
+        trace_state: ""
+        name: "GET /pay"
+        kind: 2i32
+        start_time_ns: 1000u64
+        end_time_ns: 2000u64
+        attributes: [
+            OtelKv { key: "code", value: .Int64(200i64) }
+            OtelKv { key: "neg_zero", value: .Double { bits: 0x8000_0000_0000_0000u64 } }
+        ]
+        dropped_attributes_count: 0u32
+        events: []
+        dropped_events_count: 0u32
+        links: []
+        dropped_links_count: 0u32
+        status_code: 1i32
+        status_message: ""
+        flags: 1u32
+        resource: res.clone()
+        scope: sc.clone()
+    }
+    let trace_json = format_export_trace_otlp_json([move sp])
+    let doc = std.json.Doc.parse(trace_json)?
+    assert doc.root().get("resourceSpans").is_some()
+    assert trace_json.contains("\"intValue\":\"200\"")
+    assert trace_json.contains("\"doubleValue\":-0")
+
+    let lg = OtlpLogRecord {
+        timestamp_ns: 1500u64
+        observed_timestamp_ns: 1501u64
+        severity_number: 17i32
+        severity_text: "ERROR"
+        body: .Str("payment failed")
+        attributes: []
+        dropped_attributes_count: 0u32
+        flags: 0u32
+        event_name: "pay.err"
+        trace_id_hex: .Some("0123456789abcdef0123456789abcdef")
+        span_id_hex: .Some("0000000000000001")
+        resource: res.clone()
+        scope: sc.clone()
+    }
+    let log_json = format_export_log_otlp_json(lg)
+    let ldoc = std.json.Doc.parse(log_json)?
+    assert ldoc.root().get("resourceLogs").is_some()
+
+    let dp = OtlpMetricDatapointRecord {
+        id: "dp1", record_id: "rec1", timestamp_ns: 2000u64, start_time_ns: 1000u64, flags: 0u32
+        attributes: [OtelKv { key: "route", value: .Str("/pay") }]
+        exemplars: []
+        number_value: .Double { bits: std.f64.to_bits(12.5) }
+        count: 0u64, sum_bits: .None, min_bits: .None, max_bits: .None
+        bucket_counts: [], explicit_bounds_bits: []
+        scale: 0i32, zero_count: 0u64, zero_threshold_bits: 0u64
+        positive_offset: 0i32, positive_counts: [], negative_offset: 0i32, negative_counts: []
+    }
+    let mr = OtlpMetricRecord {
+        record_id: "rec1", name: "http.requests", description: "count", unit: "1"
+        metadata: [], metric_type: "Sum", aggregation_temporality: 2i32, is_monotonic: true
+        resource: move res, scope: move sc, datapoints: [move dp], include_datapoints: true
+    }
+    let m_json = format_export_metric_otlp_json([move mr])?
+    let mdoc = std.json.Doc.parse(m_json)?
+    assert mdoc.root().get("resourceMetrics").is_some()
+}
+
+test "scalar and histogram PEAKS compute maximum/minimum across multi-bucket series" {
+    let sbuckets: Vec<ScalarBucketView> = [
+        ScalarBucketView { bucket_start_ns: 1000i64, sample_count: 2u64, sum: .Some(10.0), avg: .Some(5.0), increase: .Some(4.0), rate: .Some(0.4), slope: .None, has_reset: false }
+        ScalarBucketView { bucket_start_ns: 2000i64, sample_count: 3u64, sum: .Some(30.0), avg: .Some(10.0), increase: .Some(12.0), rate: .Some(1.2), slope: .None, has_reset: false }
+    ]
+    let peaks = compute_scalar_bucket_peaks(sbuckets.view_of())
+    assert peaks.len() == 4u64
+    assert peaks[0u64].label == "maxAvg" && peaks[0u64].bucket_start_ns == 2000i64
+    assert peaks[1u64].label == "minAvg" && peaks[1u64].bucket_start_ns == 1000i64
+    assert peaks[2u64].label == "maxRate" && peaks[2u64].bucket_start_ns == 2000i64
+    assert peaks[3u64].label == "maxIncrease" && peaks[3u64].bucket_start_ns == 2000i64
+}
+
+test "skills guide matches bundled CLI skill header and sections" {
+    let guide = render_cli_skill()
+    assert guide.starts_with("---\nname: otel-desktop-viewer\n")
+    assert guide.contains("## Start here")
+    assert guide.contains("## Core rules")
+    assert guide.contains("## Read-only SQL")
+    assert guide.contains("## Evaluation runs")
+    assert guide.contains("## Lifecycle, transfer, and settings")
+}

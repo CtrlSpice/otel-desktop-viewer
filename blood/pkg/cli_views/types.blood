@@ -1,0 +1,1080 @@
+namespace cli_views
+
+pub const DEFAULT_TELEMETRY_LIMIT: u64 = 25u64
+pub const DEFAULT_TELEMETRY_SINCE_NS: u64 = 3_600_000_000_000u64
+pub const MAX_SERVICE_CONNECTIONS_LIMIT: u64 = 500u64
+pub const MAX_SERVICE_CONNECTIONS_OFFSET: u64 = 1_000_000_000u64
+pub const MAX_METRIC_GROUP_BY_GROUPS: u64 = 50u64
+pub const MAX_EVAL_ERRORS_LIMIT: u64 = 100u64
+pub const MAX_EVAL_ERRORS_RUN_IDS: u64 = 64u64
+pub const MAX_STEP_BUCKETS: u64 = 1000u64
+
+@derive(Eq, Show)
+pub struct CliViewError {
+    pub code: str
+    pub message: str
+}
+
+pub fn CliViewError.invalid(code: str, message: str) -> CliViewError {
+    CliViewError { code: code.clone(), message: message.clone() }
+}
+
+// ============================================================================
+// Sealed Validated Identifier & Endpoint Types (make illegal states unrepresentable)
+// ============================================================================
+
+/// Validated 128-bit W3C trace identifier normalized from 32-char hex or dashed UUID.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NormalizedTraceId {
+    priv inner: ids.TraceId
+}
+
+pub fn NormalizedTraceId.parse(raw: str) -> NormalizedTraceId fails { CliViewError } {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 32u64 {
+        let tid = ids.TraceId.from_hex(trimmed) catch {
+            _ => fail CliViewError.invalid("invalid_trace_id", "invalid trace ID \"${raw}\": expected 32-char hex or a dashed UUID")
+        }
+        return NormalizedTraceId { inner: tid }
+    }
+    if n == 36u64 {
+        let tid = ids.TraceId.from_uuid(trimmed) catch {
+            _ => fail CliViewError.invalid("invalid_trace_id", "invalid trace ID \"${raw}\": expected 32-char hex or a dashed UUID")
+        }
+        return NormalizedTraceId { inner: tid }
+    }
+    fail CliViewError.invalid("invalid_trace_id", "invalid trace ID \"${raw}\": expected 32-char hex or a dashed UUID")
+}
+
+pub fn NormalizedTraceId.from_trace_id(tid: ids.TraceId) -> NormalizedTraceId {
+    NormalizedTraceId { inner: tid }
+}
+
+pub fn NormalizedTraceId.inner(t: NormalizedTraceId) -> ids.TraceId { t.inner }
+pub fn NormalizedTraceId.hex(t: NormalizedTraceId) -> str { t.inner.to_hex() }
+pub fn NormalizedTraceId.uuid(t: NormalizedTraceId) -> str { t.inner.to_uuid() }
+
+/// Validated 64-bit W3C span identifier normalized from 16 hexadecimal digits.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NormalizedSpanId {
+    priv inner: ids.SpanId
+}
+
+pub fn NormalizedSpanId.parse(raw: str) -> NormalizedSpanId fails { CliViewError } {
+    let trimmed = raw.trim()
+    if trimmed.len() != 16u64 {
+        fail CliViewError.invalid("invalid_span_id", "invalid span ID: expected exactly 16 hexadecimal digits")
+    }
+    let sid = ids.SpanId.from_hex(trimmed) catch {
+        _ => fail CliViewError.invalid("invalid_span_id", "invalid span ID: expected exactly 16 hexadecimal digits")
+    }
+    NormalizedSpanId { inner: sid }
+}
+
+pub fn NormalizedSpanId.from_span_id(sid: ids.SpanId) -> NormalizedSpanId {
+    NormalizedSpanId { inner: sid }
+}
+
+pub fn NormalizedSpanId.inner(s: NormalizedSpanId) -> ids.SpanId { s.inner }
+pub fn NormalizedSpanId.hex(s: NormalizedSpanId) -> str { s.inner.to_hex() }
+pub fn NormalizedSpanId.u64(s: NormalizedSpanId) -> u64 { s.inner.to_u64() }
+
+/// Validated 128-bit record reference (logRef, metricRef, seriesRef, runID, stepID)
+/// accepted in either 32-char hex or canonical 36-char dashed UUID form.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DetailRef {
+    priv inner: ids.EntityUuid
+}
+
+priv fn parse_hex_u64_range(b: [u8], start: u64, count: u64) -> Option<u64> {
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let .Some(nib) = std.enc.hex_nibble(b[start + i]) else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+pub fn DetailRef.parse(raw: str, kind: str) -> DetailRef fails { CliViewError } {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    if b.len == 32u64 {
+        let .Some(hi) = parse_hex_u64_range(b, 0u64, 16u64) else {
+            fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+        }
+        let .Some(lo) = parse_hex_u64_range(b, 16u64, 16u64) else {
+            fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+        }
+        return DetailRef { inner: ids.EntityUuid.from_parts(hi, lo) }
+    }
+    if b.len == 36u64 {
+        let u = ids.EntityUuid.from_uuid(trimmed) catch {
+            _ => fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+        }
+        return DetailRef { inner: u }
+    }
+    fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+}
+
+pub fn DetailRef.from_uuid(u: ids.EntityUuid) -> DetailRef {
+    DetailRef { inner: u }
+}
+
+pub fn DetailRef.inner(r: DetailRef) -> ids.EntityUuid { r.inner }
+pub fn DetailRef.uuid(r: DetailRef) -> str { r.inner.to_uuid() }
+pub fn DetailRef.hex(r: DetailRef) -> str { r.inner.to_hex() }
+
+/// Validated 64-char lowercase hexadecimal `serviceIdentity` reference from `services`.
+@derive(Eq, Ord, Hash, Show)
+pub struct ServiceIdentityRef {
+    priv hex64: str
+}
+
+pub fn ServiceIdentityRef.parse(raw: str) -> ServiceIdentityRef fails { CliViewError } {
+    let b: [u8] = raw
+    if b.len != 64u64 {
+        fail CliViewError.invalid("invalid_service_ref", "expected a 64-digit hexadecimal serviceIdentity from services")
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..64u64 {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            out.push_byte(c)
+        } else if c >= 'a' && c <= 'f' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'F' {
+            out.push_byte(c + 32u8)
+        } else {
+            fail CliViewError.invalid("invalid_service_ref", "expected a 64-digit hexadecimal serviceIdentity from services")
+        }
+    }
+    ServiceIdentityRef { hex64: out.into_str_lossy() }
+}
+
+pub fn ServiceIdentityRef.as_str(r: ServiceIdentityRef) -> view str { r.hex64 }
+
+/// Validated running-viewer HTTP/HTTPS endpoint URL (`--endpoint`).
+@derive(Eq, Show)
+pub struct ViewerEndpoint {
+    priv base_url: str
+    priv is_http: bool
+}
+
+pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\"")
+    }
+    let b: [u8] = trimmed
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7fu8 || c == '?' || c == '#' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\"")
+        }
+    }
+    let is_http = trimmed.starts_with("http://")
+    let is_https = trimmed.starts_with("https://")
+    if !is_http && !is_https {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": expected http:// or https://")
+    }
+    let scheme_len: u64 = if is_http { 7u64 } else { 8u64 }
+    let rest: [u8] = b[scheme_len..b.len]
+    if rest.len == 0u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
+    }
+    // Find end of authority (first '/').
+    let auth_end: u64 = rest.len
+    for i in 0u64..rest.len {
+        if rest[i] == '/' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == 0u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
+    }
+    // Reject embedded credentials (`user:pass@host`).
+    for i in 0u64..auth_end {
+        if rest[i] == '@' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": userinfo is not allowed")
+        }
+    }
+    // Strip trailing slashes so `/mcp` and `/healthz` append cleanly.
+    let end = b.len
+    while end > scheme_len + auth_end && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let norm = std.bytes.Bytes.new()
+    norm.push_bytes(b[0u64..end])
+    ViewerEndpoint {
+        base_url: norm.into_str_lossy()
+        is_http: is_http
+    }
+}
+
+pub fn ViewerEndpoint.base_url(e: ViewerEndpoint) -> view str { e.base_url }
+pub fn ViewerEndpoint.is_http(e: ViewerEndpoint) -> bool { e.is_http }
+pub fn ViewerEndpoint.mcp_url(e: ViewerEndpoint) -> str { "${e.base_url}/mcp" }
+pub fn ViewerEndpoint.healthz_url(e: ViewerEndpoint) -> str { "${e.base_url}/healthz" }
+
+/// Validated non-empty list of histogram quantiles strictly within `[0.0, 1.0]`.
+@derive(Eq, Show)
+pub struct QuantileList {
+    priv values: Vec<f64>
+}
+
+pub fn QuantileList.defaults() -> QuantileList {
+    QuantileList { values: [0.5, 0.95, 0.99] }
+}
+
+pub fn QuantileList.parse(raw: str) -> QuantileList fails { CliViewError } {
+    let parts = split_char(raw, ',')
+    let out: Vec<f64> = []
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() {
+            fail CliViewError.invalid("invalid_quantiles", "--quantiles values must be comma-separated numbers between 0 and 1. Try: --quantiles 0.5,0.95")
+        }
+        let q = parse_f64_strict(part) catch {
+            _ => fail CliViewError.invalid("invalid_quantiles", "invalid quantile \"${part}\": must be between 0 and 1. Try: --quantiles 0.5,0.95")
+        }
+        if std.f64.is_nan(q) || std.f64.is_infinite(q) || q < 0.0 || q > 1.0 {
+            fail CliViewError.invalid("invalid_quantiles", "invalid quantile \"${part}\": must be between 0 and 1. Try: --quantiles 0.5,0.95")
+        }
+        out.push(q)
+    }
+    if out.is_empty() {
+        fail CliViewError.invalid("invalid_quantiles", "--quantiles values must be comma-separated numbers between 0 and 1. Try: --quantiles 0.5,0.95")
+    }
+    QuantileList { values: move out }
+}
+
+pub fn QuantileList.values(q: QuantileList) -> [f64] { q.values.view_of() }
+
+pub fn QuantileList.deduped(q: QuantileList) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..q.values.len() {
+        let v = q.values[i]
+        let seen = for j in 0u64..out.len() {
+            if out[j] == v {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Validated strictly positive time-series step duration (`--step`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StepSpec {
+    priv step_ns: u64
+}
+
+pub fn StepSpec.parse(raw: str) -> StepSpec fails { CliViewError } {
+    let ns = parse_duration_ns(raw) catch {
+        _ => fail CliViewError.invalid("invalid_step", "--step must be a positive duration (e.g. --step 1m)")
+    }
+    if ns == 0u64 {
+        fail CliViewError.invalid("invalid_step", "--step must be a positive duration (e.g. --step 1m)")
+    }
+    StepSpec { step_ns: ns }
+}
+
+pub fn StepSpec.ns(s: StepSpec) -> u64 { s.step_ns }
+
+/// Computes bucket count covering `span_ns` at `step_ns`, clamped to `[1, 1000]`
+/// (matches Go `viewerquery.ComputeStepBuckets`).
+pub fn compute_step_buckets(span_ns: u64, step_ns: u64) -> u64 {
+    if step_ns == 0u64 || span_ns == 0u64 {
+        return 1u64
+    }
+    let q = span_ns / step_ns
+    let rem = span_ns % step_ns
+    let computed = if rem == 0u64 { q } else if q == std.u64.MAX { std.u64.MAX } else { q + 1u64 }
+    if computed < 1u64 {
+        1u64
+    } else if computed > MAX_STEP_BUCKETS {
+        MAX_STEP_BUCKETS
+    } else {
+        computed
+    }
+}
+
+// ============================================================================
+// Closed Domain Sum Types (OutputFormat, WhereScope, SignalKind, ProxyResolution)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutputFormat {
+    Human
+    Json
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WhereScope {
+    Any
+    Span
+    Log
+    Datapoint
+    Resource
+    Scope
+}
+
+pub fn WhereScope.label(s: WhereScope) -> str {
+    match s {
+        .Any => ""
+        .Span => "span"
+        .Log => "log"
+        .Datapoint => "datapoint"
+        .Resource => "resource"
+        .Scope => "scope"
+    }
+}
+
+@derive(Eq, Show)
+pub struct WhereSpec {
+    pub scope: WhereScope
+    pub key: str
+    pub value: str
+}
+
+/// Parses `[scope.]key=value` for `--where` on `metric` (allowed scopes: `datapoint`, `resource`, `scope`).
+pub fn parse_metric_where_spec(raw: str) -> WhereSpec fails { CliViewError } {
+    let b: [u8] = raw
+    let eq_pos: Option<u64> = .None
+    for i in 0u64..b.len {
+        if b[i] == '=' {
+            eq_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = eq_pos else {
+        fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": use key=value, for example --where status=500")
+    }
+    let lhs_b = std.bytes.Bytes.new()
+    lhs_b.push_bytes(b[0u64..pos])
+    let rhs_b = std.bytes.Bytes.new()
+    rhs_b.push_bytes(b[(pos + 1u64)..b.len])
+    let lhs = lhs_b.into_str_lossy().trim().clone()
+    let val = rhs_b.into_str_lossy()
+    if lhs.is_empty() {
+        fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": use key=value, for example --where status=500")
+    }
+    if lhs.starts_with("datapoint.") {
+        let k = slice_from(lhs, 10u64)
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
+        }
+        return WhereSpec { scope: .Datapoint, key: move k, value: move val }
+    }
+    if lhs.starts_with("resource.") {
+        let k = slice_from(lhs, 9u64)
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
+        }
+        return WhereSpec { scope: .Resource, key: move k, value: move val }
+    }
+    if lhs.starts_with("scope.") {
+        let k = slice_from(lhs, 6u64)
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
+        }
+        return WhereSpec { scope: .Scope, key: move k, value: move val }
+    }
+    if lhs.starts_with("span.") || lhs.starts_with("log.") {
+        fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": valid scopes for metric are datapoint, resource, scope")
+    }
+    WhereSpec { scope: .Any, key: move lhs, value: move val }
+}
+
+/// Normalizes `--by` comma-separated metric grouping keys (matching Go `viewerquery.NormalizeMetricGroupByKeys`).
+pub fn parse_metric_group_by(raw: str) -> Vec<str> fails { CliViewError } {
+    if raw.trim().is_empty() {
+        fail CliViewError.invalid("invalid_group_by", "--by requires comma-separated attribute keys, for example --by route,status")
+    }
+    let parts = split_char(raw, ',')
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let k = normalize_group_by_key(parts[i])
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_group_by", "invalid --by \"${raw}\": groupBy keys cannot be empty. Try: --by route,status")
+        }
+        let seen = for j in 0u64..out.len() {
+            if out[j] == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(move k)
+        }
+    }
+    out
+}
+
+pub fn normalize_group_by_key(raw: str) -> str {
+    let k = raw.trim()
+    if k == "service.name" || k == "service_name" || k == "serviceName" || k == "resource.service.name" || k == "resource.service_name" {
+        "service"
+    } else {
+        k.clone()
+    }
+}
+
+pub fn has_service_group_by_key(keys: [str]) -> bool {
+    for i in 0u64..keys.len {
+        let n = normalize_group_by_key(keys[i])
+        if n == "service" || n == "service.name" {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SignalKind {
+    Traces
+    Logs
+    Metrics
+}
+
+pub fn SignalKind.label(s: SignalKind) -> str {
+    match s {
+        .Traces => "traces"
+        .Logs => "logs"
+        .Metrics => "metrics"
+    }
+}
+
+pub fn parse_attr_signal(raw: str) -> SignalKind fails { CliViewError } {
+    let low = ascii_lower(raw.trim())
+    if low == "trace" || low == "traces" || low == "span" || low == "spans" {
+        return .Traces
+    }
+    if low == "log" || low == "logs" {
+        return .Logs
+    }
+    if low == "metric" || low == "metrics" {
+        return .Metrics
+    }
+    fail CliViewError.invalid("invalid_signal", "unsupported --signal \"${raw}\": use traces, logs or metrics")
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AttrOwnerKind {
+    Span
+    Event
+    Link
+    Log
+    Datapoint
+    Exemplar
+    Metadata
+    Resource
+    Scope
+}
+
+pub fn AttrOwnerKind.label(o: AttrOwnerKind) -> str {
+    match o {
+        .Span => "span"
+        .Event => "event"
+        .Link => "link"
+        .Log => "log"
+        .Datapoint => "datapoint"
+        .Exemplar => "exemplar"
+        .Metadata => "metadata"
+        .Resource => "resource"
+        .Scope => "scope"
+    }
+}
+
+pub fn parse_attr_owner(raw: str) -> AttrOwnerKind fails { CliViewError } {
+    let low = ascii_lower(raw.trim())
+    if low == "span" { return .Span }
+    if low == "event" { return .Event }
+    if low == "link" { return .Link }
+    if low == "log" { return .Log }
+    if low == "datapoint" { return .Datapoint }
+    if low == "exemplar" { return .Exemplar }
+    if low == "metadata" { return .Metadata }
+    if low == "resource" { return .Resource }
+    if low == "scope" { return .Scope }
+    fail CliViewError.invalid("invalid_owner_type", "unsupported --owner-type \"${raw}\"")
+}
+
+pub fn validate_signal_owner_combo(sig: Option<SignalKind>, owner: Option<AttrOwnerKind>) fails { CliViewError } {
+    let .Some(s) = sig else { return }
+    let .Some(o) = owner else { return }
+    let ok = match s {
+        .Traces => o is .Span | .Event | .Link | .Resource | .Scope
+        .Logs => o is .Log | .Resource | .Scope
+        .Metrics => o is .Datapoint | .Exemplar | .Metadata | .Resource | .Scope
+    }
+    if !ok {
+        let allowed = match s {
+            .Traces => "span, event, link, resource or scope"
+            .Logs => "log, resource or scope"
+            .Metrics => "datapoint, exemplar, metadata, resource or scope"
+        }
+        fail CliViewError.invalid("invalid_signal_owner", "--signal ${s.label()} supports --owner-type ${allowed}; got \"${o.label()}\"")
+    }
+}
+
+/// Explicit target selection for OTLP JSON `export <trace|span|log|metric>`.
+@derive(Copy, Eq, Show)
+pub enum ExportTarget {
+    Trace { trace_id: NormalizedTraceId, span_id: Option<NormalizedSpanId> }
+    Span { trace_id: Option<NormalizedTraceId>, span_id: NormalizedSpanId }
+    Log { log_ref: DetailRef }
+    Metric { metric_ref: DetailRef, series_ref: Option<DetailRef>, datapoint_ref: Option<DetailRef>, include_datapoints: bool }
+}
+
+/// Explicit access-mode resolution separating direct local DuckDB access from
+/// running-viewer HTTP `/mcp` proxy fallback (State 4 `QueryEngine.ProxyToRunningViewer`).
+@derive(Eq, Show)
+pub enum ProxyResolution {
+    DirectLocal
+    ProxyEndpoint { endpoint: ViewerEndpoint }
+}
+
+/// Classifies whether a DuckDB open error indicates another process holds the `.duckdb` file lock.
+pub fn is_duckdb_lock_error(message: view str) -> bool {
+    message.contains("Could not set lock on file")
+        || message.contains("Conflicting lock is held")
+        || message.contains("file is already open")
+}
+
+/// Resolves access mode given an explicit `--endpoint` override, local open outcome,
+/// and an optional discovered local viewer endpoint (from env or sidecar).
+pub fn resolve_proxy_mode(
+    explicit_endpoint: Option<ViewerEndpoint>
+    local_open_err: Option<view str>
+    discovered_endpoint: Option<ViewerEndpoint>
+) -> ProxyResolution fails { CliViewError } {
+    if explicit_endpoint is .Some(ep) {
+        return .ProxyEndpoint { endpoint: ep.clone() }
+    }
+    let .Some(err_msg) = local_open_err else {
+        return .DirectLocal
+    }
+    if is_duckdb_lock_error(err_msg) {
+        if discovered_endpoint is .Some(ep) {
+            return .ProxyEndpoint { endpoint: ep.clone() }
+        }
+        fail CliViewError.invalid(
+            "db_locked"
+            "database is locked by a running viewer (${err_msg}); pass --endpoint <http://host:port> to proxy queries to it"
+        )
+    }
+    fail CliViewError.invalid("db_open_failed", err_msg.to_owned())
+}
+
+// ============================================================================
+// Pure Time Window, Duration, Anchor, and RFC3339 Math
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AnchorSpec {
+    Now { offset_ns: u64 }
+    Latest { offset_ns: u64 }
+}
+
+pub fn AnchorSpec.is_latest(a: AnchorSpec) -> bool {
+    match a {
+        .Latest { .. } => true
+        .Now { .. } => false
+    }
+}
+
+pub fn AnchorSpec.offset_ns(a: AnchorSpec) -> u64 {
+    match a {
+        .Now { offset_ns } => offset_ns
+        .Latest { offset_ns } => offset_ns
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimeWindow {
+    AllTime
+    Unbounded
+    Bounded { start_ns: Option<u64>, end_ns: Option<u64> }
+}
+
+pub fn TimeWindow.start_ns(w: TimeWindow) -> Option<u64> {
+    match w {
+        .Bounded { start_ns, .. } => start_ns
+        .AllTime | .Unbounded => .None
+    }
+}
+
+pub fn TimeWindow.end_ns(w: TimeWindow) -> Option<u64> {
+    match w {
+        .Bounded { end_ns, .. } => end_ns
+        .AllTime | .Unbounded => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct WindowInput {
+    pub since_raw: Option<str> = .None
+    pub anchor_raw: Option<str> = .None
+    pub start_raw: Option<str> = .None
+    pub end_raw: Option<str> = .None
+    pub all_time: bool = false
+    pub default_unbounded: bool = false
+}
+
+/// Parses a Go-style positive duration string (`ns`, `us`, `µs`, `ms`, `s`, `m`, `h`, compound like `1h30m`).
+pub fn parse_duration_ns(raw: str) -> u64 fails { CliViewError } {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len == 0u64 {
+        fail CliViewError.invalid("invalid_duration", "invalid duration \"${raw}\"")
+    }
+    if b[0] == '-' || b[0] == '+' {
+        fail CliViewError.invalid("invalid_duration", "duration must be positive: \"${raw}\"")
+    }
+    let pos: u64 = 0u64
+    let total_ns: u64 = 0u64
+    let any_part = false
+    while pos < b.len {
+        let int_part: u64 = 0u64
+        let has_digits = false
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+            has_digits = true
+            let d = (b[pos] - '0').to_u64()
+            if int_part > (std.u64.MAX - d) / 10u64 {
+                fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+            }
+            int_part = int_part * 10u64 + d
+            pos += 1u64
+        }
+        let frac_num: u64 = 0u64
+        let frac_scale: u64 = 1u64
+        if pos < b.len && b[pos] == '.' {
+            pos += 1u64
+            while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+                has_digits = true
+                if frac_scale < 1_000_000_000u64 {
+                    frac_num = frac_num * 10u64 + (b[pos] - '0').to_u64()
+                    frac_scale *= 10u64
+                }
+                pos += 1u64
+            }
+        }
+        if !has_digits || pos >= b.len {
+            fail CliViewError.invalid("invalid_duration", "invalid duration \"${raw}\"")
+        }
+        let unit_start = pos
+        while pos < b.len && !(b[pos] >= '0' && b[pos] <= '9') && b[pos] != '.' {
+            pos += 1u64
+        }
+        let unit_b = b[unit_start..pos]
+        let unit_ns: u64 = if eq_bytes(unit_b, "ns") {
+            1u64
+        } else if eq_bytes(unit_b, "us") || eq_bytes(unit_b, "µs") || eq_bytes(unit_b, "μs") {
+            1_000u64
+        } else if eq_bytes(unit_b, "ms") {
+            1_000_000u64
+        } else if eq_bytes(unit_b, "s") {
+            1_000_000_000u64
+        } else if eq_bytes(unit_b, "m") {
+            60_000_000_000u64
+        } else if eq_bytes(unit_b, "h") {
+            3_600_000_000_000u64
+        } else {
+            fail CliViewError.invalid("invalid_duration", "unknown duration unit in \"${raw}\"")
+        }
+        if int_part > std.u64.MAX / unit_ns {
+            fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+        }
+        let part_ns = int_part * unit_ns + (frac_num * (unit_ns / frac_scale))
+        if total_ns > std.u64.MAX - part_ns {
+            fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+        }
+        total_ns += part_ns
+        any_part = true
+    }
+    if !any_part {
+        fail CliViewError.invalid("invalid_duration", "invalid duration \"${raw}\"")
+    }
+    total_ns
+}
+
+/// Parses `--anchor` (`now`, `latest`, `now-<dur>`, `latest-<dur>`).
+pub fn parse_anchor(raw: str) -> AnchorSpec fails { CliViewError } {
+    if raw == "now" {
+        return .Now { offset_ns: 0u64 }
+    }
+    if raw == "latest" {
+        return .Latest { offset_ns: 0u64 }
+    }
+    if raw.starts_with("now-") {
+        let off = slice_from(raw, 4u64)
+        if off.is_empty() || off.trim() != off {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example now-1h")
+        }
+        let ns = parse_duration_ns(off) catch {
+            _ => fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example now-1h")
+        }
+        if ns == 0u64 {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example now-1h")
+        }
+        return .Now { offset_ns: ns }
+    }
+    if raw.starts_with("latest-") {
+        let off = slice_from(raw, 7u64)
+        if off.is_empty() || off.trim() != off {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example latest-1h")
+        }
+        let ns = parse_duration_ns(off) catch {
+            _ => fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example latest-1h")
+        }
+        if ns == 0u64 {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example latest-1h")
+        }
+        return .Latest { offset_ns: ns }
+    }
+    fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": use now, latest, now-<duration>, or latest-<duration>. Try: --anchor latest --since 1h")
+}
+
+/// Parses an RFC3339 / RFC3339Nano timestamp (`YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn](Z|+HH:MM|-HH:MM)`)
+/// into exact unsigned Unix nanoseconds.
+pub fn parse_rfc3339_ns(raw: str) -> u64 fails { CliViewError } {
+    let b: [u8] = raw
+    if b.len < 20u64 {
+        fail CliViewError.invalid("invalid_timestamp", "invalid timestamp \"${raw}\": use RFC3339, for example 2026-10-02T09:30:00Z")
+    }
+    if b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != 't' && b[10] != ' ') || b[13] != ':' || b[16] != ':' {
+        fail CliViewError.invalid("invalid_timestamp", "invalid timestamp \"${raw}\": use RFC3339, for example 2026-10-02T09:30:00Z")
+    }
+    let year = parse_fixed_digits(b, 0u64, 4u64)?
+    let month = parse_fixed_digits(b, 5u64, 2u64)?
+    let day = parse_fixed_digits(b, 8u64, 2u64)?
+    let hour = parse_fixed_digits(b, 11u64, 2u64)?
+    let minute = parse_fixed_digits(b, 14u64, 2u64)?
+    let second = parse_fixed_digits(b, 17u64, 2u64)?
+    if month < 1u64 || month > 12u64 || day < 1u64 || day > days_in_month(year, month) || hour > 23u64 || minute > 59u64 || second > 59u64 {
+        fail CliViewError.invalid("invalid_timestamp", "invalid date/time field in \"${raw}\"")
+    }
+    let pos: u64 = 19u64
+    let frac_ns: u64 = 0u64
+    if pos < b.len && b[pos] == '.' {
+        pos += 1u64
+        let digits: u64 = 0u64
+        let mult: u64 = 100_000_000u64
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+            if digits < 9u64 {
+                frac_ns += (b[pos] - '0').to_u64() * mult
+                mult /= 10u64
+            }
+            digits += 1u64
+            pos += 1u64
+        }
+        if digits == 0u64 {
+            fail CliViewError.invalid("invalid_timestamp", "invalid fractional seconds in \"${raw}\"")
+        }
+    }
+    if pos >= b.len {
+        fail CliViewError.invalid("invalid_timestamp", "missing timezone in \"${raw}\"")
+    }
+    let tz_offset_secs: i64 = if (b[pos] == 'Z' || b[pos] == 'z') && pos + 1u64 == b.len {
+        0i64
+    } else if (b[pos] == '+' || b[pos] == '-') && pos + 6u64 == b.len && b[pos + 3u64] == ':' {
+        let sign: i64 = if b[pos] == '+' { 1i64 } else { -1i64 }
+        let tzh = parse_fixed_digits(b, pos + 1u64, 2u64)?
+        let tzm = parse_fixed_digits(b, pos + 4u64, 2u64)?
+        if tzh > 23u64 || tzm > 59u64 {
+            fail CliViewError.invalid("invalid_timestamp", "invalid timezone offset in \"${raw}\"")
+        }
+        sign * ((tzh * 3600u64 + tzm * 60u64).to_i64())
+    } else {
+        fail CliViewError.invalid("invalid_timestamp", "invalid timezone in \"${raw}\"")
+    }
+    let days = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    let secs = days * 86_400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64() - tz_offset_secs
+    if secs < 0i64 {
+        fail CliViewError.invalid("invalid_timestamp", "timestamp \"${raw}\" is before Unix epoch")
+    }
+    let secs_u = secs.to_u64()
+    if secs_u > (std.u64.MAX - frac_ns) / 1_000_000_000u64 {
+        fail CliViewError.invalid("invalid_timestamp", "timestamp \"${raw}\" exceeds u64 nanosecond range")
+    }
+    secs_u * 1_000_000_000u64 + frac_ns
+}
+
+/// Formats unsigned Unix nanoseconds as canonical RFC3339Nano UTC (`YYYY-MM-DDTHH:MM:SS[.frac]Z`),
+/// matching Go's `time.Unix(...).UTC().Format(time.RFC3339Nano)`.
+pub fn format_unix_nano_utc(ns: u64) -> str {
+    let total_secs = ns / 1_000_000_000u64
+    let rem_ns = ns % 1_000_000_000u64
+    let days = (total_secs / 86_400u64).to_i64()
+    let day_secs = total_secs % 86_400u64
+    let hour = day_secs / 3600u64
+    let minute = (day_secs % 3600u64) / 60u64
+    let second = day_secs % 60u64
+    let (year, month, day) = civil_from_days(days)
+
+    let out = std.bytes.Bytes.new()
+    push_padded_u64(mut out, year.to_u64(), 4u64)
+    out.push_byte('-')
+    push_padded_u64(mut out, month.to_u64(), 2u64)
+    out.push_byte('-')
+    push_padded_u64(mut out, day.to_u64(), 2u64)
+    out.push_byte('T')
+    push_padded_u64(mut out, hour, 2u64)
+    out.push_byte(':')
+    push_padded_u64(mut out, minute, 2u64)
+    out.push_byte(':')
+    push_padded_u64(mut out, second, 2u64)
+    if rem_ns > 0u64 {
+        out.push_byte('.')
+        let frac_buf = std.bytes.Bytes.new()
+        push_padded_u64(mut frac_buf, rem_ns, 9u64)
+        let fb = frac_buf.view_of()
+        let end = fb.len
+        while end > 0u64 && fb[end - 1u64] == '0' {
+            end -= 1u64
+        }
+        out.push_bytes(fb[0u64..end])
+    }
+    out.push_byte('Z')
+    out.into_str_lossy()
+}
+
+/// Validates and resolves CLI window flags against `now_ns` and optional `latest_stored_ns`.
+/// Matches Go's `resolveTelemetryWindow` semantics across `--all-time`, `--start`, `--end`,
+/// `--since`, and `--anchor`.
+pub fn resolve_time_window(
+    input: WindowInput
+    now_ns: u64
+    latest_stored_ns: Option<u64>
+) -> TimeWindow fails { CliViewError } {
+    let has_since = input.since_raw.is_some()
+    let has_anchor = input.anchor_raw.is_some()
+    let has_start = input.start_raw.is_some()
+    let has_end = input.end_raw.is_some()
+
+    let anchor: AnchorSpec = match input.anchor_raw {
+        .Some(raw) => parse_anchor(raw)?
+        .None => AnchorSpec.Now { offset_ns: 0u64 }
+    }
+    let since_ns: Option<u64> = match input.since_raw {
+        .Some(raw) => {
+            let ns = parse_duration_ns(raw)?
+            if ns == 0u64 {
+                fail CliViewError.invalid("invalid_since", "--since must be greater than zero. Try: --since 1h")
+            }
+            .Some(ns)
+        }
+        .None => .None
+    }
+
+    if input.all_time && (has_since || has_anchor || has_start || has_end) {
+        fail CliViewError.invalid("invalid_window", "--all-time cannot be combined with --since, --anchor, --start, or --end. Try: --all-time")
+    }
+    if has_since && has_start && has_end {
+        fail CliViewError.invalid("invalid_window", "--since cannot be combined with both --start and --end. Try: --end 2026-10-02T09:00:00Z --since 1h")
+    }
+    if has_anchor && (has_start || has_end) {
+        fail CliViewError.invalid("invalid_window", "--anchor cannot be combined with --start or --end. Try: --anchor latest --since 1h")
+    }
+
+    if input.all_time {
+        return .AllTime
+    }
+
+    if has_start || has_end {
+        let start_opt: Option<u64> = match input.start_raw {
+            .Some(s) => .Some(parse_rfc3339_ns(s)?)
+            .None => .None
+        }
+        let end_opt: Option<u64> = match input.end_raw {
+            .Some(e) => .Some(parse_rfc3339_ns(e)?)
+            .None => .None
+        }
+        if since_ns is .Some(delta) {
+            if end_opt is .Some(end_v) {
+                start_opt = .Some(sat_sub_u64(end_v, delta))
+            } else if start_opt is .Some(start_v) {
+                if start_v > std.u64.MAX - delta {
+                    fail CliViewError.invalid("invalid_window", "--start plus --since exceeds the supported nanosecond timestamp range")
+                }
+                end_opt = .Some(start_v + delta)
+            }
+        }
+        if start_opt is .Some(sv) && end_opt is .Some(ev) && sv > ev {
+            fail CliViewError.invalid("invalid_window", "--start must not be after --end. Try: --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z")
+        }
+        return .Bounded { start_ns: start_opt, end_ns: end_opt }
+    }
+
+    if input.default_unbounded && !has_since && !has_anchor {
+        return .Unbounded
+    }
+
+    let eff_since = since_ns ?? DEFAULT_TELEMETRY_SINCE_NS
+    let anchor_end = match anchor {
+        .Latest { .. } => latest_stored_ns ?? now_ns
+        .Now { .. } => now_ns
+    }
+    let end_v = sat_sub_u64(anchor_end, anchor.offset_ns())
+    let start_v = sat_sub_u64(end_v, eff_since)
+    .Bounded { start_ns: .Some(start_v), end_ns: .Some(end_v) }
+}
+
+/// Reports whether `input` requires querying stored latest timestamp before calling `resolve_time_window`.
+pub fn window_needs_latest_anchor(input: WindowInput) -> bool fails { CliViewError } {
+    if input.all_time || input.start_raw.is_some() || input.end_raw.is_some() {
+        return false
+    }
+    let .Some(raw_a) = input.anchor_raw else {
+        return false
+    }
+    let a = parse_anchor(raw_a)?
+    a.is_latest()
+}
+
+// ============================================================================
+// Internal Pure Calendar & String Primitives (zero-alloc leaves where possible)
+// ============================================================================
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0u64 } else { a - b }
+}
+
+priv fn eq_bytes(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len != bb.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != bb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_from(s: str, start: u64) -> str {
+    let b: [u8] = s
+    if start >= b.len {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[start..b.len])
+    out.into_str_lossy()
+}
+
+priv fn split_char(s: str, delim: u8) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..b.len {
+        if b[i] == delim {
+            let chunk = std.bytes.Bytes.new()
+            chunk.push_bytes(b[start..i])
+            out.push(chunk.into_str_lossy())
+            start = i + 1u64
+        }
+    }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(b[start..b.len])
+    out.push(tail.into_str_lossy())
+    out
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_fixed_digits(b: [u8], start: u64, count: u64) -> u64 fails { CliViewError } {
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let c = b[start + i]
+        if c < '0' || c > '9' {
+            fail CliViewError.invalid("invalid_timestamp", "expected ASCII digit in timestamp")
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    acc
+}
+
+priv fn is_leap_year(y: u64) -> bool {
+    (y % 4u64 == 0u64 && y % 100u64 != 0u64) || (y % 400u64 == 0u64)
+}
+
+priv fn days_in_month(y: u64, m: u64) -> u64 {
+    match m {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => if is_leap_year(y) { 29u64 } else { 28u64 }
+        _ => 0u64
+    }
+}
+
+/// Howard Hinnant's proleptic Gregorian algorithm (days since 1970-01-01).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Inverse of `days_from_civil`: days since 1970-01-01 -> `(year, month, day)`.
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let final_y = if m <= 2i64 { y + 1i64 } else { y }
+    (final_y, m, d)
+}
+
+priv fn push_padded_u64(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(v)
+    let tb = tmp.view_of()
+    if tb.len < width {
+        for _ in 0u64..(width - tb.len) {
+            out.push_byte('0')
+        }
+    }
+    out.push_bytes(tb)
+}
+
+/// Strict finite ASCII decimal float parser (`[+-]?digits[.digits][eE[+-]?digits]`).
+pub fn parse_f64_strict(s: str) -> f64 fails { CliViewError } {
+    if s.is_empty() || s.trim() != s {
+        fail CliViewError.invalid("invalid_float", "invalid float \"${s}\"")
+    }
+    std.num.parse_f64(s) catch {
+        _ => fail CliViewError.invalid("invalid_float", "invalid float \"${s}\"")
+    }
+}

@@ -121,6 +121,7 @@ pub fn run_subcommand_capture(
     metrics_math.TimeZone
     std.sys.Clock
     std.sys.Dns
+    std.sys.Env
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
@@ -130,6 +131,7 @@ pub fn run_subcommand_capture(
     let db_path: str = ""
     let sessions_dir: str = ""
     let ddl_dir_opt: Option<str> = .None
+    let endpoint_opt: Option<cli_views.ViewerEndpoint> = .None
     let st_endpoint_opt: Option<self_telemetry.ValidatedEndpoint> = .None
     let max_bytes_opt: Option<u64> = .None
     let service_opt: Option<str> = .None
@@ -165,6 +167,10 @@ pub fn run_subcommand_capture(
                 sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
             } else if a == "--ddl-dir" {
                 ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--endpoint" {
+                let raw_v = next_flag_value(args, mut i, "--endpoint")?
+                let ep = cli_views.ViewerEndpoint.parse(raw_v) catch { e => fail cli_err(e.message) }
+                endpoint_opt = .Some(move ep)
             } else if a == "--self-telemetry-endpoint" {
                 let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
                 st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
@@ -228,6 +234,19 @@ pub fn run_subcommand_capture(
         return (1u8, "", "error: ${e.message}")
     }
 
+    if endpoint_opt is .Some(ep) {
+        let proxy_args = CliReadArgs {
+            service_opt: move service_opt, name_opt: move name_opt, status_opt: move status_opt,
+            trace_id_opt: move trace_id_opt, span_id_opt: move span_id_opt, log_id_opt: move log_id_opt,
+            metric_id_opt: move metric_id_opt, series_id_opt: move series_id_opt, run_id_opt: move run_id_opt,
+            case_id_opt: move case_id_opt, step_id_opt: move step_id_opt, severity_min_opt: move severity_min_opt,
+            body_opt: move body_opt, mode_opt: move mode_opt, kind_opt: move kind_opt, sql_opt: move sql_opt,
+            format_opt: move format_opt, limit_opt: limit_opt, count_only: count_only, detail_flag: detail_flag,
+            positionals: move positionals
+        }
+        return proxy_existing_read_subcommand(ep, subcmd, proxy_args)
+    }
+
     let target = resolve_db_target(db_path, sessions_dir) catch {
         e => return (1u8, "", "error: ${e.message}")
     }
@@ -244,7 +263,23 @@ pub fn run_subcommand_capture(
     }
 
     let coord = open_target_coordinator(target, ddl_dir) catch {
-        e => return (1u8, "", "error: ${e.message}")
+        e => {
+            if subcmd != "retention" && subcmd != "clear" && subcmd != "db" && cli_views.is_duckdb_lock_error(e.message) {
+                if discover_viewer_endpoint(db_path, sessions_dir) is .Some(ep) {
+                    let proxy_args = CliReadArgs {
+                        service_opt: move service_opt, name_opt: move name_opt, status_opt: move status_opt,
+                        trace_id_opt: move trace_id_opt, span_id_opt: move span_id_opt, log_id_opt: move log_id_opt,
+                        metric_id_opt: move metric_id_opt, series_id_opt: move series_id_opt, run_id_opt: move run_id_opt,
+                        case_id_opt: move case_id_opt, step_id_opt: move step_id_opt, severity_min_opt: move severity_min_opt,
+                        body_opt: move body_opt, mode_opt: move mode_opt, kind_opt: move kind_opt, sql_opt: move sql_opt,
+                        format_opt: move format_opt, limit_opt: limit_opt, count_only: count_only, detail_flag: detail_flag,
+                        positionals: move positionals
+                    }
+                    return proxy_existing_read_subcommand(ep, subcmd, proxy_args)
+                }
+            }
+            return (1u8, "", "error: ${e.message}")
+        }
     }
 
     let out_tuple: (u8, str, str) = provide {
@@ -702,6 +737,7 @@ priv fn run_mcp_stdio_subcommand(
     metrics_math.TimeZone
     std.sys.Clock
     std.sys.Dns
+    std.sys.Env
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
@@ -712,6 +748,7 @@ priv fn run_mcp_stdio_subcommand(
     let db_path: str = ""
     let sessions_dir: str = ""
     let ddl_dir_opt: Option<str> = .None
+    let endpoint_opt: Option<cli_views.ViewerEndpoint> = .None
     let st_endpoint_opt: Option<self_telemetry.ValidatedEndpoint> = .None
     let i: u64 = 0u64
     let parse_res: Result<(), CliError> = try {
@@ -723,13 +760,17 @@ priv fn run_mcp_stdio_subcommand(
                 sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
             } else if a == "--ddl-dir" {
                 ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--endpoint" {
+                let raw_v = next_flag_value(args, mut i, "--endpoint")?
+                let ep = cli_views.ViewerEndpoint.parse(raw_v) catch { e => fail cli_err(e.message) }
+                endpoint_opt = .Some(move ep)
             } else if a == "--self-telemetry-endpoint" {
                 let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
                 st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
                     e => fail cli_err("invalid --self-telemetry-endpoint '${raw_ep}': ${e}")
                 }
             } else if a == "--help" || a == "-h" {
-                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]")
+                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir> | --endpoint <url>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]")
                 return 0u8
             } else {
                 fail cli_err("unknown flag for mcp: ${a}")
@@ -741,9 +782,15 @@ priv fn run_mcp_stdio_subcommand(
         std.sys.Stdio.eprintln("error: ${e.message}")
         return 1u8
     }
+    if endpoint_opt is .Some(ep) {
+        return run_mcp_stdio_proxy(ep)
+    }
 
     let target = resolve_db_target(db_path, sessions_dir) catch {
         e => {
+            if discover_viewer_endpoint(db_path, sessions_dir) is .Some(ep) {
+                return run_mcp_stdio_proxy(ep)
+            }
             std.sys.Stdio.eprintln("error: ${e.message}")
             return 1u8
         }
@@ -756,6 +803,11 @@ priv fn run_mcp_stdio_subcommand(
     }
     let coord = open_target_coordinator(target, ddl_dir) catch {
         e => {
+            if cli_views.is_duckdb_lock_error(e.message) {
+                if discover_viewer_endpoint(db_path, sessions_dir) is .Some(ep) {
+                    return run_mcp_stdio_proxy(ep)
+                }
+            }
             std.sys.Stdio.eprintln("error: ${e.message}")
             return 1u8
         }

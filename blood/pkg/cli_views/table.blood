@@ -1,0 +1,150 @@
+namespace cli_views
+
+@derive(Eq, Show)
+pub struct TableOptions {
+    pub truncated: bool = false
+    pub empty_columns_text: str = ""
+    pub empty_rows_text: str = ""
+    pub trim_trailing_newline: bool = false
+}
+
+/// Escapes single-line control characters matching Go's `viewerquery.EscapeQueryDisplay`.
+pub fn escape_query_display(value: view str) -> str {
+    let b: [u8] = value
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 0x1bu8 {
+            out.push_str("\\u001b")
+        } else if c < 0x20u8 || c == 0x7fu8 {
+            out.push_str("\\u00")
+            out.push_hex(c.to_u64(), 2u64, .Lower)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Counts UTF-8 Unicode code points as display width (zero-alloc pure leaf helper).
+pub fn display_width(value: view str) -> u64 {
+    let b: [u8] = value
+    let w: u64 = 0u64
+    for i in 0u64..b.len {
+        // Skip UTF-8 continuation bytes (10xxxxxx).
+        if (b[i] & 0xC0u8) != 0x80u8 {
+            w += 1u64
+        }
+    }
+    w
+}
+
+/// Formats an aligned plain-text table matching Go's `viewerquery.FormatTable`.
+pub fn format_table(columns: [str], rows: [Vec<str>], options: TableOptions) -> str {
+    if columns.len == 0u64 {
+        return options.empty_columns_text.clone()
+    }
+    let ncols = columns.len
+    let headers: Vec<str> = Vec.with_capacity<str>(ncols)
+    let widths: Vec<u64> = Vec.with_capacity<u64>(ncols)
+    for c in 0u64..ncols {
+        let h = escape_query_display(columns[c])
+        let w = display_width(h)
+        headers.push(move h)
+        widths.push(w)
+    }
+
+    let escaped_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(rows.len)
+    for r in 0u64..rows.len {
+        let row = rows[r]
+        let out_row: Vec<str> = Vec.with_capacity<str>(ncols)
+        for c in 0u64..ncols {
+            let cell_str = if c < row.len() {
+                escape_query_display(row[c])
+            } else {
+                "NULL"
+            }
+            let w = display_width(cell_str)
+            if w > widths[c] {
+                widths[c] = w
+            }
+            out_row.push(move cell_str)
+        }
+        escaped_rows.push(move out_row)
+    }
+
+    let out = std.bytes.Bytes.new()
+    push_table_line(mut out, headers.view_of(), widths.view_of())
+    for c in 0u64..ncols {
+        if c > 0u64 {
+            out.push_str("  ")
+        }
+        for _ in 0u64..widths[c] {
+            out.push_byte('-')
+        }
+    }
+    out.push_byte('\n')
+
+    if escaped_rows.is_empty() && !options.empty_rows_text.is_empty() {
+        out.push_str(options.empty_rows_text)
+        return out.into_str_lossy()
+    }
+
+    for r in 0u64..escaped_rows.len() {
+        push_table_line(mut out, escaped_rows[r].view_of(), widths.view_of())
+    }
+
+    if options.truncated {
+        out.push_str("[")
+        out.push_u64(escaped_rows.len())
+        out.push_str(" rows shown; more rows available; use --limit to return more]\n")
+    }
+
+    let result = out.into_str_lossy()
+    if options.trim_trailing_newline {
+        let rb: [u8] = result
+        let end = rb.len
+        while end > 0u64 && rb[end - 1u64] == '\n' {
+            end -= 1u64
+        }
+        let trimmed = std.bytes.Bytes.new()
+        trimmed.push_bytes(rb[0u64..end])
+        return trimmed.into_str_lossy()
+    }
+    result
+}
+
+priv fn push_table_line(mut out: std.bytes.Bytes, cells: [str], widths: [u64]) {
+    for c in 0u64..widths.len {
+        if c > 0u64 {
+            out.push_str("  ")
+        }
+        let val = if c < cells.len { cells[c] } else { "" }
+        out.push_str(val)
+        let w = display_width(val)
+        if widths[c] > w {
+            for _ in 0u64..(widths[c] - w) {
+                out.push_byte(' ')
+            }
+        }
+    }
+    out.push_byte('\n')
+}
+
+/// Convenience helper matching Go's `detailTable(columns, rows)`.
+pub fn format_detail_table(columns: [str], rows: [Vec<str>]) -> str {
+    format_table(columns, rows, TableOptions {})
+}
+
+priv fn opt_str_or(v: Option<str>, fallback: str) -> str {
+    match v {
+        .Some(s) => s.clone()
+        .None => fallback.clone()
+    }
+}

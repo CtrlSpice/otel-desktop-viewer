@@ -1,0 +1,12 @@
+Package {
+    name: "cli_views"
+    caps: []
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "signals" }
+        Dep { name: "metrics_math" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

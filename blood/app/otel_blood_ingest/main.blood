@@ -640,6 +640,14 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
             return 1u8
         }
     }
+    let endpoint_sidecars = register_viewer_endpoint(ViewerEndpointRegistration {
+        db_path: opts.db_path.clone()
+        sessions_dir: opts.sessions_dir.clone()
+        active_db: active_db.clone()
+        host_str: host_str.clone()
+        bound_port: bound_port
+    })
+    defer unregister_viewer_endpoint(endpoint_sidecars)
 
     let grpc_raw_fd: Option<i32> = .None
     let grpc_bound: Option<(str, u16)> = .None
@@ -737,12 +745,14 @@ priv fn is_read_or_session_subcommand(s: str) -> bool {
         || s == "clear"
         || s == "db"
         || s == "retention"
+        || is_detail_cli_subcommand(s)
 }
 
 priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
     std.sys.Dns
+    std.sys.Env
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
@@ -760,9 +770,14 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     if first == "hostguard-eval" {
         return run_hostguard_eval_subcommand()
     }
-    let (code, out, err) = run_subcommand_capture(first, rest.view_of())
+    let (code, out, err) = if is_detail_cli_subcommand(first) || (first == "evals" && is_evals_subaction(rest.view_of())) {
+        run_detail_subcommand(first, rest.view_of())
+    } else {
+        run_subcommand_capture(first, rest.view_of())
+    }
     if !out.is_empty() {
-        std.sys.Stdio.write_out("${out}\n") catch {
+        let to_write = if out.ends_with("\n") { out } else { "${out}\n" }
+        std.sys.Stdio.write_out(to_write) catch {
             e => {
                 std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
                 return 1u8
