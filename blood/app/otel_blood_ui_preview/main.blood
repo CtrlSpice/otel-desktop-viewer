@@ -43,7 +43,7 @@ priv fn export_single_png(
     } else {
         root.child("body_wide").child("left_col")
     }
-    let row2_id = body.child("list_pane").child("rows").child("row_2")
+    let row2_id = body.child("list_pane").child("results_stack").child("rows").child("row_2")
     if w.rect_of(row2_id) is .Some(r2) {
         w.input_with(mut state, .Move { x: r2.x + 28.0, y: r2.y + r2.h * 0.5 }, draw_gallery, on_gallery)
     }

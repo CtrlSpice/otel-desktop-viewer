@@ -1,7 +1,33 @@
 /// Headless tests for `otel_blood_ui_preview` gallery layouts (safe on Linux CI without a display).
 namespace otel_blood_ui_preview
 
-test "gallery wide and narrow headless frames lay out cleanly and allocate zero heap memory warm" {
+priv fn lint_gallery_combo(theme: ui.tokens.Theme, width: f32, height: f32) {
+    let state = GalleryState.new(theme, ui_kit.FontSet.system())
+    let w = ui.Scene.open<GalleryMsg>(512u64, width, height)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(theme)
+    let text = ui.OutlineText {}
+
+    let _ = w.step_outline_with(state, mut sh, text, draw_gallery)
+    let cfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, width, height)
+        theme
+        check_viewport_read: true
+        check_text_below_6pt: true
+        flags: ui.LINT_CONCENTRIC_RADIUS
+    }
+    let findings = ui.lint_layout(w, cfg)
+    assert findings.is_empty()
+}
+
+test "gallery wide and narrow Dark and Light frames pass layout lint and allocate zero heap warm" {
+    // Run `ui.lint_layout` across ALL 4 combinations: Dark & Light x Wide (1280x860) & Narrow (760x860).
+    lint_gallery_combo(.Dark, 1280.0, 860.0)
+    lint_gallery_combo(.Dark, 760.0, 860.0)
+    lint_gallery_combo(.Light, 1280.0, 860.0)
+    lint_gallery_combo(.Light, 760.0, 860.0)
+
+    // Verify warm-frame zero allocations on the full visual gallery.
     let state = GalleryState.new(.Dark, ui_kit.FontSet.system())
     let w = ui.Scene.open<GalleryMsg>(512u64, 1280.0, 860.0)
     w.prefer(.Instant)
@@ -12,33 +38,67 @@ test "gallery wide and narrow headless frames lay out cleanly and allocate zero 
     w.invalidate()
     let _ = w.step_outline_with(state, mut sh, text, draw_gallery)
 
-    // Verify warm-frame zero allocations on the full visual gallery!
     w.invalidate()
     let before = std.perf.heap_allocs()
     let kind = w.step_outline_with(state, mut sh, text, draw_gallery)
     let after = std.perf.heap_allocs()
     assert !(kind is ui.engine.FrameKind.Idle)
     assert after == before
+}
 
-    // Verify Blood's layout linter reports zero overflow/overlap/alignment findings on wide Dark.
-    let wide_cfg = ui.LayoutLintConfig {
-        viewport: ui.Rect.new(0.0, 0.0, 1280.0, 860.0)
-        theme: .Dark
-        check_viewport_read: true
-        check_text_below_6pt: true
-        flags: ui.LINT_CONCENTRIC_RADIUS
-    }
-    let wide_findings = ui.lint_layout(w, wide_cfg)
-    assert wide_findings.is_empty()
+test "gallery completion overlay floats over rows without layout shift and Escape dismisses before quitting" {
+    let state = GalleryState.new(.Dark, ui_kit.FontSet.system())
+    let w = ui.Scene.open<GalleryMsg>(512u64, 760.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
 
-    // Verify narrow light layout also builds cleanly without errors or layout lint findings.
-    let light_state = GalleryState.new(.Light, ui_kit.FontSet.system())
-    let wn = ui.Scene.open<GalleryMsg>(512u64, 760.0, 860.0)
-    wn.prefer(.Instant)
-    let shn = ui.Window.headless(.Light)
-    let _ = wn.step_outline_with(light_state, mut shn, text, draw_gallery)
+    let _ = w.step_outline_with(state, mut sh, text, draw_gallery)
     let root = ui.key("root")
-    assert wn.rect_of(root.child("topbar")) is .Some(_)
-    assert wn.rect_of(root.child("body_narrow").child("list_pane").child("completions")) is .Some(_)
-    assert wn.rect_of(root.child("body_narrow").child("detail_pane").child("actions")) is .Some(_)
+    let stack = root.child("body_narrow").child("list_pane").child("results_stack")
+    let .Some(rows_open) = w.rect_of(stack.child("rows")) else { assert false; return }
+    let .Some(comp_open) = w.rect_of(stack.child("completions")) else { assert false; return }
+    // Floating overlay shares the exact top anchor of `rows` instead of pushing `rows` down.
+    assert comp_open.y == rows_open.y
+
+    // All 4 detail properties fit inside the narrow 760x860 viewport without clipping past 860.
+    let detail_attrs = root.child("body_narrow").child("detail_pane").child("attrs").child("content")
+    let .Some(p3) = w.rect_of(detail_attrs.child("prop_3")) else { assert false; return }
+    assert p3.bottom() <= 860.0
+
+    // Pressing Escape while the completion overlay is open dismisses the overlay without quitting.
+    assert state.search.dropdown_open
+    w.input_with(mut state, .Key { key: .Escape, mods: ui.Mods {} }, draw_gallery, on_gallery)
+    let _ = w.step_outline_with(state, mut sh, text, draw_gallery)
+    assert !state.search.dropdown_open
+
+    // Closing the overlay does NOT move `rows` vertically (true overlay, zero document-flow shift).
+    let .Some(rows_closed) = w.rect_of(stack.child("rows")) else { assert false; return }
+    assert rows_closed.y == rows_open.y
+
+    // Selecting row 3 (log record) switches detail pane to authentic log fields (`severityNumber`, `body`, `service.name`, `timeUnixNano`).
+    let row3_id = stack.child("rows").child("row_3")
+    let .Some(r3) = w.rect_of(row3_id) else { assert false; return }
+    w.input_with(mut state, .Down { x: r3.x + 24.0, y: r3.y + r3.h * 0.5 }, draw_gallery, on_gallery)
+    w.input_with(mut state, .Up { x: r3.x + 24.0, y: r3.y + r3.h * 0.5 }, draw_gallery, on_gallery)
+    assert state.selected_row == 3u64
+    assert state.rows[3u64].detail_bubble_label == "Log"
+    assert state.rows[3u64].prop_0.field_name == "severityNumber"
+    assert state.rows[3u64].prop_0.value == "13 (WARN)"
+    assert state.rows[3u64].prop_1.field_name == "body"
+    assert state.rows[3u64].prop_2.field_name == "service.name"
+    assert state.rows[3u64].prop_2.origin == "resource"
+    assert state.rows[3u64].prop_3.field_name == "timeUnixNano"
+
+    // Time-window pill and Live toggle operate independently.
+    assert state.shell.is_live()
+    assert state.window_label == "Last 1 hr"
+    let topbar_ctrls = root.child("topbar").child("controls")
+    w.input_with(mut state, .Activate { id: topbar_ctrls.child("window") }, draw_gallery, on_gallery)
+    assert state.shell.is_live()
+    assert state.window_label == "Last 6 hr"
+    let .Some(live_r) = w.rect_of(topbar_ctrls.child("live")) else { assert false; return }
+    w.input_with(mut state, .Down { x: live_r.x + 12.0, y: live_r.y + live_r.h * 0.5 }, draw_gallery, on_gallery)
+    w.input_with(mut state, .Up { x: live_r.x + 12.0, y: live_r.y + live_r.h * 0.5 }, draw_gallery, on_gallery)
+    assert !state.shell.is_live()
 }

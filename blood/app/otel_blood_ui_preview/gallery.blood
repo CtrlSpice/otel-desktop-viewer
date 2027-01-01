@@ -15,6 +15,7 @@ pub struct SpanSummary {
 
 pub enum GalleryMsg {
     Navigate(shell_state.Route)
+    CycleTimeWindow
     ToggleLive
     TriggerRefresh
     ToggleTheme
@@ -26,14 +27,16 @@ pub enum GalleryMsg {
 }
 
 pub struct GalleryRow {
+    pub key: str
     pub signal: ui_kit.SignalRowData
     pub summary: SpanSummary
     pub detail_header_wide: ui_kit.PaneHeaderContent
     pub detail_header_narrow: ui_kit.PaneHeaderContent
-    pub prop_status: ui_kit.DetailPropertyRow
-    pub prop_duration: ui_kit.DetailPropertyRow
-    pub prop_route: ui_kit.DetailPropertyRow
-    pub prop_trace_id: ui_kit.DetailPropertyRow
+    pub detail_bubble_label: str
+    pub prop_0: ui_kit.DetailPropertyRow
+    pub prop_1: ui_kit.DetailPropertyRow
+    pub prop_2: ui_kit.DetailPropertyRow
+    pub prop_3: ui_kit.DetailPropertyRow
 }
 
 pub struct GalleryState {
@@ -64,97 +67,185 @@ pub fn build_gallery_schema() -> ui_kit.SearchSchema {
         query_ast.FieldCandidate.native_primary("duration", "span"),
         query_ast.FieldCandidate.attribute_flat(
             "http.response.status_code"
-            "span.attributes[\"http.response.status_code\"]"
+            "span.attributes[\"http.response.status_code\"]::BIGINT"
             "span"
         ),
         query_ast.FieldCandidate.attribute_flat(
             "http.request.method"
-            "span.attributes[\"http.request.method\"]"
+            "span.attributes[\"http.request.method\"]::VARCHAR"
             "span"
         ),
         query_ast.FieldCandidate.attribute_flat(
             "http.route"
-            "span.attributes[\"http.route\"]"
+            "span.attributes[\"http.route\"]::VARCHAR"
             "span"
         ),
         query_ast.FieldCandidate.attribute_flat(
             "http.url"
-            "span.attributes[\"http.url\"]"
+            "span.attributes[\"http.url\"]::VARCHAR"
             "span"
         ),
+    ]
+    let field_types: Vec<str> = [
+        "string",
+        "string",
+        "enum",
+        "int64",
+        "int64",
+        "string",
+        "string",
+        "string",
     ]
     let value_sets: Vec<ui_kit.FieldValueSet> = [
         ui_kit.FieldValueSet { field_name: "service.name", values: ["checkout-service", "cart-service", "inventory-service", "payment-gateway"] },
         ui_kit.FieldValueSet { field_name: "status", values: ["ERROR", "OK", "UNSET"] },
         ui_kit.FieldValueSet { field_name: "http.request.method", values: ["POST", "GET", "PUT", "DELETE"] },
     ]
-    ui_kit.SearchSchema { fields, value_sets }
+    ui_kit.SearchSchema { fields, field_types, value_sets }
 }
 
-priv struct GalleryRowInput {
+priv struct TraceRowSpec {
+    key: str
+    service_dot: ui.Color
     dot_kind: ui_kit.StatusDotKind
     title: str
     service: str
-    subtitle: str
-    badge_text: str
-    value_pair: str
-    error_dot_in_badge: bool
-    summary: SpanSummary
-    status_pair: str
-    duration_pair: str
-    route_attr: str
+    timestamp_utc: str
+    duration_ns: u64
+    span_count: u64
+    error_count: u64
+    status_code_num: str
+    status_code_label: str
+    status_is_error: bool
+    third_prop: ui_kit.DetailPropertyRow
     trace_id: str
+    index: u64
+    http_status_code: u64
 }
 
-priv fn make_gallery_row(palette: ui_kit.MadoromiPalette, move input: GalleryRowInput) -> GalleryRow {
-    let dot_color = palette.status_color(input.dot_kind)
-    let sub_paren = "(${input.service})"
+priv fn make_trace_row(move spec: TraceRowSpec) -> GalleryRow {
+    let duration_str = ui_kit.format_duration_ns(spec.duration_ns)
+    let sub_paren = "(${spec.service})"
+    let subtitle = "${spec.service} · ${spec.timestamp_utc}"
+    let badge_dot: Option<ui_kit.StatusDotKind> = if spec.error_count > 0u64 { .Some(.Error) } else { .None }
     GalleryRow {
+        key: move spec.key
         signal: ui_kit.SignalRowData {
-            dot_kind: input.dot_kind
-            title: input.title.clone()
-            subtitle: input.subtitle.clone()
-            badge_text: input.badge_text.clone()
-            value_pair: input.value_pair.clone()
-            error_dot_in_badge: input.error_dot_in_badge
+            dot_kind: spec.dot_kind
+            title: spec.title.clone()
+            subtitle: move subtitle
+            badge_text: ui_kit.format_trace_summary(spec.span_count, spec.error_count)
+            value_pair: duration_str.clone()
+            badge_dot_kind: badge_dot
         }
-        summary: input.summary
+        summary: SpanSummary {
+            index: spec.index
+            duration_ns: spec.duration_ns
+            status_code: spec.http_status_code
+            span_count: spec.span_count
+            error_count: spec.error_count
+        }
         detail_header_wide: ui_kit.PaneHeaderContent {
-            title: input.title.clone()
+            title: spec.title.clone()
             subtitle: move sub_paren
-            leading_dot: .Some(dot_color)
+            leading_dot: .Some(spec.service_dot)
             pill: true
         }
         detail_header_narrow: ui_kit.PaneHeaderContent {
-            title: move input.title
-            leading_dot: .Some(dot_color)
+            title: move spec.title
+            leading_dot: .Some(spec.service_dot)
             pill: true
         }
-        prop_status: ui_kit.DetailPropertyRow {
-            field_name: "http.response.status_code"
-            field_type: "int64"
-            origin: "span"
-            value: move input.status_pair
-            error_tone: input.summary.status_code >= 500u64
+        detail_bubble_label: "Span"
+        prop_0: ui_kit.DetailPropertyRow {
+            field_name: "status.code"
+            field_type: "enum"
+            value: ui_kit.format_value_pair(spec.status_code_num, spec.status_code_label)
+            error_tone: spec.status_is_error
         }
-        prop_duration: ui_kit.DetailPropertyRow {
+        prop_1: ui_kit.DetailPropertyRow {
             field_name: "duration"
-            field_type: "float64"
-            origin: "computed"
-            value: move input.duration_pair
-        }
-        prop_route: ui_kit.DetailPropertyRow {
-            field_name: "http.route"
             field_type: "string"
-            origin: "span"
-            value: move input.route_attr
+            value: move duration_str
         }
-        prop_trace_id: ui_kit.DetailPropertyRow {
-            field_name: "trace.id"
-            field_type: "string"
-            origin: "span"
-            value: move input.trace_id
+        prop_2: move spec.third_prop
+        prop_3: ui_kit.DetailPropertyRow {
+            field_name: "traceId"
+            field_type: "bytes"
+            value: move spec.trace_id
             monospace: true
+        }
+    }
+}
+
+priv struct LogRowSpec {
+    key: str
+    service_dot: ui.Color
+    severity_number: u8
+    severity_text: str
+    body: str
+    service: str
+    timestamp_utc: str
+    index: u64
+}
+
+priv fn make_log_row(move spec: LogRowSpec) -> GalleryRow {
+    let sev_dot = ui_kit.severity_status_dot(spec.severity_number)
+    let sev_num_str = std.text.with_capacity(4u64)
+    std.text.push_u64(mut sev_num_str, spec.severity_number.to_u64())
+    let badge_text = "${spec.severity_text} (${sev_num_str})"
+    let sub_paren = "(${spec.service})"
+    let subtitle = "${spec.service} · ${spec.timestamp_utc}"
+    GalleryRow {
+        key: move spec.key
+        signal: ui_kit.SignalRowData {
+            dot_kind: sev_dot
+            title: spec.body.clone()
+            subtitle: move subtitle
+            badge_text: move badge_text
+            value_pair: ""
+            badge_dot_kind: .Some(sev_dot)
+        }
+        summary: SpanSummary {
+            index: spec.index
+            duration_ns: 0u64
+            status_code: spec.severity_number.to_u64()
+            span_count: 1u64
+            error_count: 0u64
+        }
+        detail_header_wide: ui_kit.PaneHeaderContent {
+            title: spec.body.clone()
+            subtitle: move sub_paren
+            leading_dot: .Some(spec.service_dot)
+            pill: true
+        }
+        detail_header_narrow: ui_kit.PaneHeaderContent {
+            title: spec.body.clone()
+            leading_dot: .Some(spec.service_dot)
+            pill: true
+        }
+        detail_bubble_label: "Log"
+        prop_0: ui_kit.DetailPropertyRow {
+            field_name: "severityNumber"
+            field_type: "enum"
+            value: ui_kit.format_value_pair(sev_num_str, spec.severity_text)
+            dot_kind: .Some(sev_dot)
+        }
+        prop_1: ui_kit.DetailPropertyRow {
+            field_name: "body"
+            field_type: "string"
+            value: move spec.body
+        }
+        prop_2: ui_kit.DetailPropertyRow {
+            field_name: "service.name"
+            field_type: "string"
+            origin: "resource"
+            value: move spec.service
+        }
+        prop_3: ui_kit.DetailPropertyRow {
+            field_name: "timeUnixNano"
+            field_type: "fixed64"
+            value: move spec.timestamp_utc
         }
     }
 }
@@ -167,65 +258,85 @@ pub fn GalleryState.new(theme: ui.tokens.Theme, fonts: ui_kit.FontSet) -> Galler
     shell_state.step(mut shell, .Navigate { route: .Traces }, mut cmds)
 
     let rows: Vec<GalleryRow> = [
-        make_gallery_row(palette, GalleryRowInput {
+        make_trace_row(TraceRowSpec {
+            key: "row_0"
+            service_dot: palette.primary
             dot_kind: .Error
             title: "POST /api/v1/checkout"
             service: "checkout-service"
-            subtitle: "checkout-service · 14:22:08.412 UTC"
-            badge_text: ui_kit.format_trace_summary(14u64, 2u64)
-            value_pair: ui_kit.format_duration_pair(14_200_000u64, "duration")
-            error_dot_in_badge: true
-            summary: SpanSummary { index: 0u64, duration_ns: 14_200_000u64, status_code: 503u64, span_count: 14u64, error_count: 2u64 }
-            status_pair: ui_kit.format_value_pair("503", "http.response.status_code")
-            duration_pair: ui_kit.format_duration_pair(14_200_000u64, "duration")
-            route_attr: "/api/v1/checkout"
+            timestamp_utc: "14:22:08.412 UTC"
+            duration_ns: 14_200_000u64
+            span_count: 14u64
+            error_count: 2u64
+            status_code_num: "2"
+            status_code_label: "Error"
+            status_is_error: true
+            third_prop: ui_kit.DetailPropertyRow {
+                field_name: "http.response.status_code"
+                field_type: "int64"
+                value: "503"
+            }
             trace_id: "4bf92f3577b34da6a3ce929d0e0e4736"
+            index: 0u64
+            http_status_code: 503u64
         }),
-        make_gallery_row(palette, GalleryRowInput {
+        make_trace_row(TraceRowSpec {
+            key: "row_1"
+            service_dot: palette.accent
             dot_kind: .Ok
             title: "GET /api/v1/cart"
             service: "cart-service"
-            subtitle: "cart-service · 14:22:07.981 UTC"
-            badge_text: ui_kit.format_trace_summary(6u64, 0u64)
-            value_pair: ui_kit.format_duration_pair(4_800_000u64, "duration")
-            error_dot_in_badge: false
-            summary: SpanSummary { index: 1u64, duration_ns: 4_800_000u64, status_code: 200u64, span_count: 6u64, error_count: 0u64 }
-            status_pair: ui_kit.format_value_pair("200", "http.response.status_code")
-            duration_pair: ui_kit.format_duration_pair(4_800_000u64, "duration")
-            route_attr: "/api/v1/cart"
+            timestamp_utc: "14:22:07.981 UTC"
+            duration_ns: 4_800_000u64
+            span_count: 6u64
+            error_count: 0u64
+            status_code_num: "1"
+            status_code_label: "Ok"
+            status_is_error: false
+            third_prop: ui_kit.DetailPropertyRow {
+                field_name: "http.route"
+                field_type: "string"
+                value: "/api/v1/cart"
+            }
             trace_id: "9c31a847e01f44b2b58e2f7a012d9c44"
+            index: 1u64
+            http_status_code: 200u64
         }),
-        make_gallery_row(palette, GalleryRowInput {
+        make_trace_row(TraceRowSpec {
+            key: "row_2"
+            service_dot: palette.secondary
             dot_kind: .Warning
             title: "grpc.Inventory/Reserve"
             service: "inventory-service"
-            subtitle: "inventory-service · 14:22:06.104 UTC"
-            badge_text: ui_kit.format_trace_summary(9u64, 0u64)
-            value_pair: ui_kit.format_duration_pair(38_600_000u64, "duration")
-            error_dot_in_badge: false
-            summary: SpanSummary { index: 2u64, duration_ns: 38_600_000u64, status_code: 200u64, span_count: 9u64, error_count: 0u64 }
-            status_pair: ui_kit.format_value_pair("200", "http.response.status_code")
-            duration_pair: ui_kit.format_duration_pair(38_600_000u64, "duration")
-            route_attr: "/grpc.Inventory/Reserve"
+            timestamp_utc: "14:22:06.104 UTC"
+            duration_ns: 38_600_000u64
+            span_count: 9u64
+            error_count: 0u64
+            status_code_num: "0"
+            status_code_label: "Unset"
+            status_is_error: false
+            third_prop: ui_kit.DetailPropertyRow {
+                field_name: "rpc.method"
+                field_type: "string"
+                value: "Reserve"
+            }
             trace_id: "7e20c4189d5a41e88a3c6b12f90e1a22"
+            index: 2u64
+            http_status_code: 200u64
         }),
-        make_gallery_row(palette, GalleryRowInput {
-            dot_kind: ui_kit.severity_status_dot(13u8)
-            title: "Retry budget below 20% for payment-gateway"
+        make_log_row(LogRowSpec {
+            key: "row_3"
+            service_dot: palette.warning
+            severity_number: 13u8
+            severity_text: "WARN"
+            body: "Retry budget below 20% for payment-gateway"
             service: "payment-gateway"
-            subtitle: "payment-gateway · log record · 14:22:05.840 UTC"
-            badge_text: "WARN (13)"
-            value_pair: ui_kit.format_value_pair("18%", "retry.budget")
-            error_dot_in_badge: false
-            summary: SpanSummary { index: 3u64, duration_ns: 920_000u64, status_code: 200u64, span_count: 1u64, error_count: 0u64 }
-            status_pair: ui_kit.format_value_pair("13", "severity_number")
-            duration_pair: ui_kit.format_duration_pair(920_000u64, "duration")
-            route_attr: "payment-gateway"
-            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736"
+            timestamp_utc: "14:22:05.840 UTC"
+            index: 3u64
         }),
     ]
 
-    // Seed detail_read in Ready + active background refresh so Copy/Download stay bound to displayed #1.
+    // Seed detail_read in Ready + active background refresh so Copy/Download stay bound to displayed record.
     let alloc = read_state.ReqAlloc.new()
     let req1 = alloc.next()
     let slot = read_state.Read.idle<SpanSummary>().begin_load(req1, ep)
@@ -234,15 +345,13 @@ pub fn GalleryState.new(theme: ui.tokens.Theme, fonts: ui_kit.FontSet) -> Galler
     let slot_refreshing = slot_ready.begin_refresh(req2, ep)
 
     let schema = build_gallery_schema()
-    // Pre-populate structured query ending at `http.` so the calm data-only attribute dropdown is open.
+    // Pre-populate structured query ending at `http.` so the floating data-only attribute overlay is open.
     let initial_query = "service.name = \"checkout-service\" AND http."
     let search = ui_kit.SearchState.with_draft(initial_query, initial_query.len(), false, schema)
 
-    let traces_count = ui_kit.format_bracket_count(248u64)
+    // Matches live `SignalListDrawer.svelte`: plain title without duplicate count or signal dot.
     let list_header = ui_kit.PaneHeaderContent {
         title: "Traces"
-        count_text: traces_count.clone()
-        leading_dot: .Some(palette.signal_color(.Traces))
         pill: true
     }
 
@@ -254,7 +363,7 @@ pub fn GalleryState.new(theme: ui.tokens.Theme, fonts: ui_kit.FontSet) -> Galler
         window_label: ui_kit.format_time_window_label(shell_state.TimeWindow.relative(.H1, true))
         counts: ui_kit.RouteCountLabels {
             home: ""
-            traces: move traces_count
+            traces: ui_kit.format_bracket_count(248u64)
             metrics: ui_kit.format_bracket_count(32u64)
             logs: ui_kit.format_bracket_count(1420u64)
             evals: ui_kit.format_bracket_count(12u64)
@@ -267,7 +376,7 @@ pub fn GalleryState.new(theme: ui.tokens.Theme, fonts: ui_kit.FontSet) -> Galler
         detail_read: move slot_refreshing
         detail_epoch: ep
         detail_alloc: move alloc
-        action_feedback: "Refreshing · bound to displayed #1"
+        action_feedback: ""
         last_copied_req: .None
         last_downloaded_req: .None
     }
@@ -282,7 +391,7 @@ priv fn draw_list_pane(s: GalleryState, mut v: ui.View<GalleryMsg>, narrow: bool
         transition: .Snap
     })
 
-    v.col("list_pane", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+    v.col("list_pane", ui.Box { w: .Fill, h: .Hug, gap: if narrow { 8.0 } else { 10.0 } }) { mut v =>
         ui_kit.pane_header(
             mut v
             "hdr"
@@ -291,7 +400,7 @@ priv fn draw_list_pane(s: GalleryState, mut v: ui.View<GalleryMsg>, narrow: bool
             f
             |mut v| {
                 if !narrow {
-                    v.text_box("hint", "Tab accept · Enter search", .Hug, .Fixed { pt: 20.0 }, meta_st)
+                    v.text_box("hint", "Tab accept · Enter search", .Hug, .Fixed { pt: 21.0 }, meta_st)
                 }
             }
         )
@@ -304,36 +413,31 @@ priv fn draw_list_pane(s: GalleryState, mut v: ui.View<GalleryMsg>, narrow: bool
             f
             |move m| .Search(move m)
         )
-        ui_kit.completion_dropdown(
-            mut v
-            "completions"
-            s.search
-            s.palette
-            f
-            |move m| .Search(move m)
-        )
-        // Outer rows container has NO hover_bg so only the hovered single target row lights up.
-        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-            for i in 0u64..s.rows.len() {
-                let row_key = if i == 0u64 {
-                    "row_0"
-                } else if i == 1u64 {
-                    "row_1"
-                } else if i == 2u64 {
-                    "row_2"
-                } else {
-                    "row_3"
+        // Mount the floating completion overlay in a z-stack over the results list so opening it
+        // floats cleanly above rows without pushing them down in document flow.
+        v.stack("results_stack", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            // Outer rows container has NO hover_bg so only the hovered single target row lights up.
+            v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0u64..s.rows.len() {
+                    ui_kit.signal_row(
+                        mut v
+                        s.rows[i].key
+                        s.rows[i].signal
+                        i == s.selected_row
+                        s.palette
+                        f
+                        .SelectRow(i)
+                    )
                 }
-                ui_kit.signal_row(
-                    mut v
-                    row_key
-                    s.rows[i].signal
-                    i == s.selected_row
-                    s.palette
-                    f
-                    .SelectRow(i)
-                )
             }
+            ui_kit.completion_dropdown(
+                mut v
+                "completions"
+                s.search
+                s.palette
+                f
+                |move m| .Search(move m)
+            )
         }
     }
 }
@@ -350,7 +454,7 @@ priv fn draw_detail_pane(s: GalleryState, mut v: ui.View<GalleryMsg>, narrow: bo
         transition: .Snap
     })
 
-    v.col("detail_pane", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+    v.col("detail_pane", ui.Box { w: .Fill, h: .Hug, gap: if narrow { 8.0 } else { 10.0 } }) { mut v =>
         ui_kit.pane_header(
             mut v
             "hdr"
@@ -359,7 +463,7 @@ priv fn draw_detail_pane(s: GalleryState, mut v: ui.View<GalleryMsg>, narrow: bo
             f
             |mut v| {
                 if !narrow {
-                    v.text_box("mode", mode_lbl, .Hug, .Fixed { pt: 20.0 }, mode_st)
+                    v.text_box("mode", mode_lbl, .Hug, .Fixed { pt: 21.0 }, mode_st)
                 }
             }
         )
@@ -367,18 +471,18 @@ priv fn draw_detail_pane(s: GalleryState, mut v: ui.View<GalleryMsg>, narrow: bo
             mut v
             "actions"
             s.detail_read
-            "Bound to displayed record"
             s.action_feedback
+            "Refreshing…"
             s.palette
             f
             |d| .CopyDisplayed { req_id: d.req_id().as_u64(), span_index: d.value().index }
             |d| .DownloadDisplayed { req_id: d.req_id().as_u64(), span_index: d.value().index }
         )
-        ui_kit.detail_bubble(mut v, "attrs", "Attributes", "[4]", s.palette, f) { mut v =>
-            ui_kit.detail_property(mut v, "status_code", row.prop_status, s.palette, f)
-            ui_kit.detail_property(mut v, "duration", row.prop_duration, s.palette, f)
-            ui_kit.detail_property(mut v, "http_route", row.prop_route, s.palette, f)
-            ui_kit.detail_property(mut v, "trace_id", row.prop_trace_id, s.palette, f)
+        ui_kit.detail_bubble(mut v, "attrs", row.detail_bubble_label, "[4]", s.palette, f) { mut v =>
+            ui_kit.detail_property(mut v, "prop_0", row.prop_0, s.palette, f)
+            ui_kit.detail_property(mut v, "prop_1", row.prop_1, s.palette, f)
+            ui_kit.detail_property(mut v, "prop_2", row.prop_2, s.palette, f)
+            ui_kit.detail_property(mut v, "prop_3", row.prop_3, s.palette, f)
         }
     }
 }
@@ -390,12 +494,17 @@ pub fn draw_gallery(s: GalleryState, mut v: ui.View<GalleryMsg>) {
 
     let root_st = v.style(ui.Style {
         bg: .Some(s.palette.canvas)
-        pad: ui.Insets.xy(16.0, if narrow { 10.0 } else { 12.0 })
+        pad: ui.Insets.xy(16.0, if narrow { 8.0 } else { 12.0 })
         transition: .Snap
     })
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: if narrow { 8.0 } else { 12.0 }, style: root_st }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .Quit)
+        // Escape dismisses an open completion overlay first; quits only when no overlay is open.
+        if s.search.dropdown_open {
+            v.key(.Escape, ui.Mods {}, .Search(.DismissDropdown))
+        } else {
+            v.key(.Escape, ui.Mods {}, .Quit)
+        }
         ui_kit.shell_top_bar(
             mut v
             "topbar"
@@ -407,25 +516,36 @@ pub fn draw_gallery(s: GalleryState, mut v: ui.View<GalleryMsg>) {
             s.palette
             f
             |r| .Navigate(r)
+            .CycleTimeWindow
             .ToggleLive
             .TriggerRefresh
         )
         if narrow {
-            v.scroll("body_narrow", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
+            v.scroll("body_narrow", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
                 draw_list_pane(s, mut v, true)
                 draw_detail_pane(s, mut v, true)
             }
         } else {
             let left_w = (vp.w - 32.0 - 16.0) * 0.56
             v.row("body_wide", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Start }) { mut v =>
-                v.col("left_col", ui.Box { w: .Fixed { pt: left_w }, h: .Fill }) { mut v =>
+                v.scroll("left_col", ui.Box { w: .Fixed { pt: left_w }, h: .Fill }) { mut v =>
                     draw_list_pane(s, mut v, false)
                 }
-                v.col("right_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.scroll("right_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     draw_detail_pane(s, mut v, false)
                 }
             }
         }
+    }
+}
+
+priv fn next_time_window(current: shell_state.TimeWindow) -> shell_state.TimeWindow {
+    let live = current.is_live()
+    match current {
+        .Relative { preset: .M15, .. } => shell_state.TimeWindow.relative(.H1, live)
+        .Relative { preset: .H1, .. } => shell_state.TimeWindow.relative(.H6, live)
+        .Relative { preset: .H6, .. } => shell_state.TimeWindow.all(live)
+        _ => shell_state.TimeWindow.relative(.M15, live)
     }
 }
 
@@ -434,6 +554,11 @@ pub fn on_gallery(mut s: GalleryState, move msg: GalleryMsg, move cmds: ui.Cmds<
     match move msg {
         .Navigate(r) => {
             shell_state.step(mut s.shell, .Navigate { route: r }, mut scmds)
+        }
+        .CycleTimeWindow => {
+            let next_w = next_time_window(s.shell.window())
+            shell_state.step(mut s.shell, .SetTimeWindow { window: next_w }, mut scmds)
+            s.window_label = ui_kit.format_time_window_label(s.shell.window())
         }
         .ToggleLive => {
             let next_live = !s.shell.is_live()
@@ -460,15 +585,16 @@ pub fn on_gallery(mut s: GalleryState, move msg: GalleryMsg, move cmds: ui.Cmds<
                 let slot = read_state.Read.idle<SpanSummary>().begin_load(req, s.detail_epoch)
                 let (next_read, _) = slot.apply_ok(req, s.detail_epoch, s.detail_epoch, s.rows[idx].summary)
                 s.detail_read = move next_read
+                s.action_feedback = ""
             }
         }
         .CopyDisplayed { req_id, .. } => {
             s.last_copied_req = .Some(req_id)
-            s.action_feedback = "Copied displayed record"
+            s.action_feedback = "Copied"
         }
         .DownloadDisplayed { req_id, .. } => {
             s.last_downloaded_req = .Some(req_id)
-            s.action_feedback = "Downloaded displayed record"
+            s.action_feedback = "Downloaded"
         }
         .Quit => cmds.quit()
     }

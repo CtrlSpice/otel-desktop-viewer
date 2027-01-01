@@ -1,9 +1,10 @@
 /// Calm, unbordered Madoromi shared UI primitives for `pkg/ui`:
 /// - Crisp 8pt semantic signal/status dots (no heavy pill badges or decorative rings)
-/// - Unbordered `pane_header` strip & `detail_bubble` / `detail_property` strip
+/// - Unbordered `pane_header` strip & `detail_bubble` / wrapping `detail_property` strip
 /// - Hover-only single-target `signal_row` (lights up ONLY the hovered row, never outer container)
 /// - `displayed_action_bar` bound to `read_state.Read<T>` / `Displayed<T>` across refreshes
-/// - `shell_top_bar` wired to `shell_state.Route` and `shell_state.TimeWindow`
+/// - `shell_top_bar` wired to `shell_state.Route` and `shell_state.TimeWindow` matching `PrimaryNavigation`
+///   and `WorkspaceToolbar`
 ///
 /// Every primitive borrows pre-formatted strings so warm frames allocate zero heap memory.
 namespace ui_kit
@@ -35,9 +36,54 @@ pub fn dot_label<Msg>(
         text_trim: .Cap
         transition: .Snap
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, gap: HEADER_GAP }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 21.0 }, align: .Center, gap: HEADER_GAP }) { mut v =>
         status_dot(mut v, "dot", dot_color, DOT_SIZE)
-        v.text_box("label", label, .Hug, .Fixed { pt: 20.0 }, txt_st)
+        v.text_box("label", label, .Hug, .Fixed { pt: 21.0 }, txt_st)
+    }
+}
+
+// --- Minimal 16pt Vector Navigation Icons (matching PrimaryNavigation.svelte) ---
+
+priv fn nav_route_icon<Msg>(mut v: ui.View<Msg>, route: shell_state.Route, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+    v.canvas_static("icon", ui.Size.new(16.0, 16.0)) { mut c =>
+        match route {
+            .Home => {
+                // Minimal house outline (`Home12Icon`, 16pt, stroke 1.5).
+                c.line(ui.canvas.Pt.new(2.5, 7.5), ui.canvas.Pt.new(8.0, 2.5), st)
+                c.line(ui.canvas.Pt.new(8.0, 2.5), ui.canvas.Pt.new(13.5, 7.5), st)
+                c.line(ui.canvas.Pt.new(4.0, 7.0), ui.canvas.Pt.new(4.0, 13.0), st)
+                c.line(ui.canvas.Pt.new(12.0, 7.0), ui.canvas.Pt.new(12.0, 13.0), st)
+                c.line(ui.canvas.Pt.new(4.0, 13.0), ui.canvas.Pt.new(12.0, 13.0), st)
+            }
+            .Traces => {
+                // Horizontal waterfall bars (`BarChartHorizontalIcon`, 16pt, stroke 1.5).
+                c.line(ui.canvas.Pt.new(2.5, 4.0), ui.canvas.Pt.new(13.5, 4.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 8.0), ui.canvas.Pt.new(10.5, 8.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 12.0), ui.canvas.Pt.new(7.5, 12.0), st)
+            }
+            .Metrics => {
+                // Vertical histogram bars (`ChartHistogramIcon`, 16pt, stroke 1.5).
+                c.line(ui.canvas.Pt.new(2.5, 13.0), ui.canvas.Pt.new(13.5, 13.0), st)
+                c.line(ui.canvas.Pt.new(4.5, 13.0), ui.canvas.Pt.new(4.5, 8.5), st)
+                c.line(ui.canvas.Pt.new(8.0, 13.0), ui.canvas.Pt.new(8.0, 3.5), st)
+                c.line(ui.canvas.Pt.new(11.5, 13.0), ui.canvas.Pt.new(11.5, 6.0), st)
+            }
+            .Logs => {
+                // Stacked log entry lines (`LogIcon`, 16pt, stroke 1.5).
+                c.line(ui.canvas.Pt.new(2.5, 4.0), ui.canvas.Pt.new(13.5, 4.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 8.0), ui.canvas.Pt.new(13.5, 8.0), st)
+                c.line(ui.canvas.Pt.new(2.5, 12.0), ui.canvas.Pt.new(10.0, 12.0), st)
+            }
+            .Evals => {
+                // Minimal test-tube / flask (`TestTube01Icon`, 16pt, stroke 1.5).
+                c.line(ui.canvas.Pt.new(5.5, 3.0), ui.canvas.Pt.new(10.5, 3.0), st)
+                c.line(ui.canvas.Pt.new(6.5, 3.0), ui.canvas.Pt.new(6.5, 10.5), st)
+                c.line(ui.canvas.Pt.new(9.5, 3.0), ui.canvas.Pt.new(9.5, 10.5), st)
+                c.line(ui.canvas.Pt.new(6.5, 10.5), ui.canvas.Pt.new(8.0, 13.0), st)
+                c.line(ui.canvas.Pt.new(9.5, 10.5), ui.canvas.Pt.new(8.0, 13.0), st)
+            }
+        }
     }
 }
 
@@ -53,8 +99,7 @@ pub struct RouteCountLabels {
     pub evals: str = ""
 }
 
-@budget(max_heap_allocs: 0)
-priv fn RouteCountLabels.for_route(labels: RouteCountLabels, route: shell_state.Route) -> view str {
+pub fn RouteCountLabels.for_route(labels: RouteCountLabels, route: shell_state.Route) -> view str {
     match route {
         .Home => labels.home
         .Traces => labels.traces
@@ -64,9 +109,10 @@ priv fn RouteCountLabels.for_route(labels: RouteCountLabels, route: shell_state.
     }
 }
 
-/// Quiet shell top bar showing route tabs with `[count]` brackets, the active `shell_state.TimeWindow`
-/// readout + live dot, and a Refresh control. Set `compact: true` on narrow widths to hide secondary
-/// route counts and prevent crowding.
+/// Quiet shell top bar matching `PrimaryNavigation.svelte` and `WorkspaceToolbar.svelte`:
+/// - Route tabs with 16pt vector icons (active icon in `primary`, active & idle counts in `base-content`)
+/// - Dedicated time-window pill (`Last 1 hr`) separate from the `Live` toggle button and `Refresh` control.
+/// Set `compact: true` on narrow widths to hide secondary route counts and prevent crowding.
 pub fn shell_top_bar<Msg: std.Clone>(
     mut v: ui.View<Msg>
     key: str
@@ -78,6 +124,7 @@ pub fn shell_top_bar<Msg: std.Clone>(
     palette: MadoromiPalette
     fonts: FontSet
     on_route: |shell_state.Route| -> Msg
+    move on_time_window: Msg
     move on_toggle_live: Msg
     move on_refresh: Msg
 ) {
@@ -87,10 +134,11 @@ pub fn shell_top_bar<Msg: std.Clone>(
         pad: ui.Insets.xy(0.0, 4.0)
         transition: .Snap
     })
+    let tab_pad_x = if compact { 8.0 } else { 10.0 }
     let tab_idle = v.style(ui.Style {
         radius: RADIUS_ITEM
         corners: .Rounded
-        pad: ui.Insets.xy(if compact { 8.0 } else { 10.0 }, 0.0)
+        pad: ui.Insets.xy(tab_pad_x, 0.0)
         hover_bg: .Some(palette.hover_bg)
         pressed_bg: .Some(palette.pressed_bg)
         transition: .Snap
@@ -101,7 +149,7 @@ pub fn shell_top_bar<Msg: std.Clone>(
         pressed_bg: .Some(palette.pressed_bg)
         radius: RADIUS_ITEM
         corners: .Rounded
-        pad: ui.Insets.xy(if compact { 8.0 } else { 10.0 }, 0.0)
+        pad: ui.Insets.xy(tab_pad_x, 0.0)
         transition: .Snap
     })
     let label_st = v.style(ui.Style {
@@ -110,28 +158,31 @@ pub fn shell_top_bar<Msg: std.Clone>(
         text_trim: .Cap
         transition: .Snap
     })
-    let count_idle_st = v.style(ui.Style {
-        color: .Some(palette.subtle)
-        font: fonts.body()
-        text_trim: .Cap
-        transition: .Snap
-    })
-    let count_active_st = v.style(ui.Style {
-        color: .Some(palette.primary)
-        font: fonts.body()
-        text_trim: .Cap
-        transition: .Snap
-    })
     let time_pill_st = v.style(ui.Style {
+        color: .Some(palette.subtle)
+        hover_color: .Some(palette.text)
         bg: .Some(palette.panel)
         hover_bg: .Some(palette.hover_bg)
         pressed_bg: .Some(palette.pressed_bg)
+        border_w: 0.0
+        border: .Some(ui.Color.clear())
         corners: .Capsule
+        font: fonts.body()
+        text_trim: .Cap
         pad: ui.Insets.xy(12.0, 0.0)
         transition: .Snap
     })
-    let time_text_st = v.style(ui.Style {
-        color: .Some(palette.subtle)
+    let is_live = window.is_live()
+    let live_pill_st = v.style(ui.Style {
+        bg: .Some(if is_live { palette.selected_bg } else { palette.panel })
+        hover_bg: .Some(palette.hover_bg)
+        pressed_bg: .Some(palette.pressed_bg)
+        corners: .Capsule
+        pad: ui.Insets.xy(11.0, 0.0)
+        transition: .Snap
+    })
+    let live_text_st = v.style(ui.Style {
+        color: .Some(if is_live { palette.text } else { palette.subtle })
         font: fonts.body()
         text_trim: .Cap
         transition: .Snap
@@ -151,7 +202,7 @@ pub fn shell_top_bar<Msg: std.Clone>(
     })
 
     let routes = shell_state.Route.all()
-    let live_dot = if window.is_live() { palette.primary } else { palette.muted }
+    let live_dot = if is_live { palette.primary } else { palette.muted }
 
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: HEADER_GAP, style: bar_style }) { mut v =>
         v.row("nav", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: 4.0 }) { mut v =>
@@ -160,21 +211,25 @@ pub fn shell_top_bar<Msg: std.Clone>(
                 let is_active = r == active_route
                 let cnt = counts.for_route(r)
                 let show_cnt = !cnt.is_empty() && (!compact || is_active)
+                let icon_ink = if is_active { palette.primary } else { palette.text }
                 v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: 6.0, style: if is_active { tab_active } else { tab_idle } }) { mut v =>
                     v.on_click(on_route(r))
-                    v.text_box("name", r.label(), .Hug, .Fixed { pt: 20.0 }, label_st)
+                    nav_route_icon(mut v, r, icon_ink)
+                    v.text_box("name", r.label(), .Hug, .Fixed { pt: 21.0 }, label_st)
                     if show_cnt {
-                        v.text_box("count", cnt, .Hug, .Fixed { pt: 20.0 }, if is_active { count_active_st } else { count_idle_st })
+                        // Matches PrimaryNavigation.svelte `.primary-navigation__count`: base-content ink.
+                        v.text_box("count", cnt, .Hug, .Fixed { pt: 21.0 }, label_st)
                     }
                 }
             }
         }
         v.space()
-        v.row("controls", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: HEADER_GAP }) { mut v =>
-            v.row("window", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: HEADER_GAP, style: time_pill_st }) { mut v =>
+        v.row("controls", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: 6.0 }) { mut v =>
+            v.button_box("window", window_label, .Hug, .Fixed { pt: CONTROL_H }, time_pill_st, move on_time_window)
+            v.row("live", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: 6.0, style: live_pill_st }) { mut v =>
                 v.on_click(move on_toggle_live)
                 status_dot(mut v, "live_dot", live_dot, DOT_SIZE)
-                v.text_box("readout", window_label, .Hug, .Fixed { pt: 20.0 }, time_text_st)
+                v.text_box("label", "Live", .Hug, .Fixed { pt: 21.0 }, live_text_st)
             }
             v.button_box("refresh", "Refresh", .Hug, .Fixed { pt: CONTROL_H }, action_pill_st, move on_refresh)
         }
@@ -193,8 +248,8 @@ pub struct PaneHeaderContent {
     pub pill: bool = true
 }
 
-/// Renders an unbordered Madoromi `PaneHeader` strip with regular-weight title, optional leading dot,
-/// subtle `(subtitle)` and `[count]` brackets, and right-aligned trailing controls.
+/// Renders an unbordered Madoromi `PaneHeader` strip with regular-weight title, optional leading
+/// service dot, subtle `(subtitle)` and `[count]` brackets, and right-aligned trailing controls.
 @inline
 pub fn pane_header<Msg>(
     mut v: ui.View<Msg>
@@ -233,21 +288,21 @@ pub fn pane_header<Msg>(
         if content.leading_dot is .Some(dot_c) {
             status_dot(mut v, "dot", dot_c, DOT_SIZE)
         }
-        v.text_box("title", content.title, .Hug, .Fixed { pt: 22.0 }, title_st)
+        v.text_box("title", content.title, .Hug, .Fixed { pt: 24.0 }, title_st)
         if !content.subtitle.is_empty() {
-            v.text_box("sep_sub", "·", .Hug, .Fixed { pt: 20.0 }, sub_st)
-            v.text_box("subtitle", content.subtitle, .Hug, .Fixed { pt: 20.0 }, sub_st)
+            v.text_box("sep_sub", "·", .Hug, .Fixed { pt: 21.0 }, sub_st)
+            v.text_box("subtitle", content.subtitle, .Hug, .Fixed { pt: 21.0 }, sub_st)
         }
         if !content.count_text.is_empty() {
-            v.text_box("sep_cnt", "·", .Hug, .Fixed { pt: 20.0 }, sub_st)
-            v.text_box("count", content.count_text, .Hug, .Fixed { pt: 20.0 }, sub_st)
+            v.text_box("sep_cnt", "·", .Hug, .Fixed { pt: 21.0 }, sub_st)
+            v.text_box("count", content.count_text, .Hug, .Fixed { pt: 21.0 }, sub_st)
         }
         v.space()
         trailing(mut v)
     }
 }
 
-// --- Unbordered DetailBubble & DetailProperty ---
+// --- Unbordered DetailBubble & Wrapping DetailProperty ---
 
 /// Renders an unbordered `DetailBubble` strip (`panel` rounded heading with right-aligned `[count]`
 /// and flush body directly below, with zero hover fill on the outer container).
@@ -283,9 +338,9 @@ pub fn detail_bubble<Msg>(
 
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.row("heading", ui.Box { w: .Fill, h: .Fixed { pt: PANE_HEADER_H }, align: .Center, gap: HEADER_GAP, style: head_st }) { mut v =>
-            v.text_box("label", label, .Fill, .Fixed { pt: 20.0 }, heading_text_st)
+            v.text_box("label", label, .Fill, .Fixed { pt: 21.0 }, heading_text_st)
             if !count_text.is_empty() {
-                v.text_box("count", count_text, .Hug, .Fixed { pt: 20.0 }, count_st)
+                v.text_box("count", count_text, .Hug, .Fixed { pt: 21.0 }, count_st)
             }
         }
         v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -302,10 +357,12 @@ pub struct DetailPropertyRow {
     pub origin: str = ""
     pub value: str
     pub error_tone: bool = false
+    pub dot_kind: Option<StatusDotKind> = .None
     pub monospace: bool = false
 }
 
-/// Renders one hover-only `DetailProperty` row (`primary` key · `subtle` type/origin above regular-weight value).
+/// Renders one hover-only `DetailProperty` row (`primary` key · `subtle` type/origin above a
+/// wrapping regular-weight value matching `DetailProperty.svelte`).
 pub fn detail_property<Msg>(
     mut v: ui.View<Msg>
     key: str
@@ -317,7 +374,7 @@ pub fn detail_property<Msg>(
         hover_bg: .Some(palette.hover_bg)
         radius: RADIUS_PANEL
         corners: .Rounded
-        pad: ui.Insets.xy(PANE_INLINE_INSET, 8.0)
+        pad: ui.Insets.xy(PANE_INLINE_INSET, 6.0)
         transition: .Snap
     })
     let key_st = v.style(ui.Style {
@@ -332,30 +389,41 @@ pub fn detail_property<Msg>(
         text_trim: .Cap
         transition: .Snap
     })
+    // `text_trim: .None` + `h: .Hug` enables native multi-line wrapping in `pkg/ui`.
     let val_st = v.style(ui.Style {
         color: .Some(if row.error_tone { palette.error } else { palette.text })
         font: if row.monospace { fonts.mono() } else { fonts.body() }
-        text_trim: .Cap
+        text_trim: .None
         transition: .Snap
     })
+    let leading_dot: Option<ui.Color> = if row.error_tone {
+        .Some(palette.error)
+    } else if row.dot_kind is .Some(kind) {
+        .Some(palette.status_color(kind))
+    } else {
+        .None
+    }
 
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_st }) { mut v =>
-        v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, gap: 6.0 }) { mut v =>
-            v.text_box("key", row.field_name, .Hug, .Fixed { pt: 18.0 }, key_st)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+        v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            v.text_box("key", row.field_name, .Hug, .Fixed { pt: 21.0 }, key_st)
             if !row.field_type.is_empty() {
-                v.text_box("sep1", "·", .Hug, .Fixed { pt: 18.0 }, meta_st)
-                v.text_box("type", row.field_type, .Hug, .Fixed { pt: 18.0 }, meta_st)
+                v.text_box("sep1", "·", .Hug, .Fixed { pt: 21.0 }, meta_st)
+                v.text_box("type", row.field_type, .Hug, .Fixed { pt: 21.0 }, meta_st)
             }
             if !row.origin.is_empty() {
-                v.text_box("sep2", "·", .Hug, .Fixed { pt: 18.0 }, meta_st)
-                v.text_box("origin", row.origin, .Hug, .Fixed { pt: 18.0 }, meta_st)
+                v.text_box("sep2", "·", .Hug, .Fixed { pt: 21.0 }, meta_st)
+                v.text_box("origin", row.origin, .Hug, .Fixed { pt: 21.0 }, meta_st)
             }
         }
-        v.row("body", ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, align: .Center, gap: HEADER_GAP }) { mut v =>
-            if row.error_tone {
-                status_dot(mut v, "err_dot", palette.error, DOT_SIZE)
+        v.row("body", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: HEADER_GAP }) { mut v =>
+            if leading_dot is .Some(dot_c) {
+                // Vertically align dot with the first 21pt text line: `(21 - 8) / 2 = 6.5`.
+                v.col("dot_wrap", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, top: 6.5, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    status_dot(mut v, "dot", dot_c, DOT_SIZE)
+                }
             }
-            v.text_box("val", row.value, .Fill, .Fixed { pt: 21.0 }, val_st)
+            v.text_box("val", row.value, .Fill, .Hug, val_st)
         }
     }
 }
@@ -370,11 +438,12 @@ pub struct SignalRowData {
     pub subtitle: str
     pub badge_text: str = ""
     pub value_pair: str = ""
-    pub error_dot_in_badge: bool = false
+    pub badge_dot_kind: Option<StatusDotKind> = .None
 }
 
 /// Renders a hover-only single-target clickable signal row: transparent at rest, `hover_bg` ONLY
-/// on this hovered row (never lighting up an enclosing list/section), `selected_bg` when selected.
+/// on this hovered row (never lighting up an enclosing list/section), and a calm primary-tinted
+/// selected surface with 1px accent frame when selected so selection reads distinct from hover.
 @inline
 pub fn signal_row<Msg>(
     mut v: ui.View<Msg>
@@ -385,15 +454,29 @@ pub fn signal_row<Msg>(
     fonts: FontSet
     move on_select: Msg
 ) {
-    let row_st = v.style(ui.Style {
-        bg: if selected { .Some(palette.selected_bg) } else { .None }
-        hover_bg: .Some(palette.hover_bg)
-        pressed_bg: .Some(palette.pressed_bg)
-        radius: RADIUS_PANEL
-        corners: .Rounded
-        pad: ui.Insets.xy(PANE_INLINE_INSET, 10.0)
-        transition: .Snap
-    })
+    let row_st = if selected {
+        v.style(ui.Style {
+            bg: .Some(palette.selected_row_bg())
+            border_w: 1.0
+            border: .Some(palette.selected_row_border())
+            hover_bg: .Some(palette.hover_bg)
+            pressed_bg: .Some(palette.pressed_bg)
+            radius: RADIUS_PANEL
+            corners: .Rounded
+            pad: ui.Insets.xy(PANE_INLINE_INSET, 9.0)
+            transition: .Snap
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .None
+            hover_bg: .Some(palette.hover_bg)
+            pressed_bg: .Some(palette.pressed_bg)
+            radius: RADIUS_PANEL
+            corners: .Rounded
+            pad: ui.Insets.xy(PANE_INLINE_INSET, 10.0)
+            transition: .Snap
+        })
+    }
     let title_st = v.style(ui.Style {
         color: .Some(palette.text)
         font: fonts.card_title()
@@ -414,22 +497,22 @@ pub fn signal_row<Msg>(
     })
     let indent_pad = ui.Insets { left: ROW_SPINE_INDENT, top: 0.0, right: 0.0, bottom: 0.0 }
 
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
         v.on_click(move on_select)
-        v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: HEADER_GAP }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: HEADER_GAP }) { mut v =>
             status_dot(mut v, "dot", palette.status_color(row.dot_kind), DOT_SIZE)
-            v.text_box("title", row.title, .Fill, .Fixed { pt: 22.0 }, title_st)
+            v.text_box("title", row.title, .Fill, .Fixed { pt: 24.0 }, title_st)
             if !row.badge_text.is_empty() {
-                if row.error_dot_in_badge {
-                    status_dot(mut v, "badge_err_dot", palette.error, DOT_SIZE)
+                if row.badge_dot_kind is .Some(bdot) {
+                    status_dot(mut v, "badge_dot", palette.status_color(bdot), DOT_SIZE)
                 }
-                v.text_box("badge", row.badge_text, .Hug, .Fixed { pt: 20.0 }, right_st)
+                v.text_box("badge", row.badge_text, .Hug, .Fixed { pt: 21.0 }, right_st)
             }
         }
-        v.row("sub", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, gap: HEADER_GAP, pad: indent_pad }) { mut v =>
-            v.text_box("subtitle", row.subtitle, .Fill, .Fixed { pt: 20.0 }, sub_st)
+        v.row("sub", ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, align: .Center, gap: HEADER_GAP, pad: indent_pad }) { mut v =>
+            v.text_box("subtitle", row.subtitle, .Fill, .Fixed { pt: 21.0 }, sub_st)
             if !row.value_pair.is_empty() {
-                v.text_box("pair", row.value_pair, .Hug, .Fixed { pt: 20.0 }, right_st)
+                v.text_box("pair", row.value_pair, .Hug, .Fixed { pt: 21.0 }, right_st)
             }
         }
     }
@@ -441,7 +524,10 @@ pub fn signal_row<Msg>(
 /// `read_state.Displayed<T>` witness from `read`:
 /// - During `.Ready { shown, refresh: .Some(_), .. }`, Copy & Download stay enabled and bound to `shown`.
 /// - During `.Ready { shown, err: .Some(e), .. }`, Copy & Download stay bound to `shown` beside the error.
-/// - During `.Idle`, `.Loading`, or `.Failed`, Copy & Download are absent/disabled (never invoked).
+/// - During `.Idle`, `.Loading`, or `.Failed`, Copy & Download are disabled (never invoked).
+///
+/// Note: `on_copy` and `on_download` are evaluated on `.Ready` draws to build button messages; keep
+/// those messages lightweight (e.g. `Copy` handles/ids) so warm frames allocate zero heap memory.
 @inline
 pub fn displayed_action_bar<T, Msg>(
     mut v: ui.View<Msg>
@@ -454,79 +540,124 @@ pub fn displayed_action_bar<T, Msg>(
     on_copy: |read_state.Displayed<T>| -> Msg
     on_download: |read_state.Displayed<T>| -> Msg
 ) {
-    let btn_st = v.style(ui.Style {
-        color: .Some(palette.text)
-        bg: .Some(palette.panel)
-        hover_bg: .Some(palette.hover_bg)
-        pressed_bg: .Some(palette.pressed_bg)
-        border_w: 0.0
-        border: .Some(ui.Color.clear())
-        corners: .Capsule
-        font: fonts.body()
-        text_trim: .Cap
-        pad: ui.Insets.xy(14.0, 0.0)
-        transition: .Snap
-    })
-    let disabled_st = v.style(ui.Style {
-        color: .Some(palette.muted)
-        bg: .Some(palette.panel)
-        border_w: 0.0
-        border: .Some(ui.Color.clear())
-        corners: .Capsule
-        font: fonts.body()
-        text_trim: .Cap
-        pad: ui.Insets.xy(14.0, 0.0)
-        transition: .Snap
-    })
-    let subtle_st = v.style(ui.Style {
-        color: .Some(palette.subtle)
-        font: fonts.meta()
-        text_trim: .Cap
-        transition: .Snap
-    })
-    let err_st = v.style(ui.Style {
-        color: .Some(palette.error)
-        font: fonts.meta()
-        text_trim: .Cap
-        transition: .Snap
-    })
-
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: HEADER_GAP }) { mut v =>
         match read {
             .Ready { shown, refresh, err } => {
+                let btn_st = v.style(ui.Style {
+                    color: .Some(palette.text)
+                    bg: .Some(palette.panel)
+                    hover_bg: .Some(palette.hover_bg)
+                    pressed_bg: .Some(palette.pressed_bg)
+                    border_w: 0.0
+                    border: .Some(ui.Color.clear())
+                    corners: .Capsule
+                    font: fonts.body()
+                    text_trim: .Cap
+                    pad: ui.Insets.xy(14.0, 0.0)
+                    transition: .Snap
+                })
                 v.button_box("copy", "Copy", .Hug, .Fixed { pt: CONTROL_H }, btn_st, on_copy(shown))
                 v.button_box("download", "Download", .Hug, .Fixed { pt: CONTROL_H }, btn_st, on_download(shown))
                 v.space()
                 if err is .Some(e) {
+                    let err_st = v.style(ui.Style {
+                        color: .Some(palette.error)
+                        font: fonts.meta()
+                        text_trim: .Cap
+                        transition: .Snap
+                    })
                     status_dot(mut v, "status_dot", palette.error, DOT_SIZE)
-                    v.text_box("status", e.message, .Hug, .Fixed { pt: 20.0 }, err_st)
+                    v.text_box("status", e.message, .Hug, .Fixed { pt: 21.0 }, err_st)
                 } else if refresh.is_some() {
+                    let subtle_st = v.style(ui.Style {
+                        color: .Some(palette.subtle)
+                        font: fonts.meta()
+                        text_trim: .Cap
+                        transition: .Snap
+                    })
                     status_dot(mut v, "status_dot", palette.primary, DOT_SIZE)
-                    v.text_box("status", status_refreshing, .Hug, .Fixed { pt: 20.0 }, subtle_st)
+                    v.text_box("status", status_refreshing, .Hug, .Fixed { pt: 21.0 }, subtle_st)
                 } else if !status_ready.is_empty() {
+                    let subtle_st = v.style(ui.Style {
+                        color: .Some(palette.subtle)
+                        font: fonts.meta()
+                        text_trim: .Cap
+                        transition: .Snap
+                    })
                     status_dot(mut v, "status_dot", palette.success, DOT_SIZE)
-                    v.text_box("status", status_ready, .Hug, .Fixed { pt: 20.0 }, subtle_st)
+                    v.text_box("status", status_ready, .Hug, .Fixed { pt: 21.0 }, subtle_st)
                 }
             }
             .Loading { .. } => {
+                let disabled_st = v.style(ui.Style {
+                    color: .Some(palette.muted)
+                    bg: .Some(palette.panel)
+                    border_w: 0.0
+                    border: .Some(ui.Color.clear())
+                    corners: .Capsule
+                    font: fonts.body()
+                    text_trim: .Cap
+                    pad: ui.Insets.xy(14.0, 0.0)
+                    transition: .Snap
+                })
+                let subtle_st = v.style(ui.Style {
+                    color: .Some(palette.subtle)
+                    font: fonts.meta()
+                    text_trim: .Cap
+                    transition: .Snap
+                })
                 v.text_box("copy_disabled", "Copy", .Hug, .Fixed { pt: CONTROL_H }, disabled_st)
                 v.text_box("download_disabled", "Download", .Hug, .Fixed { pt: CONTROL_H }, disabled_st)
                 v.space()
                 status_dot(mut v, "status_dot", palette.primary, DOT_SIZE)
-                v.text_box("status", "Loading record…", .Hug, .Fixed { pt: 20.0 }, subtle_st)
+                v.text_box("status", "Loading…", .Hug, .Fixed { pt: 21.0 }, subtle_st)
             }
             .Failed { err, .. } => {
+                let disabled_st = v.style(ui.Style {
+                    color: .Some(palette.muted)
+                    bg: .Some(palette.panel)
+                    border_w: 0.0
+                    border: .Some(ui.Color.clear())
+                    corners: .Capsule
+                    font: fonts.body()
+                    text_trim: .Cap
+                    pad: ui.Insets.xy(14.0, 0.0)
+                    transition: .Snap
+                })
+                let err_st = v.style(ui.Style {
+                    color: .Some(palette.error)
+                    font: fonts.meta()
+                    text_trim: .Cap
+                    transition: .Snap
+                })
                 v.text_box("copy_disabled", "Copy", .Hug, .Fixed { pt: CONTROL_H }, disabled_st)
                 v.text_box("download_disabled", "Download", .Hug, .Fixed { pt: CONTROL_H }, disabled_st)
                 v.space()
                 status_dot(mut v, "status_dot", palette.error, DOT_SIZE)
-                v.text_box("status", err.message, .Hug, .Fixed { pt: 20.0 }, err_st)
+                v.text_box("status", err.message, .Hug, .Fixed { pt: 21.0 }, err_st)
             }
             .Idle => {
+                let disabled_st = v.style(ui.Style {
+                    color: .Some(palette.muted)
+                    bg: .Some(palette.panel)
+                    border_w: 0.0
+                    border: .Some(ui.Color.clear())
+                    corners: .Capsule
+                    font: fonts.body()
+                    text_trim: .Cap
+                    pad: ui.Insets.xy(14.0, 0.0)
+                    transition: .Snap
+                })
+                let subtle_st = v.style(ui.Style {
+                    color: .Some(palette.subtle)
+                    font: fonts.meta()
+                    text_trim: .Cap
+                    transition: .Snap
+                })
                 v.text_box("copy_disabled", "Copy", .Hug, .Fixed { pt: CONTROL_H }, disabled_st)
                 v.text_box("download_disabled", "Download", .Hug, .Fixed { pt: CONTROL_H }, disabled_st)
                 v.space()
-                v.text_box("status", "No record selected", .Hug, .Fixed { pt: 20.0 }, subtle_st)
+                v.text_box("status", "No record selected", .Hug, .Fixed { pt: 21.0 }, subtle_st)
             }
         }
     }

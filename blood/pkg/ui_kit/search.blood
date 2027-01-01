@@ -1,10 +1,10 @@
-/// Pure MVU `.input-surface` rounded-pill search bar and calm data-only completion dropdown
+/// Pure MVU `.input-surface` rounded-pill search bar and calm data-only floating completion overlay
 /// wired directly to `query_ast` (`parse`, 3-state `FieldName | FieldValue | None`, `#822` ergonomics).
 namespace ui_kit
 
 pub const MAX_VISIBLE_COMPLETIONS: u64 = 8u64
 
-/// One rendered suggestion row in the calm data-only autocomplete dropdown.
+/// One rendered suggestion row in the calm data-only autocomplete overlay.
 @derive(Eq, Show)
 pub struct CompletionItem {
     pub label: str
@@ -21,14 +21,18 @@ pub struct FieldValueSet {
 }
 
 /// Static + observed field catalog feeding data-only `query_ast` completions (zero SQL keywords).
+/// `field_types` optionally supplies parallel viewer field types (`"string"`, `"int64"`, `"float64"`,
+/// `"enum"`, `"boolean"`, `"bytes"`, `"map"`, `"array"`, `"empty"`) for each entry in `fields`;
+/// omitted entries infer their type from trailing `::TYPE` SQL casts on `apply_text`.
 @derive(Eq, Show)
 pub struct SearchSchema {
     pub fields: Vec<query_ast.FieldCandidate>
-    pub value_sets: Vec<FieldValueSet>
+    pub field_types: Vec<str> = []
+    pub value_sets: Vec<FieldValueSet> = []
 }
 
 pub fn SearchSchema.empty() -> SearchSchema {
-    SearchSchema { fields: [], value_sets: [] }
+    SearchSchema { fields: [], field_types: [], value_sets: [] }
 }
 
 /// Messages driving `SearchState` through pure `SearchState.step`.
@@ -44,7 +48,7 @@ pub enum SearchMsg {
     Clear
 }
 
-/// Pure MVU state for the `.input-surface` search pill and data-only completion menu.
+/// Pure MVU state for the `.input-surface` search pill and data-only floating completion overlay.
 pub struct SearchState {
     pub field: ui.TextField
     pub parsed: query_ast.ParseResult
@@ -97,16 +101,156 @@ priv fn eq_ascii_ci(a: str, b: str) -> bool {
     true
 }
 
+priv fn ends_with_ascii_ci(haystack: str, suffix: str) -> bool {
+    let hb: [u8] = haystack
+    let sb: [u8] = suffix
+    if sb.len > hb.len {
+        return false
+    }
+    let off = hb.len - sb.len
+    for i in 0u64..sb.len {
+        if std.text.ascii_lower(hb[off + i]) != std.text.ascii_lower(sb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn push_title_ascii(mut out: str, s: str) {
+    if s.is_empty() {
+        return
+    }
+    let b0 = s.byte(0u64)
+    if b0 >= 'a' && b0 <= 'z' {
+        out.push_byte(b0 - 32u8)
+        if s.len() > 1u64 {
+            out.push(s[1u64..s.len()])
+        }
+    } else {
+        out.push(s)
+    }
+}
+
+/// Extracts a viewer field type name from a trailing `::SQLTYPE` cast on `apply_text`
+/// (matching `attribute-field-reference.ts` `KINDS_BY_SQL_TYPE`).
+priv fn infer_sql_cast_type(apply_text: str) -> str {
+    let bytes: [u8] = apply_text
+    let n = bytes.len
+    let ty_start = n
+    while ty_start > 0u64 && is_ascii_alnum(bytes[ty_start - 1u64]) {
+        ty_start -= 1u64
+    }
+    if ty_start < n && ty_start >= 2u64 && bytes[ty_start - 1u64] == ':' && bytes[ty_start - 2u64] == ':' {
+        let sql_ty = apply_text[ty_start..n]
+        if eq_ascii_ci(sql_ty, "VARCHAR") {
+            "string"
+        } else if eq_ascii_ci(sql_ty, "BIGINT") {
+            "int64"
+        } else if eq_ascii_ci(sql_ty, "DOUBLE") {
+            "float64"
+        } else if eq_ascii_ci(sql_ty, "BOOLEAN") {
+            "boolean"
+        } else if eq_ascii_ci(sql_ty, "BLOB") {
+            "bytes"
+        } else if eq_ascii_ci(sql_ty, "EMPTY") {
+            "empty"
+        } else if eq_ascii_ci(sql_ty, "MAP") {
+            "map"
+        } else if eq_ascii_ci(sql_ty, "ARRAY") {
+            "array"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// Formats a field owner label matching `attribute-field-reference.ts` `formatFieldOwnerLabel`.
+priv fn push_owner_label(mut out: str, owner: str, is_attribute: bool) {
+    if owner.is_empty() {
+        out.push("Any owner")
+    } else if eq_ascii_ci(owner, "scope") {
+        if is_attribute {
+            out.push("Instrumentation scope")
+        } else {
+            out.push("Scope")
+        }
+    } else {
+        push_title_ascii(mut out, owner)
+    }
+}
+
+/// Formats a field type label matching `attribute-field-reference.ts` `formatFieldTypeLabel`.
+priv fn push_type_label(mut out: str, raw_type: str) {
+    if eq_ascii_ci(raw_type, "int64") || eq_ascii_ci(raw_type, "integer") {
+        out.push("Integer")
+    } else if eq_ascii_ci(raw_type, "float64") || eq_ascii_ci(raw_type, "double") || eq_ascii_ci(raw_type, "float") {
+        out.push("Float")
+    } else if eq_ascii_ci(raw_type, "bool") || eq_ascii_ci(raw_type, "boolean") {
+        out.push("Boolean")
+    } else {
+        push_title_ascii(mut out, raw_type)
+    }
+}
+
+/// Formats right-hand completion metadata matching `#822` `attributeMetadata` /
+/// `formatNativeFieldMetadata` (`"Span · String"`, `"Span · Integer"`, `"Resource · String"`,
+/// `"Instrumentation scope · String · Nested"`).
+pub fn format_completion_metadata(c: query_ast.FieldCandidate, explicit_type: str) -> str {
+    let raw_type = if !explicit_type.is_empty() {
+        explicit_type
+    } else {
+        infer_sql_cast_type(c.apply_text)
+    }
+    let out = std.text.with_capacity(48u64)
+    push_owner_label(mut out, c.owner, c.is_attribute())
+    if !raw_type.is_empty() {
+        out.push(" · ")
+        push_type_label(mut out, raw_type)
+    }
+    if c.is_nested() {
+        out.push(" · Nested")
+    }
+    out
+}
+
+/// Maps a parsed `query_ast.FieldRef` to its lookup path for value completions, preserving full
+/// nested attribute and `body` paths instead of collapsing multi-segment references to their root.
 priv fn field_ref_lookup_name(f: query_ast.FieldRef) -> str {
     match f {
         .Simple { name, .. } => name.clone()
         .Attribute { root, segments, .. } => {
-            if segments.len() == 1u64 {
+            if segments.is_empty() {
+                return root.clone()
+            }
+            let is_body = eq_ascii_ci(root, "body") || ends_with_ascii_ci(root, ".body")
+            if !is_body && segments.len() == 1u64 {
                 if segments[0u64] is .Key(k) {
                     return k.clone()
                 }
             }
-            root.clone()
+            let out = std.text.with_capacity(32u64)
+            let wrote = false
+            if is_body {
+                out.push("body")
+                wrote = true
+            }
+            for seg in segments {
+                if wrote {
+                    out.push_byte('.')
+                }
+                match seg {
+                    .Key(k) => out.push(k)
+                    .Index(ix) => std.text.push_u64(mut out, ix)
+                }
+                wrote = true
+            }
+            out
         }
     }
 }
@@ -120,13 +264,16 @@ priv fn find_value_set(schema: SearchSchema, target_name: str) -> Option<u64> {
     .None
 }
 
-priv fn owner_for_candidate(schema: SearchSchema, apply_text: str, label: str) -> str {
-    for c in schema.fields {
-        if c.display_name == label && (c.apply_text == apply_text || c.apply_text.len() + 1u64 == apply_text.len()) {
-            return c.owner.clone()
-        }
+priv fn ceil_char_boundary(src: str, at: u64) -> u64 {
+    let n = src.len()
+    if at >= n {
+        return n
     }
-    ""
+    let i = at
+    while i < n && !std.text.is_char_boundary(src, i) {
+        i += 1u64
+    }
+    i
 }
 
 priv fn recompute_completions(mut s: SearchState, explicit: bool, schema: SearchSchema) {
@@ -137,15 +284,34 @@ priv fn recompute_completions(mut s: SearchState, explicit: bool, schema: Search
     s.highlighted = 0u64
 
     match ctx {
-        .FieldName { .. } => {
-            let ranked = query_ast.suggest_fields(ctx, schema.fields.view_of(), MAX_VISIBLE_COMPLETIONS)
-            for sug in ranked {
-                let owner = owner_for_candidate(schema, sug.apply, sug.label)
+        .FieldName { replace_span, prefix, append_space } => {
+            let ranked = query_ast.rank_field_candidates(
+                schema.fields.view_of()
+                prefix
+                MAX_VISIBLE_COMPLETIONS
+            )
+            for idx in ranked {
+                let c = schema.fields[idx]
+                let label = if c.display_name.is_empty() { "\"\"" } else { c.display_name.clone() }
+                let apply = if append_space {
+                    let buf = std.text.with_capacity(c.apply_text.len() + 1u64)
+                    buf.push(c.apply_text)
+                    buf.push_byte(' ')
+                    buf
+                } else {
+                    c.apply_text.clone()
+                }
+                let explicit_ty = if idx < schema.field_types.len() {
+                    schema.field_types[idx]
+                } else {
+                    ""
+                }
+                let detail = format_completion_metadata(c, explicit_ty)
                 s.items.push(CompletionItem {
-                    label: sug.label.clone()
-                    detail: owner
-                    apply: sug.apply.clone()
-                    replace_span: sug.replace_span
+                    label
+                    detail
+                    apply
+                    replace_span
                 })
             }
         }
@@ -175,10 +341,11 @@ priv fn recompute_completions(mut s: SearchState, explicit: bool, schema: Search
 
 priv fn splice_str(src: str, span: query_ast.ByteSpan, replacement: str) -> (str, u64) {
     let n = src.len()
-    let lo = if span.start > n { n } else { src.floor_char_boundary(span.start) }
-    let hi = if span.end > n { n } else { src.floor_char_boundary(span.end) }
-    let start = if lo <= hi { lo } else { hi }
-    let end = if lo <= hi { hi } else { lo }
+    let raw_lo = if span.start <= span.end { span.start } else { span.end }
+    let raw_hi = if span.start <= span.end { span.end } else { span.start }
+    let start = if raw_lo >= n { n } else { src.floor_char_boundary(raw_lo) }
+    let hi = if raw_hi >= n { n } else { ceil_char_boundary(src, raw_hi) }
+    let end = if hi >= start { hi } else { start }
     let out = std.text.with_capacity(start + replacement.len() + (n - end))
     out.push(src[0u64..start])
     out.push(replacement)
@@ -215,7 +382,8 @@ pub fn SearchState.step(mut s: SearchState, move msg: SearchMsg, schema: SearchS
         .SetDraft { text, cursor, explicit } => {
             s.field.set(text)
             let clamped = if cursor > s.field.value.len() { s.field.value.len() } else { cursor }
-            s.field.select(clamped, clamped)
+            let safe_cursor = s.field.value.floor_char_boundary(clamped)
+            s.field.select(safe_cursor, safe_cursor)
             s.parsed = query_ast.parse(s.field.value)
             s.error_text = ""
             recompute_completions(mut s, explicit, schema)
@@ -322,25 +490,6 @@ pub fn search_bar<Msg: std.Clone>(
         pad: ui.Insets.zero()
         transition: .Snap
     })
-    let clear_style = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(palette.hover_bg)
-        pressed_bg: .Some(palette.pressed_bg)
-        border_w: 0.0
-        border: .Some(ui.Color.clear())
-        color: .Some(palette.subtle)
-        hover_color: .Some(palette.text)
-        corners: .Capsule
-        font: fonts.meta()
-        text_trim: .Cap
-        pad: ui.Insets.xy(8.0, 4.0)
-        transition: .Snap
-    })
-    let err_style = v.style(ui.Style {
-        color: .Some(palette.error)
-        font: fonts.meta()
-        transition: .Snap
-    })
 
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         v.row("surface", ui.Box { w: .Fill, h: .Fixed { pt: INPUT_SURFACE_H }, align: .Center, gap: 6.0, style: pill_style }) { mut v =>
@@ -366,17 +515,40 @@ pub fn search_bar<Msg: std.Clone>(
             v.on_key(.Space, ui.Mods { ctrl: true }, wrap(.TriggerCompletions))
 
             if !state.field.value.is_empty() {
+                let clear_style = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(palette.hover_bg)
+                    pressed_bg: .Some(palette.pressed_bg)
+                    border_w: 0.0
+                    border: .Some(ui.Color.clear())
+                    color: .Some(palette.subtle)
+                    hover_color: .Some(palette.text)
+                    corners: .Capsule
+                    font: fonts.meta()
+                    text_trim: .Cap
+                    pad: ui.Insets.xy(8.0, 4.0)
+                    transition: .Snap
+                })
                 v.button_box("clear", "Clear", .Hug, .Fixed { pt: 24.0 }, clear_style, wrap(.Clear))
             }
         }
         if has_error {
+            let err_style = v.style(ui.Style {
+                color: .Some(palette.error)
+                font: fonts.meta()
+                transition: .Snap
+            })
             v.text("error", state.error_text, err_style)
         }
     }
 }
 
-/// Renders the calm Madoromi data-only completion dropdown (`#822` concentric radii `12 = 8 + 4`,
-/// right-aligned subtle owner metadata, zero SQL keyword rows, zero warm-frame heap allocations).
+/// Renders the calm Madoromi data-only completion dropdown as a floating overlay (`overlay: true`,
+/// `blocks_input: true`, `#822` concentric radii `12 = 8 + 4`, flat data-only rows with zero
+/// section headers, right-aligned `Owner · Type` metadata, zero warm-frame heap allocations).
+///
+/// Mount inside a `v.stack` alongside the results list directly beneath `search_bar` so opening
+/// the dropdown floats over signal rows without shifting layout flow.
 pub fn completion_dropdown<Msg: std.Clone>(
     mut v: ui.View<Msg>
     key: str
@@ -399,6 +571,8 @@ pub fn completion_dropdown<Msg: std.Clone>(
         shadow_dy: 6.0
         shadow_alpha: palette.popover_shadow_alpha()
         clip_children: true
+        overlay: true
+        blocks_input: true
         transition: .Snap
     })
     let row_idle = v.style(ui.Style {
@@ -426,42 +600,27 @@ pub fn completion_dropdown<Msg: std.Clone>(
     })
     let detail_subtle = v.style(ui.Style {
         color: .Some(palette.subtle)
-        font: fonts.meta_right()
+        font: fonts.body_right()
         text_trim: .Cap
         transition: .Snap
     })
     let detail_selected = v.style(ui.Style {
         color: .Some(palette.text)
-        font: fonts.meta_right()
+        font: fonts.body_right()
         text_trim: .Cap
         transition: .Snap
     })
-    let section_style = v.style(ui.Style {
-        color: .Some(palette.subtle)
-        font: fonts.meta()
-        text_trim: .Cap
-        pad: ui.Insets.xy(10.0, 4.0)
-        transition: .Snap
-    })
-    let section_title = match state.context {
-        .FieldName { .. } => "Attributes & fields"
-        .FieldValue { .. } => "Observed values"
-        .None => ""
-    }
 
     v.col(key, ui.Box { w: .Fill, h: .Hug, max_w: 440.0, gap: 2.0, style: menu_style }) { mut v =>
-        if !section_title.is_empty() {
-            v.text_box("section", section_title, .Fill, .Fixed { pt: 24.0 }, section_style)
-        }
         for i in 0u64..state.items.len() {
             let selected = i == state.highlighted
             let row_st = if selected { row_selected } else { row_idle }
             let det_st = if selected { detail_selected } else { detail_subtle }
             v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_H }, align: .Center, gap: 12.0, style: row_st }) { mut v =>
                 v.on_click(wrap(.PickCompletion { index: i }))
-                v.text_box("label", state.items[i].label, .Fill, .Fixed { pt: 20.0 }, label_style)
+                v.text_box("label", state.items[i].label, .Fill, .Fixed { pt: 21.0 }, label_style)
                 if !state.items[i].detail.is_empty() {
-                    v.text_box("detail", state.items[i].detail, .Hug, .Fixed { pt: 20.0 }, det_st)
+                    v.text_box("detail", state.items[i].detail, .Hug, .Fixed { pt: 21.0 }, det_st)
                 }
             }
         }

@@ -1,7 +1,7 @@
 /// Property and fuzz verification tests for `ui_kit` (`make verify` fuzz target).
 namespace ui_kit
 
-priv fn check_formatting_invariants(mut t: std.Tape) -> bool {
+priv fn check_formatting_and_search_invariants(mut t: std.Tape) -> bool {
     let n = t.uint_span(0u64, 100_000_000u64)
     let count_s = format_bracket_count(n)
     if count_s.len() < 3u64 || count_s.byte(0u64) != '[' || count_s.byte(count_s.len() - 1u64) != ']' {
@@ -38,27 +38,78 @@ priv fn check_formatting_invariants(mut t: std.Tape) -> bool {
         return false
     }
 
-    // Search completion never yields SQL boilerplate keywords under arbitrary cursor prefixes.
+    // Fuzz ASCII + multi-byte UTF-8 inputs (2-byte, 3-byte, 4-byte codepoints) across arbitrary
+    // byte cursor offsets (including mid-codepoint & past-end) and Tab/PickCompletion splicing.
     let schema = sample_schema()
-    let probes: [str; 6] = ["", "http.", "status = ", "status = ERR", "service.name = \"ch", "AND "]
-    let raw = probes[t.uint_span(0u64, 5u64)]
-    let cursor = t.uint_span(0u64, raw.len())
+    let probes: [str; 12] = [
+        "",
+        "http.",
+        "status = ",
+        "status = ERR",
+        "service.name = \"ch",
+        "AND ",
+        "status = 日本語",
+        "service.name = \"café 🚀\" AND http.",
+        "span.attributes[\"http\"][\"request\"][\"nested\"] = al",
+        "log.body[0][\"severity\"] = W",
+        "span.attributes[\"\"] = b",
+        "é日本語🚀 = \"🚀é\" AND body.0",
+    ]
+    let raw = probes[t.uint_span(0u64, 11u64)]
+    // Intentionally allow arbitrary byte offsets including mid-UTF-8 and past-end.
+    let cursor = t.uint_span(0u64, raw.len() + 4u64)
     let explicit = t.uint_span(0u64, 1u64) == 1u64
     let s = SearchState.with_draft(raw, cursor, explicit, schema)
+
+    if s.field.selection.caret > s.field.value.len() {
+        return false
+    }
+    if !std.text.is_char_boundary(s.field.value, s.field.selection.caret) {
+        return false
+    }
     for item in s.items {
         if item.label == "AND" || item.label == "OR" || item.label == "CONTAINS" || item.label == "BETWEEN" {
             return false
         }
     }
+
+    // Direct UTF-8 splice_str invariant under arbitrary start/end byte offsets (including inverted/mid-char).
+    let sp_a = t.uint_span(0u64, raw.len() + 4u64)
+    let sp_b = t.uint_span(0u64, raw.len() + 4u64)
+    let (spliced, sp_caret) = splice_str(raw, query_ast.ByteSpan.new(sp_a, sp_b), "🚀ok")
+    if sp_caret > spliced.len() || !std.text.is_char_boundary(spliced, sp_caret) {
+        return false
+    }
+
+    // Exercise Tab (`AcceptCompletion`) or `PickCompletion` when completions are open.
+    if s.dropdown_open && !s.items.is_empty() {
+        let pick_idx = t.uint_span(0u64, s.items.len() - 1u64)
+        let use_tab = t.uint_span(0u64, 1u64) == 1u64
+        if use_tab {
+            let _ = s.step(.MoveHighlight { delta: 1 }, schema)
+            let _ = s.step(.AcceptCompletion, schema)
+        } else {
+            let _ = s.step(.PickCompletion { index: pick_idx }, schema)
+        }
+        if s.field.selection.caret > s.field.value.len() {
+            return false
+        }
+        if !std.text.is_char_boundary(s.field.value, s.field.selection.caret) {
+            return false
+        }
+        // Parse the post-splice text to guarantee valid UTF-8 and zero parser panics.
+        let _ = query_ast.parse(s.field.value)
+    }
+
     true
 }
 
-test "property: formatters, concentric radii, severity mapping, and data-only completions hold" {
+test "property: formatters, concentric radii, severity mapping, UTF-8 cursor/splice, and completions hold" {
     verify.property(.{ name: "ui_kit_pure_invariants", seed: 701u64, trials: 256u64 }) { mut t =>
-        check_formatting_invariants(mut t)
+        check_formatting_and_search_invariants(mut t)
     }
 }
 
-test "fuzz: ui_kit formatters, concentric radii, and search completion invariants" (_seed: u64, mut t: std.Tape) {
-    assert check_formatting_invariants(mut t)
+test "fuzz: ui_kit formatters, concentric radii, UTF-8 search cursor and splice invariants" (_seed: u64, mut t: std.Tape) {
+    assert check_formatting_and_search_invariants(mut t)
 }

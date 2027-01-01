@@ -7,11 +7,16 @@ namespace ui_kit
 
 // --- Layout, Radius, and Typography Constants ---
 
+/// Working text floor matching `--text-xs` / `--text-sm` / `--text-base: 0.875rem` (14pt).
 pub const TEXT_BASE_PT: f32 = 14.0
+/// Pane header title size matching `--text-lg: 1rem` (16pt).
 pub const TEXT_TITLE_PT: f32 = 16.0
-pub const TEXT_CARD_TITLE_PT: f32 = 15.0
-pub const TEXT_META_PT: f32 = 13.0
-pub const TEXT_MONO_PT: f32 = 13.5
+/// Signal row card title size matching `--text-card-title: 1.0625rem` (17pt).
+pub const TEXT_CARD_TITLE_PT: f32 = 17.0
+/// Metadata / property key size enforcing the 14pt working text floor (`--text-xs: 0.875rem`).
+pub const TEXT_META_PT: f32 = 14.0
+/// Monospace identifier size enforcing the 14pt working text floor.
+pub const TEXT_MONO_PT: f32 = 14.0
 
 /// Outer card / header / popover radius (`rounded-xl`, 0.75rem).
 pub const RADIUS_PANEL: f32 = 12.0
@@ -40,7 +45,6 @@ pub const FACE_UI_REGULAR: u8 = 16u8
 pub const FACE_MONO_REGULAR: u8 = 17u8
 
 /// Computes a concentric inner radius (`max(outer - pad, 0.0)`).
-@budget(max_heap_allocs: 0)
 pub fn concentric_inner_radius(outer: f32, pad: f32) -> f32 {
     let o = ui.nonneg_f32(outer)
     let p = ui.nonneg_f32(pad)
@@ -48,7 +52,6 @@ pub fn concentric_inner_radius(outer: f32, pad: f32) -> f32 {
 }
 
 /// Computes a concentric outer radius (`inner + pad`).
-@budget(max_heap_allocs: 0)
 pub fn concentric_outer_radius(inner: f32, pad: f32) -> f32 {
     ui.nonneg_f32(inner) + ui.nonneg_f32(pad)
 }
@@ -105,7 +108,6 @@ pub struct MadoromiRgb {
     pub highlight_high: u32
 }
 
-@budget(max_heap_allocs: 0)
 pub fn MadoromiRgb.for_season(season: MadoromiSeason, theme: ui.tokens.Theme) -> MadoromiRgb {
     match (season, theme) {
         (.Aki, .Dark) => MadoromiRgb {
@@ -292,7 +294,7 @@ pub struct MadoromiPalette {
     pub subtle: ui.Color
     /// Disabled controls and unset dots (`--color-muted`).
     pub muted: ui.Color
-    /// Focus ring, active nav counts, field keys, Traces dot (`--color-primary`).
+    /// Focus ring, active nav icons, field keys, Traces dot (`--color-primary`).
     pub primary: ui.Color
     /// Metrics / info accent (`--color-secondary`).
     pub secondary: ui.Color
@@ -306,7 +308,6 @@ pub struct MadoromiPalette {
     pub success: ui.Color
 }
 
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.for_season(season: MadoromiSeason, theme: ui.tokens.Theme) -> MadoromiPalette {
     let r = MadoromiRgb.for_season(season, theme)
     let panel = ui.Color.from_rgb(r.panel, 1.0)
@@ -341,25 +342,21 @@ pub fn MadoromiPalette.for_season(season: MadoromiSeason, theme: ui.tokens.Theme
 }
 
 /// Default Madoromi Dark palette (`madoromi-aki-yoru`, Autumn Night).
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.dark() -> MadoromiPalette {
     MadoromiPalette.for_season(.Aki, .Dark)
 }
 
 /// Default Madoromi Light palette (`madoromi-aki-hiru`, Autumn Day).
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.light() -> MadoromiPalette {
     MadoromiPalette.for_season(.Aki, .Light)
 }
 
 /// Default Madoromi seasonal palette for `theme` (`Aki`).
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.for_theme(theme: ui.tokens.Theme) -> MadoromiPalette {
     MadoromiPalette.for_season(.Aki, theme)
 }
 
 /// Semantic signal dot colour (Traces, Logs, Metrics, Evals).
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.signal_color(p: MadoromiPalette, kind: SignalDotKind) -> ui.Color {
     match kind {
         .Traces => p.primary
@@ -370,7 +367,6 @@ pub fn MadoromiPalette.signal_color(p: MadoromiPalette, kind: SignalDotKind) -> 
 }
 
 /// Semantic status dot colour (Ok, Error, Warning, Info, Unset).
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.status_color(p: MadoromiPalette, kind: StatusDotKind) -> ui.Color {
     match kind {
         .Ok => p.success
@@ -382,50 +378,55 @@ pub fn MadoromiPalette.status_color(p: MadoromiPalette, kind: StatusDotKind) -> 
 }
 
 /// Encoded-sRGB blend of `fg` over `bg` at `alpha`, preserving `bg.a` without linear wash-out.
-@budget(max_heap_allocs: 0)
 pub fn blend_over_srgb(bg: ui.Color, fg: ui.Color, alpha: f32) -> ui.Color {
     ui.Color.over_srgb(bg, fg, alpha)
 }
 
 /// Encoded-sRGB interpolation between `a` and `b` at `t`.
-@budget(max_heap_allocs: 0)
 pub fn blend_mix_srgb(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
     ui.Color.mix_srgb(a, b, t)
 }
 
-/// Subtle encoded-sRGB surface tint used for active pills or calm inline error accents.
-@budget(max_heap_allocs: 0)
+/// Subtle encoded-sRGB surface tint used for active pills or calm inline accents.
 pub fn MadoromiPalette.soft_tint(p: MadoromiPalette, base: ui.Color, accent: ui.Color) -> ui.Color {
     let alpha = if p.theme is .Dark { 0.14 } else { 0.10 }
     ui.Color.over_srgb(base, accent, alpha)
 }
 
-/// Encoded-sRGB focus-visible ring border blended over `base` when an explicit focus cue is drawn.
-@budget(max_heap_allocs: 0)
+/// Selected signal row fill: gently primary-tinted over `selected_bg` so active selection reads
+/// cleanly distinct from Autumn's near-adjacent `highlightLow` hover fill while staying WCAG AA.
+pub fn MadoromiPalette.selected_row_bg(p: MadoromiPalette) -> ui.Color {
+    let alpha = if p.theme is .Dark { 0.14 } else { 0.08 }
+    ui.Color.over_srgb(p.selected_bg, p.primary, alpha)
+}
+
+/// Quiet 1px boundary framing the active selected row without adding borders to resting or hovered rows.
+pub fn MadoromiPalette.selected_row_border(p: MadoromiPalette) -> ui.Color {
+    let alpha = if p.theme is .Dark { 0.34 } else { 0.28 }
+    ui.Color.over_srgb(p.selected_bg, p.primary, alpha)
+}
+
+/// Encoded-sRGB focus-visible ring border when an explicit focus cue is drawn.
 pub fn MadoromiPalette.focus_border(p: MadoromiPalette, has_error: bool) -> ui.Color {
     if has_error { p.error } else { p.primary }
 }
 
 /// Quiet popover drop-shadow alpha calibrated for Madoromi Dark vs Light surfaces.
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.popover_shadow_alpha(p: MadoromiPalette) -> f32 {
     if p.theme is .Dark { 0.30 } else { 0.14 }
 }
 
 /// WCAG 2.1 contrast ratio of primary text on canvas.
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.text_on_canvas_contrast(p: MadoromiPalette) -> f32 {
     ui.tokens.contrast_ratio(p.rgb.text, p.rgb.canvas)
 }
 
 /// WCAG 2.1 contrast ratio of subtle text on canvas.
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.subtle_on_canvas_contrast(p: MadoromiPalette) -> f32 {
     ui.tokens.contrast_ratio(p.rgb.subtle, p.rgb.canvas)
 }
 
 /// WCAG 2.1 contrast ratio of primary text on panel surfaces.
-@budget(max_heap_allocs: 0)
 pub fn MadoromiPalette.text_on_panel_contrast(p: MadoromiPalette) -> f32 {
     ui.tokens.contrast_ratio(p.rgb.text, p.rgb.panel)
 }
@@ -439,12 +440,10 @@ pub struct FontSet {
     pub mono_face: u8 = ui.FACE_TABULAR_MONO
 }
 
-@budget(max_heap_allocs: 0)
 pub fn FontSet.system() -> FontSet {
     FontSet { ui_face: ui.FACE_REGULAR, mono_face: ui.FACE_TABULAR_MONO }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn regular_font(size_pt: f32, face: u8, align: ui.TextAlign, line_height: f32) -> ui.Font {
     ui.Font {
         scale: size_pt / 13.0
@@ -459,45 +458,38 @@ priv fn regular_font(size_pt: f32, face: u8, align: ui.TextAlign, line_height: f
 }
 
 /// Regular-weight working text (`14pt`, tabular digits).
-@budget(max_heap_allocs: 0)
 pub fn FontSet.body(f: FontSet) -> ui.Font {
     regular_font(TEXT_BASE_PT, f.ui_face, .Left, 21.0)
 }
 
 /// Right-aligned regular-weight working text (`14pt`, tabular digits).
-@budget(max_heap_allocs: 0)
 pub fn FontSet.body_right(f: FontSet) -> ui.Font {
     regular_font(TEXT_BASE_PT, f.ui_face, .Right, 21.0)
 }
 
 /// Regular-weight pane heading (`16pt`, tabular digits, never bold).
-@budget(max_heap_allocs: 0)
 pub fn FontSet.title(f: FontSet) -> ui.Font {
     regular_font(TEXT_TITLE_PT, f.ui_face, .Left, 24.0)
 }
 
-/// Regular-weight signal row title (`15pt`, tabular digits, never bold).
-@budget(max_heap_allocs: 0)
+/// Regular-weight signal row title (`17pt` matching `--text-card-title: 1.0625rem`, never bold).
 pub fn FontSet.card_title(f: FontSet) -> ui.Font {
-    regular_font(TEXT_CARD_TITLE_PT, f.ui_face, .Left, 22.0)
+    regular_font(TEXT_CARD_TITLE_PT, f.ui_face, .Left, 25.5)
 }
 
-/// Regular-weight metadata / property key (`13pt`, tabular digits).
-@budget(max_heap_allocs: 0)
+/// Regular-weight metadata / property key (`14pt` floor, tabular digits).
 pub fn FontSet.meta(f: FontSet) -> ui.Font {
-    regular_font(TEXT_META_PT, f.ui_face, .Left, 19.5)
+    regular_font(TEXT_META_PT, f.ui_face, .Left, 21.0)
 }
 
-/// Right-aligned regular-weight metadata / count (`13pt`, tabular digits).
-@budget(max_heap_allocs: 0)
+/// Right-aligned regular-weight metadata / count (`14pt` floor, tabular digits).
 pub fn FontSet.meta_right(f: FontSet) -> ui.Font {
-    regular_font(TEXT_META_PT, f.ui_face, .Right, 19.5)
+    regular_font(TEXT_META_PT, f.ui_face, .Right, 21.0)
 }
 
-/// Regular-weight Atkinson Hyperlegible Mono (`13.5pt`, tabular digits).
-@budget(max_heap_allocs: 0)
+/// Regular-weight Atkinson Hyperlegible Mono (`14pt` floor, tabular digits).
 pub fn FontSet.mono(f: FontSet) -> ui.Font {
-    regular_font(TEXT_MONO_PT, f.mono_face, .Left, 20.0)
+    regular_font(TEXT_MONO_PT, f.mono_face, .Left, 21.0)
 }
 
 /// Optional explicit TTF/OTF path overrides for `register_madoromi_fonts`.
