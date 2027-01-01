@@ -1,0 +1,150 @@
+namespace otap
+
+// Typed per-signal linear batch API for cross-package consumers (such as `receiver_otlp_grpc`).
+// Blood seals `pub linear` types to their defining package, so callers extract linear
+// `redaction.Unredacted*` values via `.into_parts` and cannot discard them without redacting.
+
+/// Non-data terminal outcome for a single `BatchArrowRecords` frame: either an empty OK
+/// batch (e.g., schema/dictionary warm-up with no root rows) or a per-batch rejection status.
+@derive(Eq, Show)
+pub enum BatchNoData {
+    EmptyOk { status: BatchStatus }
+    Rejected { status: BatchStatus, is_budget_error: bool }
+}
+
+/// Linear decoded OTAP trace batch paired with `batch_id` and decode-time rejection count.
+pub linear struct DecodedTraceBatch {
+    pub batch_id: i64
+    pub batch: redaction.UnredactedTraces
+    pub decode_rejected: u64
+}
+
+pub fn DecodedTraceBatch.into_parts(
+    move d: DecodedTraceBatch,
+) -> (i64, redaction.UnredactedTraces, u64) {
+    let DecodedTraceBatch { batch_id, batch, decode_rejected } = move d
+    (batch_id, move batch, decode_rejected)
+}
+
+/// Linear decoded OTAP log batch paired with `batch_id` and decode-time rejection count.
+pub linear struct DecodedLogBatch {
+    pub batch_id: i64
+    pub batch: redaction.UnredactedLogs
+    pub decode_rejected: u64
+}
+
+pub fn DecodedLogBatch.into_parts(
+    move d: DecodedLogBatch,
+) -> (i64, redaction.UnredactedLogs, u64) {
+    let DecodedLogBatch { batch_id, batch, decode_rejected } = move d
+    (batch_id, move batch, decode_rejected)
+}
+
+/// Linear decoded OTAP metric batch paired with `batch_id` and decode-time rejection count.
+pub linear struct DecodedMetricBatch {
+    pub batch_id: i64
+    pub batch: redaction.UnredactedMetrics
+    pub decode_rejected: u64
+}
+
+pub fn DecodedMetricBatch.into_parts(
+    move d: DecodedMetricBatch,
+) -> (i64, redaction.UnredactedMetrics, u64) {
+    let DecodedMetricBatch { batch_id, batch, decode_rejected } = move d
+    (batch_id, move batch, decode_rejected)
+}
+
+priv fn decode_session_frame(
+    mut s: Session,
+    expected: ingest.SignalKind,
+    wire: [u8],
+) -> (i64, Vec<DecodedPayload>) fails { BatchNoData } {
+    if s.signal != expected {
+        fail BatchNoData.Rejected {
+            status: BatchStatus.err(0i64, StatusCode.InvalidArgument, "OTAP session signal mismatch")
+            is_budget_error: false
+        }
+    }
+    let bar = decode_batch_arrow_records(
+        wire,
+        s.config.max_payloads_per_batch,
+        s.config.max_batch_bytes,
+    ) catch {
+        err => fail BatchNoData.Rejected {
+            status: BatchStatus.err(0i64, err.status_code(), err.summary())
+            is_budget_error: err.is_resource_exhausted()
+        }
+    }
+    let batch_id = bar.batch_id
+    s.batches_processed += 1u64
+    let decoded = decode_payloads(mut s, bar) catch {
+        err => fail BatchNoData.Rejected {
+            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
+            is_budget_error: err.is_resource_exhausted()
+        }
+    }
+    (batch_id, move decoded)
+}
+
+/// Processes one OTAP trace `BatchArrowRecords` message into a linear `DecodedTraceBatch`.
+pub fn Session.process_traces_batch(
+    mut s: Session,
+    wire: [u8],
+) -> DecodedTraceBatch fails { BatchNoData } {
+    let (batch_id, decoded) = decode_session_frame(mut s, ingest.SignalKind.Traces, wire)?
+    let res = try { reconstruct_trace_batch(s, move decoded)? }
+    match move res {
+        .Ok(.Some((batch, rej))) => DecodedTraceBatch {
+            batch_id
+            batch: move batch
+            decode_rejected: rej
+        }
+        .Ok(.None) => fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
+        .Err(err) => fail BatchNoData.Rejected {
+            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
+            is_budget_error: err.is_resource_exhausted()
+        }
+    }
+}
+
+/// Processes one OTAP log `BatchArrowRecords` message into a linear `DecodedLogBatch`.
+pub fn Session.process_logs_batch(
+    mut s: Session,
+    wire: [u8],
+) -> DecodedLogBatch fails { BatchNoData } {
+    let (batch_id, decoded) = decode_session_frame(mut s, ingest.SignalKind.Logs, wire)?
+    let res = try { reconstruct_log_batch(s, move decoded)? }
+    match move res {
+        .Ok(.Some((batch, rej))) => DecodedLogBatch {
+            batch_id
+            batch: move batch
+            decode_rejected: rej
+        }
+        .Ok(.None) => fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
+        .Err(err) => fail BatchNoData.Rejected {
+            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
+            is_budget_error: err.is_resource_exhausted()
+        }
+    }
+}
+
+/// Processes one OTAP metric `BatchArrowRecords` message into a linear `DecodedMetricBatch`.
+pub fn Session.process_metrics_batch(
+    mut s: Session,
+    wire: [u8],
+) -> DecodedMetricBatch fails { BatchNoData } {
+    let (batch_id, decoded) = decode_session_frame(mut s, ingest.SignalKind.Metrics, wire)?
+    let res = try { reconstruct_metric_batch(s, move decoded)? }
+    match move res {
+        .Ok(.Some((batch, rej))) => DecodedMetricBatch {
+            batch_id
+            batch: move batch
+            decode_rejected: rej
+        }
+        .Ok(.None) => fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
+        .Err(err) => fail BatchNoData.Rejected {
+            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
+            is_budget_error: err.is_resource_exhausted()
+        }
+    }
+}

@@ -1,0 +1,320 @@
+namespace otap
+
+// Bounded RFC 8949 CBOR decoder for OTAP `ser` attribute and log-body columns
+// (nested `AnyValue` arrays and key-value maps). Upstream `otel-arrow` encodes
+// maps and slices with CBOR indefinite-length headers (`0x9F..0xFF`, `0xBF..0xFF`)
+// as well as standard definite-length headers; both are decoded with strict
+// `redaction.BudgetTracker` depth and node caps.
+
+priv fn cbor_budget_err(e: redaction.BudgetError) -> Error {
+    match e {
+        .MaxItemsExceeded { limit } => Error.BudgetExceeded { message: "CBOR max_items ($limit) exceeded" }
+        .MaxNodesExceeded { limit } => Error.BudgetExceeded { message: "CBOR max_nodes ($limit) exceeded" }
+        .MaxDepthExceeded { limit } => Error.BudgetExceeded { message: "CBOR max_depth ($limit) exceeded" }
+        .MaxBucketsExceeded { limit } => Error.BudgetExceeded { message: "CBOR max_buckets ($limit) exceeded" }
+    }
+}
+
+priv fn cbor_read_arg(src: [u8], mut pos: u64, ai: u8) -> u64 fails { Error } {
+    if ai < 24u8 {
+        return ai.to_u64()
+    }
+    match ai {
+        24u8 => {
+            if pos >= src.len {
+                fail Error.MalformedWire { message: "truncated CBOR 1-byte argument" }
+            }
+            let v = src[pos].to_u64()
+            pos += 1u64
+            v
+        }
+        25u8 => {
+            if src.len - pos < 2u64 {
+                fail Error.MalformedWire { message: "truncated CBOR 2-byte argument" }
+            }
+            let v = std.bytes.load_u16_be(src, pos).to_u64()
+            pos += 2u64
+            v
+        }
+        26u8 => {
+            if src.len - pos < 4u64 {
+                fail Error.MalformedWire { message: "truncated CBOR 4-byte argument" }
+            }
+            let v = std.bytes.load_u32_be(src, pos).to_u64()
+            pos += 4u64
+            v
+        }
+        27u8 => {
+            if src.len - pos < 8u64 {
+                fail Error.MalformedWire { message: "truncated CBOR 8-byte argument" }
+            }
+            let v = std.bytes.load_u64_be(src, pos)
+            pos += 8u64
+            v
+        }
+        _ => fail Error.MalformedWire { message: "unsupported CBOR additional info $ai" }
+    }
+}
+
+priv fn cbor_f16_to_f64(bits: u16) -> f64 {
+    let sign: u64 = ((bits >> 15) & 1u16).to_u64()
+    let exp: u64 = ((bits >> 10) & 0x1Fu16).to_u64()
+    let mant: u64 = (bits & 0x3FFu16).to_u64()
+    let f64_bits: u64 = if exp == 0u64 {
+        if mant == 0u64 {
+            sign << 63
+        } else {
+            // Subnormal IEEE 754 half-precision float -> normalize into f64.
+            let m = mant
+            let e: i64 = -14i64
+            while (m & 0x400u64) == 0u64 {
+                m = m << 1
+                e -= 1i64
+            }
+            m = m & 0x3FFu64
+            let exp64 = (e + 1023i64).to_u64()
+            (sign << 63) | (exp64 << 52) | (m << 42)
+        }
+    } else if exp == 31u64 {
+        (sign << 63) | (0x7FFu64 << 52) | (mant << 42)
+    } else {
+        let exp64 = exp + 1008u64
+        (sign << 63) | (exp64 << 52) | (mant << 42)
+    }
+    std.f64.from_bits(f64_bits)
+}
+
+priv fn cbor_read_bytes(src: [u8], mut pos: u64, ai: u8, mut tr: redaction.BudgetTracker) -> Vec<u8> fails { Error } {
+    if ai == 31u8 {
+        let out: Vec<u8> = []
+        loop {
+            if pos >= src.len {
+                fail Error.MalformedWire { message: "unterminated CBOR indefinite byte string" }
+            }
+            if src[pos] == 0xFFu8 {
+                pos += 1u64
+                return out
+            }
+            tr.charge_node() catch { e => fail cbor_budget_err(e) }
+            let ib = src[pos]
+            pos += 1u64
+            if (ib >> 5) != 2u8 || (ib & 0x1Fu8) == 31u8 {
+                fail Error.MalformedWire { message: "invalid chunk inside CBOR indefinite byte string" }
+            }
+            let n = cbor_read_arg(src, mut pos, ib & 0x1Fu8)?
+            if n > src.len - pos {
+                fail Error.MalformedWire { message: "truncated CBOR byte chunk" }
+            }
+            out.push_bytes(src[pos..(pos + n)])
+            pos += n
+        }
+    }
+    let n = cbor_read_arg(src, mut pos, ai)?
+    if n > src.len - pos {
+        fail Error.MalformedWire { message: "truncated CBOR byte string" }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    if n > 0u64 {
+        out.push_bytes(src[pos..(pos + n)])
+        pos += n
+    }
+    out
+}
+
+priv fn cbor_read_text(src: [u8], mut pos: u64, ai: u8, mut tr: redaction.BudgetTracker) -> str fails { Error } {
+    if ai == 31u8 {
+        let out: Vec<u8> = []
+        loop {
+            if pos >= src.len {
+                fail Error.MalformedWire { message: "unterminated CBOR indefinite text string" }
+            }
+            if src[pos] == 0xFFu8 {
+                pos += 1u64
+                return std.bytes.to_str(out.view_of()) catch {
+                    _ => fail Error.InvalidUtf8 { message: "invalid UTF-8 in CBOR indefinite text" }
+                }
+            }
+            tr.charge_node() catch { e => fail cbor_budget_err(e) }
+            let ib = src[pos]
+            pos += 1u64
+            if (ib >> 5) != 3u8 || (ib & 0x1Fu8) == 31u8 {
+                fail Error.MalformedWire { message: "invalid chunk inside CBOR indefinite text string" }
+            }
+            let n = cbor_read_arg(src, mut pos, ib & 0x1Fu8)?
+            if n > src.len - pos {
+                fail Error.MalformedWire { message: "truncated CBOR text chunk" }
+            }
+            let chunk: [u8] = src[pos..(pos + n)]
+            let _check = std.bytes.to_str(chunk) catch {
+                _ => fail Error.InvalidUtf8 { message: "invalid UTF-8 in CBOR text chunk" }
+            }
+            out.push_bytes(chunk)
+            pos += n
+        }
+    }
+    let n = cbor_read_arg(src, mut pos, ai)?
+    if n > src.len - pos {
+        fail Error.MalformedWire { message: "truncated CBOR text string" }
+    }
+    let slice: [u8] = src[pos..(pos + n)]
+    pos += n
+    std.bytes.to_str(slice) catch {
+        _ => fail Error.InvalidUtf8 { message: "invalid UTF-8 in CBOR text string" }
+    }
+}
+
+priv fn cbor_decode_item(
+    src: [u8],
+    mut pos: u64,
+    mut tr: redaction.BudgetTracker,
+    depth: u64,
+) -> AnyVal fails { Error } {
+    tr.check_depth(depth) catch { e => fail cbor_budget_err(e) }
+    tr.charge_node() catch { e => fail cbor_budget_err(e) }
+    if pos >= src.len {
+        fail Error.MalformedWire { message: "unexpected EOF in CBOR value" }
+    }
+    let ib = src[pos]
+    pos += 1u64
+    let major = ib >> 5
+    let ai = ib & 0x1Fu8
+    match major {
+        0u8 => {
+            let u = cbor_read_arg(src, mut pos, ai)?
+            if u > std.i64.MAX.to_u64() {
+                fail Error.MalformedWire { message: "CBOR unsigned int overflows i64" }
+            }
+            AnyVal.Int(u.to_i64())
+        }
+        1u8 => {
+            let u = cbor_read_arg(src, mut pos, ai)?
+            if u > std.i64.MAX.to_u64() {
+                fail Error.MalformedWire { message: "CBOR negative int underflows i64" }
+            }
+            AnyVal.Int(-1i64 - u.to_i64())
+        }
+        2u8 => AnyVal.Bytes(cbor_read_bytes(src, mut pos, ai, mut tr)?)
+        3u8 => AnyVal.Str(cbor_read_text(src, mut pos, ai, mut tr)?)
+        4u8 => {
+            let items: Vec<AnyVal> = []
+            if ai == 31u8 {
+                loop {
+                    if pos >= src.len {
+                        fail Error.MalformedWire { message: "unterminated CBOR indefinite array" }
+                    }
+                    if src[pos] == 0xFFu8 {
+                        pos += 1u64
+                        break
+                    }
+                    items.push(cbor_decode_item(src, mut pos, mut tr, depth + 1u64)?)
+                }
+            } else {
+                let n = cbor_read_arg(src, mut pos, ai)?
+                if n > tr.budget().max_nodes() {
+                    fail Error.BudgetExceeded { message: "CBOR array length exceeds budget" }
+                }
+                for _ in 0u64..n {
+                    items.push(cbor_decode_item(src, mut pos, mut tr, depth + 1u64)?)
+                }
+            }
+            AnyVal.Array(move items)
+        }
+        5u8 => {
+            let entries: Vec<AnyEntry> = []
+            if ai == 31u8 {
+                loop {
+                    if pos >= src.len {
+                        fail Error.MalformedWire { message: "unterminated CBOR indefinite map" }
+                    }
+                    if src[pos] == 0xFFu8 {
+                        pos += 1u64
+                        break
+                    }
+                    let k = cbor_decode_map_key(src, mut pos, mut tr)?
+                    let v = cbor_decode_item(src, mut pos, mut tr, depth + 1u64)?
+                    entries.push(AnyEntry { key: move k, value: move v })
+                }
+            } else {
+                let n = cbor_read_arg(src, mut pos, ai)?
+                if n > tr.budget().max_nodes() {
+                    fail Error.BudgetExceeded { message: "CBOR map length exceeds budget" }
+                }
+                for _ in 0u64..n {
+                    let k = cbor_decode_map_key(src, mut pos, mut tr)?
+                    let v = cbor_decode_item(src, mut pos, mut tr, depth + 1u64)?
+                    entries.push(AnyEntry { key: move k, value: move v })
+                }
+            }
+            AnyVal.Map(move entries)
+        }
+        6u8 => {
+            // Semantic tag: discard tag number and decode tagged payload.
+            let _tag = cbor_read_arg(src, mut pos, ai)?
+            cbor_decode_item(src, mut pos, mut tr, depth + 1u64)?
+        }
+        7u8 => match ai {
+            20u8 => AnyVal.Bool(false)
+            21u8 => AnyVal.Bool(true)
+            22u8 | 23u8 => AnyVal.Empty
+            25u8 => {
+                if src.len - pos < 2u64 {
+                    fail Error.MalformedWire { message: "truncated CBOR f16" }
+                }
+                let bits = std.bytes.load_u16_be(src, pos)
+                pos += 2u64
+                AnyVal.Double(cbor_f16_to_f64(bits))
+            }
+            26u8 => {
+                if src.len - pos < 4u64 {
+                    fail Error.MalformedWire { message: "truncated CBOR f32" }
+                }
+                let bits = std.bytes.load_u32_be(src, pos)
+                pos += 4u64
+                AnyVal.Double(std.f32.from_bits(bits).to_f64())
+            }
+            27u8 => {
+                if src.len - pos < 8u64 {
+                    fail Error.MalformedWire { message: "truncated CBOR f64" }
+                }
+                let bits = std.bytes.load_u64_be(src, pos)
+                pos += 8u64
+                AnyVal.Double(std.f64.from_bits(bits))
+            }
+            _ => fail Error.MalformedWire { message: "unsupported CBOR simple value $ai" }
+        }
+        _ => fail Error.MalformedWire { message: "invalid CBOR major type" }
+    }
+}
+
+priv fn cbor_decode_map_key(
+    src: [u8],
+    mut pos: u64,
+    mut tr: redaction.BudgetTracker,
+) -> str fails { Error } {
+    if pos >= src.len {
+        fail Error.MalformedWire { message: "unexpected EOF reading CBOR map key" }
+    }
+    let ib = src[pos]
+    pos += 1u64
+    if (ib >> 5) != 3u8 {
+        fail Error.MalformedWire { message: "OTAP CBOR map key must be a text string" }
+    }
+    cbor_read_text(src, mut pos, ib & 0x1Fu8, mut tr)?
+}
+
+/// Decodes a single CBOR-serialized OTAP `AnyValue` from `raw`, rejecting trailing bytes.
+pub fn decode_cbor_any_val(
+    raw: [u8],
+    mut tr: redaction.BudgetTracker,
+    depth: u64,
+) -> AnyVal fails { Error } {
+    if raw.is_empty() {
+        return AnyVal.Empty
+    }
+    let pos: u64 = 0u64
+    let val = cbor_decode_item(raw, mut pos, mut tr, depth)?
+    if pos != raw.len {
+        fail Error.MalformedWire { message: "trailing bytes after CBOR value" }
+    }
+    val
+}

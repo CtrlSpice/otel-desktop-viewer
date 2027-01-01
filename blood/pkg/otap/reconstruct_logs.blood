@@ -1,0 +1,173 @@
+namespace otap
+
+// Relational OTAP Log reconstruction:
+// `LOGS` + `RESOURCE_ATTRS` + `SCOPE_ATTRS` + `LOG_ATTRS` -> `linear redaction.UnredactedLogs`.
+
+priv fn read_log_body(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    row: u64,
+    mut tr: redaction.BudgetTracker,
+) -> redaction.RawValue fails { Error } {
+    let .Some(body_col) = rb.column_by_name("body") else {
+        return redaction.RawValue.empty()
+    }
+    if !body_col.is_valid(dicts, row) {
+        return redaction.RawValue.empty()
+    }
+    let vtype: u8 = match body_col.struct_field_index("type") {
+        .Some(idx) => match body_col.struct_field_at(idx) {
+            .Some(c) => (c.u8_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u8
+            .None => 0u8
+        }
+        .None => 0u8
+    }
+    let c_str: Option<view arrow_ipc_read.Column> = match body_col.struct_field_index("str") {
+        .Some(idx) => body_col.struct_field_at(idx)
+        .None => .None
+    }
+    let c_int: Option<view arrow_ipc_read.Column> = match body_col.struct_field_index("int") {
+        .Some(idx) => body_col.struct_field_at(idx)
+        .None => .None
+    }
+    let c_double: Option<view arrow_ipc_read.Column> = match body_col.struct_field_index("double") {
+        .Some(idx) => body_col.struct_field_at(idx)
+        .None => .None
+    }
+    let c_bool: Option<view arrow_ipc_read.Column> = match body_col.struct_field_index("bool") {
+        .Some(idx) => body_col.struct_field_at(idx)
+        .None => .None
+    }
+    let c_bytes: Option<view arrow_ipc_read.Column> = match body_col.struct_field_index("bytes") {
+        .Some(idx) => body_col.struct_field_at(idx)
+        .None => .None
+    }
+    let c_ser: Option<view arrow_ipc_read.Column> = match body_col.struct_field_index("ser") {
+        .Some(idx) => body_col.struct_field_at(idx)
+        .None => .None
+    }
+    let val = decode_any_val_columns(vtype, c_str, c_int, c_double, c_bool, c_bytes, c_ser, dicts, row, mut tr)?
+    any_val_to_raw(val)
+}
+
+/// Reconstructs relational OTAP log tables into a linear `redaction.UnredactedLogs` batch.
+/// Returns `(batch, rejected_malformed_logs)`.
+pub fn reconstruct_logs(
+    logs_rb: arrow_ipc_read.RecordBatch,
+    logs_dicts: arrow_ipc_read.DictionaryStore,
+    res_attrs: AttrStoreU16,
+    scope_attrs: AttrStoreU16,
+    log_attrs: AttrStoreU16,
+    budget: redaction.IngestBudget,
+) -> (redaction.UnredactedLogs, u64) fails { Error } {
+    let batch_b = redaction.LogBatchBuilder.with_budget(budget)
+    let tr = redaction.BudgetTracker.new(budget)
+    let rejected: u64 = 0u64
+
+    let res_delta = DeltaU16.new()
+    let scope_delta = DeltaU16.new()
+    let log_delta = DeltaU16.new()
+    let prev_res_id: Option<u16> = .None
+    let prev_scope_id: Option<u16> = .None
+
+    let cur_rl: Option<redaction.RawResourceLogsBuilder> = .None
+    let cur_sl: Option<redaction.RawScopeLogsBuilder> = .None
+
+    let c_id = logs_rb.column_by_name("id")
+    for row in 0u64..logs_rb.num_rows() {
+        let res_row = read_resource_row(logs_rb, logs_dicts, row)?
+        let res_id = res_delta.next(res_row.delta_id ?? 0u16, "logs.resource.id")?
+        if prev_res_id != .Some(res_id) {
+            if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+                if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+                    rl_b.push_scope_logs(sl_b.build())
+                    cur_rl = .Some(move rl_b)
+                }
+            }
+            if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+                batch_b.try_push_resource_logs(rl_b.build()) catch { e => fail cbor_budget_err(e) }
+            }
+            prev_res_id = .Some(res_id)
+            prev_scope_id = .None
+            let rattrs = match res_row.delta_id {
+                .Some(_) => res_attrs.raw_map_by_id(res_id)
+                .None => redaction.RawMap.empty()
+            }
+            let r = redaction.RawResource.new(move rattrs, res_row.dropped_attributes_count)
+            cur_rl = .Some(redaction.RawResourceLogsBuilder.new(move r, res_row.schema_url))
+        }
+
+        let sc_row = read_scope_row(logs_rb, logs_dicts, row)?
+        let scope_id = scope_delta.next(sc_row.delta_id ?? 0u16, "logs.scope.id")?
+        if prev_scope_id != .Some(scope_id) {
+            if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+                if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+                    rl_b.push_scope_logs(sl_b.build())
+                    cur_rl = .Some(move rl_b)
+                }
+            }
+            prev_scope_id = .Some(scope_id)
+            let sattrs = match sc_row.delta_id {
+                .Some(_) => scope_attrs.raw_map_by_id(scope_id)
+                .None => redaction.RawMap.empty()
+            }
+            let sc = redaction.RawScope.new(sc_row.name, sc_row.version, move sattrs, sc_row.dropped_attributes_count)
+            let scope_schema_url = opt_col_str(logs_rb, logs_dicts, "schema_url", row)?
+            cur_sl = .Some(redaction.RawScopeLogsBuilder.new(move sc, scope_schema_url))
+        }
+
+        let log_delta_opt: Option<u16> = match c_id {
+            .Some(c) => c.u16_at(logs_dicts, row) catch { e => fail Error.Arrow { err: e } }
+            .None => .None
+        }
+        let log_id_num: Option<u16> = match log_delta_opt {
+            .Some(d) => .Some(log_delta.next(d, "logs.id")?)
+            .None => .None
+        }
+
+        let raw_tid = opt_col_bytes(logs_rb, logs_dicts, "trace_id", row)? ?? []
+        let raw_sid = opt_col_bytes(logs_rb, logs_dicts, "span_id", row)? ?? []
+        let tid_res = try { ids.TraceId.from_optional_bytes(raw_tid.view_of())? }
+        let sid_res = try { ids.SpanId.from_optional_bytes(raw_sid.view_of())? }
+        let (.Ok(tid_opt), .Ok(sid_opt)) = (tid_res, sid_res) else {
+            rejected += 1u64
+            continue
+        }
+        let corr = signals.SpanLink.from_optional_lossy(tid_opt, sid_opt)
+        let (final_tid, final_sid): (Option<ids.TraceId>, Option<ids.SpanId>) = match corr {
+            .Some(link) => (.Some(link.trace_id), link.span_id)
+            .None => (.None, .None)
+        }
+
+        let lb = redaction.RawLogRecordBuilder.new()
+        lb.set_time(ts_from_opt_i64(opt_col_i64(logs_rb, logs_dicts, "time_unix_nano", row)?))
+        lb.set_observed_time(ts_from_opt_i64(opt_col_i64(logs_rb, logs_dicts, "observed_time_unix_nano", row)?))
+        lb.set_severity(
+            opt_col_i32(logs_rb, logs_dicts, "severity_number", row)?,
+            opt_col_str(logs_rb, logs_dicts, "severity_text", row)?,
+        )
+        lb.set_body(read_log_body(logs_rb, logs_dicts, row, mut tr)?)
+        lb.set_dropped_attributes_count(opt_col_u32(logs_rb, logs_dicts, "dropped_attributes_count", row)?)
+        lb.set_flags(opt_col_u32(logs_rb, logs_dicts, "flags", row)?)
+        lb.set_trace_context(final_tid, final_sid)
+        lb.set_event_name(opt_col_str(logs_rb, logs_dicts, "event_name", row)?)
+        if log_id_num is .Some(num_id) {
+            lb.with_attributes(log_attrs.raw_map_by_id(num_id))
+        }
+        if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+            sl_b.push_log_record(lb.build())
+            cur_sl = .Some(move sl_b)
+        }
+    }
+
+    if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+        if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+            rl_b.push_scope_logs(sl_b.build())
+            cur_rl = .Some(move rl_b)
+        }
+    }
+    if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+        batch_b.try_push_resource_logs(rl_b.build()) catch { e => fail cbor_budget_err(e) }
+    }
+    (batch_b.build(), rejected)
+}

@@ -1,0 +1,172 @@
+namespace otap
+
+// Unit tests and zero-allocation `@budget` tests for `otap` wire protobuf,
+// delta-ID decoders, CBOR `AnyValue` decoding, and stateful `Session` processing.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_otap_leaves() -> (u16, u32, u32, ArrowPayloadType, Option<StatusCode>) fails { Error } {
+    let d16 = DeltaU16.new()
+    let a = d16.next(5u16, "t")?
+    let b = d16.next(3u16, "t")?
+    let d32 = DeltaU32.new()
+    let c = d32.next(10u32, "t")?
+    let ed = ExemplarParentIdDecoder.new()
+    let e1 = ed.decode(2u32, .Some(7i64), .None)?
+    let e2 = ed.decode(4u32, .Some(7i64), .None)?
+    let _ = a + b + e1.to_u16()
+    (b, c, e2, ArrowPayloadType.from_i32(40i32), StatusCode.from_i32(8i32))
+}
+
+test "zero-alloc budget on delta-ID accumulators and OTAP enum discriminators" {
+    let (b, c, e2, pt, sc) = zero_alloc_otap_leaves()?
+    assert b == 8u16
+    assert c == 10u32
+    assert e2 == 6u32
+    assert pt == ArrowPayloadType.Spans
+    assert sc == .Some(StatusCode.ResourceExhausted)
+}
+
+test "BatchArrowRecords and BatchStatus protobuf wire round-trip" {
+    let bar = BatchArrowRecords {
+        batch_id: 42i64
+        payloads: [
+            ArrowPayload { schema_id: "logs-v1", payload_type: ArrowPayloadType.Logs, record: [1u8, 2u8, 3u8] },
+        ]
+        headers: [0x82u8]
+    }
+    let wire = encode_batch_arrow_records(bar)
+    let dec = decode_batch_arrow_records(wire.view_of(), 8u64, 4096u64)?
+    assert dec.batch_id == 42i64
+    assert dec.payloads.len() == 1u64
+    assert dec.payloads[0u64].schema_id == "logs-v1"
+    assert dec.payloads[0u64].payload_type == ArrowPayloadType.Logs
+
+    let st = BatchStatus.err(42i64, StatusCode.ResourceExhausted, "budget exceeded")
+    let st_wire = encode_batch_status(st)
+    let st_dec = decode_batch_status(st_wire.view_of())?
+    assert st_dec == st
+}
+
+test "delta-ID decoders match upstream rules and fail cleanly on overflow" {
+    let d16 = DeltaU16.new()
+    assert d16.next(65_530u16, "x")? == 65_530u16
+    let ov = try { d16.next(10u16, "x")? }
+    assert ov is .Err(Error.DeltaIdOverflow { .. })
+
+    let ad = AttrParentIdDecoderU16.new()
+    assert ad.decode(2u16, "k", AnyVal.Str("v"))? == 2u16
+    assert ad.decode(3u16, "k", AnyVal.Str("v"))? == 5u16
+    assert ad.decode(1u16, "k", AnyVal.Str("v2"))? == 1u16
+
+    let ev = EventParentIdDecoder.new()
+    assert ev.decode(1u16, "exc")? == 1u16
+    assert ev.decode(2u16, "exc")? == 3u16
+    assert ev.decode(0u16, "other")? == 0u16
+
+    let lk = LinkParentIdDecoder.new()
+    assert lk.decode(4u16, b"0123456789abcdef")? == 4u16
+    assert lk.decode(2u16, b"0123456789abcdef")? == 6u16
+    assert lk.decode(1u16, b"fedcba9876543210")? == 1u16
+}
+
+test "CBOR decoder parses definite and indefinite maps/arrays and enforces depth limits" {
+    let cbor: Vec<u8> = [
+        0x9Fu8,
+        0x62u8, 0x68u8, 0x69u8,
+        0x24u8,
+        0xF5u8,
+        0xBFu8,
+        0x61u8, 0x61u8,
+        0x07u8,
+        0xFFu8,
+        0xFFu8,
+    ]
+    let tr = redaction.BudgetTracker.new(redaction.IngestBudget.default())
+    let val = decode_cbor_any_val(cbor.view_of(), mut tr, 1u64)?
+    match val {
+        .Array(items) => {
+            assert items.len() == 4u64
+            assert any_val_eq(items[0u64], AnyVal.Str("hi"))
+            assert any_val_eq(items[1u64], AnyVal.Int(-5i64))
+            assert any_val_eq(items[2u64], AnyVal.Bool(true))
+            match items[3u64] {
+                .Map(entries) => {
+                    assert entries.len() == 1u64
+                    assert entries[0u64].key == "a"
+                    assert any_val_eq(entries[0u64].value, AnyVal.Int(7i64))
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let deep: Vec<u8> = Vec.filled<u8>(40u64, 0x81u8)
+    deep.push(0x01u8)
+    let tr2 = redaction.BudgetTracker.new(redaction.IngestBudget.default())
+    let deep_res = try { decode_cbor_any_val(deep.view_of(), mut tr2, 1u64)? }
+    assert deep_res is .Err(Error.BudgetExceeded { .. })
+}
+
+test "Otap Session persists schema across batch_id 1 and 2 and emits linear UnredactedLogs" {
+    let sess = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    let bar1 = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "logs-s1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(true, 3u64, 1_700_000_000_000_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    let pol = redaction.Policy.default()?
+    let out1 = sess.process_batch(encode_batch_arrow_records(bar1).view_of())
+    match move out1 {
+        .Accepted { batch_id, signal, decode_rejected } => {
+            assert batch_id == 1i64
+            assert decode_rejected == 0u64
+            match move signal {
+                .Logs(raw) => {
+                    assert raw.item_count() == 3u64
+                    let red = pol.redact_logs(move raw)
+                    assert red.resource_logs_len() == 1u64
+                }
+                .Traces(raw) => { let _ = pol.redact_traces(move raw); assert false }
+                .Metrics(raw) => { let _ = pol.redact_metrics(move raw); assert false }
+            }
+        }
+        .EmptyOk { .. } | .Rejected { .. } => assert false
+    }
+
+    // Batch 2 reuses schema_id "logs-s1" without re-sending the Arrow Schema message.
+    let bar2 = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "logs-s1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(false, 2u64, 1_700_000_000_001_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    let out2 = sess.process_batch(encode_batch_arrow_records(bar2).view_of())
+    match move out2 {
+        .Accepted { batch_id, signal, .. } => {
+            assert batch_id == 2i64
+            match move signal {
+                .Logs(raw) => {
+                    assert raw.item_count() == 2u64
+                    let _red = pol.redact_logs(move raw)
+                }
+                .Traces(raw) => { let _ = pol.redact_traces(move raw); assert false }
+                .Metrics(raw) => { let _ = pol.redact_metrics(move raw); assert false }
+            }
+        }
+        .EmptyOk { .. } | .Rejected { .. } => assert false
+    }
+    assert sess.active_schemas() == 1u64
+    assert sess.batches_processed() == 2u64
+}

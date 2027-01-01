@@ -1,0 +1,278 @@
+namespace arrow_ipc_read
+
+// Bounds-checked FlatBuffers table/vector primitives and Arrow IPC EncapsulatedMessage framing.
+
+priv const IPC_CONTINUATION_TOKEN: u32 = 0xFFFF_FFFFu32
+
+/// Arrow IPC `MessageHeader` union discriminant.
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageHeaderKind {
+    Schema
+    DictionaryBatch
+    RecordBatch
+}
+
+/// Validated byte ranges for one Arrow IPC EncapsulatedMessage.
+@derive(Copy, Eq, Show)
+pub struct IpcEnvelope {
+    pub header_kind: MessageHeaderKind
+    pub meta_start: u64
+    pub meta_end: u64
+    pub header_table_pos: u64
+    pub body_start: u64
+    pub body_end: u64
+    pub next_pos: u64
+}
+
+/// Validated FlatBuffers table header and bounds.
+@derive(Copy, Eq, Show)
+pub struct FbTable {
+    pub pos: u64
+    pub vtable_pos: u64
+    pub vtable_len: u64
+    pub table_len: u64
+}
+
+priv fn fb_u16(buf: [u8], at: u64) -> u16 fails { ArrowError } {
+    if at > buf.len || buf.len - at < 2u64 {
+        fail ArrowError.MalformedFlatbuf { context: "u16 out of bounds" }
+    }
+    std.bytes.load_u16_le(buf, at)
+}
+
+priv fn fb_i16(buf: [u8], at: u64) -> i16 fails { ArrowError } {
+    if at > buf.len || buf.len - at < 2u64 {
+        fail ArrowError.MalformedFlatbuf { context: "i16 out of bounds" }
+    }
+    std.bytes.load_i16_le(buf, at)
+}
+
+priv fn fb_u32(buf: [u8], at: u64) -> u32 fails { ArrowError } {
+    if at > buf.len || buf.len - at < 4u64 {
+        fail ArrowError.MalformedFlatbuf { context: "u32 out of bounds" }
+    }
+    std.bytes.load_u32_le(buf, at)
+}
+
+priv fn fb_i32(buf: [u8], at: u64) -> i32 fails { ArrowError } {
+    if at > buf.len || buf.len - at < 4u64 {
+        fail ArrowError.MalformedFlatbuf { context: "i32 out of bounds" }
+    }
+    std.bytes.load_i32_le(buf, at)
+}
+
+priv fn fb_i64(buf: [u8], at: u64) -> i64 fails { ArrowError } {
+    if at > buf.len || buf.len - at < 8u64 {
+        fail ArrowError.MalformedFlatbuf { context: "i64 out of bounds" }
+    }
+    std.bytes.load_i64_le(buf, at)
+}
+
+/// Opens a FlatBuffers table at `table_pos`, validating its vtable pointer and bounds.
+pub fn fb_open_table(buf: [u8], table_pos: u64) -> FbTable fails { ArrowError } {
+    let soff = fb_i32(buf, table_pos)?
+    let vtable_pos: u64 = if soff >= 0i32 {
+        let back = soff.to_u64()
+        if back > table_pos {
+            fail ArrowError.MalformedFlatbuf { context: "vtable before buffer start" }
+        }
+        table_pos - back
+    } else {
+        // Compute `-soff` in i64 so `i32::MIN` never overflows.
+        let fwd = (0i64 - soff.to_i64()).to_u64()
+        if fwd > buf.len - table_pos {
+            fail ArrowError.MalformedFlatbuf { context: "vtable past buffer end" }
+        }
+        table_pos + fwd
+    }
+    if vtable_pos > buf.len || buf.len - vtable_pos < 4u64 {
+        fail ArrowError.MalformedFlatbuf { context: "vtable header out of bounds" }
+    }
+    let vtable_len = fb_u16(buf, vtable_pos)?.to_u64()
+    let table_len = fb_u16(buf, vtable_pos + 2u64)?.to_u64()
+    if vtable_len < 4u64 || (vtable_len % 2u64) != 0u64 || vtable_len > buf.len - vtable_pos {
+        fail ArrowError.MalformedFlatbuf { context: "invalid vtable length" }
+    }
+    if table_len < 4u64 || table_len > buf.len - table_pos {
+        fail ArrowError.MalformedFlatbuf { context: "invalid table length" }
+    }
+    FbTable { pos: table_pos, vtable_pos, vtable_len, table_len }
+}
+
+/// Opens the root table of a FlatBuffers buffer.
+pub fn fb_root_table(buf: [u8]) -> FbTable fails { ArrowError } {
+    let root = fb_u32(buf, 0u64)?.to_u64()
+    fb_open_table(buf, root)?
+}
+
+/// Resolves a vtable field slot (`voffset` is 4, 6, 8, ...) into a buffer position.
+pub fn fb_field_pos(buf: [u8], t: FbTable, voffset: u64) -> Option<u64> fails { ArrowError } {
+    if voffset + 2u64 > t.vtable_len {
+        return .None
+    }
+    let rel = fb_u16(buf, t.vtable_pos + voffset)?.to_u64()
+    if rel == 0u64 {
+        return .None
+    }
+    if rel >= t.table_len {
+        fail ArrowError.MalformedFlatbuf { context: "field offset outside table" }
+    }
+    .Some(t.pos + rel)
+}
+
+priv fn fb_follow_uoffset(buf: [u8], at: u64) -> u64 fails { ArrowError } {
+    let rel = fb_u32(buf, at)?.to_u64()
+    if rel == 0u64 || rel > buf.len - at {
+        fail ArrowError.MalformedFlatbuf { context: "indirect offset out of bounds" }
+    }
+    at + rel
+}
+
+priv fn fb_field_u8(buf: [u8], t: FbTable, voffset: u64, default_val: u8) -> u8 fails { ArrowError } {
+    match fb_field_pos(buf, t, voffset)? {
+        .Some(p) => {
+            if p >= buf.len {
+                fail ArrowError.MalformedFlatbuf { context: "u8 out of bounds" }
+            }
+            buf[p]
+        }
+        .None => default_val
+    }
+}
+
+priv fn fb_field_bool(buf: [u8], t: FbTable, voffset: u64, default_val: bool) -> bool fails { ArrowError } {
+    fb_field_u8(buf, t, voffset, if default_val { 1u8 } else { 0u8 })? != 0u8
+}
+
+priv fn fb_field_i16(buf: [u8], t: FbTable, voffset: u64, default_val: i16) -> i16 fails { ArrowError } {
+    match fb_field_pos(buf, t, voffset)? {
+        .Some(p) => fb_i16(buf, p)?
+        .None => default_val
+    }
+}
+
+priv fn fb_field_i32(buf: [u8], t: FbTable, voffset: u64, default_val: i32) -> i32 fails { ArrowError } {
+    match fb_field_pos(buf, t, voffset)? {
+        .Some(p) => fb_i32(buf, p)?
+        .None => default_val
+    }
+}
+
+priv fn fb_field_i64(buf: [u8], t: FbTable, voffset: u64, default_val: i64) -> i64 fails { ArrowError } {
+    match fb_field_pos(buf, t, voffset)? {
+        .Some(p) => fb_i64(buf, p)?
+        .None => default_val
+    }
+}
+
+priv fn fb_field_table(buf: [u8], t: FbTable, voffset: u64) -> Option<FbTable> fails { ArrowError } {
+    let .Some(p) = fb_field_pos(buf, t, voffset)? else {
+        return .None
+    }
+    let target = fb_follow_uoffset(buf, p)?
+    .Some(fb_open_table(buf, target)?)
+}
+
+priv fn fb_field_string(buf: [u8], t: FbTable, voffset: u64) -> str fails { ArrowError } {
+    let .Some(p) = fb_field_pos(buf, t, voffset)? else {
+        return ""
+    }
+    let vec_pos = fb_follow_uoffset(buf, p)?
+    let n = fb_u32(buf, vec_pos)?.to_u64()
+    let data_start = vec_pos + 4u64
+    if n > buf.len - data_start {
+        fail ArrowError.MalformedFlatbuf { context: "string length out of bounds" }
+    }
+    std.bytes.to_str(buf[data_start..(data_start + n)]) catch {
+        _ => fail ArrowError.InvalidUtf8 { context: "invalid UTF-8 in FlatBuffers schema string" }
+    }
+}
+
+/// Returns `(vec_data_start, elem_count)` for a FlatBuffers vector field.
+priv fn fb_field_vector(buf: [u8], t: FbTable, voffset: u64) -> Option<(u64, u64)> fails { ArrowError } {
+    let .Some(p) = fb_field_pos(buf, t, voffset)? else {
+        return .None
+    }
+    let vec_pos = fb_follow_uoffset(buf, p)?
+    let count = fb_u32(buf, vec_pos)?.to_u64()
+    .Some((vec_pos + 4u64, count))
+}
+
+/// Parses the next Arrow IPC EncapsulatedMessage starting at `pos`.
+/// Returns `.None` on End-Of-Stream (`0` or `0xFFFFFFFF 0`).
+pub fn parse_ipc_envelope(
+    wire: [u8],
+    pos: u64,
+    limits: ReadLimits,
+) -> Option<IpcEnvelope> fails { ArrowError } {
+    if pos >= wire.len {
+        return .None
+    }
+    if wire.len - pos < 4u64 {
+        fail ArrowError.Truncated { context: "truncated IPC message continuation/length" }
+    }
+    let first = std.bytes.load_u32_le(wire, pos)
+    let cur = pos + 4u64
+    if first == 0u32 {
+        return .None
+    }
+    let meta_len: u64 = if first == IPC_CONTINUATION_TOKEN {
+        if wire.len - cur < 4u64 {
+            fail ArrowError.Truncated { context: "truncated IPC metadata length" }
+        }
+        let m = std.bytes.load_u32_le(wire, cur)
+        cur += 4u64
+        if m == 0u32 {
+            return .None
+        }
+        m.to_u64()
+    } else {
+        // Legacy pre-0.15 IPC framing without continuation token.
+        first.to_u64()
+    }
+    if meta_len < 4u64 {
+        fail ArrowError.MalformedFlatbuf { context: "IPC metadata length < 4" }
+    }
+    if meta_len > limits.max_metadata_bytes() {
+        fail ArrowError.LimitExceeded { context: "IPC metadata exceeds max_metadata_bytes" }
+    }
+    if meta_len > wire.len - cur {
+        fail ArrowError.Truncated { context: "truncated IPC metadata bytes" }
+    }
+    let meta_start = cur
+    let meta_end = cur + meta_len
+    let meta: [u8] = wire[meta_start..meta_end]
+    let msg_tbl = fb_root_table(meta)?
+    let hdr_type = fb_field_u8(meta, msg_tbl, 6u64, 0u8)?
+    let header_kind = match hdr_type {
+        1u8 => MessageHeaderKind.Schema
+        2u8 => MessageHeaderKind.DictionaryBatch
+        3u8 => MessageHeaderKind.RecordBatch
+        _ => fail ArrowError.UnsupportedType { context: "unsupported IPC MessageHeader kind $hdr_type" }
+    }
+    let .Some(hdr_tbl) = fb_field_table(meta, msg_tbl, 8u64)? else {
+        fail ArrowError.MalformedFlatbuf { context: "missing IPC Message.header table" }
+    }
+    let body_len_i64 = fb_field_i64(meta, msg_tbl, 10u64, 0i64)?
+    if body_len_i64 < 0i64 {
+        fail ArrowError.MalformedFlatbuf { context: "negative IPC Message.bodyLength" }
+    }
+    let body_len = body_len_i64.to_u64()
+    if body_len > limits.max_body_bytes() {
+        fail ArrowError.LimitExceeded { context: "IPC Message.bodyLength exceeds limit" }
+    }
+    if body_len > wire.len - meta_end {
+        fail ArrowError.Truncated { context: "truncated IPC message body" }
+    }
+    let body_start = meta_end
+    let body_end = body_start + body_len
+    .Some(IpcEnvelope {
+        header_kind
+        meta_start
+        meta_end
+        header_table_pos: hdr_tbl.pos
+        body_start
+        body_end
+        next_pos: body_end
+    })
+}

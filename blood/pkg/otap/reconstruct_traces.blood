@@ -1,0 +1,414 @@
+namespace otap
+
+// Relational OTAP Trace reconstruction:
+// `SPANS` + `RESOURCE_ATTRS` + `SCOPE_ATTRS` + `SPAN_ATTRS` + `SPAN_EVENTS` +
+// `SPAN_EVENT_ATTRS` + `SPAN_LINKS` + `SPAN_LINK_ATTRS` -> `linear redaction.UnredactedTraces`.
+
+priv struct DecodedEvent {
+    priv name: str
+    priv time_unix_nano: ids.TimestampNs
+    priv attrs: redaction.RawMap
+    priv dropped_attributes_count: u32
+}
+
+priv struct DecodedLink {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv attrs: redaction.RawMap
+    priv dropped_attributes_count: u32
+    priv flags: u32
+}
+
+priv fn ts_from_opt_i64(v: Option<i64>) -> ids.TimestampNs {
+    match v {
+        .Some(raw) => if raw <= 0i64 { ids.TimestampNs.zero() } else { ids.TimestampNs.from_u64(raw.to_u64()) }
+        .None => ids.TimestampNs.zero()
+    }
+}
+
+priv fn add_duration_ns(start: ids.TimestampNs, dur_opt: Option<i64>) -> ids.TimestampNs {
+    let s = start.as_u64()
+    let .Some(dur) = dur_opt else { return start }
+    if dur >= 0i64 {
+        let d = dur.to_u64()
+        if d > std.u64.MAX - s {
+            ids.TimestampNs.from_u64(std.u64.MAX)
+        } else {
+            ids.TimestampNs.from_u64(s + d)
+        }
+    } else {
+        // Compute `-dur` safely without overflowing `i64::MIN`.
+        let neg: u64 = if dur == std.i64.MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (0i64 - dur).to_u64()
+        }
+        if neg >= s {
+            ids.TimestampNs.zero()
+        } else {
+            ids.TimestampNs.from_u64(s - neg)
+        }
+    }
+}
+
+priv fn opt_col_str(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    col_name: str,
+    row: u64,
+) -> str fails { Error } {
+    let .Some(c) = rb.column_by_name(col_name) else { return "" }
+    (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
+}
+
+priv fn opt_col_u32(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    col_name: str,
+    row: u64,
+) -> u32 fails { Error } {
+    let .Some(c) = rb.column_by_name(col_name) else { return 0u32 }
+    (c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u32
+}
+
+priv fn opt_col_i32(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    col_name: str,
+    row: u64,
+) -> i32 fails { Error } {
+    let .Some(c) = rb.column_by_name(col_name) else { return 0i32 }
+    (c.i32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0i32
+}
+
+priv fn opt_col_i64(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    col_name: str,
+    row: u64,
+) -> Option<i64> fails { Error } {
+    let .Some(c) = rb.column_by_name(col_name) else { return .None }
+    c.i64_at(dicts, row) catch { e => fail Error.Arrow { err: e } }
+}
+
+priv fn opt_col_bytes(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    col_name: str,
+    row: u64,
+) -> Option<Vec<u8>> fails { Error } {
+    let .Some(c) = rb.column_by_name(col_name) else { return .None }
+    c.bytes_at(dicts, row) catch { e => fail Error.Arrow { err: e } }
+}
+
+priv fn load_span_events(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    mut event_attrs: AttrStoreU32,
+    mut tr: redaction.BudgetTracker,
+) -> Map<u16, Vec<DecodedEvent>> fails { Error } {
+    let by_span = Map.new<u16, Vec<DecodedEvent>>()
+    let pid_dec = EventParentIdDecoder.new()
+    let c_id = rb.column_by_name("id")
+    let c_pid = rb.column_by_name("parent_id")
+    let c_name = rb.column_by_name("name")
+    let c_time = rb.column_by_name("time_unix_nano")
+    let c_dac = rb.column_by_name("dropped_attributes_count")
+    for row in 0u64..rb.num_rows() {
+        tr.charge_item() catch { e => fail cbor_budget_err(e) }
+        tr.charge_node() catch { e => fail cbor_budget_err(e) }
+        let ev_id_opt: Option<u32> = match c_id {
+            .Some(c) => c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }
+            .None => .None
+        }
+        let name = match c_name {
+            .Some(c) => (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
+            .None => ""
+        }
+        let raw_pid = match c_pid {
+            .Some(c) => (c.u16_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u16
+            .None => 0u16
+        }
+        let span_id = pid_dec.decode(raw_pid, name)?
+        let ts_opt: Option<i64> = match c_time {
+            .Some(c) => c.i64_at(dicts, row) catch { e => fail Error.Arrow { err: e } }
+            .None => .None
+        }
+        let dac = match c_dac {
+            .Some(c) => (c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u32
+            .None => 0u32
+        }
+        let attrs = match ev_id_opt {
+            .Some(delta) => event_attrs.raw_map_by_delta_id(delta)?
+            .None => redaction.RawMap.empty()
+        }
+        let list = match by_span.remove(span_id) {
+            .Some(ex) => move ex
+            .None => []
+        }
+        list.push(DecodedEvent {
+            name: move name
+            time_unix_nano: ts_from_opt_i64(ts_opt)
+            attrs: move attrs
+            dropped_attributes_count: dac
+        })
+        by_span.insert(span_id, move list)
+    }
+    by_span
+}
+
+priv fn load_span_links(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    mut link_attrs: AttrStoreU32,
+    mut tr: redaction.BudgetTracker,
+) -> Map<u16, Vec<DecodedLink>> fails { Error } {
+    let by_span = Map.new<u16, Vec<DecodedLink>>()
+    let pid_dec = LinkParentIdDecoder.new()
+    let c_id = rb.column_by_name("id")
+    let c_pid = rb.column_by_name("parent_id")
+    let c_tid = rb.column_by_name("trace_id")
+    let c_sid = rb.column_by_name("span_id")
+    let c_ts = rb.column_by_name("trace_state")
+    let c_dac = rb.column_by_name("dropped_attributes_count")
+    let c_flags = rb.column_by_name("flags")
+    for row in 0u64..rb.num_rows() {
+        tr.charge_item() catch { e => fail cbor_budget_err(e) }
+        tr.charge_node() catch { e => fail cbor_budget_err(e) }
+        let lk_id_opt: Option<u32> = match c_id {
+            .Some(c) => c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }
+            .None => .None
+        }
+        let raw_tid = match c_tid {
+            .Some(c) => (c.bytes_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? []
+            .None => []
+        }
+        let raw_pid = match c_pid {
+            .Some(c) => (c.u16_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u16
+            .None => 0u16
+        }
+        let span_id_key = pid_dec.decode(raw_pid, raw_tid.view_of())?
+        let raw_sid = match c_sid {
+            .Some(c) => (c.bytes_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? []
+            .None => []
+        }
+        let tid = ids.TraceId.from_optional_bytes(raw_tid.view_of()) catch {
+            _ => fail Error.SchemaViolation { message: "invalid link trace_id length" }
+        }
+        let sid = ids.SpanId.from_optional_bytes(raw_sid.view_of()) catch {
+            _ => fail Error.SchemaViolation { message: "invalid link span_id length" }
+        }
+        let trace_state = match c_ts {
+            .Some(c) => (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
+            .None => ""
+        }
+        let dac = match c_dac {
+            .Some(c) => (c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u32
+            .None => 0u32
+        }
+        let flags = match c_flags {
+            .Some(c) => (c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u32
+            .None => 0u32
+        }
+        let attrs = match lk_id_opt {
+            .Some(delta) => link_attrs.raw_map_by_delta_id(delta)?
+            .None => redaction.RawMap.empty()
+        }
+        let list = match by_span.remove(span_id_key) {
+            .Some(ex) => move ex
+            .None => []
+        }
+        list.push(DecodedLink {
+            trace_id: tid
+            span_id: sid
+            trace_state: move trace_state
+            attrs: move attrs
+            dropped_attributes_count: dac
+            flags
+        })
+        by_span.insert(span_id_key, move list)
+    }
+    by_span
+}
+
+priv fn read_span_status(
+    rb: arrow_ipc_read.RecordBatch,
+    dicts: arrow_ipc_read.DictionaryStore,
+    row: u64,
+) -> (i32, str) fails { Error } {
+    let .Some(st_col) = rb.column_by_name("status") else {
+        return (0i32, "")
+    }
+    if !st_col.is_valid(dicts, row) {
+        return (0i32, "")
+    }
+    let code: i32 = match st_col.struct_field_index("code") {
+        .Some(idx) => match st_col.struct_field_at(idx) {
+            .Some(c) => (c.i32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0i32
+            .None => 0i32
+        }
+        .None => 0i32
+    }
+    let msg: str = match st_col.struct_field_index("status_message") {
+        .Some(idx) => match st_col.struct_field_at(idx) {
+            .Some(c) => (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
+            .None => ""
+        }
+        .None => ""
+    }
+    (code, move msg)
+}
+
+/// Decoded trace tables grouped for one `BatchArrowRecords`.
+pub struct TraceTables {
+    pub spans: Option<(arrow_ipc_read.RecordBatch, arrow_ipc_read.DictionaryStore)>
+    pub res_attrs: AttrStoreU16
+    pub scope_attrs: AttrStoreU16
+    pub span_attrs: AttrStoreU16
+    pub events_by_span: Map<u16, Vec<DecodedEvent>>
+    pub links_by_span: Map<u16, Vec<DecodedLink>>
+}
+
+/// Reconstructs relational OTAP trace tables into a linear `redaction.UnredactedTraces` batch.
+/// Returns `(batch, rejected_malformed_spans)`.
+pub fn reconstruct_traces(
+    spans_rb: arrow_ipc_read.RecordBatch,
+    spans_dicts: arrow_ipc_read.DictionaryStore,
+    res_attrs: AttrStoreU16,
+    scope_attrs: AttrStoreU16,
+    span_attrs: AttrStoreU16,
+    mut events_by_span: Map<u16, Vec<DecodedEvent>>,
+    mut links_by_span: Map<u16, Vec<DecodedLink>>,
+    budget: redaction.IngestBudget,
+) -> (redaction.UnredactedTraces, u64) fails { Error } {
+    let batch_b = redaction.TraceBatchBuilder.with_budget(budget)
+    let rejected: u64 = 0u64
+
+    let res_delta = DeltaU16.new()
+    let scope_delta = DeltaU16.new()
+    let span_delta = DeltaU16.new()
+    let prev_res_id: Option<u16> = .None
+    let prev_scope_id: Option<u16> = .None
+
+    let cur_rs: Option<redaction.RawResourceSpansBuilder> = .None
+    let cur_ss: Option<redaction.RawScopeSpansBuilder> = .None
+
+    let c_id = spans_rb.column_by_name("id")
+    for row in 0u64..spans_rb.num_rows() {
+        let res_row = read_resource_row(spans_rb, spans_dicts, row)?
+        let res_id = res_delta.next(res_row.delta_id ?? 0u16, "spans.resource.id")?
+        if prev_res_id != .Some(res_id) {
+            if std.mem.replace(mut cur_ss, .None) is .Some(ss_b) {
+                if std.mem.replace(mut cur_rs, .None) is .Some(rs_b) {
+                    rs_b.push_scope_spans(ss_b.build())
+                    cur_rs = .Some(move rs_b)
+                }
+            }
+            if std.mem.replace(mut cur_rs, .None) is .Some(rs_b) {
+                batch_b.try_push_resource_spans(rs_b.build()) catch { e => fail cbor_budget_err(e) }
+            }
+            prev_res_id = .Some(res_id)
+            prev_scope_id = .None
+            let rattrs = match res_row.delta_id {
+                .Some(_) => res_attrs.raw_map_by_id(res_id)
+                .None => redaction.RawMap.empty()
+            }
+            let r = redaction.RawResource.new(move rattrs, res_row.dropped_attributes_count)
+            cur_rs = .Some(redaction.RawResourceSpansBuilder.new(move r, res_row.schema_url))
+        }
+
+        let sc_row = read_scope_row(spans_rb, spans_dicts, row)?
+        let scope_id = scope_delta.next(sc_row.delta_id ?? 0u16, "spans.scope.id")?
+        if prev_scope_id != .Some(scope_id) {
+            if std.mem.replace(mut cur_ss, .None) is .Some(ss_b) {
+                if std.mem.replace(mut cur_rs, .None) is .Some(rs_b) {
+                    rs_b.push_scope_spans(ss_b.build())
+                    cur_rs = .Some(move rs_b)
+                }
+            }
+            prev_scope_id = .Some(scope_id)
+            let sattrs = match sc_row.delta_id {
+                .Some(_) => scope_attrs.raw_map_by_id(scope_id)
+                .None => redaction.RawMap.empty()
+            }
+            let sc = redaction.RawScope.new(sc_row.name, sc_row.version, move sattrs, sc_row.dropped_attributes_count)
+            let scope_schema_url = opt_col_str(spans_rb, spans_dicts, "schema_url", row)?
+            cur_ss = .Some(redaction.RawScopeSpansBuilder.new(move sc, scope_schema_url))
+        }
+
+        let span_delta_opt: Option<u16> = match c_id {
+            .Some(c) => c.u16_at(spans_dicts, row) catch { e => fail Error.Arrow { err: e } }
+            .None => .None
+        }
+        let span_id_num: Option<u16> = match span_delta_opt {
+            .Some(d) => .Some(span_delta.next(d, "spans.id")?)
+            .None => .None
+        }
+
+        let raw_tid = opt_col_bytes(spans_rb, spans_dicts, "trace_id", row)? ?? []
+        let raw_sid = opt_col_bytes(spans_rb, spans_dicts, "span_id", row)? ?? []
+        let raw_psid = opt_col_bytes(spans_rb, spans_dicts, "parent_span_id", row)? ?? []
+        let tid_res = try { ids.TraceId.from_bytes(raw_tid.view_of())? }
+        let sid_res = try { ids.SpanId.from_bytes(raw_sid.view_of())? }
+        let psid_res = try { ids.SpanId.from_optional_bytes(raw_psid.view_of())? }
+        let (.Ok(tid), .Ok(sid), .Ok(psid)) = (tid_res, sid_res, psid_res) else {
+            rejected += 1u64
+            continue
+        }
+
+        let name = opt_col_str(spans_rb, spans_dicts, "name", row)?
+        let sb = redaction.RawSpanBuilder.new(name)
+        sb.set_trace_id(.Some(tid))
+        sb.set_span_id(.Some(sid))
+        sb.set_parent_span_id(psid)
+        sb.set_trace_state(opt_col_str(spans_rb, spans_dicts, "trace_state", row)?)
+        sb.set_kind(opt_col_i32(spans_rb, spans_dicts, "kind", row)?)
+        let start_ts = ts_from_opt_i64(opt_col_i64(spans_rb, spans_dicts, "start_time_unix_nano", row)?)
+        let end_ts = add_duration_ns(start_ts, opt_col_i64(spans_rb, spans_dicts, "duration_time_unix_nano", row)?)
+        sb.set_times(start_ts, end_ts)
+        sb.set_dropped_attributes_count(opt_col_u32(spans_rb, spans_dicts, "dropped_attributes_count", row)?)
+        sb.set_dropped_events_count(opt_col_u32(spans_rb, spans_dicts, "dropped_events_count", row)?)
+        sb.set_dropped_links_count(opt_col_u32(spans_rb, spans_dicts, "dropped_links_count", row)?)
+        sb.set_flags(opt_col_u32(spans_rb, spans_dicts, "flags", row)?)
+        let (st_code, st_msg) = read_span_status(spans_rb, spans_dicts, row)?
+        sb.set_status(st_code, st_msg)
+
+        if span_id_num is .Some(num_id) {
+            sb.with_attributes(span_attrs.raw_map_by_id(num_id))
+            if events_by_span.remove(num_id) is .Some(evs) {
+                for ev in move evs {
+                    let eb = redaction.RawEventBuilder.new(ev.name, ev.time_unix_nano)
+                    eb.with_attributes(move ev.attrs)
+                    eb.set_dropped_attributes_count(ev.dropped_attributes_count)
+                    sb.push_event(eb.build())
+                }
+            }
+            if links_by_span.remove(num_id) is .Some(lks) {
+                for lk in move lks {
+                    let lb = redaction.RawLinkBuilder.new(lk.trace_id, lk.span_id)
+                    lb.set_trace_state(lk.trace_state)
+                    lb.with_attributes(move lk.attrs)
+                    lb.set_dropped_attributes_count(lk.dropped_attributes_count)
+                    lb.set_flags(lk.flags)
+                    sb.push_link(lb.build())
+                }
+            }
+        }
+        if std.mem.replace(mut cur_ss, .None) is .Some(ss_b) {
+            ss_b.push_span(sb.build())
+            cur_ss = .Some(move ss_b)
+        }
+    }
+
+    if std.mem.replace(mut cur_ss, .None) is .Some(ss_b) {
+        if std.mem.replace(mut cur_rs, .None) is .Some(rs_b) {
+            rs_b.push_scope_spans(ss_b.build())
+            cur_rs = .Some(move rs_b)
+        }
+    }
+    if std.mem.replace(mut cur_rs, .None) is .Some(rs_b) {
+        batch_b.try_push_resource_spans(rs_b.build()) catch { e => fail cbor_budget_err(e) }
+    }
+    (batch_b.build(), rejected)
+}

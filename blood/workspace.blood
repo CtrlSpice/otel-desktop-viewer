@@ -16,6 +16,8 @@ Workspace {
         "pkg/query"
         "pkg/mcp_server"
         "pkg/coalescer"
+        "pkg/arrow_ipc_read"
+        "pkg/otap"
         "pkg/receiver_otlp_http"
         "pkg/receiver_otlp_grpc"
         "pkg/read_state"

@@ -1,0 +1,136 @@
+namespace arrow_ipc_read
+
+// Property tests (`pkg/verify`) and tape fuzzers proving zero panics, OOB accesses,
+// or unbounded allocations across arbitrary untrusted Arrow IPC inputs.
+
+test "verify properties for Arrow IPC limits, zstd body decompression, and dictionary deltas" {
+    verify.property(.{ name: "zstd_ipc_buffer_roundtrip_and_bounds", seed: 7101, trials: 100 }) { mut t: std.Tape =>
+        let payload = t.bytes(256)
+        let comp = std.compress.zstd.compress(payload.view_of())
+        let wire: Vec<u8> = []
+        push_u64_le(mut wire, payload.len())
+        wire.push_bytes(comp.view_of())
+        let got = match (try { decompress_ipc_buffer(wire.view_of(), BodyCompressionCodec.Zstd, 512u64)? }) {
+            .Ok(v) => move v
+            .Err(_) => return false
+        }
+        if got.len() != payload.len() {
+            return false
+        }
+        for i in 0u64..payload.len() {
+            if got[i] != payload[i] {
+                return false
+            }
+        }
+        if payload.len() > 1u64 {
+            let too_small = try {
+                decompress_ipc_buffer(wire.view_of(), BodyCompressionCodec.Zstd, payload.len() - 1u64)?
+            }
+            if !(too_small is .Err(ArrowError.LimitExceeded { .. })) {
+                return false
+            }
+        }
+        true
+    }
+
+    verify.property(.{ name: "delta_dictionary_concat_preserves_all_entries", seed: 7102, trials: 80 }) { mut t: std.Tape =>
+        let n1 = t.uint_span(1u64, 6u64)
+        let n2 = t.uint_span(1u64, 6u64)
+        let a: Vec<str> = []
+        let b: Vec<str> = []
+        for _ in 0u64..n1 {
+            a.push(t.ascii(16))
+        }
+        for _ in 0u64..n2 {
+            b.push(t.ascii(16))
+        }
+        let reader = StreamReader.new(ReadLimits.default())
+        let w1: Vec<u8> = []
+        w1.push_bytes(build_sample_schema_ipc().view_of())
+        w1.push_bytes(build_utf8_dict_batch_ipc(7i64, false, a.view_of()).view_of())
+        w1.push_bytes(build_sample_rb_ipc([1i64], [0u16], false).view_of())
+        if (try { reader.read_batch(w1.view_of())? }) is .Err(_) {
+            return false
+        }
+
+        let w2: Vec<u8> = []
+        w2.push_bytes(build_utf8_dict_batch_ipc(7i64, true, b.view_of()).view_of())
+        let idxs: Vec<u16> = []
+        let ids_v: Vec<i64> = []
+        for i in 0u64..(n1 + n2) {
+            idxs.push(i.to_u16())
+            ids_v.push(i.to_i64())
+        }
+        w2.push_bytes(build_sample_rb_ipc(ids_v.view_of(), idxs.view_of(), true).view_of())
+        let b2 = match (try { reader.read_batch(w2.view_of())? }) {
+            .Ok(rb) => move rb
+            .Err(_) => return false
+        }
+        let .Some(c1) = b2.column(1u64) else { return false }
+        for i in 0u64..n1 {
+            let got = match (try { c1.str_at(reader.dicts(), i)? }) {
+                .Ok(v) => move v
+                .Err(_) => return false
+            }
+            if got != .Some(a[i].clone()) {
+                return false
+            }
+        }
+        for j in 0u64..n2 {
+            let got = match (try { c1.str_at(reader.dicts(), n1 + j)? }) {
+                .Ok(v) => move v
+                .Err(_) => return false
+            }
+            if got != .Some(b[j].clone()) {
+                return false
+            }
+        }
+        true
+    }
+
+    // Cyclic/nested dictionary insertion is rejected and leaves store accounting clean.
+    let ds = DictionaryStore.new(4u64, 1024u64)
+    let nested = Column.Dict {
+        dict_id: 1i64
+        index_type: DictIndexType.UInt16
+        validity: Validity.AllValid { len: 1u64 }
+        indices: [0u8, 0u8]
+        len: 1u64
+    }
+    let cyc = try { ds.apply(1i64, false, move nested)? }
+    assert cyc is .Err(ArrowError.InvalidDictionary { .. })
+    assert ds.len() == 0u64
+    assert ds.total_bytes() == 0u64
+}
+
+test "fuzz Arrow IPC StreamReader, FlatBuffers tables, and LZ4/Zstd decompression from VM tape" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(512)
+    let limits = ReadLimits.new(1024u64, 4096u64, 64u64, 32u64, 64u64, 2048u64, 8u64, 6u64)?
+
+    let _fb = try { fb_root_table(raw.view_of())? }
+
+    let r = StreamReader.new(limits)
+    let _rb = try { r.read_batch(raw.view_of())? }
+
+    let z = try { decompress_ipc_buffer(raw.view_of(), BodyCompressionCodec.Zstd, 2048u64)? }
+    if z is .Ok(out) {
+        assert out.len() <= 2048u64
+    }
+    let l = try { decompress_ipc_buffer(raw.view_of(), BodyCompressionCodec.Lz4Frame, 2048u64)? }
+    if l is .Ok(out) {
+        assert out.len() <= 2048u64
+    }
+
+    // Mutated valid schema + dictionary + batch wire bytes must never trap or exceed caps.
+    if !raw.is_empty() {
+        let valid: Vec<u8> = []
+        valid.push_bytes(build_sample_schema_ipc().view_of())
+        valid.push_bytes(build_utf8_dict_batch_ipc(7i64, false, ["k1", "k2"]).view_of())
+        valid.push_bytes(build_sample_rb_ipc([1i64, 2i64], [0u16, 1u16], false).view_of())
+        let flip_idx = raw[0u64].to_u64() % valid.len()
+        let xor_mask = if raw.len() > 1u64 { raw[1u64] } else { 0xFFu8 }
+        valid[flip_idx] = valid[flip_idx] ^ xor_mask
+        let r2 = StreamReader.new(limits)
+        let _mut_res = try { r2.read_batch(valid.view_of())? }
+    }
+}

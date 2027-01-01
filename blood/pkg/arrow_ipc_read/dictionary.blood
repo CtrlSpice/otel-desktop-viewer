@@ -1,0 +1,299 @@
+namespace arrow_ipc_read
+
+// Bounded Apache Arrow IPC dictionary store supporting both replacement and
+// delta (`is_delta = true`) `DictionaryBatch` updates across stream batches.
+
+/// Sealed dictionary registry keyed by Arrow `dictionary_id`.
+/// Private fields prevent external callers from bypassing `max_dicts` or `max_bytes`.
+@derive(Eq, Show)
+pub struct DictionaryStore {
+    priv entries: Map<i64, Column>
+    priv total_bytes: u64
+    priv max_bytes: u64
+    priv max_dicts: u64
+}
+
+pub fn DictionaryStore.new(max_dicts: u64, max_bytes: u64) -> DictionaryStore {
+    DictionaryStore {
+        entries: Map.new<i64, Column>()
+        total_bytes: 0u64
+        max_bytes
+        max_dicts
+    }
+}
+
+pub fn DictionaryStore.len(s: DictionaryStore) -> u64 { s.entries.len() }
+pub fn DictionaryStore.total_bytes(s: DictionaryStore) -> u64 { s.total_bytes }
+pub fn DictionaryStore.max_bytes(s: DictionaryStore) -> u64 { s.max_bytes }
+pub fn DictionaryStore.max_dicts(s: DictionaryStore) -> u64 { s.max_dicts }
+
+pub fn DictionaryStore.get(s: view DictionaryStore, dict_id: i64) -> Option<view Column> from { s } {
+    s.entries.get_view(dict_id)
+}
+
+pub fn DictionaryStore.clear(mut s: DictionaryStore) {
+    s.entries = Map.new<i64, Column>()
+    s.total_bytes = 0u64
+}
+
+/// Inserts, replaces, or delta-appends a dictionary values column under `dict_id`.
+/// Rejects cyclic dictionary-of-dictionary columns and enforces `max_dicts` / `max_bytes`.
+pub fn DictionaryStore.apply(
+    mut s: DictionaryStore,
+    dict_id: i64,
+    is_delta: bool,
+    move col: Column,
+) fails { ArrowError } {
+    if col is Column.Dict { .. } {
+        fail ArrowError.InvalidDictionary { context: "cyclic/nested dictionary values are not permitted" }
+    }
+    if !is_delta {
+        let new_bytes = col.byte_size()
+        let prev_bytes: u64 = match s.entries.get_view(dict_id) {
+            .Some(prev) => prev.byte_size()
+            .None => {
+                if s.entries.len() >= s.max_dicts {
+                    fail ArrowError.LimitExceeded { context: "dictionary count exceeds max_dicts" }
+                }
+                0u64
+            }
+        }
+        let base_bytes = if s.total_bytes >= prev_bytes { s.total_bytes - prev_bytes } else { 0u64 }
+        if new_bytes > s.max_bytes || base_bytes > s.max_bytes - new_bytes {
+            fail ArrowError.LimitExceeded { context: "dictionary storage exceeds max_dict_bytes" }
+        }
+        s.entries.insert(dict_id, move col)
+        s.total_bytes = base_bytes + new_bytes
+        return
+    }
+    // Delta append requires an existing dictionary of matching type.
+    let .Some(existing) = s.entries.remove(dict_id) else {
+        fail ArrowError.InvalidDictionary { context: "delta DictionaryBatch for unknown dict_id $dict_id" }
+    }
+    let prev_bytes = existing.byte_size()
+    let base_bytes = if s.total_bytes >= prev_bytes { s.total_bytes - prev_bytes } else { 0u64 }
+    let merged = concat_dict_columns(existing, col, s.max_bytes - base_bytes) catch {
+        err => {
+            // Restore previous dictionary on failed delta so session state remains consistent.
+            s.entries.insert(dict_id, move existing)
+            fail err
+        }
+    }
+    let merged_bytes = merged.byte_size()
+    if merged_bytes > s.max_bytes || base_bytes > s.max_bytes - merged_bytes {
+        s.entries.insert(dict_id, move existing)
+        fail ArrowError.LimitExceeded { context: "delta dictionary exceeds max_dict_bytes" }
+    }
+    s.entries.insert(dict_id, move merged)
+    s.total_bytes = base_bytes + merged_bytes
+}
+
+priv fn concat_validity(a: Validity, b: Validity) -> Validity {
+    let len_a = a.len()
+    let len_b = b.len()
+    let total = len_a + len_b
+    if (a is Validity.AllValid { .. }) && (b is Validity.AllValid { .. }) {
+        return Validity.AllValid { len: total }
+    }
+    let byte_len = (total + 7u64) / 8u64
+    let bits: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    for i in 0u64..len_a {
+        if a.is_valid(i) {
+            bits[i >> 3] = bits[i >> 3] | (1u8 << (i & 7u64).to_u8())
+        }
+    }
+    for j in 0u64..len_b {
+        if b.is_valid(j) {
+            let dst = len_a + j
+            bits[dst >> 3] = bits[dst >> 3] | (1u8 << (dst & 7u64).to_u8())
+        }
+    }
+    Validity.Bitmap { bits: move bits, len: total }
+}
+
+priv fn concat_bits(a: [u8], len_a: u64, b: [u8], len_b: u64) -> Vec<u8> {
+    let total = len_a + len_b
+    let byte_len = (total + 7u64) / 8u64
+    let out: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    for i in 0u64..len_a {
+        if ((a[i >> 3] >> (i & 7u64).to_u8()) & 1u8) != 0u8 {
+            out[i >> 3] = out[i >> 3] | (1u8 << (i & 7u64).to_u8())
+        }
+    }
+    for j in 0u64..len_b {
+        if ((b[j >> 3] >> (j & 7u64).to_u8()) & 1u8) != 0u8 {
+            let dst = len_a + j
+            out[dst >> 3] = out[dst >> 3] | (1u8 << (dst & 7u64).to_u8())
+        }
+    }
+    out
+}
+
+priv fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    out.push((u & 0xFFu32).to_u8())
+    out.push(((u >> 8) & 0xFFu32).to_u8())
+    out.push(((u >> 16) & 0xFFu32).to_u8())
+    out.push(((u >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_i64_le(mut out: Vec<u8>, v: i64) {
+    let u = v.to_u64()
+    out.push((u & 0xFFu64).to_u8())
+    out.push(((u >> 8) & 0xFFu64).to_u8())
+    out.push(((u >> 16) & 0xFFu64).to_u8())
+    out.push(((u >> 24) & 0xFFu64).to_u8())
+    out.push(((u >> 32) & 0xFFu64).to_u8())
+    out.push(((u >> 40) & 0xFFu64).to_u8())
+    out.push(((u >> 48) & 0xFFu64).to_u8())
+    out.push(((u >> 56) & 0xFFu64).to_u8())
+}
+
+priv fn concat_varbytes(
+    is_utf8: bool,
+    is_large: bool,
+    va: Validity,
+    oa: [u8],
+    da: [u8],
+    la: u64,
+    vb: Validity,
+    ob: [u8],
+    db: [u8],
+    lb: u64,
+    max_bytes: u64,
+) -> Column fails { ArrowError } {
+    if la == 0u64 {
+        let out_off: Vec<u8> = Vec.with_capacity_u8(ob.len)
+        if ob.len > 0u64 { out_off.push_bytes(ob) }
+        let out_data: Vec<u8> = Vec.with_capacity_u8(db.len)
+        if db.len > 0u64 { out_data.push_bytes(db) }
+        return Column.VarBytes { is_utf8, is_large, validity: vb.clone(), offsets: move out_off, data: move out_data, len: lb }
+    }
+    if lb == 0u64 {
+        let out_off: Vec<u8> = Vec.with_capacity_u8(oa.len)
+        if oa.len > 0u64 { out_off.push_bytes(oa) }
+        let out_data: Vec<u8> = Vec.with_capacity_u8(da.len)
+        if da.len > 0u64 { out_data.push_bytes(da) }
+        return Column.VarBytes { is_utf8, is_large, validity: va.clone(), offsets: move out_off, data: move out_data, len: la }
+    }
+    let total_len = la + lb
+    let data_bytes = da.len + db.len
+    let off_stride: u64 = if is_large { 8u64 } else { 4u64 }
+    let off_bytes = (total_len + 1u64) * off_stride
+    if data_bytes > max_bytes || off_bytes > max_bytes - data_bytes {
+        fail ArrowError.LimitExceeded { context: "delta VarBytes dictionary exceeds max_dict_bytes" }
+    }
+    if !is_large && data_bytes > std.i32.MAX.to_u64() {
+        fail ArrowError.LimitExceeded { context: "delta 32-bit VarBytes dictionary overflows i32 offsets" }
+    }
+    let offsets: Vec<u8> = Vec.with_capacity_u8(off_bytes)
+    let base_a: u64 = if is_large {
+        std.bytes.load_i64_le(oa, 0u64).to_u64()
+    } else {
+        std.bytes.load_i32_le(oa, 0u64).to_u64()
+    }
+    let end_a: u64 = if is_large {
+        std.bytes.load_i64_le(oa, la * 8u64).to_u64()
+    } else {
+        std.bytes.load_i32_le(oa, la * 4u64).to_u64()
+    }
+    let span_a = end_a - base_a
+    let base_b: u64 = if is_large {
+        std.bytes.load_i64_le(ob, 0u64).to_u64()
+    } else {
+        std.bytes.load_i32_le(ob, 0u64).to_u64()
+    }
+    let end_b: u64 = if is_large {
+        std.bytes.load_i64_le(ob, lb * 8u64).to_u64()
+    } else {
+        std.bytes.load_i32_le(ob, lb * 4u64).to_u64()
+    }
+    let span_b = end_b - base_b
+    for i in 0u64..(la + 1u64) {
+        let cur: u64 = if is_large {
+            std.bytes.load_i64_le(oa, i * 8u64).to_u64() - base_a
+        } else {
+            std.bytes.load_i32_le(oa, i * 4u64).to_u64() - base_a
+        }
+        if is_large { push_i64_le(mut offsets, cur.to_i64()) } else { push_i32_le(mut offsets, cur.to_i32()) }
+    }
+    for j in 1u64..(lb + 1u64) {
+        let cur: u64 = if is_large {
+            span_a + (std.bytes.load_i64_le(ob, j * 8u64).to_u64() - base_b)
+        } else {
+            span_a + (std.bytes.load_i32_le(ob, j * 4u64).to_u64() - base_b)
+        }
+        if is_large { push_i64_le(mut offsets, cur.to_i64()) } else { push_i32_le(mut offsets, cur.to_i32()) }
+    }
+    let data: Vec<u8> = Vec.with_capacity_u8(span_a + span_b)
+    if span_a > 0u64 {
+        data.push_bytes(da[base_a..end_a])
+    }
+    if span_b > 0u64 {
+        data.push_bytes(db[base_b..end_b])
+    }
+    Column.VarBytes {
+        is_utf8
+        is_large
+        validity: concat_validity(va, vb)
+        offsets: move offsets
+        data: move data
+        len: total_len
+    }
+}
+
+/// Concatenates two dictionary columns of the same type for `DictionaryBatch(isDelta=true)`.
+priv fn concat_dict_columns(a: Column, b: Column, max_bytes: u64) -> Column fails { ArrowError } {
+    match (a, b) {
+        (Column.Null { len: la }, Column.Null { len: lb }) => Column.Null { len: la + lb }
+        (Column.Bool { validity: va, bits: ba, len: la }, Column.Bool { validity: vb, bits: bb, len: lb }) => {
+            Column.Bool {
+                validity: concat_validity(va, vb)
+                bits: concat_bits(ba.view_of(), la, bb.view_of(), lb)
+                len: la + lb
+            }
+        }
+        (
+            Column.Fixed { kind: ka, validity: va, data: da, len: la },
+            Column.Fixed { kind: kb, validity: vb, data: db, len: lb },
+        ) => {
+            if ka != kb {
+                fail ArrowError.InvalidDictionary { context: "delta dictionary fixed kind mismatch" }
+            }
+            let total_data = da.len() + db.len()
+            if total_data > max_bytes {
+                fail ArrowError.LimitExceeded { context: "delta Fixed dictionary exceeds max_dict_bytes" }
+            }
+            let data: Vec<u8> = Vec.with_capacity_u8(total_data)
+            if !da.is_empty() { data.push_bytes(da.view_of()) }
+            if !db.is_empty() { data.push_bytes(db.view_of()) }
+            Column.Fixed { kind: ka, validity: concat_validity(va, vb), data: move data, len: la + lb }
+        }
+        (
+            Column.FixedBinary { width: wa, validity: va, data: da, len: la },
+            Column.FixedBinary { width: wb, validity: vb, data: db, len: lb },
+        ) => {
+            if wa != wb {
+                fail ArrowError.InvalidDictionary { context: "delta FixedSizeBinary width mismatch" }
+            }
+            let total_data = da.len() + db.len()
+            if total_data > max_bytes {
+                fail ArrowError.LimitExceeded { context: "delta FixedSizeBinary dictionary exceeds max_dict_bytes" }
+            }
+            let data: Vec<u8> = Vec.with_capacity_u8(total_data)
+            if !da.is_empty() { data.push_bytes(da.view_of()) }
+            if !db.is_empty() { data.push_bytes(db.view_of()) }
+            Column.FixedBinary { width: wa, validity: concat_validity(va, vb), data: move data, len: la + lb }
+        }
+        (
+            Column.VarBytes { is_utf8: ua, is_large: lga, validity: va, offsets: oa, data: da, len: la },
+            Column.VarBytes { is_utf8: ub, is_large: lgb, validity: vb, offsets: ob, data: db, len: lb },
+        ) => {
+            if ua != ub || lga != lgb {
+                fail ArrowError.InvalidDictionary { context: "delta VarBytes dictionary kind mismatch" }
+            }
+            concat_varbytes(ua, lga, va, oa.view_of(), da.view_of(), la, vb, ob.view_of(), db.view_of(), lb, max_bytes)?
+        }
+        _ => fail ArrowError.InvalidDictionary { context: "unsupported or mismatched delta dictionary column type" }
+    }
+}

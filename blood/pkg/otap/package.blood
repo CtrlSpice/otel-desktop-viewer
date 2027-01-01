@@ -1,0 +1,15 @@
+Package {
+    name: "otap"
+    caps: []
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "signals" }
+        Dep { name: "redaction" }
+        Dep { name: "ingest" }
+        Dep { name: "arrow_ipc_read" }
+        Dep { name: "proto", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

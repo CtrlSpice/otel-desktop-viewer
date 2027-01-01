@@ -1,0 +1,503 @@
+namespace arrow_ipc_read
+
+// Immutable Arrow column representations and typed zero-copy row accessors.
+// Dictionary columns resolve lazily against `DictionaryStore` without cloning values.
+
+/// Column nullability bitmap (`AllValid` avoids storing/scanning a bitmap when `null_count == 0`).
+@derive(Eq, Show)
+pub enum Validity {
+    AllValid { len: u64 }
+    Bitmap { bits: Vec<u8>, len: u64 }
+}
+
+pub fn Validity.len(v: Validity) -> u64 {
+    match v {
+        .AllValid { len } => len
+        .Bitmap { len, .. } => len
+    }
+}
+
+pub fn Validity.byte_size(v: Validity) -> u64 {
+    match v {
+        .AllValid { .. } => 0u64
+        .Bitmap { bits, .. } => bits.len()
+    }
+}
+
+@inline
+pub fn Validity.is_valid(v: Validity, row: u64) -> bool {
+    match v {
+        .AllValid { len } => row < len
+        .Bitmap { bits, len } => {
+            if row >= len {
+                return false
+            }
+            let byte_idx = row >> 3
+            if byte_idx >= bits.len() {
+                return false
+            }
+            ((bits[byte_idx] >> (row & 7u64).to_u8()) & 1u8) != 0u8
+        }
+    }
+}
+
+/// Discriminant for fixed-width primitive columns packed in a single contiguous byte buffer.
+@derive(Copy, Eq, Hash, Show)
+pub enum FixedKind {
+    Int8
+    Int16
+    Int32
+    Int64
+    UInt8
+    UInt16
+    UInt32
+    UInt64
+    Float32
+    Float64
+    Timestamp { unit: TimeUnit }
+    Duration { unit: TimeUnit }
+}
+
+pub fn FixedKind.byte_width(k: FixedKind) -> u64 {
+    match k {
+        .Int8 | .UInt8 => 1u64
+        .Int16 | .UInt16 => 2u64
+        .Int32 | .UInt32 | .Float32 => 4u64
+        .Int64 | .UInt64 | .Float64 | .Timestamp { .. } | .Duration { .. } => 8u64
+    }
+}
+
+/// Validated Arrow column storage.
+@derive(Eq, Show)
+pub enum Column {
+    Null { len: u64 }
+    Bool { validity: Validity, bits: Vec<u8>, len: u64 }
+    Fixed { kind: FixedKind, validity: Validity, data: Vec<u8>, len: u64 }
+    FixedBinary { width: u32, validity: Validity, data: Vec<u8>, len: u64 }
+    VarBytes { is_utf8: bool, is_large: bool, validity: Validity, offsets: Vec<u8>, data: Vec<u8>, len: u64 }
+    List { is_large: bool, validity: Validity, offsets: Vec<u8>, child: Vec<Column>, len: u64 }
+    Struct { validity: Validity, field_names: Vec<str>, fields: Vec<Column>, len: u64 }
+    Map { validity: Validity, offsets: Vec<u8>, entries: Vec<Column>, len: u64 }
+    Dict { dict_id: i64, index_type: DictIndexType, validity: Validity, indices: Vec<u8>, len: u64 }
+}
+
+pub fn Column.len(c: Column) -> u64 {
+    match c {
+        .Null { len } => len
+        .Bool { len, .. } => len
+        .Fixed { len, .. } => len
+        .FixedBinary { len, .. } => len
+        .VarBytes { len, .. } => len
+        .List { len, .. } => len
+        .Struct { len, .. } => len
+        .Map { len, .. } => len
+        .Dict { len, .. } => len
+    }
+}
+
+pub fn Column.byte_size(c: Column) -> u64 {
+    match c {
+        .Null { .. } => 0u64
+        .Bool { validity, bits, .. } => validity.byte_size() + bits.len()
+        .Fixed { validity, data, .. } => validity.byte_size() + data.len()
+        .FixedBinary { validity, data, .. } => validity.byte_size() + data.len()
+        .VarBytes { validity, offsets, data, .. } => validity.byte_size() + offsets.len() + data.len()
+        .List { validity, offsets, child, .. } => {
+            let sub: u64 = if child.is_empty() { 0u64 } else { child[0].byte_size() }
+            validity.byte_size() + offsets.len() + sub
+        }
+        .Struct { validity, fields, .. } => {
+            let total = validity.byte_size()
+            for i in 0u64..fields.len() {
+                total += fields[i].byte_size()
+            }
+            total
+        }
+        .Map { validity, offsets, entries, .. } => {
+            let sub: u64 = if entries.is_empty() { 0u64 } else { entries[0].byte_size() }
+            validity.byte_size() + offsets.len() + sub
+        }
+        .Dict { validity, indices, .. } => validity.byte_size() + indices.len()
+    }
+}
+
+/// Reads a validated signed/unsigned dictionary index at `row`, returning `.None` if null.
+pub fn read_dict_index(
+    index_type: DictIndexType,
+    validity: Validity,
+    indices: [u8],
+    row: u64,
+) -> Option<u64> fails { ArrowError } {
+    if !validity.is_valid(row) {
+        return .None
+    }
+    let w = index_type.byte_width()
+    let at = row * w
+    if at > indices.len || indices.len - at < w {
+        fail ArrowError.InvalidBuffer { context: "dictionary index out of bounds" }
+    }
+    let signed_idx: i64 = match index_type {
+        .Int8 => {
+            let b = indices[at]
+            if b >= 128u8 { (b.to_i64() - 256i64) } else { b.to_i64() }
+        }
+        .Int16 => std.bytes.load_i16_le(indices, at).to_i64()
+        .Int32 => std.bytes.load_i32_le(indices, at).to_i64()
+        .Int64 => std.bytes.load_i64_le(indices, at)
+        .UInt8 => return .Some(indices[at].to_u64())
+        .UInt16 => return .Some(std.bytes.load_u16_le(indices, at).to_u64())
+        .UInt32 => return .Some(std.bytes.load_u32_le(indices, at).to_u64())
+        .UInt64 => return .Some(std.bytes.load_u64_le(indices, at))
+    }
+    if signed_idx < 0i64 {
+        fail ArrowError.InvalidDictionary { context: "negative dictionary index" }
+    }
+    .Some(signed_idx.to_u64())
+}
+
+/// Returns whether `col` at `row` is valid (accounting for dictionary indirection).
+pub fn Column.is_valid(c: Column, dicts: DictionaryStore, row: u64) -> bool {
+    match c {
+        .Null { .. } => false
+        .Bool { validity, .. } => validity.is_valid(row)
+        .Fixed { validity, .. } => validity.is_valid(row)
+        .FixedBinary { validity, .. } => validity.is_valid(row)
+        .VarBytes { validity, .. } => validity.is_valid(row)
+        .List { validity, .. } => validity.is_valid(row)
+        .Struct { validity, .. } => validity.is_valid(row)
+        .Map { validity, .. } => validity.is_valid(row)
+        .Dict { dict_id, index_type, validity, indices, .. } => {
+            let idx_res = try { read_dict_index(index_type, validity, indices.view_of(), row)? }
+            let .Ok(.Some(dict_row)) = idx_res else { return false }
+            let .Some(dcol) = dicts.get(dict_id) else { return false }
+            dcol.is_valid(dicts, dict_row)
+        }
+    }
+}
+
+priv fn scale_time_to_ns(raw: i64, unit: TimeUnit) -> i64 fails { ArrowError } {
+    let factor: i64 = match unit {
+        .Nanosecond => return raw
+        .Microsecond => 1_000i64
+        .Millisecond => 1_000_000i64
+        .Second => 1_000_000_000i64
+    }
+    if raw > std.i64.MAX / factor || raw < std.i64.MIN / factor {
+        fail ArrowError.TypeMismatch { context: "timestamp/duration nanosecond scaling overflow" }
+    }
+    raw * factor
+}
+
+priv fn fixed_i64_raw(kind: FixedKind, data: [u8], row: u64) -> i64 fails { ArrowError } {
+    let w = kind.byte_width()
+    let at = row * w
+    match kind {
+        .Int8 => {
+            let b = data[at]
+            if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+        }
+        .Int16 => std.bytes.load_i16_le(data, at).to_i64()
+        .Int32 => std.bytes.load_i32_le(data, at).to_i64()
+        .Int64 => std.bytes.load_i64_le(data, at)
+        .UInt8 => data[at].to_i64()
+        .UInt16 => std.bytes.load_u16_le(data, at).to_i64()
+        .UInt32 => std.bytes.load_u32_le(data, at).to_i64()
+        .UInt64 => {
+            let v = std.bytes.load_u64_le(data, at)
+            if v > std.i64.MAX.to_u64() {
+                fail ArrowError.TypeMismatch { context: "u64 value overflows i64" }
+            }
+            v.to_i64()
+        }
+        .Timestamp { unit } => scale_time_to_ns(std.bytes.load_i64_le(data, at), unit)?
+        .Duration { unit } => scale_time_to_ns(std.bytes.load_i64_le(data, at), unit)?
+        .Float32 | .Float64 => fail ArrowError.TypeMismatch { context: "expected integer column, got float" }
+    }
+}
+
+priv fn fixed_u64_raw(kind: FixedKind, data: [u8], row: u64) -> u64 fails { ArrowError } {
+    let w = kind.byte_width()
+    let at = row * w
+    match kind {
+        .UInt8 => data[at].to_u64()
+        .UInt16 => std.bytes.load_u16_le(data, at).to_u64()
+        .UInt32 => std.bytes.load_u32_le(data, at).to_u64()
+        .UInt64 => std.bytes.load_u64_le(data, at)
+        .Int8 | .Int16 | .Int32 | .Int64 | .Timestamp { .. } | .Duration { .. } => {
+            let v = fixed_i64_raw(kind, data, row)?
+            if v < 0i64 {
+                fail ArrowError.TypeMismatch { context: "negative signed value read as unsigned" }
+            }
+            v.to_u64()
+        }
+        .Float32 | .Float64 => fail ArrowError.TypeMismatch { context: "expected unsigned integer column" }
+    }
+}
+
+/// Reads an optional `bool` value at `row` (resolving dictionaries).
+pub fn Column.bool_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<bool> fails { ArrowError } {
+    match c {
+        .Null { .. } => .None
+        .Bool { validity, bits, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            let byte_idx = row >> 3
+            .Some(((bits[byte_idx] >> (row & 7u64).to_u8()) & 1u8) != 0u8)
+        }
+        .Dict { dict_id, index_type, validity, indices, .. } => {
+            let .Some(drow) = read_dict_index(index_type, validity, indices.view_of(), row)? else {
+                return .None
+            }
+            let .Some(dcol) = dicts.get(dict_id) else {
+                fail ArrowError.InvalidDictionary { context: "missing dictionary $dict_id" }
+            }
+            dcol.bool_at(dicts, drow)?
+        }
+        _ => fail ArrowError.TypeMismatch { context: "expected Bool column" }
+    }
+}
+
+/// Reads an optional `i64` (or Timestamp/Duration normalized to ns) at `row`.
+pub fn Column.i64_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<i64> fails { ArrowError } {
+    match c {
+        .Null { .. } => .None
+        .Fixed { kind, validity, data, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            .Some(fixed_i64_raw(kind, data.view_of(), row)?)
+        }
+        .Dict { dict_id, index_type, validity, indices, .. } => {
+            let .Some(drow) = read_dict_index(index_type, validity, indices.view_of(), row)? else {
+                return .None
+            }
+            let .Some(dcol) = dicts.get(dict_id) else {
+                fail ArrowError.InvalidDictionary { context: "missing dictionary $dict_id" }
+            }
+            dcol.i64_at(dicts, drow)?
+        }
+        _ => fail ArrowError.TypeMismatch { context: "expected integer/timestamp/duration column" }
+    }
+}
+
+/// Reads an optional `u64` value at `row`.
+pub fn Column.u64_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<u64> fails { ArrowError } {
+    match c {
+        .Null { .. } => .None
+        .Fixed { kind, validity, data, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            .Some(fixed_u64_raw(kind, data.view_of(), row)?)
+        }
+        .Dict { dict_id, index_type, validity, indices, .. } => {
+            let .Some(drow) = read_dict_index(index_type, validity, indices.view_of(), row)? else {
+                return .None
+            }
+            let .Some(dcol) = dicts.get(dict_id) else {
+                fail ArrowError.InvalidDictionary { context: "missing dictionary $dict_id" }
+            }
+            dcol.u64_at(dicts, drow)?
+        }
+        _ => fail ArrowError.TypeMismatch { context: "expected unsigned integer column" }
+    }
+}
+
+/// Reads an optional `u8` value at `row`.
+pub fn Column.u8_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<u8> fails { ArrowError } {
+    let .Some(v) = c.u64_at(dicts, row)? else { return .None }
+    if v > 255u64 {
+        fail ArrowError.TypeMismatch { context: "value overflows u8" }
+    }
+    .Some(v.to_u8())
+}
+
+/// Reads an optional `u16` value at `row`.
+pub fn Column.u16_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<u16> fails { ArrowError } {
+    let .Some(v) = c.u64_at(dicts, row)? else { return .None }
+    if v > 65_535u64 {
+        fail ArrowError.TypeMismatch { context: "value overflows u16" }
+    }
+    .Some(v.to_u16())
+}
+
+/// Reads an optional `u32` value at `row`.
+pub fn Column.u32_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<u32> fails { ArrowError } {
+    let .Some(v) = c.u64_at(dicts, row)? else { return .None }
+    if v > 0xFFFF_FFFFu64 {
+        fail ArrowError.TypeMismatch { context: "value overflows u32" }
+    }
+    .Some(v.to_u32())
+}
+
+/// Reads an optional `i32` value at `row`.
+pub fn Column.i32_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<i32> fails { ArrowError } {
+    let .Some(v) = c.i64_at(dicts, row)? else { return .None }
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail ArrowError.TypeMismatch { context: "value overflows i32" }
+    }
+    .Some(v.to_i32())
+}
+
+/// Reads an optional `f64` value (widening `Float32` cleanly) at `row`.
+pub fn Column.f64_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<f64> fails { ArrowError } {
+    match c {
+        .Null { .. } => .None
+        .Fixed { kind, validity, data, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            match kind {
+                .Float64 => .Some(std.f64.from_bits(std.bytes.load_u64_le(data.view_of(), row * 8u64)))
+                .Float32 => .Some(std.f32.from_bits(std.bytes.load_u32_le(data.view_of(), row * 4u64)).to_f64())
+                _ => fail ArrowError.TypeMismatch { context: "expected Float32/Float64 column" }
+            }
+        }
+        .Dict { dict_id, index_type, validity, indices, .. } => {
+            let .Some(drow) = read_dict_index(index_type, validity, indices.view_of(), row)? else {
+                return .None
+            }
+            let .Some(dcol) = dicts.get(dict_id) else {
+                fail ArrowError.InvalidDictionary { context: "missing dictionary $dict_id" }
+            }
+            dcol.f64_at(dicts, drow)?
+        }
+        _ => fail ArrowError.TypeMismatch { context: "expected Float column" }
+    }
+}
+
+priv fn read_offset_pair(offsets: [u8], is_large: bool, row: u64) -> (u64, u64) {
+    if is_large {
+        let a = std.bytes.load_i64_le(offsets, row * 8u64).to_u64()
+        let b = std.bytes.load_i64_le(offsets, (row + 1u64) * 8u64).to_u64()
+        (a, b)
+    } else {
+        let a = std.bytes.load_i32_le(offsets, row * 4u64).to_u64()
+        let b = std.bytes.load_i32_le(offsets, (row + 1u64) * 4u64).to_u64()
+        (a, b)
+    }
+}
+
+/// Reads an optional byte slice from `Binary`/`LargeBinary`/`FixedSizeBinary`/`Utf8`/`LargeUtf8` (or Dict).
+pub fn Column.bytes_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<Vec<u8>> fails { ArrowError } {
+    match c {
+        .Null { .. } => .None
+        .FixedBinary { width, validity, data, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            let w = width.to_u64()
+            let start = row * w
+            let out: Vec<u8> = Vec.with_capacity_u8(w)
+            out.push_bytes(data.view_of()[start..(start + w)])
+            .Some(move out)
+        }
+        .VarBytes { is_large, validity, offsets, data, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            let (start, stop) = read_offset_pair(offsets.view_of(), is_large, row)
+            let out: Vec<u8> = Vec.with_capacity_u8(stop - start)
+            if stop > start {
+                out.push_bytes(data.view_of()[start..stop])
+            }
+            .Some(move out)
+        }
+        .Dict { dict_id, index_type, validity, indices, .. } => {
+            let .Some(drow) = read_dict_index(index_type, validity, indices.view_of(), row)? else {
+                return .None
+            }
+            let .Some(dcol) = dicts.get(dict_id) else {
+                fail ArrowError.InvalidDictionary { context: "missing dictionary $dict_id" }
+            }
+            dcol.bytes_at(dicts, drow)?
+        }
+        _ => fail ArrowError.TypeMismatch { context: "expected Binary/FixedSizeBinary/Utf8 column" }
+    }
+}
+
+/// Reads an optional UTF-8 string at `row` from `Utf8`/`LargeUtf8` (or dictionary-encoded string).
+pub fn Column.str_at(c: Column, dicts: DictionaryStore, row: u64) -> Option<str> fails { ArrowError } {
+    match c {
+        .Null { .. } => .None
+        .VarBytes { is_utf8, is_large, validity, offsets, data, .. } => {
+            if !is_utf8 {
+                fail ArrowError.TypeMismatch { context: "expected Utf8 column, got Binary" }
+            }
+            if !validity.is_valid(row) {
+                return .None
+            }
+            let (start, stop) = read_offset_pair(offsets.view_of(), is_large, row)
+            if stop == start {
+                return .Some("")
+            }
+            let s = std.bytes.to_str(data.view_of()[start..stop]) catch {
+                _ => fail ArrowError.InvalidUtf8 { context: "invalid UTF-8 in Utf8 column" }
+            }
+            .Some(move s)
+        }
+        .Dict { dict_id, index_type, validity, indices, .. } => {
+            let .Some(drow) = read_dict_index(index_type, validity, indices.view_of(), row)? else {
+                return .None
+            }
+            let .Some(dcol) = dicts.get(dict_id) else {
+                fail ArrowError.InvalidDictionary { context: "missing dictionary $dict_id" }
+            }
+            dcol.str_at(dicts, drow)?
+        }
+        _ => fail ArrowError.TypeMismatch { context: "expected Utf8 column" }
+    }
+}
+
+/// Returns the `(start, stop)` child-row range for a `List`, `LargeList`, or `Map` cell at `row`.
+pub fn Column.list_range_at(c: Column, row: u64) -> Option<(u64, u64)> fails { ArrowError } {
+    match c {
+        .Null { .. } => .None
+        .List { is_large, validity, offsets, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            .Some(read_offset_pair(offsets.view_of(), is_large, row))
+        }
+        .Map { validity, offsets, .. } => {
+            if !validity.is_valid(row) {
+                return .None
+            }
+            .Some(read_offset_pair(offsets.view_of(), false, row))
+        }
+        _ => fail ArrowError.TypeMismatch { context: "expected List/LargeList/Map column" }
+    }
+}
+
+/// Looks up a child column index by name on a `Struct` column.
+pub fn Column.struct_field_index(c: Column, name: str) -> Option<u64> {
+    match c {
+        .Struct { field_names, .. } => {
+            for i in 0u64..field_names.len() {
+                if field_names[i] == name {
+                    return .Some(i)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Borrows child column `idx` of a `Struct` column.
+pub fn Column.struct_field_at(c: view Column, idx: u64) -> Option<view Column> from { c } {
+    match c {
+        .Struct { fields, .. } => fields.get_view(idx)
+        _ => .None
+    }
+}
+
+/// Borrows the child values column of a `List`, `LargeList`, or `Map` column.
+pub fn Column.list_child(c: view Column) -> Option<view Column> from { c } {
+    match c {
+        .List { child, .. } => child.get_view(0u64)
+        .Map { entries, .. } => entries.get_view(0u64)
+        _ => .None
+    }
+}
