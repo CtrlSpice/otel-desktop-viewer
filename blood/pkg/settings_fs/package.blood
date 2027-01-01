@@ -1,0 +1,8 @@
+Package {
+    name: "settings_fs"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "settings" }
+    ]
+    test_caps: [.Fs, .Env, .Random, .Process]
+}

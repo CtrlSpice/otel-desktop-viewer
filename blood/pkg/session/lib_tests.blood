@@ -546,3 +546,62 @@ test "Catalog security: managed_delete_database and managed_list_databases rejec
         assert std.sys.Fs.exists(std.path.join(real_dir, "victim.duckdb"))?
     }
 }
+
+test "SnapshotLease.finish surfaces reopen errors and stays race-free against concurrent Coordinator.close" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-snap-lease")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Concurrent Coordinator.close waiting while SnapshotLease is held must not cause
+        // SnapshotLease.finish to spuriously fail once reopen succeeds.
+        {
+            let db_path = tmp.join("race.duckdb")?
+            let coord = Coordinator.open_pinned(db_path, ddl)?
+            defer Coordinator.release(move coord)
+            let lease = coord.acquire_snapshot_lease()?
+            assert coord.phase() is .Switching
+
+            let close_ch = std.sync.Channel.new<Coordinator>(1u64)
+            defer std.sync.Channel.close_drain(move close_ch) { move c_left => Coordinator.release(move c_left) }
+            match close_ch.try_send(Coordinator.share(coord)) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Coordinator.release(move item)
+                .Err(.Closed { item }) => Coordinator.release(move item)
+            }
+            let ready_ch = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release(move ready_ch)
+            let finish_res: Result<(), Error> = scope {
+                let closer = fork {
+                    if try { close_ch.recv()? } is .Ok(c_close) {
+                        let _ = ready_ch.try_send(())
+                        Coordinator.close(move c_close)
+                    }
+                }
+                let _ = try { ready_ch.recv()? }
+                let r = try { SnapshotLease.finish(move lease)? }
+                std.tasks.Task.join_ok(move closer)
+                r
+            }
+            assert finish_res is .Ok(_)
+            assert coord.phase() is .Closed
+        }
+
+        // 2. If the active DB file is replaced with an unreadable/corrupt artifact before finish,
+        // SnapshotLease.finish must return Error.Storage and transition coordinator to Closed.
+        {
+            let db_path = tmp.join("corrupt.duckdb")?
+            let coord = Coordinator.open_pinned(db_path, ddl)?
+            defer Coordinator.release(move coord)
+            let lease = coord.acquire_snapshot_lease()?
+            let corrupt_res: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.remove(db_path)?
+                std.sys.Fs.create_dir(db_path)?
+            }
+            let res = try { SnapshotLease.finish(move lease)? }
+            corrupt_res?
+            assert res is .Err(.Storage { .. })
+            assert coord.phase() is .Closed
+        }
+    }
+}

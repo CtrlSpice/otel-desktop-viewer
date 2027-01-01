@@ -52,6 +52,15 @@ priv fn hex_nibble_lower(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
 }
 
+/// Normalizes canonical path casing for the target OS (lowercasing on Windows to match
+/// Go `internal/settings/storage_id.go:65-67`).
+pub fn canonicalize_storage_path_for_os(target_os: std.os.Os, canonical_path: str) -> str {
+    match target_os {
+        .Windows => std.text.lower(canonical_path)
+        _ => canonical_path.clone()
+    }
+}
+
 /// Computes the deterministic SHA-256 `StorageId` for a canonicalized storage target path,
 /// matching Go `internal/settings/storage_id.go` (`sha256(scope + ":" + canon)`).
 pub fn storage_id_from_canonical(scope: StorageScope, canonical_path: str) -> StorageId {

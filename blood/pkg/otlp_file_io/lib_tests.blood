@@ -18,56 +18,45 @@ priv fn find_test_ddl_dir() -> str needs { std.sys.Fs } {
     candidates[0u64].clone()
 }
 
+priv fn test_acquire_write_lease(
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+) -> session.WriteLease needs { duckdb_sys.DuckDb } fails { ingest.SinkError } {
+    let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+    defer session.Coordinator.release(move c)
+    c.acquire_write_lease() catch {
+        e => fail ingest.SinkError.Storage { message: "${e}" }
+    }
+}
+
 priv layer DirectCoordSink(
     policy: redaction.Policy
     coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
 ): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
     fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
         let red = policy.redact_traces(move batch)
-        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
-        let res = try {
-            let wl = c.acquire_write_lease() catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            let (rep, _gen) = wl.commit_traces(red) catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        let wl = test_acquire_write_lease(coord)?
+        let (rep, _gen) = wl.commit_traces(red) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
         }
-        session.Coordinator.release(move c)
-        res?
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
         let red = policy.redact_logs(move batch)
-        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
-        let res = try {
-            let wl = c.acquire_write_lease() catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            let (rep, _gen) = wl.commit_logs(red) catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        let wl = test_acquire_write_lease(coord)?
+        let (rep, _gen) = wl.commit_logs(red) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
         }
-        session.Coordinator.release(move c)
-        res?
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
         let red = policy.redact_metrics(move batch)
-        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
-        let res = try {
-            let wl = c.acquire_write_lease() catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            let (rep, _gen) = wl.commit_metrics(red) catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        let wl = test_acquire_write_lease(coord)?
+        let (rep, _gen) = wl.commit_metrics(red) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
         }
-        session.Coordinator.release(move c)
-        res?
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {
@@ -79,7 +68,7 @@ priv layer DirectCoordSink(
     }
 }
 
-test "pure OTLP JSON and JSONL framing preserves bytes, splits cleanly, and catches syntax errors" {
+test "pure OTLP JSON and JSONL framing preserves bytes, splits cleanly, and reports exact cursor error offsets" {
     let resource = "{\"resource\":{\"attributes\":[{\"key\":\"precise\",\"value\":{\"intValue\":18446744073709551615}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"x\"},\"spans\":[{\"startTimeUnixNano\":18446744073709551615,\"attributes\":[{\"key\":\"n\",\"value\":{\"doubleValue\":-0}},{\"key\":\"text\",\"value\":{\"stringValue\":\"\\\\u1234\"}}]}]}]}"
     let buf = std.bytes.Bytes.new()
     buf.push_byte(0xefu8)
@@ -96,6 +85,22 @@ test "pure OTLP JSON and JSONL framing preserves bytes, splits cleanly, and catc
     assert std.text.from_utf8_slice(plan.batches[1u64].payload.view_of())? == "{\"resourceLogs\":[{}]}"
     assert plan.batches[2u64].signal == .Metrics
     assert std.text.from_utf8_slice(plan.batches[2u64].payload.view_of())? == "{\"resourceMetrics\":[{}]}"
+
+    // Streaming scanner fed 7 bytes at a time yields identical ByteSpans as whole-buffer scan.
+    let raw_slice = buf.view_of()
+    let direct_scanned = scan_otlp_spans(raw_slice)?
+    let st_scanner = scanner_new()
+    let off: u64 = 0u64
+    while off < raw_slice.len {
+        let end = if off + 7u64 < raw_slice.len { off + 7u64 } else { raw_slice.len }
+        scanner_feed_chunk(mut st_scanner, raw_slice[off..end])?
+        off = end
+    }
+    let chunked_scanned = scanner_finish(move st_scanner)?
+    assert chunked_scanned.traces == direct_scanned.traces
+    assert chunked_scanned.logs == direct_scanned.logs
+    assert chunked_scanned.metrics == direct_scanned.metrics
+    assert chunked_scanned.issues == direct_scanned.issues
 
     // Splitting metric dataPoints preserves resource, scope, and metric metadata.
     let pt = "{\"asInt\":\"9223372036854775807\",\"timeUnixNano\":\"18446744073709551615\"}"
@@ -114,11 +119,37 @@ test "pure OTLP JSON and JSONL framing preserves bytes, splits cleanly, and catc
     let no_nl: [u8] = "{\"resourceSpans\":[{}]}{\"resourceSpans\":[{}]}"
     assert (try plan_otlp_json_import(no_nl, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.MissingNewlineSeparator { .. })
 
-    // Top-level array and truncated JSON must fail cleanly.
+    // Top-level array and truncated JSON must fail with exact Cursor error byte offset (not 1!).
     let arr_in: [u8] = "[]"
-    assert (try plan_otlp_json_import(arr_in, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.InvalidJson { .. })
+    assert (try plan_otlp_json_import(arr_in, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.InvalidJson { byte_offset: 1u64, .. })
+    // Syntax error `@` is at 0-based index 18 -> 1-based byte offset 19 (not 1!).
+    let bad_mid: [u8] = "{\"resourceSpans\":[@]}"
+    match try plan_otlp_json_import(bad_mid, DEFAULT_MAX_REQUEST_BYTES) {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 19u64
+        _ => assert false
+    }
+    let bad_line2: [u8] = "{\"resourceSpans\":[{}]}\n{\"resourceLogs\":[@]}"
+    // Second line starts at index 23; `@` is at index 23 + 17 = 40 -> 1-based byte offset 41!
+    match try plan_otlp_json_import(bad_line2, DEFAULT_MAX_REQUEST_BYTES) {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 41u64
+        _ => assert false
+    }
+    // Same exact error offset from chunked StreamingDocScanner.
+    let bad_st = scanner_new()
+    let bad_st_res = try {
+        scanner_feed_chunk(mut bad_st, bad_line2[0u64..30u64])?
+        scanner_feed_chunk(mut bad_st, bad_line2[30u64..bad_line2.len])?
+        let _ = scanner_finish(move bad_st)?
+    }
+    match bad_st_res {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 41u64
+        _ => assert false
+    }
     let trunc_in: [u8] = "{\"resourceLogs\":["
-    assert (try plan_otlp_json_import(trunc_in, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.InvalidJson { .. })
+    match try plan_otlp_json_import(trunc_in, DEFAULT_MAX_REQUEST_BYTES) {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset > 1u64
+        _ => assert false
+    }
 
     // Wrapper issues and empty input are recorded without dropping valid sibling wrappers.
     let mixed_issues: [u8] = "{\"resourceProfiles\":[],\"wrong\":[],\"resourceSpans\":null,\"resourceLogs\":[true,{}]}"
@@ -143,6 +174,54 @@ test "export destination path validator rejects traversal, URI chars, and non-du
     assert (try validate_export_dest_path("/tmp/not-a-db.txt")) is .Err(.InvalidPath { .. })
     assert (try validate_export_dest_path("/tmp/.hidden.duckdb")) is .Err(.InvalidPath { .. })
     assert (try validate_export_dest_path("/tmp/dir/")) is .Err(.InvalidPath { .. })
+}
+
+test "partial-batch decode failure records issue, continues remaining batches, and preserves accepted counts" {
+    provide {
+        std.sys.Host
+        duckdb_sys.DuckDbLive
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-otlp-partial-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ddl_dir = find_test_ddl_dir()
+        let db_path = std.path.join(tmp.path(), "partial.duckdb")
+        let coord = session.Coordinator.open_pinned(db_path, ddl_dir)?
+        defer session.Coordinator.close(move coord)
+
+        let policy = redaction.Policy.default()?
+        let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+        defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+        let sink_ref = std.sync.Shared.share(shared_coord)
+        defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
+
+        // Batch 1 (traces) is valid; Batch 2 (logs) has valid JSON syntax but invalid OTLP schema
+        // (`scopeLogs` is a string instead of an array -> decode error); Batch 3 (metrics) is valid!
+        let line1 = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"partial-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"ok-span\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\"}]}]}]}"
+        let line2 = "{\"resourceLogs\":[{\"scopeLogs\":\"not-an-array\"}]}"
+        let line3 = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"partial-svc\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"io\"},\"metrics\":[{\"name\":\"ok.gauge\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791360000300000000\",\"asDouble\":7.0}]}}]}]}]}"
+        let body = "${line1}\n${line2}\n${line3}\n"
+        let jsonl_path = std.path.join(tmp.path(), "partial.jsonl")
+        std.sys.write_text(jsonl_path, body)?
+
+        let rep = provide { DirectCoordSink(policy, sink_ref) } {
+            import_otlp_file(jsonl_path, ImportConfig.default())?
+        }
+        assert rep.accepted_requests == 2u64
+        assert rep.traces_accepted == 1u64
+        assert rep.logs_accepted == 0u64
+        assert rep.metrics_accepted == 1u64
+        assert rep.issues.len() == 1u64
+        assert rep.issues[0u64].starts_with("logs: ")
+
+        let counts = {
+            let lease = coord.acquire_read_lease()?
+            defer session.ReadLease.release(move lease)
+            lease.table_counts()?
+        }
+        assert counts.spans == 1u64
+        assert counts.logs == 0u64
+        assert counts.metric_points == 1u64
+    }
 }
 
 test "end-to-end OTLP JSONL file import with redaction and epoch-fenced .duckdb snapshot export" {
@@ -203,10 +282,18 @@ test "end-to-end OTLP JSONL file import with redaction and epoch-fenced .duckdb 
             assert (st.mode & 0o777u16) == 0o600u16
         }
 
-        // Overwriting existing snapshot without --force fails; with --force succeeds.
+        // Overwriting existing snapshot without --force fails; with --force cleans stale .wal before rename.
         assert (try export_snapshot(coord, snap_path, false)) is .Err(.AlreadyExists { .. })
+        let stale_wal = "${snap_path}.wal"
+        std.sys.write_text(stale_wal, "stale-wal-garbage")?
         let exp2 = export_snapshot(coord, snap_path, true)?
         assert exp2.bytes_written > 0u64
+        assert !(std.sys.Fs.exists(stale_wal)?)
+
+        // Hardlink from destination .wal to active DB must be rejected as SameAsActiveDb!
+        let hardlink_dest = std.path.join(tmp.path(), "hardlink_wal_target.duckdb")
+        std.sys.Fs.link_os(std.path.OsPath.from_str(db_path), std.path.OsPath.from_str("${hardlink_dest}.wal"))?
+        assert (try export_snapshot(coord, hardlink_dest, true)) is .Err(.SameAsActiveDb { .. })
 
         // Symlinked destination is rejected even with --force.
         let sym_out = std.path.join(tmp.path(), "sym-out.duckdb")

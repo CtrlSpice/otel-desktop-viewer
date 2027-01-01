@@ -1335,25 +1335,34 @@ priv fn fence_and_take_store_for_switch(
 priv fn restore_epoch_after_failed_switch(
     c: Coordinator
     old_path: str
-) needs { duckdb_sys.DuckDb, std.sys.Fs } {
+) -> Result<(), Error> needs { duckdb_sys.DuckDb, std.sys.Fs } {
     let reopen = try { store.open_verified_v30(old_path, c.ddl_dir)? }
     match reopen {
         .Ok(verified) => {
             let restored = store.VerifiedV30Db.into_store(move verified)
             std.sync.Shared.with_mutex(c.state) { mut st =>
-                replace_active_store(mut st, .Some(move restored))
-                st.store_attached = true
-                st.phase = CoordPhase.Running
-                wake_all_drain_waiters(mut st)
+                if st.phase is .Closed {
+                    store.Store.close(move restored)
+                    Result.Err(Error.Closed)
+                } else {
+                    replace_active_store(mut st, .Some(move restored))
+                    st.store_attached = true
+                    st.phase = CoordPhase.Running
+                    wake_all_drain_waiters(mut st)
+                    Result.Ok(())
+                }
             }
         }
-        .Err(_) => {
+        .Err(mig_err) => {
             std.sync.Shared.with_mutex(c.state) { mut st =>
                 st.store_attached = false
                 st.phase = CoordPhase.Closed
                 let final_id = st.epoch.id()
                 notify_subscribers(mut st, Event.Closed { final_epoch_id: final_id })
                 wake_all_drain_waiters(mut st)
+                Result.Err(Error.Storage {
+                    message: "failed to reopen active database '${old_path}': ${mig_err}"
+                })
             }
         }
     }
@@ -1447,7 +1456,7 @@ priv fn switch_managed_locked(
     // Re-verify managed directory safety after drain (closes drain-window symlink TOCTOU).
     let dir_check = try { ensure_managed_dirs(sessions_dir)? }
     if dir_check is .Err(e) {
-        restore_epoch_after_failed_switch(c, old_path)
+        let _ = restore_epoch_after_failed_switch(c, old_path)
         fail e
     }
 
@@ -1461,13 +1470,13 @@ priv fn switch_managed_locked(
                 created_inode = pub_id
             }
             .Err(e) => {
-                restore_epoch_after_failed_switch(c, old_path)
+                let _ = restore_epoch_after_failed_switch(c, old_path)
                 fail e
             }
         }
         // Re-check owned regular file immediately before opening with DuckDB.
         if !same_owned_file(target_path, created_inode) {
-            restore_epoch_after_failed_switch(c, old_path)
+            let _ = restore_epoch_after_failed_switch(c, old_path)
             fail Error.DatabaseAlreadyExists { name: canonical_name.clone() }
         }
     } else {
@@ -1478,7 +1487,7 @@ priv fn switch_managed_locked(
                 target_path = move full_path
             }
             .Err(e) => {
-                restore_epoch_after_failed_switch(c, old_path)
+                let _ = restore_epoch_after_failed_switch(c, old_path)
                 fail e
             }
         }
@@ -1492,7 +1501,7 @@ priv fn switch_managed_locked(
             if create {
                 remove_owned_database_artifacts(target_path, created_inode)
             }
-            restore_epoch_after_failed_switch(c, old_path)
+            let _ = restore_epoch_after_failed_switch(c, old_path)
             fail Error.Migration { error: mig_err }
         }
     }
@@ -1500,7 +1509,7 @@ priv fn switch_managed_locked(
     // Verify newly created file still refers to our owned inode after open (TOCTOU protection).
     if create && !same_owned_file(target_path, created_inode) {
         store.Store.close(move next_store)
-        restore_epoch_after_failed_switch(c, old_path)
+        let _ = restore_epoch_after_failed_switch(c, old_path)
         fail Error.DatabaseAlreadyExists { name: canonical_name.clone() }
     }
 
@@ -1511,7 +1520,7 @@ priv fn switch_managed_locked(
         if create {
             remove_owned_database_artifacts(target_path, created_inode)
         }
-        restore_epoch_after_failed_switch(c, old_path)
+        let _ = restore_epoch_after_failed_switch(c, old_path)
         fail e
     }
 
@@ -1669,8 +1678,12 @@ pub fn Coordinator.acquire_snapshot_lease(
                 let ck_res = try { old_store.checkpoint()? }
                 store.Store.close(move old_store)
                 if ck_res is .Err(e) {
-                    restore_epoch_after_failed_switch(c, old_path)
-                    return Result.Err(Error.Storage { message: "checkpoint before snapshot failed: ${e.message}" })
+                    let restore_res = restore_epoch_after_failed_switch(c, old_path)
+                    let msg = match restore_res {
+                        .Ok(_) => "checkpoint before snapshot failed: ${e.message}"
+                        .Err(re) => "checkpoint before snapshot failed (${e.message}) and reopen also failed (${re})"
+                    }
+                    return Result.Err(Error.Storage { message: move msg })
                 }
                 let gen_val = c.commit_gen().value()
                 Result.Ok((move old_path, old_epoch.id(), gen_val))
@@ -1698,13 +1711,11 @@ pub fn SnapshotLease.finish(
     move l: SnapshotLease
 ) needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
     let SnapshotLease { coord, active_path, epoch_id: _, commit_gen: _ } = l
-    restore_epoch_after_failed_switch(coord, active_path)
-    let failed_reopen = coord.phase() is .Closed
+    let restore_res = restore_epoch_after_failed_switch(coord, active_path)
     Coordinator.release(move coord)
-    if failed_reopen {
-        fail Error.Storage {
-            message: "failed to reopen active database '${active_path}' after snapshot export"
-        }
+    match restore_res {
+        .Ok(_) => {}
+        .Err(e) => fail e
     }
 }
 

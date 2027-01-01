@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,25 @@ type settingsEvalOutput struct {
 	Error           string             `json:"error"`
 	Snapshot        *settings.Snapshot `json:"snapshot"`
 	StorageId       string             `json:"storageId"`
+}
+
+type bloodImportFileSummary struct {
+	File             string   `json:"file"`
+	AcceptedRequests uint64   `json:"acceptedRequests"`
+	TracesAccepted   uint64   `json:"tracesAccepted"`
+	LogsAccepted     uint64   `json:"logsAccepted"`
+	MetricsAccepted  uint64   `json:"metricsAccepted"`
+	RejectedRecords  uint64   `json:"rejectedRecords"`
+	Issues           []string `json:"issues"`
+}
+
+type bloodImportReport struct {
+	Files                 []bloodImportFileSummary `json:"files"`
+	TotalAcceptedRequests uint64                   `json:"totalAcceptedRequests"`
+	TracesAccepted        uint64                   `json:"tracesAccepted"`
+	LogsAccepted          uint64                   `json:"logsAccepted"`
+	MetricsAccepted       uint64                   `json:"metricsAccepted"`
+	RejectedRecords       uint64                   `json:"rejectedRecords"`
 }
 
 func optStrPtr(s string) *string        { return &s }
@@ -116,7 +136,8 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		t.Fatalf("resolve binaries: %v", err)
 	}
 
-	// 1. Batch pure differential parity: size parsing/formatting, RAM defaults, Resolve, RestartRequired, StorageID.
+	// 1. Batch pure differential parity: size parsing/formatting (including i64 boundaries),
+	// RAM defaults, Resolve, RestartRequired, and out-of-range i64 port guards.
 	var cases []settingsEvalInput
 
 	sizeInputs := []struct {
@@ -126,6 +147,8 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		{"", 0},
 		{"   \t\n", -1},
 		{"0", 1},
+		{"-0", 0},
+		{"-0MB", 0},
 		{"0B", 1 << 20},
 		{"0MB", 512 << 20},
 		{"0GB", 1 << 30},
@@ -135,11 +158,20 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		{"128MB", 8 << 30},
 		{"134217727", 24 << 30},
 		{"134217728", math.MaxInt64},
-		{"512MB", 0},
+		{"512MB", math.MaxInt64 - 1},
 		{" 2 gb ", 1025 << 20},
 		{"4KB", 4096},
 		{"1TB", 1 << 40},
 		{"0000001GB", 1 << 30},
+		{"0000000000000000000000000000000", 0},
+		{"9223372036854775807", math.MaxInt64},
+		{"9223372036854775808", 0},
+		{"-9223372036854775808", math.MinInt64},
+		{"-9223372036854775809", 0},
+		{"8388607TB", 8388607 * (1 << 40)},
+		{"8388608TB", 0},
+		{"8589934591GB", 8589934591 * (1 << 30)},
+		{"8589934592GB", 0},
 		{"+2GB", 0},
 		{"-1GB", 0},
 		{"huge", 0},
@@ -205,6 +237,7 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		{name: "bad_host_zone", saved: settings.FileValues{Host: optStrPtr("fe80::1%en0")}},
 		{name: "bad_port_collision", saved: settings.FileValues{BrowserPort: optIntPtr(4318)}},
 		{name: "bad_port_zero", saved: settings.FileValues{HTTPPort: optIntPtr(0)}},
+		{name: "bad_port_overflow_i32_wrap", saved: settings.FileValues{BrowserPort: optIntPtr((1 << 32) + 8000)}},
 		{name: "bad_memory_below_min", saved: settings.FileValues{DBMaxMemory: optStrPtr("64MB")}},
 		{name: "bad_endpoint_path", saved: settings.FileValues{SelfTelemetryEndpoint: optStrPtr("http://localhost:4327/v1/traces")}},
 		{name: "bad_endpoint_scheme", saved: settings.FileValues{SelfTelemetryEndpoint: optStrPtr("ftp://localhost:4327")}},
@@ -290,7 +323,6 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		if gotRestart == nil {
 			gotRestart = []string{}
 		}
-		// Compare Effective, Saved, Sources, and RestartRequiredFields verbatim.
 		if !reflect.DeepEqual(got.Snapshot.Effective, goRes.Effective) {
 			t.Errorf("Resolve(%s) Effective mismatch:\n  blood: %+v\n  go:    %+v", rc.name, got.Snapshot.Effective, goRes.Effective)
 		}
@@ -305,17 +337,19 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		}
 	}
 
-	// 2. Live CLI settings.json persistence, permissions, Go<->Blood cross-read/write, and StorageID parity.
+	// 2. Live CLI settings.json persistence, 0700 nested ancestors, Go<->Blood bidirectional round-trips,
+	// CLI flag validation, and StorageID parity (including missing/.. and symlinked ancestors).
 	tmpDir := t.TempDir()
-	settingsPath := settings.FilePath(tmpDir)
+	nestedAppDir := filepath.Join(tmpDir, "nested-parent", "app-data")
+	settingsPath := settings.FilePath(nestedAppDir)
 
-	// Blood CLI writes settings.json -> Go settings.LoadFile reads identical overrides + 0700/0600 perms.
+	// Blood CLI writes settings.json with `--open-browser=0` -> Go settings.LoadFile reads identical overrides + 0700 ancestors/leaf & 0600 file.
 	stdout, stderr, err := runBloodCLI(ctx, bloodBin, nil,
 		"settings", "set",
 		"--settings-file", settingsPath,
 		"--host", "127.0.0.1",
 		"--browser-port", "8090",
-		"--open-browser=false",
+		"--open-browser=0",
 		"--db-max-size", "512MB",
 		"--db-max-memory", "1GB",
 		"--self-telemetry-endpoint", "HTTP://localhost:4327/",
@@ -338,9 +372,15 @@ func TestSettingsDifferentialParity(t *testing.T) {
 	}
 
 	if runtime.GOOS != "windows" {
-		dirInfo, err := os.Stat(filepath.Dir(settingsPath))
-		if err != nil || dirInfo.Mode().Perm() != 0o700 {
-			t.Fatalf("expected settings dir mode 0700, got %v (err=%v)", dirInfo.Mode().Perm(), err)
+		for _, d := range []string{
+			filepath.Join(tmpDir, "nested-parent"),
+			nestedAppDir,
+			filepath.Dir(settingsPath),
+		} {
+			dirInfo, err := os.Stat(d)
+			if err != nil || dirInfo.Mode().Perm() != 0o700 {
+				t.Fatalf("expected created settings ancestor %s mode 0700, got %v (err=%v)", d, dirInfo.Mode().Perm(), err)
+			}
 		}
 		fileInfo, err := os.Stat(settingsPath)
 		if err != nil || fileInfo.Mode().Perm() != 0o600 {
@@ -354,6 +394,52 @@ func TestSettingsDifferentialParity(t *testing.T) {
 	}
 	if !reflect.DeepEqual(goLoaded, bloodSnap.Saved) {
 		t.Fatalf("Go LoadFile vs Blood Saved mismatch:\n  go:    %+v\n  blood: %+v", goLoaded, bloodSnap.Saved)
+	}
+
+	// Verify `--open-browser=1` also works cleanly.
+	ob1Out, ob1Err, err := runBloodCLI(ctx, bloodBin, nil, "settings", "set", "--settings-file", settingsPath, "--open-browser=1", "--json")
+	if err != nil {
+		t.Fatalf("blood settings set --open-browser=1 failed: %v\nstderr: %s", err, ob1Err)
+	}
+	var ob1Snap settings.Snapshot
+	if err := json.Unmarshal([]byte(ob1Out), &ob1Snap); err != nil || !ob1Snap.Effective.OpenBrowser {
+		t.Fatalf("expected openBrowser=true after --open-browser=1, got %+v (err=%v)", ob1Snap.Effective, err)
+	}
+
+	// Go-written -> Blood-read settings.json cross-compatibility!
+	goWrittenPath := settings.FilePath(filepath.Join(tmpDir, "go-written-app"))
+	goValues := settings.FileValues{
+		Host:                  optStrPtr("0.0.0.0"),
+		HTTPPort:              optIntPtr(4418),
+		GRPCPort:              optIntPtr(4417),
+		BrowserPort:           optIntPtr(8800),
+		OpenBrowser:           optBoolPtr(false),
+		DBMaxSize:             optStrPtr("1GB"),
+		DBMaxMemory:           optStrPtr("512MB"),
+		SelfTelemetryEndpoint: optStrPtr("https://collector.example:4318"),
+		BlockedKeyPatterns:    optSlicePtr("(?i)^ssn$", "(?i)^tax_id$"),
+		BlockedValues:         optSlicePtr("secret-prefix-[0-9]+"),
+	}
+	if err := settings.SaveFile(goWrittenPath, goValues); err != nil {
+		t.Fatalf("Go settings.SaveFile failed: %v", err)
+	}
+	bloodReadOut, bloodReadErr, err := runBloodCLI(ctx, bloodBin, nil, "settings", "get", "--settings-file", goWrittenPath, "--json")
+	if err != nil {
+		t.Fatalf("Blood settings get failed on Go-written settings.json: %v\nstderr: %s", err, bloodReadErr)
+	}
+	var bloodFromGoSnap settings.Snapshot
+	if err := json.Unmarshal([]byte(bloodReadOut), &bloodFromGoSnap); err != nil {
+		t.Fatalf("unmarshal blood snapshot from Go-written file: %v\nstdout: %s", err, bloodReadOut)
+	}
+	goResolvedRef, err := settings.Resolve(goValues, settings.Overrides{})
+	if err != nil {
+		t.Fatalf("Go Resolve reference: %v", err)
+	}
+	if !reflect.DeepEqual(bloodFromGoSnap.Saved, goResolvedRef.Saved) {
+		t.Fatalf("Blood-read Saved vs Go-written Saved mismatch:\n  blood: %+v\n  go:    %+v", bloodFromGoSnap.Saved, goResolvedRef.Saved)
+	}
+	if !reflect.DeepEqual(bloodFromGoSnap.Effective, goResolvedRef.Effective) {
+		t.Fatalf("Blood-read Effective vs Go-written Effective mismatch:\n  blood: %+v\n  go:    %+v", bloodFromGoSnap.Effective, goResolvedRef.Effective)
 	}
 
 	// Blood settings reset clears saved overrides back to {}.
@@ -373,7 +459,20 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		t.Fatalf("Go LoadFile after Blood reset failed: %+v (err=%v)", goAfterReset, err)
 	}
 
-	// StorageID CLI parity across managed dir and pinned DB file.
+	// Reject conflicting set/reset/field flags alongside --storage-id.
+	for _, badArgs := range [][]string{
+		{"settings", "set", "--storage-id", "--host", "127.0.0.1"},
+		{"settings", "reset", "--storage-id"},
+		{"settings", "--storage-id", "--browser-port", "8080"},
+		{"settings", "--storage-id", "--settings-file", settingsPath},
+	} {
+		if _, _, err := runBloodCLI(ctx, bloodBin, nil, badArgs...); err == nil {
+			t.Fatalf("expected %v to fail as conflicting --storage-id flags", badArgs)
+		}
+	}
+
+	// StorageID CLI parity across managed dir, pinned DB file, missing/.. lexical folding,
+	// symlinked ancestors, and default app-data env resolution (no non-Go OTEL_DESKTOP_CONFIG_DIR).
 	managedDir := filepath.Join(tmpDir, "managed-sessions")
 	if err := os.MkdirAll(managedDir, 0o700); err != nil {
 		t.Fatalf("mkdir managed: %v", err)
@@ -390,20 +489,48 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		t.Fatalf("StorageID(managed) mismatch: blood=%q go=%q", strings.TrimSpace(blManagedID), goManagedID)
 	}
 
-	dbTarget := filepath.Join(tmpDir, "capture.duckdb")
-	goDBID, err := settings.StorageID("", dbTarget)
-	if err != nil {
-		t.Fatalf("Go StorageID db: %v", err)
+	// Symlinked ancestor + non-existent `missing/..` traversal folded lexically BEFORE symlink resolution!
+	realTargetDir := filepath.Join(tmpDir, "real-storage-parent")
+	if err := os.MkdirAll(realTargetDir, 0o700); err != nil {
+		t.Fatalf("mkdir real-storage-parent: %v", err)
 	}
-	blDBID, blErr, err := runBloodCLI(ctx, bloodBin, nil, "settings", "--storage-id", "--db", dbTarget)
-	if err != nil {
-		t.Fatalf("Blood settings --storage-id db failed: %v\nstderr: %s", err, blErr)
+	symParentDir := filepath.Join(tmpDir, "sym-storage-parent")
+	if err := os.Symlink(realTargetDir, symParentDir); err != nil {
+		t.Fatalf("symlink storage parent: %v", err)
 	}
-	if strings.TrimSpace(blDBID) != goDBID {
-		t.Fatalf("StorageID(db) mismatch: blood=%q go=%q", strings.TrimSpace(blDBID), goDBID)
+	// Construct literal `symParentDir/missing/../capture.duckdb` without filepath.Join cleaning `..`.
+	missingDotDotDB := symParentDir + string(os.PathSeparator) + "missing" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "capture.duckdb"
+	goDotDotID, err := settings.StorageID("", missingDotDotDB)
+	if err != nil {
+		t.Fatalf("Go StorageID(missing/..): %v", err)
+	}
+	blDotDotID, blErr, err := runBloodCLI(ctx, bloodBin, nil, "settings", "--storage-id", "--db", missingDotDotDB)
+	if err != nil {
+		t.Fatalf("Blood settings --storage-id missing/.. failed: %v\nstderr: %s", err, blErr)
+	}
+	if strings.TrimSpace(blDotDotID) != goDotDotID {
+		t.Fatalf("StorageID(sym/missing/../capture.duckdb) mismatch: blood=%q go=%q", strings.TrimSpace(blDotDotID), goDotDotID)
 	}
 
-	t.Logf("[PASS] Go internal/settings vs Blood pkg/settings differential parity verified (%d eval cases + CLI file/StorageID round-trips)", len(cases))
+	// Verify OTEL_DESKTOP_CONFIG_DIR is NOT used (exact Go paths.go parity).
+	appDataEnvDir := filepath.Join(tmpDir, "env-app-data")
+	cfgEnvDir := filepath.Join(tmpDir, "ignored-config-dir")
+	blEnvID, blErr, err := runBloodCLI(ctx, bloodBin, []string{
+		"OTEL_DESKTOP_APP_DATA_DIR=" + appDataEnvDir,
+		"OTEL_DESKTOP_CONFIG_DIR=" + cfgEnvDir,
+	}, "settings", "--storage-id")
+	if err != nil {
+		t.Fatalf("Blood settings --storage-id with env failed: %v\nstderr: %s", err, blErr)
+	}
+	goEnvID, err := settings.StorageID(appDataEnvDir, "")
+	if err != nil {
+		t.Fatalf("Go StorageID(appDataEnvDir): %v", err)
+	}
+	if strings.TrimSpace(blEnvID) != goEnvID {
+		t.Fatalf("StorageID(OTEL_DESKTOP_APP_DATA_DIR) mismatch: blood=%q go=%q", strings.TrimSpace(blEnvID), goEnvID)
+	}
+
+	t.Logf("[PASS] Go internal/settings vs Blood pkg/settings differential parity verified (%d eval cases + bidirectional file/0700/StorageID round-trips)", len(cases))
 }
 
 func TestOTLPFileImportDifferentialParity(t *testing.T) {
@@ -473,7 +600,8 @@ func TestOTLPFileImportDifferentialParity(t *testing.T) {
 	}
 	_ = stopGracefully(goCmd)
 
-	// 2. Import the exact same 4 files directly via Blood `otel-blood-ingest import` with matching custom redaction rules!
+	// 2. Import the exact same 4 files directly via Blood `import` with default 20 MiB request budget
+	// (matching Go `importRequestBytes`) and `--` end-of-options for exact row-for-row parity!
 	bloodDB := filepath.Join(tmpDir, "import_blood.duckdb")
 	impStdout, impStderr, err := runBloodCLI(ctx, bloodBin, nil,
 		"import",
@@ -481,10 +609,47 @@ func TestOTLPFileImportDifferentialParity(t *testing.T) {
 		"--ddl-dir", ddlDir,
 		"--redact-key-pattern", "(?i)^customer_badge$",
 		"--redact-value-pattern", "/Users/alice",
+		"--",
 		traceJSON, logJSON, metricJSON, mixedJSONL,
 	)
 	if err != nil {
 		t.Fatalf("blood import failed: %v\nstdout: %s\nstderr: %s", err, impStdout, impStderr)
+	}
+
+	// 2b. Also import the same 4 files with `--max-request-bytes 8192` to verify oversized
+	// resource/scope/record/dataPoints splitting ingests identical logical telemetry without loss!
+	bloodSplitDB := filepath.Join(tmpDir, "import_blood_split.duckdb")
+	splitStdout, splitStderr, err := runBloodCLI(ctx, bloodBin, nil,
+		"import",
+		"--db", bloodSplitDB,
+		"--ddl-dir", ddlDir,
+		"--max-request-bytes", "8192",
+		"--redact-key-pattern", "(?i)^customer_badge$",
+		"--redact-value-pattern", "/Users/alice",
+		"--",
+		traceJSON, logJSON, metricJSON, mixedJSONL,
+	)
+	if err != nil {
+		t.Fatalf("blood split import failed: %v\nstdout: %s\nstderr: %s", err, splitStdout, splitStderr)
+	}
+	var splitRep bloodImportReport
+	if err := json.Unmarshal([]byte(splitStdout), &splitRep); err != nil {
+		t.Fatalf("unmarshal blood split import report: %v\nstdout: %s", err, splitStdout)
+	}
+	if splitRep.TotalAcceptedRequests <= 10 {
+		t.Fatalf("expected --max-request-bytes 8192 to split payloads into >10 requests, got %d", splitRep.TotalAcceptedRequests)
+	}
+	splitSrv, err := startViewerServer(ctx, goBin, bloodSplitDB)
+	if err != nil {
+		t.Fatalf("start go viewer on bloodSplitDB: %v", err)
+	}
+	defer splitSrv.stop()
+	splitCounts, err := splitSrv.querySQL(ctx, `select (select count(*) from spans)::varchar, (select count(*) from logs)::varchar, (select count(*) from metric_points)::varchar, (select count(*) from exemplars)::varchar`, 10)
+	if err != nil {
+		t.Fatalf("query bloodSplitDB counts: %v", err)
+	}
+	if len(splitCounts.Rows) != 1 || fmt.Sprint(splitCounts.Rows[0][0]) != "49" || fmt.Sprint(splitCounts.Rows[0][1]) != "41" || fmt.Sprint(splitCounts.Rows[0][2]) != "97" || fmt.Sprint(splitCounts.Rows[0][3]) != "1" {
+		t.Fatalf("unexpected split-import counts: got %v, want [49 41 97 1]", splitCounts.Rows)
 	}
 
 	// 3. Compare Go vs Blood DuckDB databases row-for-row via unmodified Go viewer!
@@ -532,6 +697,44 @@ func TestOTLPFileImportDifferentialParity(t *testing.T) {
 	if len(leakCheck.Rows) != 1 || fmt.Sprint(leakCheck.Rows[0][0]) != "0" {
 		t.Fatalf("unredacted secret found in imported Blood DB: %v", leakCheck.Rows)
 	}
+
+	// 4. Partial-batch decode failure must preserve accepted counts, continue remaining batches,
+	// return non-zero exit code, AND store accepted records in DuckDB!
+	partialFile := filepath.Join(tmpDir, "partial_decode.jsonl")
+	partialBadLogs := `{"resourceLogs":[{"scopeLogs":"invalid-not-an-array"}]}`
+	partialBody := jsonlTrace + "\n" + partialBadLogs + "\n" + jsonlMetric + "\n"
+	if err := os.WriteFile(partialFile, []byte(partialBody), 0o600); err != nil {
+		t.Fatalf("write partial_decode.jsonl: %v", err)
+	}
+	partialDB := filepath.Join(tmpDir, "partial_blood.duckdb")
+	partOut, partErr, err := runBloodCLI(ctx, bloodBin, nil,
+		"import", "--db", partialDB, "--ddl-dir", ddlDir, partialFile,
+	)
+	if err == nil {
+		t.Fatalf("expected non-zero exit code on partial-batch decode failure, stdout=%s", partOut)
+	}
+	var partRep bloodImportReport
+	if uerr := json.Unmarshal([]byte(partOut), &partRep); uerr != nil {
+		t.Fatalf("unmarshal partial import report: %v\nstdout: %s\nstderr: %s", uerr, partOut, partErr)
+	}
+	if partRep.TotalAcceptedRequests != 2 || partRep.TracesAccepted != 1 || partRep.LogsAccepted != 0 || partRep.MetricsAccepted != 1 {
+		t.Fatalf("expected partial decode to preserve accepted counts (reqs=2, traces=1, logs=0, metrics=1), got %+v", partRep)
+	}
+	if len(partRep.Files) != 1 || len(partRep.Files[0].Issues) != 1 || !strings.HasPrefix(partRep.Files[0].Issues[0], "logs: ") {
+		t.Fatalf("expected 1 logs issue in partial report, got %+v", partRep.Files)
+	}
+	partSrv, err := startViewerServer(ctx, goBin, partialDB)
+	if err != nil {
+		t.Fatalf("open partialDB in Go viewer: %v", err)
+	}
+	defer partSrv.stop()
+	partCounts, err := partSrv.querySQL(ctx, `select (select count(*) from spans)::varchar, (select count(*) from logs)::varchar, (select count(*) from metric_points)::varchar`, 10)
+	if err != nil {
+		t.Fatalf("query partialDB counts: %v", err)
+	}
+	if len(partCounts.Rows) != 1 || fmt.Sprint(partCounts.Rows[0][0]) != "1" || fmt.Sprint(partCounts.Rows[0][1]) != "0" || fmt.Sprint(partCounts.Rows[0][2]) != "1" {
+		t.Fatalf("expected stored partialDB counts [1 0 1], got %v", partCounts.Rows)
+	}
 }
 
 func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
@@ -549,13 +752,20 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 	ddlDir := filepath.Join(repoRoot, "desktopexporter", "internal", "store", "queries", "ddl")
 	tmpDir := t.TempDir()
 
-	// 1. Test `--sample` startup flag on `otel-blood-ingest serve`!
+	// 1. Test `--sample` startup flag + custom `--policy` overlay on `otel-blood-ingest serve`!
+	customPolicyPath := filepath.Join(tmpDir, "custom_policy.yaml")
+	customPolicyYAML := "processors:\n  redaction:\n    blocked_key_patterns:\n      - '(?i)^payment\\.provider$'\n    blocked_values:\n      - 'order-ok-001'\n"
+	if err := os.WriteFile(customPolicyPath, []byte(customPolicyYAML), 0o600); err != nil {
+		t.Fatalf("write custom policy: %v", err)
+	}
+
 	serveDB := filepath.Join(tmpDir, "serve_sample.duckdb")
 	serveCmd := exec.CommandContext(ctx, bloodBin,
 		"serve",
 		"--db", serveDB,
 		"--listen", "127.0.0.1:0",
 		"--ddl-dir", ddlDir,
+		"--policy", customPolicyPath,
 		"--sample",
 	)
 	baseURL, cleanup, err := startBloodProcess(serveCmd)
@@ -568,7 +778,7 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 	}
 	cleanup()
 
-	// Verify `--sample` telemetry is queryable via Blood `query` CLI!
+	// Verify exact parsed counts via Blood `query` CLI (JSON output by default: spans=10, logs=8, metric_points=10, exemplars=3)!
 	qOut, qErr, err := runBloodCLI(ctx, bloodBin, nil,
 		"query", "--db", serveDB, "--ddl-dir", ddlDir,
 		"select (select count(*) from spans)::bigint as spans, (select count(*) from logs)::bigint as logs, (select count(*) from metric_points)::bigint as points, (select count(*) from exemplars)::bigint as exemplars",
@@ -576,8 +786,34 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("blood query on --sample DB failed: %v\nstderr: %s", err, qErr)
 	}
-	if !strings.Contains(qOut, "10") || !strings.Contains(qOut, "8") {
-		t.Fatalf("unexpected --sample query counts output: %s", qOut)
+	var qRes struct {
+		Rows [][]any `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(qOut), &qRes); err != nil || len(qRes.Rows) != 1 || len(qRes.Rows[0]) != 4 {
+		t.Fatalf("expected 1x4 JSON row from blood query --json, got err=%v raw=%s", err, qOut)
+	}
+	parseCellInt := func(v any) int64 {
+		switch x := v.(type) {
+		case float64:
+			return int64(x)
+		case string:
+			n, perr := strconv.ParseInt(x, 10, 64)
+			if perr != nil {
+				t.Fatalf("parse count cell %q: %v", x, perr)
+			}
+			return n
+		default:
+			t.Fatalf("unexpected cell type %T (%v)", v, v)
+			return 0
+		}
+	}
+	gotSpans := parseCellInt(qRes.Rows[0][0])
+	gotLogs := parseCellInt(qRes.Rows[0][1])
+	gotPoints := parseCellInt(qRes.Rows[0][2])
+	gotExemplars := parseCellInt(qRes.Rows[0][3])
+	if gotSpans != 10 || gotLogs != 8 || gotPoints != 10 || gotExemplars != 3 {
+		t.Fatalf("unexpected exact --sample counts: spans=%d logs=%d points=%d exemplars=%d (want 10, 8, 10, 3)",
+			gotSpans, gotLogs, gotPoints, gotExemplars)
 	}
 
 	// Verify `--sample` telemetry is queryable via Blood `mcp` stdio!
@@ -610,7 +846,8 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 		t.Fatalf("expected MCP discover_telemetry on --sample DB to return seeded services")
 	}
 
-	// 2. Test `export` snapshot CLI: clean standalone .duckdb, 0600 perms, security guards, Go viewer parity!
+	// 2. Test `export` snapshot CLI: clean standalone .duckdb, 0600 perms, security guards,
+	// `--` end-of-options, stale `.wal` cleanup on `--force`, and Go viewer parity!
 	snapPath := filepath.Join(tmpDir, "exported_snapshot.duckdb")
 
 	// Reject path traversal & self-export (avoid filepath.Join which cleans "..").
@@ -622,8 +859,8 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 		t.Fatalf("expected export to reject exporting onto active DB path")
 	}
 
-	// Export clean snapshot.
-	expOut, expErr, err := runBloodCLI(ctx, bloodBin, nil, "export", "--db", serveDB, "--ddl-dir", ddlDir, "--output", snapPath)
+	// Export clean snapshot using `--` end-of-options before positional destination path.
+	expOut, expErr, err := runBloodCLI(ctx, bloodBin, nil, "export", "--db", serveDB, "--ddl-dir", ddlDir, "--", snapPath)
 	if err != nil {
 		t.Fatalf("blood export failed: %v\nstderr: %s", err, expErr)
 	}
@@ -637,13 +874,22 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 		}
 	}
 
-	// Reject overwrite without --force; allow with --force; reject symlink even with --force.
+	// Reject overwrite without --force; with --force remove stale .wal sidecar before swapping snapshot in!
 	if _, _, err := runBloodCLI(ctx, bloodBin, nil, "export", "--db", serveDB, "--ddl-dir", ddlDir, "--output", snapPath); err == nil {
 		t.Fatalf("expected export without --force to reject existing destination")
 	}
-	if _, expErr, err := runBloodCLI(ctx, bloodBin, nil, "export", "--db", serveDB, "--ddl-dir", ddlDir, "--output", snapPath, "--force"); err != nil {
-		t.Fatalf("expected export with --force to succeed: %v\nstderr: %s", err, expErr)
+	staleWAL := snapPath + ".wal"
+	if err := os.WriteFile(staleWAL, []byte("corrupt-stale-wal-bytes"), 0o600); err != nil {
+		t.Fatalf("write stale .wal: %v", err)
 	}
+	if _, expErr, err := runBloodCLI(ctx, bloodBin, nil, "export", "--db", serveDB, "--ddl-dir", ddlDir, "--output", snapPath, "--force"); err != nil {
+		t.Fatalf("expected export with --force to succeed and clean stale .wal: %v\nstderr: %s", err, expErr)
+	}
+	if _, err := os.Lstat(staleWAL); !os.IsNotExist(err) {
+		t.Fatalf("expected stale .wal %s to be removed by export --force (lstat err=%v)", staleWAL, err)
+	}
+
+	// Reject symlink destination even with --force.
 	symDest := filepath.Join(tmpDir, "sym_dest.duckdb")
 	if err := os.Symlink(snapPath, symDest); err == nil {
 		if _, _, err := runBloodCLI(ctx, bloodBin, nil, "export", "--db", serveDB, "--ddl-dir", ddlDir, "--output", symDest, "--force"); err == nil {
@@ -652,7 +898,7 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 	}
 
 	// Open BOTH source DB and exported standalone snapshot in unmodified Go `otel-desktop-viewer`
-	// and verify 100% identical tables, schemas, and rows!
+	// and verify 100% identical tables, schemas, rows, AND custom --policy redaction on --sample!
 	srcSrv, err := startViewerServer(ctx, goBin, serveDB)
 	if err != nil {
 		t.Fatalf("open source sample DB in Go viewer: %v", err)
@@ -664,6 +910,25 @@ func TestExportSnapshotAndSampleTelemetryOracle(t *testing.T) {
 		t.Fatalf("open exported snapshot DB in Go viewer: %v", err)
 	}
 	defer snapSrv.stop()
+
+	// Verify custom --policy overlay redacted `payment.provider` ("stripe-sandbox") and `order-ok-001`!
+	samplePolicyLeak, err := snapSrv.querySQL(ctx, `
+		select count(*)::varchar from (
+			select 1 from spans where otel_value_json(attributes)::varchar ilike '%stripe-sandbox%' or otel_value_json(attributes)::varchar ilike '%order-ok-001%'
+			union all
+			select 1 from logs where otel_value_json(body)::varchar ilike '%order-ok-001%' or otel_value_json(attributes)::varchar ilike '%order-ok-001%'
+			union all
+			select 1 from metric_series where otel_value_json(attributes)::varchar ilike '%stripe-sandbox%'
+			union all
+			select 1 from exemplars where otel_value_json(attributes)::varchar ilike '%order-ok-001%'
+		)
+	`, 10)
+	if err != nil {
+		t.Fatalf("sample custom policy redaction check failed: %v", err)
+	}
+	if len(samplePolicyLeak.Rows) != 1 || fmt.Sprint(samplePolicyLeak.Rows[0][0]) != "0" {
+		t.Fatalf("custom --policy failed to redact --sample telemetry: %v", samplePolicyLeak.Rows)
+	}
 
 	checks, err := compareDatabases(ctx, srcSrv, snapSrv)
 	if err != nil {

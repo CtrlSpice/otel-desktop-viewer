@@ -1,6 +1,7 @@
 Package {
     name: "otel_blood_ingest"
     entry: "otel_blood_ingest.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "duckdb_sys", allow_ffi: true }
         Dep { name: "ids" }
@@ -10,6 +11,7 @@ Package {
         Dep { name: "metrics_math" }
         Dep { name: "redaction" }
         Dep { name: "settings" }
+        Dep { name: "settings_fs", allow_ffi: true }
         Dep { name: "ingest" }
         Dep { name: "sample_telemetry" }
         Dep { name: "store", allow_ffi: true }

@@ -38,6 +38,9 @@ copy_pkg "pkg/redaction"
 if [ -d "$ROOT/pkg/settings" ]; then
   copy_pkg "pkg/settings"
 fi
+if [ -d "$ROOT/pkg/settings_fs" ]; then
+  copy_pkg "pkg/settings_fs"
+fi
 copy_pkg "pkg/variant"
 if [ -d "$ROOT/pkg/duckdb_sys" ]; then
   copy_pkg "pkg/duckdb_sys"

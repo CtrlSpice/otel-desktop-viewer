@@ -1,0 +1,515 @@
+namespace settings_fs
+
+priv fn settings_file_err(msg: str) -> settings.Error {
+    settings.Error.SettingsFile { message: msg.clone() }
+}
+
+priv fn validate_leaf_filename(filename: str) fails { settings.Error } {
+    if filename.is_empty() || filename == "." || filename == ".." {
+        fail settings_file_err("invalid settings filename '${filename}'")
+    }
+    let b: [u8] = filename
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == '/' || c == '\\' || c == 0u8 {
+            fail settings_file_err("settings filename '${filename}' must be a single path component")
+        }
+    }
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn random_hex_suffix() -> str needs { std.sys.Random } fails { settings.Error } {
+    let raw = std.sys.Random.bytes(8u64) catch {
+        e => fail settings_file_err("random temp suffix: ${e}")
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..raw.len() {
+        let byte = raw.items.get(i)
+        out.push_byte(hex_nibble_lower(byte >> 4u8))
+        out.push_byte(hex_nibble_lower(byte & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn cstat_is_regular(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is .File
+}
+
+priv fn cstat_is_dir(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is .Dir
+}
+
+priv fn cstat_same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+/// Creates every missing ancestor directory of `dir` step-by-step with `0700` permissions
+/// (never leaving `0755` parent directories behind), matching Go `os.MkdirAll(dir, 0o700)`.
+priv fn create_missing_ancestors_0700_unix(dir: str) needs { std.os.Libc } fails { settings.Error } {
+    let norm = std.path.normalize_in(.Posix, dir)
+    if norm.is_empty() || norm == "." || norm == "/" {
+        return
+    }
+
+    let missing: Vec<str> = []
+    let cur = norm.clone()
+    loop {
+        match try { std.os.lstat(cur)? } {
+            .Ok(_) => break
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT {
+                    fail settings_file_err("stat settings directory ${cur}: errno ${code}")
+                }
+                missing.push(cur.clone())
+                let parent = std.path.parent_in(.Posix, cur) catch {
+                    std.NotFound { .. } => break
+                }
+                if parent.is_empty() || parent == cur {
+                    break
+                }
+                cur = move parent
+            }
+        }
+    }
+
+    let idx = missing.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let target = missing[idx]
+        match try { std.os.mkdir(target, 0o700u32)? } {
+            .Ok(_) => {}
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EEXIST {
+                    fail settings_file_err("create private directory ${target}: errno ${code}")
+                }
+            }
+        }
+    }
+}
+
+/// Opens `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies via `fstat`
+/// on the pinned descriptor that it is a private directory (`mode & 0o077 == 0`) owned by
+/// `expected_uid`, and returns the open linear `DirFd` (preventing parent-dir swap TOCTOU).
+priv fn open_and_verify_private_dir_unix(
+    dir: str
+    expected_uid: Option<u32>
+    allow_missing: bool
+) -> Option<std.os.DirFd> needs { std.os.Libc } fails { settings.Error } {
+    let open_res = try { std.os.DirFd.open_dir_nofollow(dir)? }
+    let dir_fd = match move open_res {
+        .Ok(d) => move d
+        .Err(std.os.Errno { code }) => {
+            if allow_missing && code == std.os.ENOENT {
+                return .None
+            }
+            fail settings_file_err("expected a private app data directory at ${dir}: errno ${code}")
+        }
+    }
+    errdefer std.os.DirFd.close_quiet(move dir_fd)
+
+    let st = dir_fd.borrow().fstat() catch {
+        e => fail settings_file_err("inspect settings directory ${dir}: ${e.message()}")
+    }
+    if !cstat_is_dir(st) || (std.sys.stat_mode(st) & 0o077u16) != 0u16 {
+        fail settings_file_err("expected a private app data directory at ${dir}")
+    }
+    if expected_uid is .Some(euid) {
+        if std.sys.stat_uid(st) != euid {
+            fail settings_file_err("expected app data directory ${dir} to be owned by current user")
+        }
+    }
+    .Some(move dir_fd)
+}
+
+priv fn read_private_file_unix(
+    dir: str
+    filename: str
+    max_bytes: u64
+    expected_uid: Option<u32>
+) -> Option<Vec<u8>> needs { std.os.Libc } fails { settings.Error } {
+    validate_leaf_filename(filename)?
+    let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, true)? else {
+        return .None
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+
+    let file_bytes: [u8] = filename
+    let lstat_c = match try { dir_fd.fstatat_bytes(file_bytes, std.os.AT_SYMLINK_NOFOLLOW)? } {
+        .Ok(st) => st
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return .None
+            }
+            fail settings_file_err("stat settings file ${dir}/${filename}: errno ${code}")
+        }
+    }
+    let lstat_sz = std.sys.stat_size(lstat_c)
+    if !cstat_is_regular(lstat_c) || lstat_sz < 0i64 || lstat_sz.to_u64() > max_bytes {
+        fail settings_file_err("settings file ${dir}/${filename} must be a regular file under ${max_bytes} bytes")
+    }
+
+    let open_flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = match try { dir_fd.open_at_bytes(file_bytes, open_flags, 0u32)? } {
+        .Ok(f) => move f
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return .None
+            }
+            fail settings_file_err("open settings file ${dir}/${filename}: errno ${code}")
+        }
+    }
+    defer std.os.close_quiet(move fd)
+
+    let fstat_c = fd.fstat() catch {
+        e => fail settings_file_err("inspect settings file ${dir}/${filename}: ${e.message()}")
+    }
+    let fstat_sz = std.sys.stat_size(fstat_c)
+    if !cstat_same_file(lstat_c, fstat_c)
+        || !cstat_is_regular(fstat_c)
+        || fstat_sz < 0i64
+        || fstat_sz.to_u64() > max_bytes
+    {
+        fail settings_file_err("settings file ${dir}/${filename} must be a regular file under ${max_bytes} bytes")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(fstat_sz.to_u64())
+    let chunk: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let total: u64 = 0u64
+    loop {
+        let n = std.os.read(fd, mut chunk.view_of_mut()) catch {
+            e => fail settings_file_err("read settings file ${dir}/${filename}: ${e.message()}")
+        }
+        if n == 0u64 {
+            break
+        }
+        total += n
+        if total > max_bytes {
+            fail settings_file_err("settings file ${dir}/${filename} exceeds ${max_bytes} bytes")
+        }
+        out.push_bytes(chunk.view_of()[0u64..n])
+    }
+    .Some(move out)
+}
+
+priv fn write_private_file_atomic_unix(
+    dir: str
+    filename: str
+    bytes: [u8]
+    expected_uid: Option<u32>
+) needs { std.os.Libc, std.sys.Random } fails { settings.Error } {
+    validate_leaf_filename(filename)?
+    create_missing_ancestors_0700_unix(dir)?
+    let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, false)? else {
+        fail settings_file_err("expected a private app data directory at ${dir}")
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+
+    let file_bytes: [u8] = filename
+    match try { dir_fd.fstatat_bytes(file_bytes, std.os.AT_SYMLINK_NOFOLLOW)? } {
+        .Ok(dst_st) => {
+            if !cstat_is_regular(dst_st) {
+                fail settings_file_err("settings destination ${dir}/${filename} is not a regular file")
+            }
+        }
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT {
+                fail settings_file_err("stat settings destination ${dir}/${filename}: errno ${code}")
+            }
+        }
+    }
+
+    let suffix = random_hex_suffix()?
+    let tmp_name = ".settings-${suffix}.tmp"
+    let tmp_bytes: [u8] = tmp_name
+    let create_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let tmp_fd = dir_fd.open_at_bytes(tmp_bytes, create_flags, 0o600u32) catch {
+        e => fail settings_file_err("create temp settings file ${dir}/${tmp_name}: ${e.message()}")
+    }
+    let published = false
+    defer {
+        if !published {
+            let _rm = try { dir_fd.unlink_at_bytes(tmp_bytes, 0i32)? }
+        }
+    }
+
+    let write_res: Result<(), settings.Error> = try {
+        std.os.fchmod(tmp_fd.borrow().raw_fd(), 0o600u32) catch {
+            e => fail settings_file_err("chmod temp settings file: ${e.message()}")
+        }
+        std.os.write_all(tmp_fd, bytes) catch {
+            e => fail settings_file_err("write temp settings file: ${e.message()}")
+        }
+        std.os.sync_as(tmp_fd, .Stable) catch {
+            e => fail settings_file_err("sync temp settings file: ${e.message()}")
+        }
+    }
+    if write_res is .Err(e) {
+        std.os.close_quiet(move tmp_fd)
+        fail e
+    }
+    std.os.close(move tmp_fd) catch {
+        e => fail settings_file_err("close temp settings file: ${e.message()}")
+    }
+
+    // Re-verify target inside pinned dir_fd right before renameat.
+    match try { dir_fd.fstatat_bytes(file_bytes, std.os.AT_SYMLINK_NOFOLLOW)? } {
+        .Ok(dst_st) => {
+            if !cstat_is_regular(dst_st) {
+                fail settings_file_err("settings destination ${dir}/${filename} is not a regular file")
+            }
+        }
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT {
+                fail settings_file_err("stat settings destination ${dir}/${filename}: errno ${code}")
+            }
+        }
+    }
+
+    dir_fd.rename_at_bytes(tmp_bytes, dir_fd, file_bytes) catch {
+        e => fail settings_file_err("rename temp settings file into place: ${e.message()}")
+    }
+    published = true
+    let _synced = try { dir_fd.sync()? }
+}
+
+// ============================================================================
+// Windows fallback using std.sys.Fs (LocalAppData ACL inherited on Windows)
+// ============================================================================
+
+priv fn ensure_private_dir_windows(dir: str) needs { std.sys.Fs } fails { settings.Error } {
+    let os_path = std.path.OsPath.from_str(dir)
+    match try { std.sys.Fs.stat_os(os_path)? } {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail settings_file_err("expected a private app data directory at ${dir}")
+            }
+            return
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            std.sys.Fs.make_dir_all(dir) catch {
+                e => fail settings_file_err("create settings directory ${dir}: ${e}")
+            }
+        }
+        .Err(e) => fail settings_file_err("stat settings directory ${dir}: ${e}")
+    }
+    let st = std.sys.Fs.stat_os(os_path) catch {
+        e => fail settings_file_err("stat settings directory ${dir}: ${e}")
+    }
+    if !(st.kind is .Dir) {
+        fail settings_file_err("expected a private app data directory at ${dir}")
+    }
+}
+
+priv fn read_private_file_windows(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { settings.Error } {
+    validate_leaf_filename(filename)?
+    match try { std.sys.Fs.stat_os(std.path.OsPath.from_str(dir))? } {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None
+        .Err(e) => fail settings_file_err("stat settings directory ${dir}: ${e}")
+        .Ok(st) => if !(st.kind is .Dir) { fail settings_file_err("expected a private app data directory at ${dir}") }
+    }
+    let full = std.path.join_in(.Windows, dir, filename)
+    let fd = match try { std.sys.Fs.open(full, .ReadNonBlockNoFollow)? } {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None
+        .Err(e) => fail settings_file_err("open settings file ${full}: ${e}")
+        .Ok(f) => move f
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => fail settings_file_err("inspect settings file ${full}: ${e}")
+    }
+    if !(st.kind is .File) || st.len > max_bytes {
+        fail settings_file_err("settings file ${full} must be a regular file under ${max_bytes} bytes")
+    }
+    let out: Vec<u8> = []
+    let total: u64 = 0u64
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+            e => fail settings_file_err("read settings file ${full}: ${e}")
+        }
+        if n == 0u64 { break }
+        total += n
+        if total > max_bytes {
+            fail settings_file_err("settings file ${full} exceeds ${max_bytes} bytes")
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    .Some(move out)
+}
+
+priv fn write_private_file_atomic_windows(dir: str, filename: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { settings.Error } {
+    validate_leaf_filename(filename)?
+    ensure_private_dir_windows(dir)?
+    let full = std.path.join_in(.Windows, dir, filename)
+    let dst_os = std.path.OsPath.from_str(full)
+    if try { std.sys.Fs.stat_os(dst_os)? } is .Ok(st) && !(st.kind is .File) {
+        fail settings_file_err("settings destination ${full} is not a regular file")
+    }
+    let suffix = random_hex_suffix()?
+    let tmp_os = std.path.OsPath.from_str(std.path.join_in(.Windows, dir, ".settings-${suffix}.tmp"))
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 0o600u32) catch {
+        e => fail settings_file_err("create temp settings file: ${e}")
+    }
+    let published = false
+    defer {
+        if !published {
+            let _rm = try { std.sys.Fs.remove_os(tmp_os)? }
+        }
+    }
+    let write_res: Result<(), settings.Error> = try {
+        std.sys.Fs.write_all(fd, bytes) catch {
+            e => fail settings_file_err("write temp settings file: ${e}")
+        }
+        std.sys.Fs.sync(fd, .Stable) catch {
+            e => fail settings_file_err("sync temp settings file: ${e}")
+        }
+    }
+    if write_res is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    std.sys.Fs.close(move fd) catch {
+        e => fail settings_file_err("close temp settings file: ${e}")
+    }
+    std.sys.Fs.rename_os(tmp_os, dst_os) catch {
+        e => fail settings_file_err("rename temp settings file into place: ${e}")
+    }
+    published = true
+}
+
+/// Live POSIX (`O_DIRECTORY | O_NOFOLLOW` + `fstat` + `*at` syscalls) and Windows
+/// `settings.PrivateDirStore` layer parameterized by `expected_uid` for owner verification tests.
+pub layer PrivateDirStoreWithExpectedUid(expected_uid: Option<u32>): settings.PrivateDirStore needs {
+    std.os.Libc
+    std.sys.Fs
+    std.sys.Random
+} {
+    fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { settings.Error } {
+        if std.os.windows() {
+            read_private_file_windows(dir, filename, max_bytes)?
+        } else {
+            read_private_file_unix(dir, filename, max_bytes, expected_uid)?
+        }
+    }
+
+    fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { settings.Error } {
+        if std.os.windows() {
+            write_private_file_atomic_windows(dir, filename, bytes)?
+        } else {
+            write_private_file_atomic_unix(dir, filename, bytes, expected_uid)?
+        }
+    }
+
+    fn ensure_private_dir(dir: str) fails { settings.Error } {
+        if std.os.windows() {
+            ensure_private_dir_windows(dir)?
+        } else {
+            create_missing_ancestors_0700_unix(dir)?
+            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, false)? else {
+                fail settings_file_err("expected a private app data directory at ${dir}")
+            }
+            std.os.DirFd.close_quiet(move dir_fd)
+        }
+    }
+
+    fn check_private_dir(dir: str) fails { settings.Error } {
+        if std.os.windows() {
+            let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch {
+                e => fail settings_file_err("stat settings directory ${dir}: ${e}")
+            }
+            if !(st.kind is .Dir) {
+                fail settings_file_err("expected a private app data directory at ${dir}")
+            }
+        } else {
+            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, expected_uid, false)? else {
+                fail settings_file_err("expected a private app data directory at ${dir}")
+            }
+            std.os.DirFd.close_quiet(move dir_fd)
+        }
+    }
+}
+
+/// Live `settings.PrivateDirStore` using the current process's effective UID (`geteuid(2)`)
+/// and pinned POSIX `O_DIRECTORY | O_NOFOLLOW` + `fstat` + `*at` operations (zero subprocesses).
+pub layer PrivateDirStore.Live: settings.PrivateDirStore needs {
+    std.os.Libc
+    std.sys.Fs
+    std.sys.Random
+} {
+    fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { settings.Error } {
+        if std.os.windows() {
+            read_private_file_windows(dir, filename, max_bytes)?
+        } else {
+            read_private_file_unix(dir, filename, max_bytes, std.os.current_euid())?
+        }
+    }
+
+    fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { settings.Error } {
+        if std.os.windows() {
+            write_private_file_atomic_windows(dir, filename, bytes)?
+        } else {
+            write_private_file_atomic_unix(dir, filename, bytes, std.os.current_euid())?
+        }
+    }
+
+    fn ensure_private_dir(dir: str) fails { settings.Error } {
+        if std.os.windows() {
+            ensure_private_dir_windows(dir)?
+        } else {
+            create_missing_ancestors_0700_unix(dir)?
+            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, std.os.current_euid(), false)? else {
+                fail settings_file_err("expected a private app data directory at ${dir}")
+            }
+            std.os.DirFd.close_quiet(move dir_fd)
+        }
+    }
+
+    fn check_private_dir(dir: str) fails { settings.Error } {
+        if std.os.windows() {
+            let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch {
+                e => fail settings_file_err("stat settings directory ${dir}: ${e}")
+            }
+            if !(st.kind is .Dir) {
+                fail settings_file_err("expected a private app data directory at ${dir}")
+            }
+        } else {
+            let .Some(dir_fd) = open_and_verify_private_dir_unix(dir, std.os.current_euid(), false)? else {
+                fail settings_file_err("expected a private app data directory at ${dir}")
+            }
+            std.os.DirFd.close_quiet(move dir_fd)
+        }
+    }
+}
+
+/// Bundle providing `settings.PrivateDirStore` along with its `std.os.Libc` capability.
+pub bundle PrivateDirStoreLive = { std.os.Libc, PrivateDirStore.Live }
+
+/// Live host-RAM probe matching Go `host_memory_darwin.go` (`hw.memsize`) and
+/// `host_memory_linux.go` (`MemTotal` from `/proc/meminfo`).
+pub layer HostMemoryLive: settings.HostMemory needs { std.sys.Fs, std.sys.Process } {
+    fn total_ram_bytes() -> Option<u64> {
+        if std.os.macos() {
+            let cmd = std.sys.command("/usr/sbin/sysctl")
+            std.sys.arg(mut cmd, "-n")
+            std.sys.arg(mut cmd, "hw.memsize")
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+            }
+            let trimmed = out.stdout.trim()
+            let bytes = std.text.parse_u64(trimmed) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            if bytes == 0u64 { .None } else { .Some(bytes) }
+        } else if std.os.linux() {
+            let text = std.sys.Fs.read_text("/proc/meminfo") catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => return .None
+            }
+            settings.parse_proc_meminfo_bytes(text)
+        } else {
+            .None
+        }
+    }
+}

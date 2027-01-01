@@ -1,0 +1,128 @@
+namespace settings_fs
+
+test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink rejection, and manager lifecycle" {
+    provide {
+        std.sys.SystemFs
+        std.sys.SystemEnv
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        HostMemoryLive
+        PrivateDirStoreLive
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-settings-fs-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // Multi-level missing ancestors: every newly created ancestor and leaf must be 0700.
+        let nested_root = std.path.join(tmp.path(), "nested-a")
+        let nested_app = std.path.join(nested_root, "nested-b")
+        let path = settings.file_path(nested_app)
+
+        // Missing file returns empty without creating directories.
+        let initial = settings.load_file(path)?
+        assert initial == settings.FileValues.empty()
+        assert !(std.sys.Fs.exists(nested_root)?)
+
+        let to_save = settings.FileValues {
+            host: .Some("127.0.0.1")
+            browser_port: .Some(8090i32)
+            open_browser: .Some(false)
+            db_max_size: .Some("512MB")
+            db_max_memory: .Some("1GB")
+            self_telemetry_endpoint: .Some("HTTP://localhost:4327/")
+        }
+        settings.save_file(path, to_save)?
+
+        if !std.os.windows() {
+            let a_st = std.sys.Fs.lstat(nested_root)?
+            assert (a_st.mode & 0o777u16) == 0o700u16
+            let b_st = std.sys.Fs.lstat(nested_app)?
+            assert (b_st.mode & 0o777u16) == 0o700u16
+            let dir_st = std.sys.Fs.lstat(std.path.join(nested_app, settings.SETTINGS_DIR_NAME))?
+            assert (dir_st.mode & 0o777u16) == 0o700u16
+            let file_st = std.sys.Fs.lstat(path)?
+            assert (file_st.mode & 0o777u16) == 0o600u16
+        }
+
+        let reloaded = settings.load_file(path)?
+        assert reloaded.host == .Some("127.0.0.1")
+        assert reloaded.browser_port == .Some(8090i32)
+        assert reloaded.open_browser == .Some(false)
+        assert reloaded.db_max_size == .Some("512MB")
+        assert reloaded.db_max_memory == .Some("1GB")
+        assert reloaded.self_telemetry_endpoint == .Some("http://localhost:4327")
+
+        // Foreign directory owner UID must be rejected on Unix via fstat(dir_fd).
+        if !std.os.windows() {
+            let foreign_uid = match std.os.current_euid() {
+                .Some(u) => if u == 65534u32 { 65533u32 } else { 65534u32 }
+                .None => 65534u32
+            }
+            let foreign_res = provide { std.os.Libc, PrivateDirStoreWithExpectedUid(.Some(foreign_uid)) } {
+                try settings.load_file(path)
+            }
+            assert foreign_res is .Err(.SettingsFile { .. })
+
+            // Non-private directory (0755) must be rejected.
+            let open_dir = std.path.join(tmp.path(), "world-readable")
+            std.sys.Fs.create_dir_mode(open_dir, 0o755u32)?
+            let open_file = std.path.join(open_dir, settings.SETTINGS_FILE_NAME)
+            assert (try settings.load_file(open_file)) is .Err(.SettingsFile { .. })
+            assert (try settings.save_file(open_file, settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+
+            // Symlinked settings directory must be rejected by O_DIRECTORY | O_NOFOLLOW.
+            let real_dir = std.path.join(tmp.path(), "real-private-dir")
+            std.sys.Fs.create_dir_mode(real_dir, 0o700u32)?
+            let sym_dir_link = std.path.join(tmp.path(), "sym-private-dir")
+            std.sys.Fs.symlink(real_dir, sym_dir_link)?
+            let via_sym_dir = std.path.join(sym_dir_link, settings.SETTINGS_FILE_NAME)
+            assert (try settings.load_file(via_sym_dir)) is .Err(.SettingsFile { .. })
+            assert (try settings.save_file(via_sym_dir, settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+        }
+
+        // Symlinked settings.json must be rejected by fstatat(AT_SYMLINK_NOFOLLOW) + openat(O_NOFOLLOW).
+        let sym_dir = std.path.join(tmp.path(), "symtest")
+        std.sys.Fs.create_dir_mode(sym_dir, 0o700u32)?
+        let real_target = std.path.join(sym_dir, "real.json")
+        std.sys.write_text(real_target, "{}\n")?
+        let link_path = std.path.join(sym_dir, settings.SETTINGS_FILE_NAME)
+        std.sys.Fs.symlink(real_target, link_path)?
+        assert (try settings.load_file(link_path)) is .Err(.SettingsFile { .. })
+        assert (try settings.save_file(link_path, settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+
+        // Oversized save fails BEFORE creating directories or overwriting existing file.
+        let padded = "${std.text.repeat("0", settings.MAX_SETTINGS_FILE_BYTES)}1GB"
+        assert (try settings.save_file(path, settings.FileValues { db_max_memory: .Some(padded.clone()) })) is .Err(.OversizedSettingsFile { .. })
+        let intact = settings.load_file(path)?
+        assert intact.browser_port == .Some(8090i32)
+
+        let fresh_dir = std.path.join(tmp.path(), "fresh-uncreated")
+        let fresh_path = settings.file_path(fresh_dir)
+        assert (try settings.save_file(fresh_path, settings.FileValues { db_max_memory: .Some(move padded) })) is .Err(.OversizedSettingsFile { .. })
+        assert !(std.sys.Fs.exists(fresh_dir)?)
+
+        // Live HostMemory returns bounded valid memory limit on macOS/Linux.
+        let live_mem = settings.default_db_max_memory_bytes()
+        assert live_mem >= settings.MIN_DEFAULT_DB_MAX_MEMORY_BYTES
+        assert live_mem <= settings.MAX_DEFAULT_DB_MAX_MEMORY_BYTES
+        assert settings.parse_db_max_memory(settings.default_db_max_memory())? == live_mem
+
+        // Manager lifecycle + table & JSON encoding.
+        let mgr_path = settings.file_path(std.path.join(tmp.path(), "mgr"))
+        let mgr = settings.Manager.new(mgr_path, settings.defaults(), settings.default_sources(), settings.FileValues.empty())
+        let s0 = mgr.get()?
+        assert !s0.restart_required
+        assert s0.restart_required_fields.is_empty()
+        let s1 = mgr.update(settings.FileValues { browser_port: .Some(8085i32), blocked_key_patterns: .Some(["(?i)^ssn$"]) }, true)?
+        assert s1.restart_required
+        assert s1.restart_required_fields == ["browserPort"]
+        assert s1.effective.blocked_key_patterns == ["(?i)^ssn$"]
+        assert s1.sources.blocked_key_patterns == .File
+        let tbl = settings.format_snapshot_table(s1)
+        assert tbl.contains("SETTING")
+        assert tbl.contains("restart required")
+        assert tbl.contains("(?i)^ssn$")
+        let json_out = settings.encode_snapshot_json(s1)
+        assert json_out.contains("\"restartRequired\":true")
+        assert json_out.contains("\"browserPort\":8085")
+    }
+}

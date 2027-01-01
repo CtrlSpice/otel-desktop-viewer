@@ -1,5 +1,12 @@
 # Operational parity compile-fail & caps:[] proofs (sourced by scripts/run_compile_fail_tests.sh)
-# Uses structured `blood check --json` output to verify exact compiler diagnostic codes.
+# Parses structured `blood check --json` output with `jq` to verify `.ok`, zero `syntax_error`,
+# exact compiler diagnostic codes, and `caps: []` purity against actual production sources.
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "FAIL [harness] jq is required for structured blood check --json verification"
+  FAIL=$((FAIL + 1))
+  return 0 2>/dev/null || exit 1
+fi
 
 OPS_PARITY_DEPS='        Dep { name: "ids" }
         Dep { name: "redaction" }
@@ -10,24 +17,73 @@ OPS_PARITY_DEPS='        Dep { name: "ids" }
         Dep { name: "session", allow_ffi: true }
         Dep { name: "otlp_file_io", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }'
 
+assert_json_check_ok() {
+  local label="$1"
+  local stderr_file="$TMP_BASE/probe.stderr"
+  set +e
+  out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>"$stderr_file")
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.ok == true and ((.diagnostics // []) | length == 0)' >/dev/null 2>&1; then
+    echo "PASS [positive control --json] $label"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL [positive control --json] $label failed unexpectedly (rc=$rc):"
+    echo "$out"
+    cat "$stderr_file"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+assert_json_check_rejected() {
+  local label="$1"
+  local expect_code_re="$2"
+  local stderr_file="$TMP_BASE/probe.stderr"
+  set +e
+  out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>"$stderr_file")
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    echo "FAIL [compile-fail --json] $label: compiled successfully (should have been rejected!)"
+    FAIL=$((FAIL + 1))
+    return
+  fi
+  if ! printf '%s' "$out" | jq -e '.ok == false and ((.diagnostics // []) | type == "array") and ((.diagnostics // []) | length > 0)' >/dev/null 2>&1; then
+    echo "FAIL [compile-fail --json] $label: expected structured JSON with ok:false and diagnostics, got:"
+    echo "$out"
+    cat "$stderr_file"
+    FAIL=$((FAIL + 1))
+    return
+  fi
+  if ! printf '%s' "$out" | jq -e '[.diagnostics[] | tostring | select(test("syntax_error"; "i"))] | length == 0' >/dev/null 2>&1; then
+    echo "FAIL [compile-fail --json] $label: probe triggered syntax_error instead of semantic check:"
+    printf '%s' "$out" | jq '.diagnostics'
+    FAIL=$((FAIL + 1))
+    return
+  fi
+  local matched
+  matched=$(printf '%s' "$out" | jq -r --arg re "$expect_code_re" '
+    [.diagnostics[] | tostring | select(test("\\[(check|access|load)\\] rejected (" + $re + "):"; "i"))] | .[0] // empty
+  ' 2>/dev/null || true)
+  if [ -n "$matched" ]; then
+    local short_match
+    short_match=$(printf '%s' "$matched" | head -n 1 | sed -E 's/^(\[(check|access|load)\] rejected [^:]+:).*/\1/')
+    echo "PASS [compile-fail --json] $label -> $short_match"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL [compile-fail --json] $label: rejected, but diagnostics did not match /(${expect_code_re})/:"
+    printf '%s' "$out" | jq '.diagnostics'
+    FAIL=$((FAIL + 1))
+  fi
+}
+
 run_json_positive() {
   local label="$1"
   local deps="$2"
   local body="$3"
   local manifest_extra="${4:-}"
   write_probe "$deps" "$body" "$manifest_extra"
-  set +e
-  out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ] && echo "$out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
-    echo "PASS [positive control --json] $label"
-    PASS=$((PASS + 1))
-  else
-    echo "FAIL [positive control --json] $label failed unexpectedly:"
-    echo "$out"
-    FAIL=$((FAIL + 1))
-  fi
+  assert_json_check_ok "$label"
 }
 
 run_json_negative() {
@@ -37,31 +93,7 @@ run_json_negative() {
   local body="$4"
   local manifest_extra="${5:-}"
   write_probe "$deps" "$body" "$manifest_extra"
-  set +e
-  out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL [compile-fail --json] $label: compiled successfully (should have been rejected!)"
-    FAIL=$((FAIL + 1))
-    return
-  fi
-  if ! echo "$out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*false'; then
-    echo "FAIL [compile-fail --json] $label: expected structured JSON with ok:false, got:"
-    echo "$out"
-    FAIL=$((FAIL + 1))
-    return
-  fi
-  if echo "$out" | grep -Eqi "\"diagnostics\"[[:space:]]*:[[:space:]]*\[.*\"\[(check|access|load)\] rejected (${expect_code_re}):"; then
-    local matched
-    matched=$(echo "$out" | grep -Eoi "\[(check|access|load)\] rejected (${expect_code_re}):" | head -n 1)
-    echo "PASS [compile-fail --json] $label -> $matched"
-    PASS=$((PASS + 1))
-  else
-    echo "FAIL [compile-fail --json] $label: rejected, but JSON diagnostics did not match /${expect_code_re}/:"
-    echo "$out"
-    FAIL=$((FAIL + 1))
-  fi
+  assert_json_check_rejected "$label" "$expect_code_re"
 }
 
 assert_ops_pure_manifest() {
@@ -136,15 +168,45 @@ pub fn tamper_resolved(mut r: settings.Resolved) {
 }
 '
 
-# O4. Pure caps:[] package cannot provide std.sys.SystemFs.
-run_json_negative "ops_settings_pure_caps_reject_fs" "service_wiring" '        Dep { name: "settings" }' 'namespace probe
+# O4a & O4b: Verify actual production `pkg/settings/*.blood` sources compile verbatim under `caps: []`
+# and reject ambient `std.sys.SystemFs` / `std.sys.SystemProcess` inside that pure context.
+write_pure_settings_probe() {
+  local extra_body="$1"
+  rm -rf "$WS/probe"
+  mkdir -p "$WS/probe"
+  cat > "$WS/probe/package.blood" <<EOF
+Package {
+    name: "probe"
+    caps: []
+    deps: [
+        Dep { name: "redaction" }
+    ]
+}
+EOF
+  for f in settings.blood size.blood json.blood storage_id.blood store.blood; do
+    sed '1s/^namespace settings$/namespace probe/' "$ROOT/pkg/settings/$f" > "$WS/probe/$f"
+  done
+  printf "%s\n" "$extra_body" > "$WS/probe/probe_extra.blood"
+}
 
-pub fn leak_fs() -> bool {
+write_pure_settings_probe 'namespace probe
+
+pub fn verify_pure_settings() -> bool fails { Error } {
+    let res = resolve_for_ram(FileValues.empty(), Overrides.empty(), 16u64 << 30u64)?
+    res.effective().browser_port == 8000i32
+}
+'
+assert_json_check_ok "ops_settings_prod_sources_pure_caps_empty_control"
+
+write_pure_settings_probe 'namespace probe
+
+pub fn leak_fs_in_settings() -> bool {
     provide { std.sys.SystemFs } {
         std.sys.Fs.exists("/tmp") catch { _ => false }
     }
 }
-' '    caps: []'
+'
+assert_json_check_rejected "ops_settings_prod_sources_cannot_provide_fs" "service_wiring"
 
 # O5. Dropping linear sample_telemetry.SampleBundle without consuming via Policy/TelemetrySink must fail.
 run_json_negative "ops_sample_drop_linear_bundle" "linear_not_consumed" "$OPS_PARITY_DEPS" 'namespace probe
@@ -176,15 +238,44 @@ pub fn bypass_sink(red: redaction.RedactedTraces) -> ingest.SubmitReport needs {
 }
 '
 
-# O8. Pure caps:[] package cannot provide std.sys.Net.Live.
-run_json_negative "ops_sample_pure_caps_reject_net" "service_wiring" '        Dep { name: "sample_telemetry" }' 'namespace probe
+# O8a & O8b: Verify actual production `pkg/sample_telemetry/lib.blood` compiles verbatim under `caps: []`
+# and refuses `std.sys.Net.Live` inside that pure context.
+write_pure_sample_probe() {
+  local extra_body="$1"
+  rm -rf "$WS/probe"
+  mkdir -p "$WS/probe"
+  cat > "$WS/probe/package.blood" <<EOF
+Package {
+    name: "probe"
+    caps: []
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "redaction" }
+        Dep { name: "ingest" }
+    ]
+}
+EOF
+  sed '1s/^namespace sample_telemetry$/namespace probe/' "$ROOT/pkg/sample_telemetry/lib.blood" > "$WS/probe/lib.blood"
+  printf "%s\n" "$extra_body" > "$WS/probe/probe_extra.blood"
+}
 
-pub fn leak_net() -> std.os.Fd fails { std.sys.IoError } {
+write_pure_sample_probe 'namespace probe
+
+pub fn verify_pure_sample() -> SampleReport needs { ingest.TelemetrySink } fails { ingest.SinkError } {
+    emit_sample(SampleConfig.default())?
+}
+'
+assert_json_check_ok "ops_sample_prod_sources_pure_caps_empty_control"
+
+write_pure_sample_probe 'namespace probe
+
+pub fn leak_net_in_sample() -> std.os.Fd fails { std.sys.IoError } {
     provide { std.sys.Net.Live } {
         std.sys.Net.connect(std.sys.SocketAddr.localhost(4318u16), .None)?
     }
 }
-' '    caps: []'
+'
+assert_json_check_rejected "ops_sample_prod_sources_cannot_provide_net" "service_wiring"
 
 # O9. External callers cannot forge otlp_file_io.ImportConfig with zero/unbounded limits.
 run_json_negative "ops_import_forge_config" "privacy_violation" "$OPS_PARITY_DEPS" 'namespace probe
@@ -255,18 +346,7 @@ pub fn verify_pure_framer(raw: [u8]) -> u64 fails { ImportError } {
     plan.batches.len()
 }
 '
-set +e
-out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>&1)
-rc=$?
-set -e
-if [ "$rc" -eq 0 ] && echo "$out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
-  echo "PASS [positive control --json] ops_import_framer_pure_caps_empty_control"
-  PASS=$((PASS + 1))
-else
-  echo "FAIL [positive control --json] ops_import_framer_pure_caps_empty_control:"
-  echo "$out"
-  FAIL=$((FAIL + 1))
-fi
+assert_json_check_ok "ops_import_framer_pure_caps_empty_control"
 
 write_pure_import_framer_probe 'namespace probe
 
@@ -276,15 +356,4 @@ pub fn illegal_fs_in_framer(path: str) -> bool {
     }
 }
 '
-set +e
-out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>&1)
-rc=$?
-set -e
-if [ "$rc" -ne 0 ] && echo "$out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*false' && echo "$out" | grep -Eqi '"diagnostics"[[:space:]]*:[[:space:]]*\[.*"\[(check|access|load)\] rejected service_wiring:'; then
-  echo "PASS [compile-fail --json] ops_import_framer_cannot_provide_fs -> [access] rejected service_wiring:"
-  PASS=$((PASS + 1))
-else
-  echo "FAIL [compile-fail --json] ops_import_framer_cannot_provide_fs:"
-  echo "$out"
-  FAIL=$((FAIL + 1))
-fi
+assert_json_check_rejected "ops_import_framer_cannot_provide_fs" "service_wiring"

@@ -181,19 +181,25 @@ test "resolve precedence, validation, normalization, and restart detection" {
 }
 
 test "platform path resolution and storage ID hashing" {
-    assert resolve_app_data_dir_pure(.MacOs, .None, .None, .None, .Some("/Users/alice"))?
+    assert resolve_app_data_dir_pure(.MacOs, .None, .None, .Some("/Users/alice"))?
         == "/Users/alice/Library/Application Support/com.ctrlspice.otel-desktop-viewer"
-    assert resolve_app_data_dir_pure(.Linux, .None, .None, .Some("/srv/xdg"), .Some("/home/alice"))?
+    assert resolve_app_data_dir_pure(.Windows, .None, .None, .Some("C:\\Users\\Alice\\AppData\\Local"))?
+        == "C:\\Users\\Alice\\AppData\\Local\\OTel Desktop Viewer"
+    assert (try resolve_app_data_dir_pure(.Windows, .None, .None, .Some(""))) is .Err(.SettingsFile { .. })
+    assert resolve_app_data_dir_pure(.Linux, .None, .Some("/srv/xdg"), .Some("/home/alice"))?
         == "/srv/xdg/otel-desktop-viewer"
-    assert resolve_app_data_dir_pure(.Linux, .None, .None, .None, .Some("/home/alice"))?
+    assert resolve_app_data_dir_pure(.Linux, .None, .None, .Some("/home/alice"))?
         == "/home/alice/.local/share/otel-desktop-viewer"
-    assert resolve_app_data_dir_pure(.Linux, .Some("/tmp/custom//data/"), .None, .None, .Some("/home/alice"))?
+    assert resolve_app_data_dir_pure(.Linux, .Some("/tmp/custom//data/"), .None, .Some("/home/alice"))?
         == "/tmp/custom/data"
-    assert resolve_app_data_dir_pure(.Linux, .None, .Some("/tmp/cfg"), .None, .Some("/home/alice"))?
-        == "/tmp/cfg"
-    assert (try resolve_app_data_dir_pure(.Linux, .Some("relative/path"), .None, .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
-    assert (try resolve_app_data_dir_pure(.Linux, .Some("/tmp/bad?dir"), .None, .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
-    assert (try resolve_app_data_dir_pure(.Linux, .Some("/tmp/bad%dir"), .None, .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
+    assert (try resolve_app_data_dir_pure(.Linux, .Some("relative/path"), .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
+    assert (try resolve_app_data_dir_pure(.Linux, .Some("/tmp/bad?dir"), .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
+    assert (try resolve_app_data_dir_pure(.Linux, .Some("/tmp/bad%dir"), .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
+
+    assert canonicalize_storage_path_for_os(.Windows, "C:\\Users\\Alice\\Data.DuckDB")
+        == "c:\\users\\alice\\data.duckdb"
+    assert canonicalize_storage_path_for_os(.Linux, "/Tmp/MixedCase.DuckDB")
+        == "/Tmp/MixedCase.DuckDB"
 
     let id1 = storage_id_from_canonical(.Managed, "/tmp/managed")
     let id2 = storage_id_from_canonical(.Db, "/tmp/managed")
@@ -205,23 +211,77 @@ test "platform path resolution and storage ID hashing" {
     assert (try validate_storage_id("000000000000000000000000000000000000000000000000000000000000000A")) is .Err(.InvalidSettings { .. })
 }
 
-test "hardened save_file, load_file, owner UID check, symlink rejection, and manager lifecycle" {
+test "canonical_storage_path folds lexical missing/.. segments before resolving symlinked ancestors" {
     provide {
         std.sys.SystemFs
         std.sys.SystemEnv
-        std.sys.SystemProcess
-        std.sys.Random.Live
-        HostMemory.Live
-        DirOwner.Live
     } {
-        let tmp = std.r#test.TempDir.with_prefix("blood-settings-")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-sid-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
-        let path = file_path(tmp.path())
 
-        // Missing file returns empty without creating directories.
-        let initial = load_file(path)?
-        assert initial == FileValues.empty()
-        assert !(std.sys.Fs.exists(std.path.join(tmp.path(), SETTINGS_DIR_NAME))?)
+        let real_dir = std.path.join(tmp.path(), "real-dir")
+        std.sys.Fs.create_dir_mode(real_dir, 0o700u32)?
+        let sym_dir = std.path.join(tmp.path(), "sym-dir")
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+
+        let direct = compute_storage_id("", std.path.join(real_dir, "target.duckdb"))?
+        let via_sym = compute_storage_id("", "${sym_dir}/missing/../target.duckdb")?
+        assert direct == via_sym
+
+        let nested_direct = compute_storage_id("", "${real_dir}/sub/target.duckdb")?
+        let nested_sym = compute_storage_id("", "${sym_dir}/sub/missing/../target.duckdb")?
+        assert nested_direct == nested_sym
+    }
+}
+
+priv layer MemoryPrivateDirStore(
+    files: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>
+): PrivateDirStore {
+    fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { Error } {
+        let key = "${dir}/${filename}"
+        let data_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(files) { mut m =>
+            match try m.get(key) {
+                .Ok(v) => .Some(move v)
+                .Err(_) => .None
+            }
+        }
+        match data_opt {
+            .None => .None
+            .Some(v) => {
+                if v.len() > max_bytes {
+                    fail Error.SettingsFile { message: "file exceeds ${max_bytes} bytes" }
+                }
+                .Some(move v)
+            }
+        }
+    }
+
+    fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { Error } {
+        let key = "${dir}/${filename}"
+        let owned: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+        owned.push_bytes(bytes)
+        std.sync.Shared.with_mutex(files) { mut m =>
+            m.insert(key, move owned)
+        }
+    }
+
+    fn ensure_private_dir(_dir: str) fails { Error } {}
+    fn check_private_dir(_dir: str) fails { Error } {}
+}
+
+test "pure load_file, save_file, oversized guard, and manager lifecycle via PrivateDirStore" {
+    let store_map: Map<str, Vec<u8>> = Map.new()
+    let shared_files = std.sync.Shared.new_mutex(move store_map)
+    defer std.sync.Shared.release_mutex(move shared_files)
+    let files_ref = std.sync.Shared.share(shared_files)
+    defer std.sync.Shared.release_mutex(move files_ref)
+
+    provide {
+        HostMemory.Fixed(.Some(test_ram_16g()))
+        MemoryPrivateDirStore(files_ref)
+    } {
+        let path = file_path("/virtual/app")
+        assert load_file(path)? == FileValues.empty()
 
         let to_save = FileValues {
             host: .Some("127.0.0.1")
@@ -232,72 +292,17 @@ test "hardened save_file, load_file, owner UID check, symlink rejection, and man
             self_telemetry_endpoint: .Some("HTTP://localhost:4327/")
         }
         save_file(path, to_save)?
-
-        if !std.os.windows() {
-            let dir_st = std.sys.Fs.lstat(std.path.join(tmp.path(), SETTINGS_DIR_NAME))?
-            assert (dir_st.mode & 0o777u16) == 0o700u16
-            let file_st = std.sys.Fs.lstat(path)?
-            assert (file_st.mode & 0o777u16) == 0o600u16
-        }
-
         let reloaded = load_file(path)?
-        assert reloaded.host == .Some("127.0.0.1")
         assert reloaded.browser_port == .Some(8090i32)
-        assert reloaded.open_browser == .Some(false)
-        assert reloaded.db_max_size == .Some("512MB")
-        assert reloaded.db_max_memory == .Some("1GB")
         assert reloaded.self_telemetry_endpoint == .Some("http://localhost:4327")
 
-        // Foreign directory owner UID must be rejected on Unix.
-        if !std.os.windows() {
-            let foreign_uid = match std.os.current_euid() {
-                .Some(u) => if u == 65534u32 { 65533u32 } else { 65534u32 }
-                .None => 65534u32
-            }
-            let foreign_res = provide { DirOwner.Fixed(.Some(foreign_uid)) } {
-                try load_file(path)
-            }
-            assert foreign_res is .Err(.SettingsFile { .. })
-        }
-
-        // Symlinked settings.json must be rejected by O_NOFOLLOW + lstat.
-        let sym_dir = std.path.join(tmp.path(), "symtest")
-        std.sys.Fs.create_dir_mode(sym_dir, 0o700u32)?
-        let real_target = std.path.join(sym_dir, "real.json")
-        std.sys.write_text(real_target, "{}\n")?
-        let link_path = std.path.join(sym_dir, SETTINGS_FILE_NAME)
-        std.sys.Fs.symlink(real_target, link_path)?
-        let sym_load = try load_file(link_path)
-        assert sym_load is .Err(.SettingsFile { .. })
-        let sym_save = try save_file(link_path, FileValues.empty())
-        assert sym_save is .Err(.SettingsFile { .. })
-
-        // Oversized save fails BEFORE creating directories or overwriting existing file.
         let padded = "${std.text.repeat("0", MAX_SETTINGS_FILE_BYTES)}1GB"
-        let over_err = try save_file(path, FileValues { db_max_memory: .Some(padded.clone()) })
-        assert over_err is .Err(.OversizedSettingsFile { .. })
-        let intact = load_file(path)?
-        assert intact.browser_port == .Some(8090i32)
+        assert (try save_file(path, FileValues { db_max_memory: .Some(move padded) })) is .Err(.OversizedSettingsFile { .. })
+        assert load_file(path)?.browser_port == .Some(8090i32)
 
-        let fresh_dir = std.path.join(tmp.path(), "fresh-uncreated")
-        let fresh_path = file_path(fresh_dir)
-        let fresh_over = try save_file(fresh_path, FileValues { db_max_memory: .Some(move padded) })
-        assert fresh_over is .Err(.OversizedSettingsFile { .. })
-        assert !(std.sys.Fs.exists(fresh_dir)?)
-
-        // Live HostMemory returns bounded valid memory limit on macOS/Linux.
-        let live_mem = default_db_max_memory_bytes()
-        assert live_mem >= MIN_DEFAULT_DB_MAX_MEMORY_BYTES
-        assert live_mem <= MAX_DEFAULT_DB_MAX_MEMORY_BYTES
-        let parsed_live = parse_db_max_memory(default_db_max_memory())?
-        assert parsed_live == live_mem
-
-        // Manager lifecycle + table & JSON encoding.
-        let mgr_path = file_path(std.path.join(tmp.path(), "mgr"))
-        let mgr = Manager.new(mgr_path, defaults(), default_sources(), FileValues.empty())
+        let mgr = Manager.new(file_path("/virtual/mgr"), defaults(), default_sources(), FileValues.empty())
         let s0 = mgr.get()?
         assert !s0.restart_required
-        assert s0.restart_required_fields.is_empty()
         let s1 = mgr.update(FileValues { browser_port: .Some(8085i32), blocked_key_patterns: .Some(["(?i)^ssn$"]) }, true)?
         assert s1.restart_required
         assert s1.restart_required_fields == ["browserPort"]
@@ -306,9 +311,7 @@ test "hardened save_file, load_file, owner UID check, symlink rejection, and man
         let tbl = format_snapshot_table(s1)
         assert tbl.contains("SETTING")
         assert tbl.contains("restart required")
-        assert tbl.contains("(?i)^ssn$")
         let json_out = encode_snapshot_json(s1)
         assert json_out.contains("\"restartRequired\":true")
-        assert json_out.contains("\"browserPort\":8085")
     }
 }

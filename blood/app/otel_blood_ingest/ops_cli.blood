@@ -11,6 +11,16 @@ priv fn is_ops_subcommand(s: str) -> bool {
         || s == "export"
 }
 
+priv fn direct_acquire_write_lease(
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+) -> session.WriteLease needs { duckdb_sys.DuckDb } fails { ingest.SinkError } {
+    let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+    defer session.Coordinator.release(move c)
+    c.acquire_write_lease() catch {
+        e => fail ingest.SinkError.Storage { message: "${e}" }
+    }
+}
+
 /// Shareable `ingest.TelemetrySink` backed directly by a `session.Coordinator` + `redaction.Policy`
 /// for offline CLI operations (`sample`, `import`, `--sample` startup seeding).
 /// Every write passes through `Policy.redact_*` before touching `Coordinator`.
@@ -20,50 +30,29 @@ priv layer DirectOpsSink(
 ): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
     fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
         let red = policy.redact_traces(move batch)
-        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
-        let res = try {
-            let wl = c.acquire_write_lease() catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            let (rep, _gen) = wl.commit_traces(red) catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        let wl = direct_acquire_write_lease(coord)?
+        let (rep, _gen) = wl.commit_traces(red) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
         }
-        session.Coordinator.release(move c)
-        res?
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
         let red = policy.redact_logs(move batch)
-        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
-        let res = try {
-            let wl = c.acquire_write_lease() catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            let (rep, _gen) = wl.commit_logs(red) catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        let wl = direct_acquire_write_lease(coord)?
+        let (rep, _gen) = wl.commit_logs(red) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
         }
-        session.Coordinator.release(move c)
-        res?
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
         let red = policy.redact_metrics(move batch)
-        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
-        let res = try {
-            let wl = c.acquire_write_lease() catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            let (rep, _gen) = wl.commit_metrics(red) catch {
-                e => fail ingest.SinkError.Storage { message: "${e}" }
-            }
-            ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+        let wl = direct_acquire_write_lease(coord)?
+        let (rep, _gen) = wl.commit_metrics(red) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
         }
-        session.Coordinator.release(move c)
-        res?
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {
@@ -80,16 +69,14 @@ priv fn load_policy_with_custom_rules(
     settings_file: Option<str>
     extra_keys: Vec<str>
     extra_values: Vec<str>
-) -> redaction.Policy needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+) -> redaction.Policy needs { settings.HostMemory, settings.PrivateDirStore, std.sys.Fs, std.sys.Random } fails { CliError } {
     let base = load_policy(policy_path)?
     let merged_keys: Vec<str> = []
     let merged_values: Vec<str> = []
 
     if settings_file is .Some(sf) {
-        let saved = provide { settings.HostMemory.Live, settings.DirOwner.Live } {
-            settings.load_file(sf) catch {
-                e => fail cli_err("failed to load settings file '${sf}': ${e.message()}")
-            }
+        let saved = settings.load_file(sf) catch {
+            e => fail cli_err("failed to load settings file '${sf}': ${e.message()}")
         }
         if saved.blocked_key_patterns is .Some(ks) {
             for i in 0u64..ks.len() { merged_keys.push(ks[i].clone()) }
@@ -140,7 +127,7 @@ priv fn seed_sample_into_coordinator(
 
 priv fn run_sample_subcommand(
     args: [str]
-) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, settings.HostMemory, settings.PrivateDirStore, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let db_path: str = ""
     let sessions_dir: str = ""
     let ddl_dir_opt: Option<str> = .None
@@ -278,7 +265,7 @@ priv fn format_import_reports_json(
 
 priv fn run_import_subcommand(
     args: [str]
-) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, settings.HostMemory, settings.PrivateDirStore, std.sys.Fs, std.sys.Random } {
     let db_path: str = ""
     let sessions_dir: str = ""
     let ddl_dir_opt: Option<str> = .None
@@ -289,12 +276,17 @@ priv fn run_import_subcommand(
     let max_req_bytes: u64 = otlp_file_io.DEFAULT_MAX_REQUEST_BYTES
     let max_file_bytes: u64 = otlp_file_io.DEFAULT_MAX_FILE_BYTES
     let files: Vec<str> = []
+    let end_of_opts = false
     let i: u64 = 0u64
 
     let parse_res: Result<(), CliError> = try {
         while i < args.len {
             let a = args[i]
-            if a == "--db" {
+            if end_of_opts {
+                files.push(a.clone())
+            } else if a == "--" {
+                end_of_opts = true
+            } else if a == "--db" {
                 db_path = next_flag_value(args, mut i, "--db")?
             } else if a == "--sessions-dir" {
                 sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
@@ -393,12 +385,21 @@ priv fn run_export_subcommand(
     let ddl_dir_opt: Option<str> = .None
     let output_path: str = ""
     let force = false
+    let end_of_opts = false
     let i: u64 = 0u64
 
     let parse_res: Result<(), CliError> = try {
         while i < args.len {
             let a = args[i]
-            if a == "--db" {
+            if end_of_opts {
+                if output_path.is_empty() {
+                    output_path = a.clone()
+                } else {
+                    fail cli_err("unexpected positional argument for export: ${a}")
+                }
+            } else if a == "--" {
+                end_of_opts = true
+            } else if a == "--db" {
                 db_path = next_flag_value(args, mut i, "--db")?
             } else if a == "--sessions-dir" {
                 sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
@@ -478,7 +479,7 @@ priv fn parse_cli_bool_val(raw: str, flag: str) -> bool fails { CliError } {
 
 priv fn run_settings_subcommand(
     args: [str]
-) -> (u8, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> (u8, str, str) needs { settings.HostMemory, settings.PrivateDirStore, std.sys.Env, std.sys.Fs } {
     let action: str = ""
     let settings_file_opt: Option<str> = .None
     let app_data_dir_opt: Option<str> = .None
@@ -549,9 +550,10 @@ priv fn run_settings_subcommand(
                 } else {
                     open_browser_set = .Some(true)
                 }
-            } else if a == "--open-browser=true" {
-                open_browser_set = .Some(true)
-            } else if a == "--open-browser=false" || a == "--no-open-browser" {
+            } else if a.starts_with("--open-browser=") {
+                let raw_val = a[15u64..a.len()]
+                open_browser_set = .Some(parse_cli_bool_val(raw_val, "--open-browser")?)
+            } else if a == "--no-open-browser" {
                 open_browser_set = .Some(false)
             } else if a == "--db-max-size" {
                 db_max_size_set = .Some(next_flag_value(args, mut i, "--db-max-size")?)
@@ -579,7 +581,23 @@ priv fn run_settings_subcommand(
         return (1u8, "", "error: ${e.message}")
     }
 
+    let has_field_update = host_set.is_some()
+        || http_set.is_some()
+        || grpc_set.is_some()
+        || browser_port_set.is_some()
+        || open_browser_set.is_some()
+        || db_max_size_set.is_some()
+        || db_max_memory_set.is_some()
+        || self_telem_set.is_some()
+        || has_redact_keys
+        || clear_redact_keys
+        || has_redact_values
+        || clear_redact_values
+
     if storage_id_mode {
+        if action == "set" || action == "reset" || reset_flag || has_field_update || settings_file_opt.is_some() {
+            return (1u8, "", "error: cannot combine --storage-id with set, reset, --settings-file, or field update flags")
+        }
         let managed = app_data_dir_opt ?? ""
         let sid = settings.compute_storage_id(managed, db_path_for_sid) catch {
             e => return (1u8, "", "error: ${e.message()}")
@@ -596,19 +614,6 @@ priv fn run_settings_subcommand(
     if clear_redact_values && has_redact_values {
         return (1u8, "", "error: cannot combine --redact-value-pattern with --clear-redact-value-patterns")
     }
-
-    let has_field_update = host_set.is_some()
-        || http_set.is_some()
-        || grpc_set.is_some()
-        || browser_port_set.is_some()
-        || open_browser_set.is_some()
-        || db_max_size_set.is_some()
-        || db_max_memory_set.is_some()
-        || self_telem_set.is_some()
-        || has_redact_keys
-        || clear_redact_keys
-        || has_redact_values
-        || clear_redact_values
 
     if reset_flag && has_field_update {
         return (1u8, "", "error: cannot combine --reset with field update flags")
@@ -630,86 +635,86 @@ priv fn run_settings_subcommand(
         }
     }
 
-    provide { settings.HostMemory.Live, settings.DirOwner.Live } {
-        let current_saved = settings.load_file(path) catch {
-            e => return (1u8, "", "error: ${e.message()}")
-        }
-        let defs = settings.defaults()
-
-        let final_saved = if reset_flag {
-            let empty = settings.FileValues.empty()
-            settings.save_file(path, empty) catch {
-                e => return (1u8, "", "error: ${e.message()}")
-            }
-            move empty
-        } else if has_field_update {
-            let next = settings.normalize_file_values(current_saved)
-            if host_set is .Some(raw_h) {
-                let v = raw_h.trim()
-                next.host = if v == defs.host { .None } else { .Some(move v) }
-            }
-            if http_set is .Some(v) {
-                next.http_port = if v == defs.http_port { .None } else { .Some(v) }
-            }
-            if grpc_set is .Some(v) {
-                next.grpc_port = if v == defs.grpc_port { .None } else { .Some(v) }
-            }
-            if browser_port_set is .Some(v) {
-                next.browser_port = if v == defs.browser_port { .None } else { .Some(v) }
-            }
-            if open_browser_set is .Some(v) {
-                next.open_browser = if v == defs.open_browser { .None } else { .Some(v) }
-            }
-            if db_max_size_set is .Some(raw_sz) {
-                let v = raw_sz.trim()
-                next.db_max_size = if v == defs.db_max_size { .None } else { .Some(move v) }
-            }
-            if db_max_memory_set is .Some(raw_mem) {
-                let v = raw_mem.trim()
-                next.db_max_memory = if v == defs.db_max_memory { .None } else { .Some(move v) }
-            }
-            if self_telem_set is .Some(raw_ep) {
-                let v = settings.normalize_endpoint(raw_ep)
-                next.self_telemetry_endpoint = if v == defs.self_telemetry_endpoint { .None } else { .Some(move v) }
-            }
-            if clear_redact_keys {
-                next.blocked_key_patterns = .None
-            } else if has_redact_keys {
-                next.blocked_key_patterns = .Some(move redact_keys)
-            }
-            if clear_redact_values {
-                next.blocked_values = .None
-            } else if has_redact_values {
-                next.blocked_values = .Some(move redact_values)
-            }
-            settings.save_file(path, next) catch {
-                e => return (1u8, "", "error: ${e.message()}")
-            }
-            settings.load_file(path) catch {
-                e => return (1u8, "", "error: ${e.message()}")
-            }
-        } else {
-            move current_saved
-        }
-
-        let resolved = settings.resolve(final_saved, settings.Overrides.empty()) catch {
-            e => return (1u8, "", "error: ${e.message()}")
-        }
-        let snap = settings.Snapshot {
-            effective: resolved.effective()
-            saved: resolved.saved()
-            defaults: resolved.defaults()
-            sources: resolved.sources()
-            restart_required: false
-            restart_required_fields: []
-        }
-        let out = if json_output {
-            settings.encode_snapshot_json(snap)
-        } else {
-            settings.format_snapshot_table(snap)
-        }
-        (0u8, move out, "")
+    let current_saved = settings.load_file(path) catch {
+        e => return (1u8, "", "error: ${e.message()}")
     }
+    let defs = settings.defaults()
+
+    let resolved = if reset_flag {
+        let empty = settings.FileValues.empty()
+        settings.save_file(path, empty) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        settings.resolve(empty, settings.Overrides.empty()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+    } else if has_field_update {
+        let next = settings.normalize_file_values(current_saved)
+        if host_set is .Some(raw_h) {
+            let v = raw_h.trim()
+            next.host = if v == defs.host { .None } else { .Some(move v) }
+        }
+        if http_set is .Some(v) {
+            next.http_port = if v == defs.http_port { .None } else { .Some(v) }
+        }
+        if grpc_set is .Some(v) {
+            next.grpc_port = if v == defs.grpc_port { .None } else { .Some(v) }
+        }
+        if browser_port_set is .Some(v) {
+            next.browser_port = if v == defs.browser_port { .None } else { .Some(v) }
+        }
+        if open_browser_set is .Some(v) {
+            next.open_browser = if v == defs.open_browser { .None } else { .Some(v) }
+        }
+        if db_max_size_set is .Some(raw_sz) {
+            let v = raw_sz.trim()
+            next.db_max_size = if v == defs.db_max_size { .None } else { .Some(move v) }
+        }
+        if db_max_memory_set is .Some(raw_mem) {
+            let v = raw_mem.trim()
+            next.db_max_memory = if v == defs.db_max_memory { .None } else { .Some(move v) }
+        }
+        if self_telem_set is .Some(raw_ep) {
+            let v = settings.normalize_endpoint(raw_ep)
+            next.self_telemetry_endpoint = if v == defs.self_telemetry_endpoint { .None } else { .Some(move v) }
+        }
+        if clear_redact_keys {
+            next.blocked_key_patterns = .None
+        } else if has_redact_keys {
+            next.blocked_key_patterns = .Some(move redact_keys)
+        }
+        if clear_redact_values {
+            next.blocked_values = .None
+        } else if has_redact_values {
+            next.blocked_values = .Some(move redact_values)
+        }
+        let next_resolved = settings.resolve(next, settings.Overrides.empty()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        settings.save_file(path, next_resolved.saved()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        move next_resolved
+    } else {
+        settings.resolve(current_saved, settings.Overrides.empty()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+    }
+
+    let snap = settings.Snapshot {
+        effective: resolved.effective()
+        saved: resolved.saved()
+        defaults: resolved.defaults()
+        sources: resolved.sources()
+        restart_required: false
+        restart_required_fields: []
+    }
+    let out = if json_output {
+        settings.encode_snapshot_json(snap)
+    } else {
+        settings.format_snapshot_table(snap)
+    }
+    (0u8, move out, "")
 }
 
 // ============================================================================
@@ -726,7 +731,15 @@ priv fn opt_doc_i32(obj: std.json.DocNode, key: str) -> Option<i32> {
     let .Some(field) = obj.get(key) else { return .None }
     if field.is_null() { return .None }
     match field.as_i64() {
-        .Some(v) => .Some(v.to_i32())
+        .Some(v) => {
+            if v > std.i32.MAX.to_i64() {
+                .Some(std.i32.MAX)
+            } else if v < std.i32.MIN.to_i64() {
+                .Some(std.i32.MIN)
+            } else {
+                .Some(v.to_i32())
+            }
+        }
         .None => .None
     }
 }
@@ -921,10 +934,11 @@ priv fn run_ops_subcommand(
     args: [str]
 ) -> u8 needs {
     duckdb_sys.DuckDb
+    settings.HostMemory
+    settings.PrivateDirStore
     std.sys.Clock
     std.sys.Env
     std.sys.Fs
-    std.sys.Process
     std.sys.Random
     std.sys.Stdio
 } {

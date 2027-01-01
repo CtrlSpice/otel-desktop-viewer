@@ -1,8 +1,31 @@
 namespace otlp_file_io
 
+priv fn check_streaming_scanner_matches_direct(raw: [u8], chunk_step: u64) -> bool {
+    let step = 1u64 + (chunk_step % 32u64)
+    let direct = try scan_otlp_spans(raw)
+    let st = scanner_new()
+    let stream_res: Result<ScannedImportSpans, ImportError> = try {
+        let pos: u64 = 0u64
+        while pos < raw.len {
+            let end = if pos + step < raw.len { pos + step } else { raw.len }
+            scanner_feed_chunk(mut st, raw[pos..end])?
+            pos = end
+        }
+        scanner_finish(move st)?
+    }
+    match (direct, stream_res) {
+        (.Ok(a), .Ok(b)) => a.traces == b.traces && a.logs == b.logs && a.metrics == b.metrics && a.issues == b.issues
+        (.Err(_), .Err(_)) => true
+        _ => false
+    }
+}
+
 priv fn check_framer_crash_free(raw: str, max_req: u64) -> bool {
     let budget = 64u64 + (max_req % 4096u64)
     let b: [u8] = raw
+    if !check_streaming_scanner_matches_direct(b, max_req) {
+        return false
+    }
     match try plan_otlp_json_import(b, budget) {
         .Err(_) => true
         .Ok(plan) => {
@@ -36,6 +59,9 @@ priv fn check_jsonl_roundtrip(n_lines: u64, budget_extra: u64) -> bool {
             1u64 => buf.push_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"l${i}\"}}]}]}]}")
             _ => buf.push_str("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"m${i}\",\"gauge\":{\"dataPoints\":[{\"asInt\":\"1\"}]}}]}]}]}")
         }
+    }
+    if !check_streaming_scanner_matches_direct(buf.view_of(), budget_extra) {
+        return false
     }
     let budget = 160u64 + (budget_extra % 512u64)
     let .Ok(plan) = try plan_otlp_json_import(buf.view_of(), budget) else {

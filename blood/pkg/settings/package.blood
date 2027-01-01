@@ -1,7 +1,7 @@
 Package {
     name: "settings"
     caps: []
-    test_caps: [.Fs, .Env, .Random, .Process]
+    test_caps: [.Fs, .Env]
     deps: [
         Dep { name: "redaction" }
     ]

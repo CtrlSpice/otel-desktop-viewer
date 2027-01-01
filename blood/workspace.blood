@@ -9,6 +9,7 @@ Workspace {
         "pkg/metrics_math"
         "pkg/redaction"
         "pkg/settings"
+        "pkg/settings_fs"
         "pkg/variant"
         "pkg/searchindex"
         "pkg/ingest"
