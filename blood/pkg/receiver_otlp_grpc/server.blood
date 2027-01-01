@@ -17,37 +17,44 @@ priv fn take_slot(mut r: Reactor, slot: u64) -> Option<ConnEntry> {
     std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .None)
 }
 
+/// Releases a single `ConnEntry`: clears RX buffers & OTAP session dict accounting,
+/// deregisters from `poll` if armed, zeroizes `tx`, and closes the linear `std.os.Fd`.
+priv fn release_conn_entry(
+    mut poll: std.sys.Poller,
+    mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    move c: ConnEntry,
+) needs { std.sys.Net, std.sys.Poll } {
+    clear_conn_rx_buffers(mut c, mut global_rx_bytes, otap_dict_bytes)
+    let ConnEntry { fd, interest, rx: _, rx_at: _, proto } = move c
+    if interest != std.sys.Interest.empty() {
+        let _dereg = poll_deregister_fd_quiet(mut poll, fd.borrow())
+    }
+    proto.tx.zeroize()
+    std.sys.Net.close_quiet(move fd)
+}
+
 priv fn put_slot(mut r: Reactor, slot: u64, move c: ConnEntry) needs { std.sys.Net, std.sys.Poll } {
     let prev = std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .Some(move c))
     if move prev is .Some(old) {
-        close_entry(mut r, slot, move old)
+        release_conn_entry(mut r.poll, mut r.global_rx_bytes, r.otap_dict_bytes, move old)
     }
 }
 
 priv fn close_reactor(move r: Reactor) needs { std.sys.Net, std.sys.Poll } {
-    let Reactor { poll, slots, .. } = move r
+    let Reactor { poll, slots, otap_dict_bytes, .. } = move r
+    let dropped_rx: u64 = 0
     slots.drain_with { move entry_opt =>
         if move entry_opt is .Some(c) {
-            let ConnEntry { fd, interest, rx, rx_at: _, proto } = move c
-            if interest != std.sys.Interest.empty() {
-                let _dereg = poll_deregister_fd_quiet(mut poll, fd.borrow())
-            }
-            rx.zeroize()
-            proto.tx.zeroize()
-            std.sys.Net.close_quiet(move fd)
+            release_conn_entry(mut poll, mut dropped_rx, otap_dict_bytes, move c)
         }
     }
+    std.sync.Shared.release_atomic(move otap_dict_bytes)
     let _closed = poll_close_quiet(mut poll)
 }
 
 priv fn close_entry(mut r: Reactor, slot: u64, move c: ConnEntry) needs { std.sys.Net, std.sys.Poll } {
-    clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
-    let ConnEntry { fd, interest, rx: _, rx_at: _, proto } = move c
-    if interest != std.sys.Interest.empty() {
-        let _dereg = poll_deregister_fd_quiet(mut r.poll, fd.borrow())
-    }
-    proto.tx.zeroize()
-    std.sys.Net.close_quiet(move fd)
+    release_conn_entry(mut r.poll, mut r.global_rx_bytes, r.otap_dict_bytes, move c)
     r.gens[slot] = next_gen(r.gens[slot])
     r.free_slots.push(slot)
     if r.open_conns > 0 {
@@ -78,7 +85,7 @@ priv fn finish_slot(
     force_close: bool,
 ) needs { std.sys.Net, std.sys.Poll } {
     if c.proto.state is .Closing {
-        clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
+        clear_conn_rx_buffers(mut c, mut r.global_rx_bytes, r.otap_dict_bytes)
     }
     if !force_close && !should_close_conn(c, draining) {
         sync_conn_interest(mut r, mut c, slot, r.gens[slot])
@@ -116,12 +123,7 @@ priv fn prepare_accepted_conn(
         rx: std.bytes.Bytes.new()
         proto: ConnProto { h2: move h2, tx: move tx, opened_ns: now_ns, last_meaningful_ns: now_ns }
     }
-    errdefer {
-        let ConnEntry { fd: err_fd, rx, proto, .. } = move entry
-        rx.zeroize()
-        proto.tx.zeroize()
-        std.sys.Net.close_quiet(move err_fd)
-    }
+    errdefer release_conn_entry(mut r.poll, mut r.global_rx_bytes, r.otap_dict_bytes, move entry)
     flush_conn_tx(mut entry, now_ns)
     if entry.proto.state is .Dead {
         fail std.sys.io(std.sys.IoKind.BrokenPipe, "initial_settings_flush")
@@ -209,19 +211,29 @@ priv fn drain_completions(
                 finish_slot(mut r, conn_slot, move c, draining, false)
             }
             .Otap { conn_slot, conn_gen, stream_id, session, framed_status, fatal_err } => {
-                if conn_slot >= r.slots.len_linear() || r.gens[conn_slot] != conn_gen { continue }
-                let .Some(c) = take_slot(mut r, conn_slot) else { continue }
+                let ret_dict = session.total_dict_bytes()
+                if conn_slot >= r.slots.len_linear() || r.gens[conn_slot] != conn_gen {
+                    release_work_bytes(r.otap_dict_bytes, ret_dict)
+                    continue
+                }
+                let .Some(c) = take_slot(mut r, conn_slot) else {
+                    release_work_bytes(r.otap_dict_bytes, ret_dict)
+                    continue
+                }
                 if c.proto.state is .Open | .HalfClosed {
                     c.proto.last_meaningful_ns = now_ns
                     otap_handle_completion(
-                        mut c.proto, mut r.global_rx_bytes, conn_slot, conn_gen, stream_id,
+                        mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, r.otap_conn_dict_cap,
+                        conn_slot, conn_gen, stream_id,
                         move session, framed_status, fatal_err,
-                        work_ch, queued_bytes, r.queued_bytes_cap,
+                        work_ch, queued_bytes, r.queued_bytes_cap, r.config,
                     )
                     if c.proto.state is .HalfClosed && c.proto.in_flight.is_empty() && c.proto.otap_streams.is_empty() {
                         c.proto.h2.finish() catch { http.H2Error { .. } => mark_closing(mut c.proto) }
                     }
                     flush_conn_tx(mut c, now_ns)
+                } else {
+                    release_work_bytes(r.otap_dict_bytes, ret_dict)
                 }
                 finish_slot(mut r, conn_slot, move c, draining, false)
             }
@@ -256,50 +268,6 @@ priv fn drain_unparsed_rx_all(
     any_remaining
 }
 
-priv fn expire_pending_streams(
-    mut p: ConnProto,
-    mut global_rx_bytes: u64,
-    read_ns: u64,
-    read_body_ns: u64,
-    now_ns: u64,
-) -> bool {
-    let expired_ids: Vec<u32> = []
-    for ps in p.pending {
-        let timed_out_read = now_ns >= saturating_add_u64(ps.last_progress_ns, read_ns)
-        let timed_out_body = now_ns >= saturating_add_u64(ps.started_ns, read_body_ns)
-        let timed_out_rpc = if ps.deadline_ns is .Some(dl) { now_ns >= dl } else { false }
-        if timed_out_read || timed_out_body || timed_out_rpc {
-            expired_ids.push(ps.stream_id)
-        }
-    }
-    let changed = false
-    for sid in expired_ids {
-        if remove_pending_stream(mut p, mut global_rx_bytes, sid) is .Some(_) {
-            send_grpc_error_trailers(mut p, sid, GrpcError.deadline_exceeded("request stream read deadline exceeded"), false)
-            changed = true
-        }
-    }
-    // Also expire OTAP streams whose explicit `grpc-timeout` fired or whose partial frame stalled past `read_ns`.
-    let expired_otap: Vec<u32> = []
-    for i in 0..p.otap_streams.len() {
-        let os: view OtapStream = p.otap_streams[i]
-        let rpc_expired = if os.deadline_ns is .Some(dl) { now_ns >= dl } else { false }
-        let stalled_partial = otap_has_partial_rx(os) && now_ns >= saturating_add_u64(os.last_progress_ns, read_ns)
-        if rpc_expired || stalled_partial {
-            expired_otap.push(os.stream_id)
-        }
-    }
-    for sid in expired_otap {
-        let pend = match find_otap_stream(p.otap_streams, sid) {
-            .Some(idx) => p.otap_streams[idx].peer_end_stream
-            .None => false
-        }
-        otap_abort_stream(mut p, mut global_rx_bytes, sid, GrpcError.deadline_exceeded("OTAP stream deadline exceeded"), pend)
-        changed = true
-    }
-    changed
-}
-
 priv fn sweep_deadlines(mut r: Reactor, draining: bool, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
     let idle_ns = ms_to_ns(r.config.idle_ms)
     let read_ns = ms_to_ns(r.config.read_progress_ms)
@@ -307,7 +275,7 @@ priv fn sweep_deadlines(mut r: Reactor, draining: bool, now_ns: u64) needs { std
     let write_ns = ms_to_ns(r.config.write_ms)
     for slot in 0..r.slots.len_linear() {
         let .Some(c) = take_slot(mut r, slot) else { continue }
-        if expire_pending_streams(mut c.proto, mut r.global_rx_bytes, read_ns, read_body_ns, now_ns)
+        if expire_pending_streams(mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, read_ns, read_body_ns, now_ns)
             && !(c.proto.state is .Dead)
             && conn_has_tx(c.proto) {
             flush_conn_tx(mut c, now_ns)
@@ -383,11 +351,10 @@ priv fn handle_conn_event(
                         let active_dispatched = c.proto.in_flight.len() + otap_in_flight_count(c.proto.otap_streams)
                         let unended_otap = otap_has_unended_streams(c.proto.otap_streams)
                         if had_truncated_rx || unended_otap || c.proto.h2.active() > active_dispatched {
-                            clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
+                            clear_conn_rx_buffers(mut c, mut r.global_rx_bytes, r.otap_dict_bytes)
                             c.proto.h2.drain(mut c.proto.tx)
                             c.proto.state = ConnState.Closing
                         } else {
-                            // Valid TCP half-close: clear raw rx/unary pending while keeping half-closed OTAP streams draining.
                             c.rx.zeroize()
                             c.rx_at = 0
                             sync_unparsed_rx(mut c.proto, mut r.global_rx_bytes, 0)
@@ -442,6 +409,8 @@ pub fn serve(
     let max_conns: u64 = if config.max_conns == 0 { 1 } else { config.max_conns }
 
     let poll = std.sys.Poll.open()?
+    let otap_dict_bytes = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move otap_dict_bytes)
     let r = Reactor {
         poll: move poll
         last_sweep_ns: std.sys.Clock.now()
@@ -449,6 +418,9 @@ pub fn serve(
         conn_buf_cap
         total_rx_cap
         queued_bytes_cap
+        otap_conn_dict_cap: effective_otap_conn_dict_cap(config)
+        otap_total_dict_cap: effective_otap_total_dict_cap(config)
+        otap_dict_bytes: std.sync.Shared.share(otap_dict_bytes)
         h2_cfg
         sip_key
         config: config.clone()
@@ -481,7 +453,9 @@ pub fn serve(
                 defer std.sys.Waker.release(move worker_waker)
                 let worker_qb = std.sync.Shared.share(queued_bytes)
                 defer std.sync.Shared.release_atomic(move worker_qb)
-                run_worker_loop(work_ch, done_ch, worker_qb, worker_waker, config)
+                let worker_dict = std.sync.Shared.share(otap_dict_bytes)
+                defer std.sync.Shared.release_atomic(move worker_dict)
+                run_worker_loop(work_ch, done_ch, worker_qb, worker_dict, worker_waker, config)
             }
             tasks.push_linear(move t)
         }

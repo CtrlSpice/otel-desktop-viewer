@@ -5,6 +5,7 @@ package oracle
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1534,14 +1535,149 @@ func TestOracleOtapDifferential(t *testing.T) {
 	}
 }
 
-// assertOtapWireSchemaReuseAndDeltaDicts verifies via arrow-go's MessageReader that batch 1
-// emits Schema + initial DictionaryBatch + Zstd RecordBatch, while batches 2 and 3 omit Schema
-// (reusing per-schema_id state) and emit real `IsDelta == true` DictionaryBatches on the wire.
+// inspectArrowIpcMessages walks an Arrow IPC stream byte slice directly, verifying
+// FlatBuffers Message framing and returning the Schema count plus the exact
+// DictionaryBatch.isDelta flags encoded in each DictionaryBatch FlatBuffers header.
+func inspectArrowIpcMessages(rec []byte) (schemas int, dictIsDeltas []bool, err error) {
+	readU16 := func(off int) (uint16, error) {
+		if off < 0 || off+2 > len(rec) {
+			return 0, fmt.Errorf("truncated u16 at %d", off)
+		}
+		return binary.LittleEndian.Uint16(rec[off : off+2]), nil
+	}
+	readU32 := func(off int) (uint32, error) {
+		if off < 0 || off+4 > len(rec) {
+			return 0, fmt.Errorf("truncated u32 at %d", off)
+		}
+		return binary.LittleEndian.Uint32(rec[off : off+4]), nil
+	}
+	readI32 := func(off int) (int32, error) {
+		u, e := readU32(off)
+		return int32(u), e
+	}
+	readI64 := func(off int) (int64, error) {
+		if off < 0 || off+8 > len(rec) {
+			return 0, fmt.Errorf("truncated i64 at %d", off)
+		}
+		return int64(binary.LittleEndian.Uint64(rec[off : off+8])), nil
+	}
+	fbSlot := func(meta []byte, tablePos int, vtableSlot int) (int, bool, error) {
+		if tablePos < 0 || tablePos+4 > len(meta) {
+			return 0, false, fmt.Errorf("table out of bounds at %d", tablePos)
+		}
+		vtRel := int32(binary.LittleEndian.Uint32(meta[tablePos : tablePos+4]))
+		vtPos := tablePos - int(vtRel)
+		if vtPos < 0 || vtPos+4 > len(meta) {
+			return 0, false, fmt.Errorf("vtable out of bounds at %d", vtPos)
+		}
+		vtSize := int(binary.LittleEndian.Uint16(meta[vtPos : vtPos+2]))
+		if vtableSlot+2 > vtSize {
+			return 0, false, nil
+		}
+		if vtPos+vtableSlot+2 > len(meta) {
+			return 0, false, fmt.Errorf("vtable slot %d out of bounds", vtableSlot)
+		}
+		off := int(binary.LittleEndian.Uint16(meta[vtPos+vtableSlot : vtPos+vtableSlot+2]))
+		if off == 0 {
+			return 0, false, nil
+		}
+		return tablePos + off, true, nil
+	}
+
+	pos := 0
+	for pos+4 <= len(rec) {
+		tag, e := readU32(pos)
+		if e != nil {
+			return 0, nil, e
+		}
+		pos += 4
+		metaLen := tag
+		if tag == 0xFFFFFFFF {
+			metaLen, e = readU32(pos)
+			if e != nil {
+				return 0, nil, e
+			}
+			pos += 4
+		}
+		if metaLen == 0 {
+			break
+		}
+		if pos+int(metaLen) > len(rec) {
+			return 0, nil, fmt.Errorf("metadata length %d exceeds record len %d", metaLen, len(rec))
+		}
+		meta := rec[pos : pos+int(metaLen)]
+		pos += int(metaLen)
+		if len(meta) < 4 {
+			return 0, nil, fmt.Errorf("short flatbuffers message")
+		}
+		root := int(binary.LittleEndian.Uint32(meta[0:4]))
+		// Arrow Message table vtable slots: 4=version, 6=header_type, 8=header, 10=bodyLength.
+		htPos, hasHT, e := fbSlot(meta, root, 6)
+		if e != nil {
+			return 0, nil, e
+		}
+		var headerType byte
+		if hasHT {
+			if htPos >= len(meta) {
+				return 0, nil, fmt.Errorf("header_type out of bounds")
+			}
+			headerType = meta[htPos]
+		}
+		bodyLen := int64(0)
+		blPos, hasBL, e := fbSlot(meta, root, 10)
+		if e != nil {
+			return 0, nil, e
+		}
+		if hasBL {
+			if blPos+8 > len(meta) {
+				return 0, nil, fmt.Errorf("bodyLength out of bounds")
+			}
+			bodyLen = int64(binary.LittleEndian.Uint64(meta[blPos : blPos+8]))
+		}
+		if bodyLen < 0 || pos+int(bodyLen) > len(rec) {
+			return 0, nil, fmt.Errorf("invalid bodyLength %d", bodyLen)
+		}
+		switch headerType {
+		case 1: // Schema
+			schemas++
+		case 2: // DictionaryBatch
+			hdrPos, hasHdr, e := fbSlot(meta, root, 8)
+			if e != nil || !hasHdr || hdrPos+4 > len(meta) {
+				return 0, nil, fmt.Errorf("missing DictionaryBatch header table: %v", e)
+			}
+			dictPos := hdrPos + int(binary.LittleEndian.Uint32(meta[hdrPos:hdrPos+4]))
+			// Arrow DictionaryBatch vtable slots: 4=id, 6=data, 8=isDelta.
+			deltaPos, hasDelta, e := fbSlot(meta, dictPos, 8)
+			if e != nil {
+				return 0, nil, e
+			}
+			isDelta := false
+			if hasDelta {
+				if deltaPos >= len(meta) {
+					return 0, nil, fmt.Errorf("isDelta out of bounds")
+				}
+				isDelta = meta[deltaPos] != 0
+			}
+			dictIsDeltas = append(dictIsDeltas, isDelta)
+		}
+		pos += int(bodyLen)
+		_ = readU16
+		_ = readI32
+		_ = readI64
+	}
+	return schemas, dictIsDeltas, nil
+}
+
+// assertOtapWireSchemaReuseAndDeltaDicts verifies via arrow-go's MessageReader and direct
+// FlatBuffers header inspection that batch 1 emits Schema + initial (isDelta == false)
+// DictionaryBatches, while batches 2 and 3 omit Schema (reusing per-schema_id state)
+// and emit real `isDelta == true` DictionaryBatches on the wire.
 func assertOtapWireSchemaReuseAndDeltaDicts(t *testing.T, batches []otapBatchArrowRecords) {
 	t.Helper()
 	if len(batches) != 3 {
 		t.Fatalf("expected 3 trace batches, got %d", len(batches))
 	}
+	initialDictCount := 0
 	deltaDictCount := 0
 	for bi, b := range batches {
 		schemasInBatch := 0
@@ -1550,6 +1686,8 @@ func assertOtapWireSchemaReuseAndDeltaDicts(t *testing.T, batches []otapBatchArr
 				continue
 			}
 			mr := ipc.NewMessageReader(bytes.NewReader(p.Record))
+			mrSchemas := 0
+			mrDicts := 0
 			for {
 				msg, err := mr.Message()
 				if errors.Is(err, io.EOF) {
@@ -1560,16 +1698,36 @@ func assertOtapWireSchemaReuseAndDeltaDicts(t *testing.T, batches []otapBatchArr
 				}
 				switch msg.Type() {
 				case ipc.MessageSchema:
-					schemasInBatch++
+					mrSchemas++
 				case ipc.MessageDictionaryBatch:
-					// Check the FlatBuffers DictionaryBatch isDelta byte via Arrow IPC reader semantics.
-					if bi > 0 {
-						deltaDictCount++
-					}
+					mrDicts++
 				}
 				msg.Release()
 			}
 			mr.Release()
+
+			fbSchemas, fbDictDeltas, err := inspectArrowIpcMessages(p.Record)
+			if err != nil {
+				t.Fatalf("batch %d payload %d inspectArrowIpcMessages: %v", b.BatchID, p.Type, err)
+			}
+			if fbSchemas != mrSchemas || len(fbDictDeltas) != mrDicts {
+				t.Fatalf("batch %d payload %d message count mismatch: fb=(%d,%d) mr=(%d,%d)",
+					b.BatchID, p.Type, fbSchemas, len(fbDictDeltas), mrSchemas, mrDicts)
+			}
+			schemasInBatch += fbSchemas
+			for _, isDelta := range fbDictDeltas {
+				if bi == 0 {
+					if isDelta {
+						t.Fatalf("batch %d payload %d expected initial DictionaryBatch (isDelta=false), got isDelta=true", b.BatchID, p.Type)
+					}
+					initialDictCount++
+				} else {
+					if !isDelta {
+						t.Fatalf("batch %d payload %d expected delta DictionaryBatch (isDelta=true), got isDelta=false", b.BatchID, p.Type)
+					}
+					deltaDictCount++
+				}
+			}
 		}
 		if bi == 0 && schemasInBatch != 2 {
 			t.Fatalf("batch 1 expected 2 Schema messages (SPANS + SPAN_ATTRS), got %d", schemasInBatch)
@@ -1578,8 +1736,11 @@ func assertOtapWireSchemaReuseAndDeltaDicts(t *testing.T, batches []otapBatchArr
 			t.Fatalf("batch %d must reuse schemas (expected 0 Schema messages, got %d)", b.BatchID, schemasInBatch)
 		}
 	}
-	if deltaDictCount < 2 {
-		t.Fatalf("expected >= 2 dictionary update batches on batches 2..3, got %d", deltaDictCount)
+	if initialDictCount < 2 {
+		t.Fatalf("expected >= 2 initial (isDelta=false) DictionaryBatches on batch 1, got %d", initialDictCount)
 	}
-	t.Logf("[PASS] verified Arrow IPC schema reuse (0 Schema msgs on batches 2..3) and %d delta DictionaryBatches on wire", deltaDictCount)
+	if deltaDictCount < 2 {
+		t.Fatalf("expected >= 2 delta (isDelta=true) DictionaryBatches on batches 2..3, got %d", deltaDictCount)
+	}
+	t.Logf("[PASS] verified Arrow IPC schema reuse (0 Schema msgs on batches 2..3), %d initial (isDelta=false) and %d delta (isDelta=true) DictionaryBatches on wire", initialDictCount, deltaDictCount)
 }

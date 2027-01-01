@@ -170,3 +170,355 @@ test "Otap Session persists schema across batch_id 1 and 2 and emits linear Unre
     assert sess.active_schemas() == 1u64
     assert sess.batches_processed() == 2u64
 }
+
+test "ExemplarParentIdDecoder resets properly across Empty transitions" {
+    let ed = ExemplarParentIdDecoder.new()
+    assert ed.decode(2u32, .Some(7i64), .None)? == 2u32
+    assert ed.decode(3u32, .Some(7i64), .None)? == 5u32
+    // Transition Int(7) -> Empty must reset, not accumulate.
+    assert ed.decode(1u32, .None, .None)? == 1u32
+    // Consecutive Empty -> Empty accumulates.
+    assert ed.decode(4u32, .None, .None)? == 5u32
+    // Transition Empty -> Int(7) must reset (previous was Empty, not stale Int(7)).
+    assert ed.decode(2u32, .Some(7i64), .None)? == 2u32
+    // Transition Int(7) -> Double(1.5) -> Empty -> Double(1.5) resets each time.
+    assert ed.decode(3u32, .None, .Some(1.5f64))? == 3u32
+    assert ed.decode(2u32, .None, .Some(1.5f64))? == 5u32
+    assert ed.decode(1u32, .None, .None)? == 1u32
+    assert ed.decode(2u32, .None, .Some(1.5f64))? == 2u32
+}
+
+test "ArrowPayload.record accepts exact EOS and rejects trailing garbage after RecordBatch or EOS" {
+    let pol = redaction.Policy.default()?
+    let eos: [u8; 8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8]
+
+    // 1. Valid batch + exact 8-byte EOS -> accepted.
+    let s1 = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    let rec_eos = build_bench_logs_ipc(true, 2u64, 1_700_000_000_000_000_000i64)
+    rec_eos.push_bytes(eos)
+    let b1 = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload { schema_id: "eos-ok", payload_type: ArrowPayloadType.Logs, record: move rec_eos }]
+        headers: []
+    }
+    let d1 = s1.process_logs_batch(encode_batch_arrow_records(b1).view_of())?
+    let (_, raw1, _) = d1.into_parts()
+    assert pol.redact_logs(move raw1).resource_logs_len() == 1u64
+
+    // 2. Trailing garbage directly after RecordBatch -> rejected (both general path and fast layout path).
+    let rec_junk = build_bench_logs_ipc(false, 2u64, 1_700_000_000_001_000_000i64)
+    rec_junk.push_bytes([1u8, 2u8, 3u8, 4u8])
+    let b2 = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [ArrowPayload { schema_id: "eos-ok", payload_type: ArrowPayloadType.Logs, record: move rec_junk }]
+        headers: []
+    }
+    match (try { s1.process_logs_batch(encode_batch_arrow_records(b2).view_of())? }) {
+        .Err(.Rejected { status, .. }) => assert status.status_code == StatusCode.InvalidArgument
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+
+    // 3. Trailing byte after EOS -> rejected.
+    let s2 = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    let rec_eos_junk = build_bench_logs_ipc(true, 2u64, 1_700_000_000_000_000_000i64)
+    rec_eos_junk.push_bytes(eos)
+    rec_eos_junk.push(0x99u8)
+    let b3 = BatchArrowRecords {
+        batch_id: 3i64
+        payloads: [ArrowPayload { schema_id: "eos-junk", payload_type: ArrowPayloadType.Logs, record: move rec_eos_junk }]
+        headers: []
+    }
+    match (try { s2.process_logs_batch(encode_batch_arrow_records(b3).view_of())? }) {
+        .Err(.Rejected { status, .. }) => assert status.status_code == StatusCode.InvalidArgument
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+}
+
+test "Session.decode_payloads is transactional and preserves prior schemas on batch failure" {
+    let pol = redaction.Policy.default()?
+    let cfg = SessionConfig.new(1u64, DEFAULT_MAX_DICTIONARY_BYTES, 8u64, DEFAULT_MAX_BATCH_BYTES, redaction.IngestBudget.default())?
+    let sess = Session.new(ingest.SignalKind.Logs, cfg)
+
+    // Batch 1 installs schema_id "logs-s1".
+    let b1 = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload { schema_id: "logs-s1", payload_type: ArrowPayloadType.Logs, record: build_bench_logs_ipc(true, 2u64, 1_700_000_000_000_000_000i64) }]
+        headers: []
+    }
+    let d1 = sess.process_logs_batch(encode_batch_arrow_records(b1).view_of())?
+    let (_, raw1, _) = d1.into_parts()
+    let _ = pol.redact_logs(move raw1)
+    assert sess.active_schemas() == 1u64
+
+    // Batch 2 tries to install a second schema ("logs-s2" + "attrs-s1") exceeding max_schemas = 1 -> Rejected!
+    let b2 = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [
+            ArrowPayload { schema_id: "logs-s2", payload_type: ArrowPayloadType.Logs, record: build_bench_logs_ipc(true, 1u64, 1_700_000_000_001_000_000i64) },
+            ArrowPayload { schema_id: "attrs-s1", payload_type: ArrowPayloadType.LogAttrs, record: b"corrupt".to_vec() },
+        ]
+        headers: []
+    }
+    match (try { sess.process_logs_batch(encode_batch_arrow_records(b2).view_of())? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert status.batch_id == 2i64 && is_budget_error && status.status_code == StatusCode.ResourceExhausted
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+
+    // Batch 3 tries to replace "logs-s1" with corrupt "logs-s3" -> Rejected without evicting "logs-s1"!
+    let b3 = BatchArrowRecords {
+        batch_id: 3i64
+        payloads: [ArrowPayload { schema_id: "logs-s3", payload_type: ArrowPayloadType.Logs, record: b"not-arrow-ipc".to_vec() }]
+        headers: []
+    }
+    match (try { sess.process_logs_batch(encode_batch_arrow_records(b3).view_of())? }) {
+        .Err(.Rejected { status, .. }) => assert status.batch_id == 3i64
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+    assert sess.active_schemas() == 1u64
+    assert sess.batches_processed() == 1u64
+
+    // Batch 4 reusing "logs-s1" without re-sending Schema STILL succeeds!
+    let b4 = BatchArrowRecords {
+        batch_id: 4i64
+        payloads: [ArrowPayload { schema_id: "logs-s1", payload_type: ArrowPayloadType.Logs, record: build_bench_logs_ipc(false, 2u64, 1_700_000_000_002_000_000i64) }]
+        headers: []
+    }
+    let d4 = sess.process_logs_batch(encode_batch_arrow_records(b4).view_of())?
+    let (bid4, raw4, _) = d4.into_parts()
+    assert bid4 == 4i64 && raw4.item_count() == 2u64
+    let _ = pol.redact_logs(move raw4)
+}
+
+priv fn make_zstd_utf8_stream(col_name: str, n_rows: u64, fill: str) -> Vec<u8> fails { arrow.Error } {
+    let sch = arrow.Schema.new([arrow.Field.new(col_name, arrow.DataType.Utf8, true)])
+    let sb = arrow.StringBuilder.with_capacity(n_rows, n_rows * fill.len())
+    for _ in 0u64..n_rows { sb.append(fill)? }
+    let rb = arrow.RecordBatch.new(sch.clone(), [sb.finish()], .Some(n_rows))?
+    let opts = arrow.IpcWriteOptions { compression: arrow.IpcCompression.Zstd }
+    let bytes = arrow.write_stream(sch, [move rb], opts)?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "cumulative max_batch_bytes enforced across multiple Zstd ArrowPayloads" {
+    let pol = redaction.Policy.default()?
+    let filler = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 64 bytes
+    // Each payload decompresses to > 4,096 bytes (64 rows * 64B + offsets) while wire size is tiny (~250B).
+    let logs_rec = make_zstd_utf8_stream("severity_text", 64u64, filler)?
+    let attrs_sch = arrow.Schema.new([
+        arrow.Field.new("parent_id", arrow.DataType.UInt16, false),
+        arrow.Field.new("key", arrow.DataType.Utf8, false),
+        arrow.Field.new("type", arrow.DataType.UInt8, false),
+        arrow.Field.new("str", arrow.DataType.Utf8, true),
+    ])
+    let pb = arrow.PrimitiveBuilder.with_capacity<u16>(64u64)
+    let kb = arrow.StringBuilder.with_capacity(64u64, 128u64)
+    let tb = arrow.PrimitiveBuilder.with_capacity<u8>(64u64)
+    let vb = arrow.StringBuilder.with_capacity(64u64, 4096u64)
+    for i in 0u64..64u64 {
+        pb.append(if i == 0u64 { 0u16 } else { 1u16 })
+        kb.append("k")?
+        tb.append(1u8)
+        vb.append(filler)?
+    }
+    let attrs_rb = arrow.RecordBatch.new(attrs_sch.clone(), [pb.finish(), kb.finish(), tb.finish(), vb.finish()], .Some(64u64))?
+    let attrs_rec = std.bytes.Bytes.into_vec(arrow.write_stream(attrs_sch, [move attrs_rb], arrow.IpcWriteOptions { compression: arrow.IpcCompression.Zstd })?)
+
+    // Single payload fits in 6,000B budget, but two payloads combined (~9,000B decompressed) exceed it!
+    let cfg = SessionConfig.new(8u64, DEFAULT_MAX_DICTIONARY_BYTES, 8u64, 6_000u64, redaction.IngestBudget.default())?
+    let s1 = Session.new(ingest.SignalKind.Logs, cfg.clone())
+    let single = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload { schema_id: "l1", payload_type: ArrowPayloadType.Logs, record: logs_rec.clone() }]
+        headers: []
+    }
+    let d1 = s1.process_logs_batch(encode_batch_arrow_records(single).view_of())?
+    let (_, r1, _) = d1.into_parts()
+    let _ = pol.redact_logs(move r1)
+
+    let s2 = Session.new(ingest.SignalKind.Logs, cfg)
+    let both = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [
+            ArrowPayload { schema_id: "l1", payload_type: ArrowPayloadType.Logs, record: move logs_rec },
+            ArrowPayload { schema_id: "la1", payload_type: ArrowPayloadType.LogAttrs, record: move attrs_rec },
+        ]
+        headers: []
+    }
+    match (try { s2.process_logs_batch(encode_batch_arrow_records(both).view_of())? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert is_budget_error && status.status_code == StatusCode.ResourceExhausted
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+}
+
+test "dynamic dictionary cap rejects oversized dicts without mutating session and accepts when headroom grows" {
+    let pol = redaction.Policy.default()?
+    let dict_dt = arrow.DataType.Dictionary {
+        key_type: arrow.DictKeyType.UInt8
+        value_type: Box.new(arrow.DataType.Utf8)
+        ordered: false
+    }
+    let sch = arrow.Schema.new([arrow.Field.new("severity_text", move dict_dt, true, .Some(7i64))])
+    let dv = arrow.StringBuilder.with_capacity(4u64, 512u64)
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" // 64B
+    for _ in 0u64..4u64 { dv.append(chunk)? }
+    let dict_vals = dv.finish()
+    let kb = arrow.PrimitiveBuilder.with_capacity<u8>(2u64)
+    kb.append(0u8)
+    kb.append(1u8)
+    let karr = match kb.finish() {
+        .Primitive(pa) => move pa
+        _ => { assert false; return }
+    }
+    let darr = arrow.DictionaryArray.from_parts(arrow.DictKeyType.UInt8, false, move karr, dict_vals.slice(0u64, 4u64)?)?
+    let rb = arrow.RecordBatch.new(sch.clone(), [arrow.Array.Dictionary(move darr)], .Some(2u64))?
+    let out = std.bytes.Bytes.new()
+    let cscr = arrow.IpcCompressScratch.new()
+    let _ = arrow.write_schema_message(mut out, sch)?
+    let _ = arrow.write_dictionary_message(mut out, 7i64, dict_vals, false, mut cscr)?
+    let _ = arrow.write_record_batch_message(mut out, rb, mut cscr)?
+    let wire = encode_batch_arrow_records(BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload { schema_id: "dict-s1", payload_type: ArrowPayloadType.Logs, record: std.bytes.Bytes.into_vec(move out) }]
+        headers: []
+    })
+
+    let sess = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    match (try { sess.process_logs_batch_with_dict_cap(wire.view_of(), 64u64)? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert is_budget_error && status.status_code == StatusCode.ResourceExhausted
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+    assert sess.total_dict_bytes() == 0u64 && sess.active_schemas() == 0u64
+
+    let d_ok = sess.process_logs_batch_with_dict_cap(wire.view_of(), 65_536u64)?
+    let (_, raw_ok, _) = d_ok.into_parts()
+    assert raw_ok.item_count() == 2u64 && sess.total_dict_bytes() > 64u64
+    let _ = pol.redact_logs(move raw_ok)
+}
+
+test "incremental budget blocks duplicate id=0 attr amplification and skips empty Resource/Scope wrappers" {
+    let pol = redaction.Policy.default()?
+    // 1. All-rejected trace rows (all-zero trace_id) emit 0 empty ResourceSpans wrappers.
+    let sp_sch = arrow.Schema.new([
+        arrow.Field.new("trace_id", arrow.DataType.FixedSizeBinary { byte_width: 16i32 }, false),
+        arrow.Field.new("span_id", arrow.DataType.FixedSizeBinary { byte_width: 8i32 }, false),
+        arrow.Field.new("name", arrow.DataType.Utf8, false),
+    ])
+    let tb = arrow.FixedSizeBinaryBuilder.with_capacity(16i32, 3u64)?
+    let sb = arrow.FixedSizeBinaryBuilder.with_capacity(8i32, 3u64)?
+    let nb = arrow.StringBuilder.with_capacity(3u64, 16u64)
+    let zero16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let valid8: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    for _ in 0u64..3u64 {
+        tb.append(zero16)?
+        sb.append(valid8)?
+        nb.append("bad-span")?
+    }
+    let sp_rb = arrow.RecordBatch.new(sp_sch.clone(), [tb.finish(), sb.finish(), nb.finish()], .Some(3u64))?
+    let sp_rec = std.bytes.Bytes.into_vec(arrow.write_stream(sp_sch, [move sp_rb])?)
+    let tsess = Session.new(ingest.SignalKind.Traces, SessionConfig.default())
+    let td = tsess.process_traces_batch(encode_batch_arrow_records(BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload { schema_id: "sp-bad", payload_type: ArrowPayloadType.Spans, record: move sp_rec }]
+        headers: []
+    }).view_of())?
+    let (_, tr_raw, tr_rej) = td.into_parts()
+    assert tr_rej == 3u64
+    assert pol.redact_traces(move tr_raw).resource_spans_len() == 0u64
+
+    // 2. Duplicate parent_id = 0 attribute rows blow tight node budget incrementally.
+    let tight = redaction.IngestBudget.new(64u64, 16u64, 8u64, 64u64, 64u64)?
+    let lcfg = SessionConfig.new(8u64, DEFAULT_MAX_DICTIONARY_BYTES, 8u64, DEFAULT_MAX_BATCH_BYTES, tight)?
+    let lsess = Session.new(ingest.SignalKind.Logs, lcfg)
+    let la_sch = arrow.Schema.new([
+        arrow.Field.new("parent_id", arrow.DataType.UInt16, false),
+        arrow.Field.new("key", arrow.DataType.Utf8, false),
+        arrow.Field.new("type", arrow.DataType.UInt8, false),
+        arrow.Field.new("str", arrow.DataType.Utf8, true),
+    ])
+    let lp = arrow.PrimitiveBuilder.with_capacity<u16>(32u64)
+    let lk = arrow.StringBuilder.with_capacity(32u64, 128u64)
+    let lt = arrow.PrimitiveBuilder.with_capacity<u8>(32u64)
+    let lv = arrow.StringBuilder.with_capacity(32u64, 2048u64)
+    let val64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for i in 0u64..32u64 {
+        lp.append(0u16) // delta 0 => all 32 attrs land on parent_id = 0!
+        lk.append("k$i")?
+        lt.append(1u8)
+        lv.append(val64)?
+    }
+    let la_rb = arrow.RecordBatch.new(la_sch.clone(), [lp.finish(), lk.finish(), lt.finish(), lv.finish()], .Some(32u64))?
+    let la_rec = std.bytes.Bytes.into_vec(arrow.write_stream(la_sch, [move la_rb])?)
+    let lb = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [
+            ArrowPayload { schema_id: "logs-0", payload_type: ArrowPayloadType.Logs, record: build_bench_logs_ipc(true, 1u64, 1_700_000_000_000_000_000i64) },
+            ArrowPayload { schema_id: "la-0", payload_type: ArrowPayloadType.LogAttrs, record: move la_rec },
+        ]
+        headers: []
+    }
+    match (try { lsess.process_logs_batch(encode_batch_arrow_records(lb).view_of())? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert is_budget_error && status.status_code == StatusCode.ResourceExhausted
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+}
+
+test "zero-copy flat Logs BatchLayout fast path matches general RecordBatch reconstruction" {
+    let pol = redaction.Policy.default()?
+    let sess = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    // Batch 1 (includes Schema) runs general decode_record_batch_ipc + reconstruct_logs.
+    let b1 = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload { schema_id: "flat-cmp", payload_type: ArrowPayloadType.Logs, record: build_bench_logs_ipc(true, 16u64, 1_700_000_000_000_000_000i64) }]
+        headers: []
+    }
+    let d1 = sess.process_logs_batch(encode_batch_arrow_records(b1).view_of())?
+    let (_, raw1, rej1) = d1.into_parts()
+    let red1 = pol.redact_logs(move raw1)
+
+    // Batch 2 (omits Schema) runs zero-copy arrow.decode_batch_layout_ipc + reconstruct_logs_layout.
+    let b2 = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [ArrowPayload { schema_id: "flat-cmp", payload_type: ArrowPayloadType.Logs, record: build_bench_logs_ipc(false, 16u64, 1_700_000_000_000_000_000i64) }]
+        headers: []
+    }
+    let d2 = sess.process_logs_batch(encode_batch_arrow_records(b2).view_of())?
+    let (_, raw2, rej2) = d2.into_parts()
+    let red2 = pol.redact_logs(move raw2)
+
+    assert rej1 == 0u64 && rej2 == 0u64
+    assert red1.resource_logs_len() == 1u64 && red2.resource_logs_len() == 1u64
+    let .Some(rl1) = red1.resource_logs_at(0u64) else { assert false; return }
+    let .Some(rl2) = red2.resource_logs_at(0u64) else { assert false; return }
+    assert rl1.scope_logs_len() == 1u64 && rl2.scope_logs_len() == 1u64
+    let .Some(sl1) = rl1.scope_logs_at(0u64) else { assert false; return }
+    let .Some(sl2) = rl2.scope_logs_at(0u64) else { assert false; return }
+    assert sl1.log_records_len() == 16u64 && sl2.log_records_len() == 16u64
+    for i in 0u64..16u64 {
+        let .Some(lr1) = sl1.log_record_at(i) else { assert false; return }
+        let .Some(lr2) = sl2.log_record_at(i) else { assert false; return }
+        assert lr1.time_unix_nano() == lr2.time_unix_nano()
+        assert lr1.observed_time_unix_nano() == lr2.observed_time_unix_nano()
+        assert lr1.severity_number() == lr2.severity_number()
+        assert lr1.severity_text() == lr2.severity_text()
+        assert lr1.dropped_attributes_count() == lr2.dropped_attributes_count()
+        assert lr1.flags() == lr2.flags()
+        assert lr1.trace_id() == lr2.trace_id()
+        assert lr1.span_id() == lr2.span_id()
+        assert lr1.event_name() == lr2.event_name()
+    }
+}

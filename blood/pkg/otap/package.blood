@@ -6,8 +6,9 @@ Package {
         Dep { name: "signals" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
-        Dep { name: "arrow_ipc_read" }
         Dep { name: "proto", source: .Blood }
+        Dep { name: "cbor", source: .Blood }
+        Dep { name: "arrow", source: .Blood }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

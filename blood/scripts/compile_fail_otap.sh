@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Structured `blood check --json` + `jq` compile-fail & purity proofs for
-# `pkg/arrow_ipc_read` and `pkg/otap` (sourced by `run_compile_fail_tests.sh`,
-# or runnable standalone via `./scripts/compile_fail_otap.sh`).
+# `pkg/otap` (sourced by `run_compile_fail_tests.sh`, or runnable standalone
+# via `./scripts/compile_fail_otap.sh`).
 
 OTAP_STANDALONE=0
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -15,11 +15,18 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   WS="$TMP_BASE/ws"
   mkdir -p "$WS/pkg" "$WS/probe"
   MEMBERS=""
-  for rel in pkg/ids pkg/hostguard pkg/signals pkg/self_telemetry pkg/redaction pkg/variant pkg/ingest pkg/arrow_ipc_read pkg/otap pkg/receiver_otlp_http; do
-    mkdir -p "$WS/$rel"
-    tar -C "$ROOT/$rel" --exclude='vendor' --exclude='.blood' -cf - . | tar -C "$WS/$rel" -xf -
-    MEMBERS="${MEMBERS}        \"$rel\"\n"
+  for rel in pkg/ids pkg/hostguard pkg/signals pkg/self_telemetry pkg/metrics_math pkg/redaction pkg/variant pkg/duckdb_sys pkg/searchindex pkg/ingest pkg/store pkg/session pkg/query pkg/mcp_server pkg/coalescer pkg/otap pkg/receiver_otlp_http pkg/receiver_otlp_grpc pkg/read_state pkg/query_ast pkg/shell_state app/otel_blood_ingest; do
+    if [ -d "$ROOT/$rel" ]; then
+      mkdir -p "$WS/$rel"
+      tar -C "$ROOT/$rel" --exclude='vendor' --exclude='.blood' -cf - . | tar -C "$WS/$rel" -xf -
+      MEMBERS="${MEMBERS}        \"$rel\"\n"
+    fi
   done
+  if [ -d "$ROOT/pkg/duckdb_sys/vendor" ]; then
+    mkdir -p "$WS/pkg/duckdb_sys/vendor"
+    cp -cR "$ROOT/pkg/duckdb_sys/vendor/." "$WS/pkg/duckdb_sys/vendor/" 2>/dev/null \
+      || cp -R "$ROOT/pkg/duckdb_sys/vendor/." "$WS/pkg/duckdb_sys/vendor/"
+  fi
   if [ -f "$ROOT/package.lock" ]; then
     cp "$ROOT/package.lock" "$WS/package.lock"
   fi
@@ -29,15 +36,14 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   fi
   cat > "$WS/workspace.blood" <<EOF
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
 $(printf "%b" "$MEMBERS")
         "probe"
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 EOF
@@ -120,30 +126,30 @@ OTAP_PURE_DEPS='        Dep { name: "ids" }
         Dep { name: "redaction" }
         Dep { name: "variant" }
         Dep { name: "ingest" }
-        Dep { name: "arrow_ipc_read" }
         Dep { name: "otap" }'
 
-# 1. Verify production `pkg/arrow_ipc_read` and `pkg/otap` both declare `caps: []` and check clean via `--json`.
+# 1. Verify production `pkg/otap` declares `caps: []`, has no `duckdb_sys`/`store` deps, and checks clean via `--json`.
 write_otap_json_probe "$OTAP_PURE_DEPS" 'namespace probe' '    caps: []'
-for pkg_rel in pkg/arrow_ipc_read pkg/otap; do
-  if ! grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\]' "$WS/$pkg_rel/package.blood"; then
-    echo "FAIL [caps audit] $pkg_rel/package.blood must declare caps: []"
-    FAIL=$((FAIL + 1))
+if ! grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\]' "$WS/pkg/otap/package.blood"; then
+  echo "FAIL [caps audit] pkg/otap/package.blood must declare caps: []"
+  FAIL=$((FAIL + 1))
+elif grep -Eq '"(duckdb_sys|store)"' "$WS/pkg/otap/package.blood"; then
+  echo "FAIL [dep audit] pkg/otap/package.blood must not depend on duckdb_sys or store"
+  FAIL=$((FAIL + 1))
+else
+  set +e
+  out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json pkg/otap 2>/dev/null)
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.ok == true and (.diagnostics | length) == 0' >/dev/null 2>&1; then
+    echo "PASS [caps:[] + dep audit verified --json] pkg/otap"
+    PASS=$((PASS + 1))
   else
-    set +e
-    out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json "$pkg_rel" 2>/dev/null)
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.ok == true and (.diagnostics | length) == 0' >/dev/null 2>&1; then
-      echo "PASS [caps:[] verified --json] $pkg_rel"
-      PASS=$((PASS + 1))
-    else
-      echo "FAIL [caps:[] verified --json] $pkg_rel (rc=$rc):"
-      echo "$out"
-      FAIL=$((FAIL + 1))
-    fi
+    echo "FAIL [caps:[] + dep audit verified --json] pkg/otap (rc=$rc):"
+    echo "$out"
+    FAIL=$((FAIL + 1))
   fi
-done
+fi
 
 # 2. Positive control: pure `caps: []` caller decodes OTAP traces and redacts linear `UnredactedTraces`.
 run_otap_json_positive "otap_pure_caps_empty_control" "$OTAP_PURE_DEPS" 'namespace probe
@@ -178,32 +184,7 @@ pub fn illegal_clock() -> u64 {
 }
 ' '    caps: []'
 
-# 5. Sealed `arrow_ipc_read.ReadLimits`: external caller cannot forge unbounded limits by struct literal.
-run_otap_json_negative "arrow_read_limits_private_sealed" "privacy_violation|private|sealed" "$OTAP_PURE_DEPS" 'namespace probe
-
-pub fn forge_read_limits() -> arrow_ipc_read.ReadLimits {
-    arrow_ipc_read.ReadLimits {
-        max_metadata_bytes: 999_999_999u64
-        max_body_bytes: 999_999_999u64
-        max_rows: 999_999_999u64
-        max_columns: 999_999u64
-        max_buffers: 999_999u64
-        max_dict_bytes: 999_999_999u64
-        max_dicts: 999_999u64
-        max_depth: 999u64
-    }
-}
-' '    caps: []'
-
-# 6. Sealed `arrow_ipc_read.DictionaryStore`: external caller cannot mutate private dictionary map directly.
-run_otap_json_negative "arrow_dict_store_private_sealed" "privacy_violation|private|sealed" "$OTAP_PURE_DEPS" 'namespace probe
-
-pub fn tamper_dict_store(s: arrow_ipc_read.DictionaryStore) -> u64 {
-    s.total_bytes
-}
-' '    caps: []'
-
-# 7. Sealed `otap.SessionConfig`: external caller cannot construct zero/unbounded limits directly.
+# 5. Sealed `otap.SessionConfig`: external caller cannot construct zero/unbounded limits directly.
 run_otap_json_negative "otap_session_config_private_sealed" "privacy_violation|private|sealed" "$OTAP_PURE_DEPS" 'namespace probe
 
 pub fn forge_session_config() -> otap.SessionConfig {
@@ -217,7 +198,7 @@ pub fn forge_session_config() -> otap.SessionConfig {
 }
 ' '    caps: []'
 
-# 8. Sealed `otap.Session`: external caller cannot reach into private stream reader map.
+# 6. Sealed `otap.Session`: external caller cannot reach into private stream reader map.
 run_otap_json_negative "otap_session_streams_private_sealed" "privacy_violation|private|sealed" "$OTAP_PURE_DEPS" 'namespace probe
 
 pub fn tamper_session(s: otap.Session) -> u64 {
@@ -225,7 +206,7 @@ pub fn tamper_session(s: otap.Session) -> u64 {
 }
 ' '    caps: []'
 
-# 9. Linear `otap.DecodedTraceBatch`: dropping without consuming must fail linearity.
+# 7. Linear `otap.DecodedTraceBatch`: dropping without consuming must fail linearity.
 run_otap_json_negative "otap_drop_decoded_trace_batch" "linear_not_consumed|linear" "$OTAP_PURE_DEPS" 'namespace probe
 
 pub fn drop_trace_batch(wire: [u8]) fails { otap.BatchNoData } {
@@ -234,7 +215,7 @@ pub fn drop_trace_batch(wire: [u8]) fails { otap.BatchNoData } {
 }
 ' '    caps: []'
 
-# 10. Linear `otap.DecodedLogBatch`: extracting `UnredactedLogs` and dropping without redacting fails linearity.
+# 8. Linear `otap.DecodedLogBatch`: extracting `UnredactedLogs` and dropping without redacting fails linearity.
 run_otap_json_negative "otap_drop_unredacted_logs" "linear_not_consumed|linear" "$OTAP_PURE_DEPS" 'namespace probe
 
 pub fn drop_log_batch(wire: [u8]) fails { otap.BatchNoData } {
@@ -244,7 +225,7 @@ pub fn drop_log_batch(wire: [u8]) fails { otap.BatchNoData } {
 }
 ' '    caps: []'
 
-# 11. Linear `otap.BatchOutcome`: dropping unified outcome without consuming fails linearity.
+# 9. Linear `otap.BatchOutcome`: dropping unified outcome without consuming fails linearity.
 run_otap_json_negative "otap_drop_batch_outcome" "linear_not_consumed|linear" "$OTAP_PURE_DEPS" 'namespace probe
 
 pub fn drop_outcome(wire: [u8]) {
@@ -253,7 +234,7 @@ pub fn drop_outcome(wire: [u8]) {
 }
 ' '    caps: []'
 
-# 12. No unredacted DuckDB bypass: pure OTAP layer cannot import or touch `duckdb_sys`.
+# 10. No unredacted DuckDB bypass: pure OTAP consumer (without duckdb_sys dep) cannot reference workspace `duckdb_sys`.
 run_otap_json_negative "otap_cannot_bypass_to_duckdb" "(undeclared_dep|unbound_name).*duckdb_sys" "$OTAP_PURE_DEPS" 'namespace probe
 
 pub fn bypass_to_duckdb() -> u64 {
@@ -262,7 +243,36 @@ pub fn bypass_to_duckdb() -> u64 {
 }
 ' '    caps: []'
 
-# 13. Unredacted OTAP trace batch cannot bypass redaction into `variant.encode_map` / `TelemetrySink`.
+# 11. Unredacted OTAP trace batch cannot bypass redaction into a `RedactedTraces` consumer.
+run_otap_json_negative "otap_unredacted_traces_cannot_bypass_redaction" "type_mismatch.*RedactedTraces.*UnredactedTraces|type_mismatch.*UnredactedTraces.*RedactedTraces" "$OTAP_PURE_DEPS" 'namespace probe
+
+priv fn consume_redacted(move r: redaction.RedactedTraces) -> u64 {
+    r.resource_spans_len()
+}
+
+pub fn bypass_redaction_direct(wire: [u8]) -> u64 fails { otap.BatchNoData } {
+    let sess = otap.Session.new(ingest.SignalKind.Traces, otap.SessionConfig.default())
+    let decoded = sess.process_traces_batch(wire)?
+    let (_batch_id, raw, _rej) = decoded.into_parts()
+    consume_redacted(move raw)
+}
+' '    caps: []'
+
+# 12. Unredacted OTAP trace batch cannot have private fields read to exfiltrate raw telemetry.
+run_otap_json_negative "otap_unredacted_private_fields_sealed" "privacy_violation|private|sealed" "$OTAP_PURE_DEPS" 'namespace probe
+
+pub fn exfiltrate_unredacted_spans(wire: [u8]) -> u64 fails { redaction.PolicyError, otap.BatchNoData } {
+    let pol = redaction.Policy.default()?
+    let sess = otap.Session.new(ingest.SignalKind.Traces, otap.SessionConfig.default())
+    let decoded = sess.process_traces_batch(wire)?
+    let (_batch_id, raw, _rej) = decoded.into_parts()
+    let n = raw.resource_spans.len()
+    let _red = pol.redact_traces(move raw)
+    n
+}
+' '    caps: []'
+
+# 13. `TelemetrySink.submit_traces` rejects pre-redacted `RedactedTraces` (only accepts linear `UnredactedTraces`).
 run_otap_json_negative "otap_sink_requires_unredacted_linear" "type_mismatch.*UnredactedTraces.*RedactedTraces" "$OTAP_PURE_DEPS" 'namespace probe
 
 pub fn bypass_redaction_sink(move red: redaction.RedactedTraces) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { ingest.SinkError } {

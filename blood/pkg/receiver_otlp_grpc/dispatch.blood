@@ -4,16 +4,16 @@ namespace receiver_otlp_grpc
 // frame processing for both unary OTLP/gRPC Export and bidirectional OTAP/gRPC streams.
 
 /// Validated gRPC request headers extracted losslessly from `http.H2StreamEvent.Headers`.
-@derive(Copy)
+@derive(Copy, Eq, Show)
 priv struct ParsedGrpcHead {
     priv route: GrpcRoute
-    priv encoding: GrpcEncoding
+    priv encoding: grpc.Compression
     priv timeout_ns: Option<u64>
 }
 
 /// Parses HTTP/2 request headers for both unary OTLP and bidirectional OTAP gRPC streams.
 /// Returns `HeadRejection` matching gRPC HTTP/2 protocol (HTTP 405/415 or Trailers-Only error).
-priv fn parse_h2_grpc_headers(headers: Vec<http.H2Field>) -> Result<ParsedGrpcHead, (HeadRejection, bool)> {
+priv fn parse_h2_grpc_headers(headers: Vec<http.H2Field>) -> Result<ParsedGrpcHead, HeadRejection> {
     let method_ok = false
     let path: str = ""
     let has_path = false
@@ -23,6 +23,7 @@ priv fn parse_h2_grpc_headers(headers: Vec<http.H2Field>) -> Result<ParsedGrpcHe
     let enc_count: u64 = 0
     let enc_raw: Option<str> = .None
     let enc_invalid = false
+    let timeout_count: u64 = 0
     let timeout_ns: Option<u64> = .None
     let timeout_invalid = false
 
@@ -48,6 +49,7 @@ priv fn parse_h2_grpc_headers(headers: Vec<http.H2Field>) -> Result<ParsedGrpcHe
                 .Err(_) => enc_invalid = true
             }
         } else if std.bytes.eq(name, b"grpc-timeout") {
+            timeout_count += 1
             match http.h2.grpc_timeout_ns(val) {
                 .Some(ns) => timeout_ns = .Some(ns)
                 .None => timeout_invalid = true
@@ -56,33 +58,32 @@ priv fn parse_h2_grpc_headers(headers: Vec<http.H2Field>) -> Result<ParsedGrpcHe
     }
 
     let route_opt: Option<GrpcRoute> = if path_invalid { .None } else { route_grpc_method(path) }
-    let is_otap = route_opt is .Some(GrpcRoute.OtapBidi { .. })
     if !method_ok {
-        return .Err((HeadRejection.HttpStatus { status: 405, allow: .Some("POST") }, is_otap))
+        return .Err(HeadRejection.HttpStatus { status: 405, allow: .Some("POST") })
     }
     if ct_count > 1 {
-        return .Err((HeadRejection.Grpc { err: GrpcError.internal("duplicate content-type header") }, is_otap))
+        return .Err(HeadRejection.Grpc { err: GrpcError.internal("duplicate content-type header") })
     }
     if ct_count == 0 || !ct_valid {
-        return .Err((HeadRejection.HttpStatus { status: 415, allow: .None }, is_otap))
+        return .Err(HeadRejection.HttpStatus { status: 415, allow: .None })
     }
     if !has_path || path_invalid || !http.h2.grpc_path_bytes_ok(path) {
-        return .Err((HeadRejection.Grpc { err: GrpcError.unimplemented("invalid gRPC method path") }, is_otap))
+        return .Err(HeadRejection.Grpc { err: GrpcError.unimplemented("invalid gRPC method path") })
     }
     if enc_count > 1 {
-        return .Err((HeadRejection.Grpc { err: GrpcError.internal("duplicate grpc-encoding header") }, is_otap))
+        return .Err(HeadRejection.Grpc { err: GrpcError.internal("duplicate grpc-encoding header") })
     }
     if enc_invalid {
-        return .Err((HeadRejection.Grpc { err: GrpcError.unimplemented("invalid grpc-encoding header") }, is_otap))
+        return .Err(HeadRejection.Grpc { err: GrpcError.unimplemented("invalid grpc-encoding header") })
     }
     let encoding = parse_grpc_encoding_header(enc_raw) catch {
-        err => return .Err((HeadRejection.Grpc { err: move err }, is_otap))
+        err => return .Err(HeadRejection.Grpc { err: move err })
     }
-    if timeout_invalid {
-        return .Err((HeadRejection.Grpc { err: GrpcError.invalid_argument("invalid grpc-timeout header") }, is_otap))
+    if timeout_count > 1 || timeout_invalid {
+        return .Err(HeadRejection.Grpc { err: GrpcError.invalid_argument("invalid grpc-timeout header") })
     }
     let .Some(route) = route_opt else {
-        return .Err((HeadRejection.Grpc { err: GrpcError.unimplemented("unknown OTLP/OTAP gRPC method") }, false))
+        return .Err(HeadRejection.Grpc { err: GrpcError.unimplemented("unknown OTLP/OTAP gRPC method") })
     }
     .Ok(ParsedGrpcHead { route, encoding, timeout_ns })
 }
@@ -99,11 +100,10 @@ priv fn handle_stream_headers(
     p.partial_frame_since_ns = .None
     let parsed = match parse_h2_grpc_headers(headers) {
         .Ok(h) => h
-        .Err((rej, is_otap)) => {
-            let accept_enc = if is_otap { "identity,gzip,zstd" } else { "identity,gzip" }
+        .Err(rej) => {
             match rej {
                 .HttpStatus { status, allow } => send_http_status_rejection(mut p, stream_id, status, allow, end_stream)
-                .Grpc { err } => send_grpc_error_trailers_with_enc(mut p, stream_id, err, end_stream, accept_enc)
+                .Grpc { err } => send_grpc_error_trailers(mut p, stream_id, err, end_stream)
             }
             return
         }
@@ -111,10 +111,7 @@ priv fn handle_stream_headers(
     let deadline_ns: Option<u64> = match parsed.timeout_ns {
         .Some(t) => {
             if t == 0 {
-                let accept_enc = if parsed.route is .OtapBidi { .. } { "identity,gzip,zstd" } else { "identity,gzip" }
-                send_grpc_error_trailers_with_enc(
-                    mut p, stream_id, GrpcError.deadline_exceeded("grpc-timeout expired"), end_stream, accept_enc,
-                )
+                send_grpc_error_trailers(mut p, stream_id, GrpcError.deadline_exceeded("grpc-timeout expired"), end_stream)
                 return
             }
             .Some(saturating_add_u64(now_ns, t))
@@ -156,7 +153,7 @@ priv fn dispatch_completed_stream(
     let PendingStream { stream_id, signal, encoding, deadline_ns, buf, .. } = move ps
     let view = parse_grpc_frame_header(buf.view_of(), config.max_compressed_bytes) catch {
         err => {
-            let sample = if err.status == GrpcStatus.ResourceExhausted {
+            let sample = if err.status == grpc.Code.ResourceExhausted {
                 ingest.RejectionSample.BudgetExceeded { signal }
             } else {
                 ingest.RejectionSample.MalformedWire { signal }
@@ -203,6 +200,8 @@ priv fn dispatch_completed_stream(
 priv fn handle_grpc_data_chunk(
     mut p: ConnProto,
     mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    otap_conn_dict_cap: u64,
     slot: u64,
     gen: u32,
     stream_id: u32,
@@ -218,7 +217,8 @@ priv fn handle_grpc_data_chunk(
 ) needs { ingest.TelemetrySink } {
     if find_otap_stream(p.otap_streams, stream_id) is .Some(_) {
         otap_feed_data(
-            mut p, mut global_rx_bytes, slot, gen, stream_id, chunk, end_stream,
+            mut p, mut global_rx_bytes, otap_dict_bytes, otap_conn_dict_cap,
+            slot, gen, stream_id, chunk, end_stream,
             work_ch, queued_bytes, queued_bytes_cap, config, conn_buf_cap, total_rx_cap, now_ns,
         )
         return
@@ -260,7 +260,7 @@ priv fn handle_grpc_data_chunk(
             err => {
                 let signal = p.pending[idx].signal
                 let _ = remove_pending_stream(mut p, mut global_rx_bytes, stream_id)
-                let sample = if err.status == GrpcStatus.ResourceExhausted {
+                let sample = if err.status == grpc.Code.ResourceExhausted {
                     ingest.RejectionSample.BudgetExceeded { signal }
                 } else {
                     ingest.RejectionSample.MalformedWire { signal }
@@ -322,8 +322,8 @@ priv fn process_conn_rx(
             .Ok(http.H2GrpcEvent.DataSlice { stream, start, stop, end_stream }) => {
                 steps += 1
                 handle_grpc_data_chunk(
-                    mut c.proto, mut r.global_rx_bytes, slot, gen, stream,
-                    c.rx.view_range(start, stop), end_stream,
+                    mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, r.otap_conn_dict_cap,
+                    slot, gen, stream, c.rx.view_range(start, stop), end_stream,
                     work_ch, queued_bytes, r.queued_bytes_cap, r.config, r.conn_buf_cap, r.total_rx_cap, now_ns,
                 )
                 continue
@@ -335,13 +335,12 @@ priv fn process_conn_rx(
                     break
                 } else {
                     let _ = remove_pending_stream(mut c.proto, mut r.global_rx_bytes, h2e.stream)
-                    let _ = remove_otap_stream(mut c.proto, mut r.global_rx_bytes, h2e.stream)
+                    let _ = remove_otap_stream(mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, h2e.stream)
                     let _ = remove_in_flight(mut c.proto, h2e.stream)
                     continue
                 }
             }
         }
-        // If fast path advanced (e.g. consumed an empty/reset DATA frame), loop without double-parsing.
         if c.rx_at != before_at {
             steps += 1
             continue
@@ -362,8 +361,8 @@ priv fn process_conn_rx(
                     }
                     http.H2StreamEvent.Data { stream, bytes, end_stream } => {
                         handle_grpc_data_chunk(
-                            mut c.proto, mut r.global_rx_bytes, slot, gen, stream,
-                            bytes.view_of(), end_stream,
+                            mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, r.otap_conn_dict_cap,
+                            slot, gen, stream, bytes.view_of(), end_stream,
                             work_ch, queued_bytes, r.queued_bytes_cap, r.config, r.conn_buf_cap, r.total_rx_cap, now_ns,
                         )
                     }
@@ -371,7 +370,8 @@ priv fn process_conn_rx(
                         c.proto.last_meaningful_ns = now_ns
                         if find_otap_stream(c.proto.otap_streams, stream) is .Some(_) {
                             otap_feed_data(
-                                mut c.proto, mut r.global_rx_bytes, slot, gen, stream, b"", true,
+                                mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, r.otap_conn_dict_cap,
+                                slot, gen, stream, b"", true,
                                 work_ch, queued_bytes, r.queued_bytes_cap, r.config, r.conn_buf_cap, r.total_rx_cap, now_ns,
                             )
                         } else if remove_pending_stream(mut c.proto, mut r.global_rx_bytes, stream) is .Some(ps) {
@@ -382,7 +382,7 @@ priv fn process_conn_rx(
                     }
                     http.H2StreamEvent.Reset { stream, .. } => {
                         let _ = remove_pending_stream(mut c.proto, mut r.global_rx_bytes, stream)
-                        let _ = remove_otap_stream(mut c.proto, mut r.global_rx_bytes, stream)
+                        let _ = remove_otap_stream(mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, stream)
                         let _ = remove_in_flight(mut c.proto, stream)
                     }
                     http.H2StreamEvent.GoAway { .. } | http.H2StreamEvent.Informational { .. } => {}
@@ -394,7 +394,7 @@ priv fn process_conn_rx(
                     break
                 } else {
                     let _ = remove_pending_stream(mut c.proto, mut r.global_rx_bytes, h2e.stream)
-                    let _ = remove_otap_stream(mut c.proto, mut r.global_rx_bytes, h2e.stream)
+                    let _ = remove_otap_stream(mut c.proto, mut r.global_rx_bytes, r.otap_dict_bytes, h2e.stream)
                     let _ = remove_in_flight(mut c.proto, h2e.stream)
                 }
             }
@@ -402,7 +402,7 @@ priv fn process_conn_rx(
     }
 
     if !(c.proto.state is .Open) {
-        clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
+        clear_conn_rx_buffers(mut c, mut r.global_rx_bytes, r.otap_dict_bytes)
         return false
     }
     if c.rx_at == c.rx.len() {

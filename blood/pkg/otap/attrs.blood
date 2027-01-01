@@ -1,7 +1,7 @@
 namespace otap
 
-// OTAP attribute stores (`*_ATTRS`), `AnyValue` decoding, and shared `resource`/`scope`
-// struct extraction matching `open-telemetry/otel-arrow` (`go/pkg/otel/common/otlp/`).
+// OTAP attribute stores (`*_ATTRS`), `AnyValue` + CBOR (`pkg/cbor`) decoding,
+// incremental budgeted `RawMap` materialization, and shared `resource`/`scope` struct readers.
 
 /// Internal key-value entry used during attribute table reconstruction before
 /// conversion into write-only `redaction.RawMap` / `redaction.RawValue`.
@@ -22,6 +22,121 @@ pub enum AnyVal {
     Map(Vec<AnyEntry>)
 }
 
+priv fn budget_err(e: redaction.BudgetError) -> Error {
+    match e {
+        .MaxItemsExceeded { limit } => Error.BudgetExceeded { message: "OTAP max_items ($limit) exceeded" }
+        .MaxNodesExceeded { limit } => Error.BudgetExceeded { message: "OTAP max_nodes ($limit) exceeded" }
+        .MaxDepthExceeded { limit } => Error.BudgetExceeded { message: "OTAP max_depth ($limit) exceeded" }
+        .MaxBucketsExceeded { limit } => Error.BudgetExceeded { message: "OTAP max_buckets ($limit) exceeded" }
+    }
+}
+
+priv fn map_cbor_error(err: cbor.Error) -> Error {
+    match err.fault {
+        cbor.Fault.InputTooLarge { .. }
+        | cbor.Fault.DepthLimit { .. }
+        | cbor.Fault.ItemLimit { .. }
+        | cbor.Fault.StringTooLarge { .. }
+        | cbor.Fault.BufferTooLarge { .. } => Error.BudgetExceeded {
+            message: "CBOR budget exceeded at offset ${err.at}"
+        }
+        cbor.Fault.InvalidUtf8 => Error.InvalidUtf8 {
+            message: "CBOR invalid UTF-8 at offset ${err.at}"
+        }
+        _ => Error.MalformedWire {
+            message: "CBOR decode error at offset ${err.at}"
+        }
+    }
+}
+
+priv fn cbor_node_to_any_val(
+    doc: cbor.Doc,
+    id: cbor.NodeId,
+    raw: [u8],
+    mut tr: redaction.BudgetTracker,
+    depth: u64,
+) -> AnyVal fails { Error } {
+    tr.check_depth(depth) catch { e => fail budget_err(e) }
+    tr.charge_node() catch { e => fail budget_err(e) }
+    match doc.kind(id) {
+        .Unsigned | .Negative => match doc.as_i64(id) {
+            .Some(v) => AnyVal.Int(v)
+            .None => fail Error.MalformedWire { message: "CBOR integer overflows i64" }
+        }
+        .Bytes => {
+            let bs = doc.as_bytes(id, raw) ?? b""
+            let out: Vec<u8> = Vec.with_capacity_u8(bs.len)
+            if bs.len > 0u64 { out.push_bytes(bs) }
+            AnyVal.Bytes(move out)
+        }
+        .Text => match doc.as_str(id, raw) {
+            .Some(s) => AnyVal.Str(move s)
+            .None => fail Error.InvalidUtf8 { message: "invalid UTF-8 in CBOR text string" }
+        }
+        .Bool => AnyVal.Bool(doc.as_bool(id) ?? false)
+        .Null | .Undefined => AnyVal.Empty
+        .Float16 => AnyVal.Double(cbor.f16_to_f64(doc.as_f16_bits(id) ?? 0u16))
+        .Float32 => AnyVal.Double((doc.as_f32(id) ?? 0.0f32).to_f64())
+        .Float64 => AnyVal.Double(doc.as_f64(id) ?? 0.0)
+        .Tag => match doc.tag_child(id) {
+            .Some(ch) => cbor_node_to_any_val(doc, ch, raw, mut tr, depth + 1u64)?
+            .None => fail Error.MalformedWire { message: "CBOR tag missing payload" }
+        }
+        .Array => {
+            let items: Vec<AnyVal> = Vec.with_capacity<AnyVal>(doc.len(id))
+            let it = doc.array_iter(id)
+            while it.next(doc) is .Some(ch) {
+                items.push(cbor_node_to_any_val(doc, ch, raw, mut tr, depth + 1u64)?)
+            }
+            AnyVal.Array(move items)
+        }
+        .Map => {
+            let entries: Vec<AnyEntry> = Vec.with_capacity<AnyEntry>(doc.len(id))
+            let it = doc.map_iter(id)
+            while it.next(doc) is .Some((kid, vid)) {
+                if !(doc.kind(kid) is cbor.Kind.Text) {
+                    fail Error.MalformedWire { message: "OTAP CBOR map key must be a text string" }
+                }
+                let .Some(k) = doc.as_str(kid, raw) else {
+                    fail Error.InvalidUtf8 { message: "invalid UTF-8 in CBOR map key" }
+                }
+                let v = cbor_node_to_any_val(doc, vid, raw, mut tr, depth + 1u64)?
+                entries.push(AnyEntry { key: move k, value: move v })
+            }
+            AnyVal.Map(move entries)
+        }
+        .Simple | .Break => fail Error.MalformedWire { message: "unsupported CBOR simple value" }
+    }
+}
+
+/// Decodes a single CBOR-serialized OTAP `AnyValue` via `pkg/cbor`, charging `BudgetTracker`
+/// and rejecting trailing bytes.
+pub fn decode_cbor_any_val(
+    raw: [u8],
+    mut tr: redaction.BudgetTracker,
+    depth: u64,
+) -> AnyVal fails { Error } {
+    if raw.is_empty() {
+        return AnyVal.Empty
+    }
+    tr.check_depth(depth) catch { e => fail budget_err(e) }
+    let max_d = tr.budget().max_depth()
+    let rem_depth = if max_d >= depth { max_d - depth + 1u64 } else { 1u64 }
+    let opts = cbor.Options {
+        max_bytes: raw.len
+        max_depth: rem_depth
+        max_items: tr.budget().max_nodes()
+        max_string_bytes: raw.len
+        allow_indefinite: true
+        require_canonical: false
+        require_sorted_keys: false
+        reject_duplicate_keys: false
+        allow_trailing: false
+    }
+    let doc = cbor.Doc.parse_with(raw, opts) catch { e => fail map_cbor_error(e) }
+    cbor_node_to_any_val(doc, doc.root(), raw, mut tr, depth)?
+}
+
 /// Exact structural equality matching upstream `otel-arrow/go/pkg/otel/common/arrow.Equal`.
 pub fn any_val_eq(a: AnyVal, b: AnyVal) -> bool {
     match (a, b) {
@@ -32,24 +147,16 @@ pub fn any_val_eq(a: AnyVal, b: AnyVal) -> bool {
         (.Bool(ba), .Bool(bb)) => ba == bb
         (.Bytes(xa), .Bytes(xb)) => std.bytes.eq(xa.view_of(), xb.view_of())
         (.Array(xa), .Array(xb)) => {
-            if xa.len() != xb.len() {
-                return false
-            }
+            if xa.len() != xb.len() { return false }
             for i in 0u64..xa.len() {
-                if !any_val_eq(xa[i], xb[i]) {
-                    return false
-                }
+                if !any_val_eq(xa[i], xb[i]) { return false }
             }
             true
         }
         (.Map(ma), .Map(mb)) => {
-            if ma.len() != mb.len() {
-                return false
-            }
+            if ma.len() != mb.len() { return false }
             for i in 0u64..ma.len() {
-                if ma[i].key != mb[i].key || !any_val_eq(ma[i].value, mb[i].value) {
-                    return false
-                }
+                if ma[i].key != mb[i].key || !any_val_eq(ma[i].value, mb[i].value) { return false }
             }
             true
         }
@@ -57,8 +164,15 @@ pub fn any_val_eq(a: AnyVal, b: AnyVal) -> bool {
     }
 }
 
-/// Converts a decoded `AnyVal` into a write-only `redaction.RawValue`.
-pub fn any_val_to_raw(v: AnyVal) -> redaction.RawValue {
+/// Converts a decoded `AnyVal` into a write-only `redaction.RawValue`, charging `BudgetTracker`
+/// incrementally so repeated attribute lookups (`id = 0`) cannot amplify memory past budget.
+priv fn any_val_to_raw_budgeted(
+    v: AnyVal,
+    mut tr: redaction.BudgetTracker,
+    depth: u64,
+) -> redaction.RawValue fails { Error } {
+    tr.check_depth(depth) catch { e => fail budget_err(e) }
+    tr.charge_node() catch { e => fail budget_err(e) }
     match v {
         .Empty => redaction.RawValue.empty()
         .Str(s) => redaction.RawValue.str_val(s)
@@ -69,24 +183,27 @@ pub fn any_val_to_raw(v: AnyVal) -> redaction.RawValue {
         .Array(items) => {
             let out: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(items.len())
             for i in 0u64..items.len() {
-                out.push(any_val_to_raw(items[i]))
+                out.push(any_val_to_raw_budgeted(items[i], mut tr, depth + 1u64)?)
             }
             redaction.RawValue.array(move out)
         }
         .Map(entries) => {
             let mb = redaction.RawMapBuilder.with_capacity(entries.len())
             for i in 0u64..entries.len() {
-                mb.put(entries[i].key, any_val_to_raw(entries[i].value))
+                mb.put(entries[i].key, any_val_to_raw_budgeted(entries[i].value, mut tr, depth + 1u64)?)
             }
             redaction.RawValue.map(mb.into_raw())
         }
     }
 }
 
-priv fn entries_to_raw_map(entries: Vec<AnyEntry>) -> redaction.RawMap {
+priv fn entries_to_raw_map_budgeted(
+    entries: Vec<AnyEntry>,
+    mut tr: redaction.BudgetTracker,
+) -> redaction.RawMap fails { Error } {
     let mb = redaction.RawMapBuilder.with_capacity(entries.len())
     for i in 0u64..entries.len() {
-        mb.put(entries[i].key, any_val_to_raw(entries[i].value))
+        mb.put(entries[i].key, any_val_to_raw_budgeted(entries[i].value, mut tr, 1u64)?)
     }
     mb.into_raw()
 }
@@ -101,16 +218,15 @@ pub fn AttrStoreU16.new() -> AttrStoreU16 {
     AttrStoreU16 { by_id: Map.new<u16, Vec<AnyEntry>>(), delta: DeltaU16.new() }
 }
 
-pub fn AttrStoreU16.raw_map_by_id(s: AttrStoreU16, id: u16) -> redaction.RawMap {
+pub fn AttrStoreU16.raw_map_by_id_budgeted(
+    s: AttrStoreU16,
+    id: u16,
+    mut tr: redaction.BudgetTracker,
+) -> redaction.RawMap fails { Error } {
     match s.by_id.get_view(id) {
-        .Some(entries) => entries_to_raw_map(entries)
+        .Some(entries) => entries_to_raw_map_budgeted(entries, mut tr)?
         .None => redaction.RawMap.empty()
     }
-}
-
-pub fn AttrStoreU16.raw_map_by_delta_id(mut s: AttrStoreU16, delta: u16) -> redaction.RawMap fails { Error } {
-    let id = s.delta.next(delta, "u16 attr store lookup")?
-    s.raw_map_by_id(id)
 }
 
 /// Indexed attribute store keyed by `u32` parent entity ID.
@@ -123,85 +239,59 @@ pub fn AttrStoreU32.new() -> AttrStoreU32 {
     AttrStoreU32 { by_id: Map.new<u32, Vec<AnyEntry>>(), delta: DeltaU32.new() }
 }
 
-pub fn AttrStoreU32.raw_map_by_id(s: AttrStoreU32, id: u32) -> redaction.RawMap {
+pub fn AttrStoreU32.raw_map_by_id_budgeted(
+    s: AttrStoreU32,
+    id: u32,
+    mut tr: redaction.BudgetTracker,
+) -> redaction.RawMap fails { Error } {
     match s.by_id.get_view(id) {
-        .Some(entries) => entries_to_raw_map(entries)
+        .Some(entries) => entries_to_raw_map_budgeted(entries, mut tr)?
         .None => redaction.RawMap.empty()
     }
 }
 
-pub fn AttrStoreU32.raw_map_by_delta_id(mut s: AttrStoreU32, delta: u32) -> redaction.RawMap fails { Error } {
+pub fn AttrStoreU32.raw_map_by_delta_id_budgeted(
+    mut s: AttrStoreU32,
+    delta: u32,
+    mut tr: redaction.BudgetTracker,
+) -> redaction.RawMap fails { Error } {
     let id = s.delta.next(delta, "u32 attr store lookup")?
-    s.raw_map_by_id(id)
+    s.raw_map_by_id_budgeted(id, mut tr)?
 }
 
 /// Decodes one `AnyValue` cell from parallel typed columns (`type`, `str`, `int`, `double`, `bool`, `bytes`, `ser`)
 /// matching `pcommon.ValueType` (`0=Empty, 1=Str, 2=Int, 3=Double, 4=Bool, 5=Map, 6=Slice, 7=Bytes`).
 pub fn decode_any_val_columns(
     vtype: u8,
-    col_str: Option<view arrow_ipc_read.Column>,
-    col_int: Option<view arrow_ipc_read.Column>,
-    col_double: Option<view arrow_ipc_read.Column>,
-    col_bool: Option<view arrow_ipc_read.Column>,
-    col_bytes: Option<view arrow_ipc_read.Column>,
-    col_ser: Option<view arrow_ipc_read.Column>,
-    dicts: arrow_ipc_read.DictionaryStore,
+    col_str: Option<view arrow.Array>,
+    col_int: Option<view arrow.Array>,
+    col_double: Option<view arrow.Array>,
+    col_bool: Option<view arrow.Array>,
+    col_bytes: Option<view arrow.Array>,
+    col_ser: Option<view arrow.Array>,
     row: u64,
     mut tr: redaction.BudgetTracker,
 ) -> AnyVal fails { Error } {
     match vtype {
         0u8 => AnyVal.Empty
-        1u8 => match col_str {
-            .Some(c) => {
-                let s = (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
-                AnyVal.Str(move s)
-            }
-            .None => AnyVal.Str("")
+        1u8 => AnyVal.Str(opt_col_str(col_str, row)?)
+        2u8 => AnyVal.Int((opt_col_i64(col_int, row)?) ?? 0i64)
+        3u8 => AnyVal.Double((opt_col_f64(col_double, row)?) ?? 0.0)
+        4u8 => AnyVal.Bool(opt_col_bool(col_bool, row)?)
+        5u8 | 6u8 => {
+            let res: Result<AnyVal, Error> = with_col_bytes<Result<AnyVal, Error>>(col_ser, row) { raw =>
+                try { decode_cbor_any_val(raw, mut tr, 1u64)? }
+            }?
+            res?
         }
-        2u8 => match col_int {
-            .Some(c) => {
-                let v = (c.i64_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0i64
-                AnyVal.Int(v)
-            }
-            .None => AnyVal.Int(0i64)
-        }
-        3u8 => match col_double {
-            .Some(c) => {
-                let v = (c.f64_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0.0
-                AnyVal.Double(v)
-            }
-            .None => AnyVal.Double(0.0)
-        }
-        4u8 => match col_bool {
-            .Some(c) => {
-                let v = (c.bool_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? false
-                AnyVal.Bool(v)
-            }
-            .None => AnyVal.Bool(false)
-        }
-        5u8 | 6u8 => match col_ser {
-            .Some(c) => {
-                let raw = (c.bytes_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? []
-                decode_cbor_any_val(raw.view_of(), mut tr, 1u64)?
-            }
-            .None => AnyVal.Empty
-        }
-        7u8 => match col_bytes {
-            .Some(c) => {
-                let b = (c.bytes_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? []
-                AnyVal.Bytes(move b)
-            }
-            .None => AnyVal.Bytes([])
-        }
-        // Silently treat unknown attribute types as Empty, matching upstream otel-arrow DoS defense.
+        7u8 => AnyVal.Bytes(arr_bytes_copy_at(col_bytes, row)?)
         _ => AnyVal.Empty
     }
 }
 
 /// Populates a `u16`-keyed attribute store from an OTAP `*_ATTRS` RecordBatch.
 pub fn load_attrs_u16(
-    rb: arrow_ipc_read.RecordBatch,
-    dicts: arrow_ipc_read.DictionaryStore,
+    rb: arrow.RecordBatch,
     mut store: AttrStoreU16,
     mut tr: redaction.BudgetTracker,
 ) fails { Error } {
@@ -222,11 +312,11 @@ pub fn load_attrs_u16(
     let c_ser = rb.column_by_name("ser")
     let pid_dec = AttrParentIdDecoderU16.new()
     for row in 0u64..rb.num_rows() {
-        tr.charge_node() catch { e => fail cbor_budget_err(e) }
-        let key = (c_key.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
-        let vtype = (c_type.u8_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u8
-        let val = decode_any_val_columns(vtype, c_str, c_int, c_double, c_bool, c_bytes, c_ser, dicts, row, mut tr)?
-        let raw_pid = (c_pid.u16_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u16
+        tr.charge_node() catch { e => fail budget_err(e) }
+        let key = (arr_str_at(c_key, row)?) ?? ""
+        let vtype = (arr_u8_at(c_type, row)?) ?? 0u8
+        let val = decode_any_val_columns(vtype, c_str, c_int, c_double, c_bool, c_bytes, c_ser, row, mut tr)?
+        let raw_pid = (arr_u16_at(c_pid, row)?) ?? 0u16
         let pid = pid_dec.decode(raw_pid, key, val)?
         let list = match store.by_id.remove(pid) {
             .Some(existing) => move existing
@@ -239,8 +329,7 @@ pub fn load_attrs_u16(
 
 /// Populates a `u32`-keyed attribute store from an OTAP `*_ATTRS` RecordBatch.
 pub fn load_attrs_u32(
-    rb: arrow_ipc_read.RecordBatch,
-    dicts: arrow_ipc_read.DictionaryStore,
+    rb: arrow.RecordBatch,
     mut store: AttrStoreU32,
     mut tr: redaction.BudgetTracker,
 ) fails { Error } {
@@ -261,11 +350,11 @@ pub fn load_attrs_u32(
     let c_ser = rb.column_by_name("ser")
     let pid_dec = AttrParentIdDecoderU32.new()
     for row in 0u64..rb.num_rows() {
-        tr.charge_node() catch { e => fail cbor_budget_err(e) }
-        let key = (c_key.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
-        let vtype = (c_type.u8_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u8
-        let val = decode_any_val_columns(vtype, c_str, c_int, c_double, c_bool, c_bytes, c_ser, dicts, row, mut tr)?
-        let raw_pid = (c_pid.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u32
+        tr.charge_node() catch { e => fail budget_err(e) }
+        let key = (arr_str_at(c_key, row)?) ?? ""
+        let vtype = (arr_u8_at(c_type, row)?) ?? 0u8
+        let val = decode_any_val_columns(vtype, c_str, c_int, c_double, c_bool, c_bytes, c_ser, row, mut tr)?
+        let raw_pid = (arr_u32_at(c_pid, row)?) ?? 0u32
         let pid = pid_dec.decode(raw_pid, key, val)?
         let list = match store.by_id.remove(pid) {
             .Some(existing) => move existing
@@ -291,81 +380,94 @@ pub struct ScopeRow {
     pub dropped_attributes_count: u32
 }
 
-/// Reads the optional `resource` Struct column at `row`.
-pub fn read_resource_row(
-    rb: arrow_ipc_read.RecordBatch,
-    dicts: arrow_ipc_read.DictionaryStore,
-    row: u64,
-) -> ResourceRow fails { Error } {
-    let .Some(res_col) = rb.column_by_name("resource") else {
-        return ResourceRow { delta_id: .None, schema_url: "", dropped_attributes_count: 0u32 }
-    }
-    if !res_col.is_valid(dicts, row) {
-        return ResourceRow { delta_id: .None, schema_url: "", dropped_attributes_count: 0u32 }
-    }
-    let delta_id: Option<u16> = match res_col.struct_field_index("id") {
-        .Some(idx) => match res_col.struct_field_at(idx) {
-            .Some(c) => c.u16_at(dicts, row) catch { e => fail Error.Arrow { err: e } }
-            .None => .None
-        }
-        .None => .None
-    }
-    let schema_url: str = match res_col.struct_field_index("schema_url") {
-        .Some(idx) => match res_col.struct_field_at(idx) {
-            .Some(c) => (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
-            .None => ""
-        }
-        .None => ""
-    }
-    let dropped: u32 = match res_col.struct_field_index("dropped_attributes_count") {
-        .Some(idx) => match res_col.struct_field_at(idx) {
-            .Some(c) => (c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u32
-            .None => 0u32
-        }
-        .None => 0u32
-    }
-    ResourceRow { delta_id, schema_url, dropped_attributes_count: dropped }
+/// Hoisted `resource` struct column indices to avoid per-row schema lookups.
+@derive(Copy)
+priv struct ResourceCols {
+    priv col_idx: Option<u64>
+    priv id_idx: Option<u64>
+    priv schema_url_idx: Option<u64>
+    priv dac_idx: Option<u64>
 }
 
-/// Reads the optional `scope` Struct column at `row`.
-pub fn read_scope_row(
-    rb: arrow_ipc_read.RecordBatch,
-    dicts: arrow_ipc_read.DictionaryStore,
-    row: u64,
-) -> ScopeRow fails { Error } {
-    let .Some(sc_col) = rb.column_by_name("scope") else {
+priv fn struct_field_index(st: arrow.StructArray, name: str) -> Option<u64> {
+    let fields: [arrow.Field] = st.fields()
+    for i in 0u64..fields.len {
+        if fields[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bind_resource_cols(rb: arrow.RecordBatch) -> ResourceCols {
+    let .Some(cidx) = rb.schema().index_of("resource") else {
+        return ResourceCols { col_idx: .None, id_idx: .None, schema_url_idx: .None, dac_idx: .None }
+    }
+    let .Some(s) = col_as_struct(rb.column(cidx)) else {
+        return ResourceCols { col_idx: .None, id_idx: .None, schema_url_idx: .None, dac_idx: .None }
+    }
+    ResourceCols {
+        col_idx: .Some(cidx)
+        id_idx: struct_field_index(s, "id")
+        schema_url_idx: struct_field_index(s, "schema_url")
+        dac_idx: struct_field_index(s, "dropped_attributes_count")
+    }
+}
+
+priv fn read_resource_row_cols(rb: arrow.RecordBatch, cols: ResourceCols, row: u64) -> ResourceRow fails { Error } {
+    let .Some(cidx) = cols.col_idx else {
+        return ResourceRow { delta_id: .None, schema_url: "", dropped_attributes_count: 0u32 }
+    }
+    let .Some(s) = col_as_struct(rb.column(cidx)) else {
+        return ResourceRow { delta_id: .None, schema_url: "", dropped_attributes_count: 0u32 }
+    }
+    if row >= s.len() || !s.is_valid(row) {
+        return ResourceRow { delta_id: .None, schema_url: "", dropped_attributes_count: 0u32 }
+    }
+    let delta_id: Option<u16> = match cols.id_idx { .Some(i) => arr_u16_at(s.column(i), row)?, .None => .None }
+    let schema_url = match cols.schema_url_idx { .Some(i) => (arr_str_at(s.column(i), row)?) ?? "", .None => "" }
+    let dac = match cols.dac_idx { .Some(i) => (arr_u32_at(s.column(i), row)?) ?? 0u32, .None => 0u32 }
+    ResourceRow { delta_id, schema_url, dropped_attributes_count: dac }
+}
+
+/// Hoisted `scope` struct column indices to avoid per-row schema lookups.
+priv struct ScopeCols {
+    priv col_idx: Option<u64>
+    priv id_idx: Option<u64>
+    priv name_idx: Option<u64>
+    priv version_idx: Option<u64>
+    priv dac_idx: Option<u64>
+}
+
+priv fn bind_scope_cols(rb: arrow.RecordBatch) -> ScopeCols {
+    let .Some(cidx) = rb.schema().index_of("scope") else {
+        return ScopeCols { col_idx: .None, id_idx: .None, name_idx: .None, version_idx: .None, dac_idx: .None }
+    }
+    let .Some(s) = col_as_struct(rb.column(cidx)) else {
+        return ScopeCols { col_idx: .None, id_idx: .None, name_idx: .None, version_idx: .None, dac_idx: .None }
+    }
+    ScopeCols {
+        col_idx: .Some(cidx)
+        id_idx: struct_field_index(s, "id")
+        name_idx: struct_field_index(s, "name")
+        version_idx: struct_field_index(s, "version")
+        dac_idx: struct_field_index(s, "dropped_attributes_count")
+    }
+}
+
+priv fn read_scope_row_cols(rb: arrow.RecordBatch, cols: ScopeCols, row: u64) -> ScopeRow fails { Error } {
+    let .Some(cidx) = cols.col_idx else {
         return ScopeRow { delta_id: .None, name: "", version: "", dropped_attributes_count: 0u32 }
     }
-    if !sc_col.is_valid(dicts, row) {
+    let .Some(s) = col_as_struct(rb.column(cidx)) else {
         return ScopeRow { delta_id: .None, name: "", version: "", dropped_attributes_count: 0u32 }
     }
-    let delta_id: Option<u16> = match sc_col.struct_field_index("id") {
-        .Some(idx) => match sc_col.struct_field_at(idx) {
-            .Some(c) => c.u16_at(dicts, row) catch { e => fail Error.Arrow { err: e } }
-            .None => .None
-        }
-        .None => .None
+    if row >= s.len() || !s.is_valid(row) {
+        return ScopeRow { delta_id: .None, name: "", version: "", dropped_attributes_count: 0u32 }
     }
-    let name: str = match sc_col.struct_field_index("name") {
-        .Some(idx) => match sc_col.struct_field_at(idx) {
-            .Some(c) => (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
-            .None => ""
-        }
-        .None => ""
-    }
-    let version: str = match sc_col.struct_field_index("version") {
-        .Some(idx) => match sc_col.struct_field_at(idx) {
-            .Some(c) => (c.str_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? ""
-            .None => ""
-        }
-        .None => ""
-    }
-    let dropped: u32 = match sc_col.struct_field_index("dropped_attributes_count") {
-        .Some(idx) => match sc_col.struct_field_at(idx) {
-            .Some(c) => (c.u32_at(dicts, row) catch { e => fail Error.Arrow { err: e } }) ?? 0u32
-            .None => 0u32
-        }
-        .None => 0u32
-    }
-    ScopeRow { delta_id, name, version, dropped_attributes_count: dropped }
+    let delta_id: Option<u16> = match cols.id_idx { .Some(i) => arr_u16_at(s.column(i), row)?, .None => .None }
+    let name = match cols.name_idx { .Some(i) => (arr_str_at(s.column(i), row)?) ?? "", .None => "" }
+    let version = match cols.version_idx { .Some(i) => (arr_str_at(s.column(i), row)?) ?? "", .None => "" }
+    let dac = match cols.dac_idx { .Some(i) => (arr_u32_at(s.column(i), row)?) ?? 0u32, .None => 0u32 }
+    ScopeRow { delta_id, name, version, dropped_attributes_count: dac }
 }

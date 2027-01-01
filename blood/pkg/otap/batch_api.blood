@@ -54,36 +54,60 @@ pub fn DecodedMetricBatch.into_parts(
     (batch_id, move batch, decode_rejected)
 }
 
+priv fn reject_no_data(batch_id: i64, err: Error) -> BatchNoData {
+    BatchNoData.Rejected {
+        status: BatchStatus.err(batch_id, err.status_code(), err.summary())
+        is_budget_error: err.is_resource_exhausted()
+    }
+}
+
 priv fn decode_session_frame(
     mut s: Session,
     expected: ingest.SignalKind,
     wire: [u8],
-) -> (i64, Vec<DecodedPayload>) fails { BatchNoData } {
+    max_dict_bytes_cap: u64,
+) -> (i64, Vec<DecodedPayload>, Vec<PendingSlotCommit>) fails { BatchNoData } {
     if s.signal != expected {
         fail BatchNoData.Rejected {
             status: BatchStatus.err(0i64, StatusCode.InvalidArgument, "OTAP session signal mismatch")
             is_budget_error: false
         }
     }
-    let bar = decode_batch_arrow_records(
+    let bar = decode_batch_arrow_records_spans(
         wire,
         s.config.max_payloads_per_batch,
         s.config.max_batch_bytes,
     ) catch {
-        err => fail BatchNoData.Rejected {
-            status: BatchStatus.err(0i64, err.status_code(), err.summary())
-            is_budget_error: err.is_resource_exhausted()
-        }
+        err => fail reject_no_data(0i64, err)
     }
     let batch_id = bar.batch_id
-    s.batches_processed += 1u64
-    let decoded = decode_payloads(mut s, bar) catch {
-        err => fail BatchNoData.Rejected {
-            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
-            is_budget_error: err.is_resource_exhausted()
-        }
+    let (decoded, commits) = decode_payloads(mut s, bar, wire, max_dict_bytes_cap) catch {
+        err => fail reject_no_data(batch_id, err)
     }
-    (batch_id, move decoded)
+    (batch_id, move decoded, move commits)
+}
+
+/// Processes one OTAP trace `BatchArrowRecords` message under an optional tighter dictionary cap.
+pub fn Session.process_traces_batch_with_dict_cap(
+    mut s: Session,
+    wire: [u8],
+    max_dict_bytes_cap: u64,
+) -> DecodedTraceBatch fails { BatchNoData } {
+    let (batch_id, decoded, commits) = decode_session_frame(mut s, ingest.SignalKind.Traces, wire, max_dict_bytes_cap)?
+    let res = try { reconstruct_trace_batch(s.config.budget, move decoded)? }
+    match move res {
+        .Ok(.Some((batch, rej))) => {
+            commit_staged_updates(mut s, move commits)
+            s.batches_processed += 1u64
+            DecodedTraceBatch { batch_id, batch: move batch, decode_rejected: rej }
+        }
+        .Ok(.None) => {
+            commit_staged_updates(mut s, move commits)
+            s.batches_processed += 1u64
+            fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
+        }
+        .Err(err) => fail reject_no_data(batch_id, err)
+    }
 }
 
 /// Processes one OTAP trace `BatchArrowRecords` message into a linear `DecodedTraceBatch`.
@@ -91,19 +115,80 @@ pub fn Session.process_traces_batch(
     mut s: Session,
     wire: [u8],
 ) -> DecodedTraceBatch fails { BatchNoData } {
-    let (batch_id, decoded) = decode_session_frame(mut s, ingest.SignalKind.Traces, wire)?
-    let res = try { reconstruct_trace_batch(s, move decoded)? }
+    let cap = s.config.max_dictionary_bytes
+    s.process_traces_batch_with_dict_cap(wire, cap)?
+}
+
+/// Processes one OTAP log `BatchArrowRecords` message under an optional tighter dictionary cap.
+pub fn Session.process_logs_batch_with_dict_cap(
+    mut s: Session,
+    wire: [u8],
+    max_dict_bytes_cap: u64,
+) -> DecodedLogBatch fails { BatchNoData } {
+    if s.signal != ingest.SignalKind.Logs {
+        fail BatchNoData.Rejected {
+            status: BatchStatus.err(0i64, StatusCode.InvalidArgument, "OTAP session signal mismatch")
+            is_budget_error: false
+        }
+    }
+    let bar = decode_batch_arrow_records_spans(
+        wire,
+        s.config.max_payloads_per_batch,
+        s.config.max_batch_bytes,
+    ) catch {
+        err => fail reject_no_data(0i64, err)
+    }
+    let batch_id = bar.batch_id
+
+    // Zero-copy `arrow.BatchLayout` fast path for steady-state single-payload flat uncompressed Logs.
+    if bar.payloads.len() == 1u64 && bar.payloads[0u64].payload_type == ArrowPayloadType.Logs {
+        let p: view ArrowPayloadSpan = bar.payloads[0u64]
+        let rec: [u8] = wire[p.rec_start..p.rec_end]
+        let max_meta: u64 = if s.config.max_batch_bytes < DEFAULT_MAX_METADATA_BYTES {
+            s.config.max_batch_bytes
+        } else {
+            DEFAULT_MAX_METADATA_BYTES
+        }
+        let max_rows: u64 = if s.config.budget.max_items() < DEFAULT_MAX_ROWS {
+            s.config.budget.max_items()
+        } else {
+            DEFAULT_MAX_ROWS
+        }
+        let layout_opt: Option<arrow.BatchLayout> = match s.streams.get_view(p.schema_id) {
+            .Some(slot) => if slot.payload_type == ArrowPayloadType.Logs && slot.is_flat_logs {
+                try_decode_flat_logs_layout(rec, slot.schema, max_meta, max_rows, s.config.max_batch_bytes) catch {
+                    err => fail reject_no_data(batch_id, err)
+                }
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        if move layout_opt is .Some(layout) {
+            let (batch, rej) = reconstruct_logs_layout(layout, rec, s.config.budget) catch {
+                err => fail reject_no_data(batch_id, err)
+            }
+            s.batches_processed += 1u64
+            return DecodedLogBatch { batch_id, batch: move batch, decode_rejected: rej }
+        }
+    }
+
+    let (decoded, commits) = decode_payloads(mut s, bar, wire, max_dict_bytes_cap) catch {
+        err => fail reject_no_data(batch_id, err)
+    }
+    let res = try { reconstruct_log_batch(s.config.budget, move decoded)? }
     match move res {
-        .Ok(.Some((batch, rej))) => DecodedTraceBatch {
-            batch_id
-            batch: move batch
-            decode_rejected: rej
+        .Ok(.Some((batch, rej))) => {
+            commit_staged_updates(mut s, move commits)
+            s.batches_processed += 1u64
+            DecodedLogBatch { batch_id, batch: move batch, decode_rejected: rej }
         }
-        .Ok(.None) => fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
-        .Err(err) => fail BatchNoData.Rejected {
-            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
-            is_budget_error: err.is_resource_exhausted()
+        .Ok(.None) => {
+            commit_staged_updates(mut s, move commits)
+            s.batches_processed += 1u64
+            fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
         }
+        .Err(err) => fail reject_no_data(batch_id, err)
     }
 }
 
@@ -112,19 +197,30 @@ pub fn Session.process_logs_batch(
     mut s: Session,
     wire: [u8],
 ) -> DecodedLogBatch fails { BatchNoData } {
-    let (batch_id, decoded) = decode_session_frame(mut s, ingest.SignalKind.Logs, wire)?
-    let res = try { reconstruct_log_batch(s, move decoded)? }
+    let cap = s.config.max_dictionary_bytes
+    s.process_logs_batch_with_dict_cap(wire, cap)?
+}
+
+/// Processes one OTAP metric `BatchArrowRecords` message under an optional tighter dictionary cap.
+pub fn Session.process_metrics_batch_with_dict_cap(
+    mut s: Session,
+    wire: [u8],
+    max_dict_bytes_cap: u64,
+) -> DecodedMetricBatch fails { BatchNoData } {
+    let (batch_id, decoded, commits) = decode_session_frame(mut s, ingest.SignalKind.Metrics, wire, max_dict_bytes_cap)?
+    let res = try { reconstruct_metric_batch(s.config.budget, move decoded)? }
     match move res {
-        .Ok(.Some((batch, rej))) => DecodedLogBatch {
-            batch_id
-            batch: move batch
-            decode_rejected: rej
+        .Ok(.Some((batch, rej))) => {
+            commit_staged_updates(mut s, move commits)
+            s.batches_processed += 1u64
+            DecodedMetricBatch { batch_id, batch: move batch, decode_rejected: rej }
         }
-        .Ok(.None) => fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
-        .Err(err) => fail BatchNoData.Rejected {
-            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
-            is_budget_error: err.is_resource_exhausted()
+        .Ok(.None) => {
+            commit_staged_updates(mut s, move commits)
+            s.batches_processed += 1u64
+            fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
         }
+        .Err(err) => fail reject_no_data(batch_id, err)
     }
 }
 
@@ -133,18 +229,6 @@ pub fn Session.process_metrics_batch(
     mut s: Session,
     wire: [u8],
 ) -> DecodedMetricBatch fails { BatchNoData } {
-    let (batch_id, decoded) = decode_session_frame(mut s, ingest.SignalKind.Metrics, wire)?
-    let res = try { reconstruct_metric_batch(s, move decoded)? }
-    match move res {
-        .Ok(.Some((batch, rej))) => DecodedMetricBatch {
-            batch_id
-            batch: move batch
-            decode_rejected: rej
-        }
-        .Ok(.None) => fail BatchNoData.EmptyOk { status: BatchStatus.ok(batch_id) }
-        .Err(err) => fail BatchNoData.Rejected {
-            status: BatchStatus.err(batch_id, err.status_code(), err.summary())
-            is_budget_error: err.is_resource_exhausted()
-        }
-    }
+    let cap = s.config.max_dictionary_bytes
+    s.process_metrics_batch_with_dict_cap(wire, cap)?
 }

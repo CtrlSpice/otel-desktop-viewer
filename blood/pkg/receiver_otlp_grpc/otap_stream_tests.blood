@@ -42,13 +42,13 @@ test "zero-alloc budget on OTAP routing (experimental + standard) and multi-fram
 }
 
 test "bounded zstd gRPC decompression handles round-trip, bombs, and corrupt frames" {
-    assert parse_grpc_encoding_header(.Some("zstd"))? == GrpcEncoding.Zstd
-    assert parse_grpc_encoding_header(.Some("  ZSTD "))? == GrpcEncoding.Zstd
+    assert parse_grpc_encoding_header(.Some("zstd"))? == grpc.Compression.Zstd
+    assert parse_grpc_encoding_header(.Some("  ZSTD "))? == grpc.Compression.Zstd
 
     let payload: [u8] = b"opentelemetry-arrow-otap-zstd-frame-roundtrip"
     let z = std.compress.zstd.compress(payload)
     let frame = make_raw_grpc_frame(1u8, z.view_of())
-    let dec = decode_and_decompress_grpc_frame(frame.view_of(), GrpcEncoding.Zstd, 4096u64, 4096u64)?
+    let dec = decode_and_decompress_grpc_frame(frame.view_of(), grpc.Compression.Zstd, 4096u64, 4096u64)?
     assert bytes_eq(dec.view_of(), payload)
 
     // Zstd decompression bomb (256 KiB zeroes -> small frame, exceeds 1024B cap) -> RESOURCE_EXHAUSTED.
@@ -56,15 +56,15 @@ test "bounded zstd gRPC decompression handles round-trip, bombs, and corrupt fra
     let bomb = std.compress.zstd.compress(zeros.view_of())
     assert bomb.len() < 1024u64
     let bomb_frame = make_raw_grpc_frame(1u8, bomb.view_of())
-    match (try { decode_and_decompress_grpc_frame(bomb_frame.view_of(), GrpcEncoding.Zstd, 4096u64, 1024u64)? }) {
-        .Err(e) => assert e.status == GrpcStatus.ResourceExhausted
+    match (try { decode_and_decompress_grpc_frame(bomb_frame.view_of(), grpc.Compression.Zstd, 4096u64, 1024u64)? }) {
+        .Err(e) => assert e.status == grpc.Code.ResourceExhausted
         .Ok(_) => assert false
     }
 
     // Corrupt zstd stream -> INVALID_ARGUMENT.
     let bad_frame = make_raw_grpc_frame(1u8, b"not-valid-zstd-bytes")
-    match (try { decode_and_decompress_grpc_frame(bad_frame.view_of(), GrpcEncoding.Zstd, 4096u64, 4096u64)? }) {
-        .Err(e) => assert e.status == GrpcStatus.InvalidArgument
+    match (try { decode_and_decompress_grpc_frame(bad_frame.view_of(), grpc.Compression.Zstd, 4096u64, 4096u64)? }) {
+        .Err(e) => assert e.status == grpc.Code.InvalidArgument
         .Ok(_) => assert false
     }
 }
@@ -385,7 +385,7 @@ test "live loopback HTTP/2 OTAP bidi streaming (zstd + gzip + schema reuse + err
                 flush_client_wire(fd, mut cwire)?
                 let st1 = read_one_otap_status(fd, mut client, mut cwire, mut rx, mut rx_at, mut r1, mut c1)?
                 assert st1.batch_id == 1i64 && st1.status_code == otap.StatusCode.Ok
-                assert !r1.done && r1.status == "200" && r1.grpc_accept_encoding == "identity,gzip,zstd"
+                assert !r1.done && r1.status == "200" && r1.grpc_accept_encoding == grpc.accept_encoding_wire()
 
                 // Send corrupt BatchArrowRecords -> BatchStatus(INVALID_ARGUMENT), stream remains alive!
                 let bad_zstd = std.compress.zstd.compress([0xffu8, 0xffu8])

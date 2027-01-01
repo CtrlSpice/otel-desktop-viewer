@@ -6,7 +6,7 @@ namespace otap
 // with `Error.DeltaIdOverflow` instead of wrapping or trapping.
 
 /// Checked `u16` delta accumulator (`resource.id`, `scope.id`, `span.id`, `log.id`, `metric.id`, `dp.parent_id`).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct DeltaU16 {
     priv prev: u16
 }
@@ -26,7 +26,7 @@ pub fn DeltaU16.next(mut d: DeltaU16, delta: u16, ctx: str) -> u16 fails { Error
 pub fn DeltaU16.current(d: DeltaU16) -> u16 { d.prev }
 
 /// Checked `u32` delta accumulator (`dp.id`, `event.id`, `link.id`, `exemplar.id`).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct DeltaU32 {
     priv prev: u32
 }
@@ -185,20 +185,21 @@ pub fn LinkParentIdDecoder.decode(
 /// Discriminant for `ExemplarParentIdDecoder` value tracking.
 @derive(Copy, Eq, Show)
 priv enum ExemplarPrevVal {
-    None
+    Unset
+    Empty
     Int(i64)
     DoubleBits(u64)
 }
 
 /// Upstream `ExemplarParentIdDecoder`: accumulates `parent_id` delta while numeric value matches.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ExemplarParentIdDecoder {
     priv prev_parent_id: u32
     priv prev_val: ExemplarPrevVal
 }
 
 pub fn ExemplarParentIdDecoder.new() -> ExemplarParentIdDecoder {
-    ExemplarParentIdDecoder { prev_parent_id: 0u32, prev_val: ExemplarPrevVal.None }
+    ExemplarParentIdDecoder { prev_parent_id: 0u32, prev_val: ExemplarPrevVal.Unset }
 }
 
 pub fn ExemplarParentIdDecoder.decode(
@@ -232,9 +233,14 @@ pub fn ExemplarParentIdDecoder.decode(
         d.prev_parent_id = raw
         return raw
     }
-    if raw > 0xFFFF_FFFFu32 - d.prev_parent_id {
-        fail Error.DeltaIdOverflow { context: "exemplar empty parent_id delta overflow" }
+    if d.prev_val == ExemplarPrevVal.Empty {
+        if raw > 0xFFFF_FFFFu32 - d.prev_parent_id {
+            fail Error.DeltaIdOverflow { context: "exemplar empty parent_id delta overflow" }
+        }
+        d.prev_parent_id += raw
+        return d.prev_parent_id
     }
-    d.prev_parent_id += raw
-    d.prev_parent_id
+    d.prev_val = ExemplarPrevVal.Empty
+    d.prev_parent_id = raw
+    raw
 }

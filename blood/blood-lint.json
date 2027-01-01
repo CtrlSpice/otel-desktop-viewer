@@ -1,5 +1,8 @@
 {
   "affine": [
+    "otap.DeltaU16",
+    "otap.DeltaU32",
+    "otap.ExemplarParentIdDecoder",
     "read_state.ReqAlloc"
   ]
 }

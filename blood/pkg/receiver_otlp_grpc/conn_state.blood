@@ -19,7 +19,7 @@ priv enum ConnState {
 priv struct PendingStream {
     priv stream_id: u32
     priv signal: ingest.SignalKind
-    priv encoding: GrpcEncoding
+    priv encoding: grpc.Compression
     priv deadline_ns: Option<u64>
     priv started_ns: u64
     priv last_progress_ns: u64
@@ -36,6 +36,7 @@ priv struct ConnProto {
     priv pending: Vec<PendingStream> = []
     priv in_flight: Vec<u32> = []
     priv otap_streams: Vec<OtapStream> = []
+    priv otap_conn_dict_bytes: u64 = 0
     priv pending_rx_bytes: u64 = 0
     priv raw_rx_bytes: u64 = 0
     priv opened_ns: u64 = 0
@@ -67,6 +68,9 @@ priv linear struct Reactor {
     priv conn_buf_cap: u64
     priv total_rx_cap: u64
     priv queued_bytes_cap: u64
+    priv otap_conn_dict_cap: u64 = 33_554_432
+    priv otap_total_dict_cap: u64 = 67_108_864
+    priv otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>
     priv h2_cfg: http.H2Config
     priv sip_key: std.crypto.SipKey
     priv config: ServerConfig
@@ -128,15 +132,36 @@ priv fn remove_pending_stream(
     .Some(move taken)
 }
 
-priv fn clear_all_pending(mut p: ConnProto, mut global_rx_bytes: u64) {
+priv fn release_otap_streams_state(
+    mut p: ConnProto,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    let old = std.mem.replace(mut p.otap_streams, [])
+    for st in move old {
+        if st.session is .Some(sess) {
+            release_work_bytes(otap_dict_bytes, sess.total_dict_bytes())
+        }
+    }
+    p.otap_conn_dict_bytes = 0
+}
+
+priv fn clear_all_pending(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
     let held = p.pending_rx_bytes
     p.pending.clear()
-    p.otap_streams.clear()
+    release_otap_streams_state(mut p, otap_dict_bytes)
     refund_pending_rx_bytes(mut p, mut global_rx_bytes, held)
 }
 
-priv fn clear_conn_rx_buffers(mut c: ConnEntry, mut global_rx_bytes: u64) {
-    clear_all_pending(mut c.proto, mut global_rx_bytes)
+priv fn clear_conn_rx_buffers(
+    mut c: ConnEntry,
+    mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    clear_all_pending(mut c.proto, mut global_rx_bytes, otap_dict_bytes)
     c.rx.zeroize()
     c.rx_at = 0
     sync_unparsed_rx(mut c.proto, mut global_rx_bytes, 0)
@@ -167,20 +192,6 @@ priv fn reset_stream_bounded(mut p: ConnProto, stream_id: u32, code: http.H2Code
     }
 }
 
-priv fn error_trailers_fields_with_enc(err: GrpcError, accept_enc: str) -> Vec<http.H2Field> {
-    let fields: Vec<http.H2Field> = [
-        http.H2Field.new(":status", "200"),
-        http.H2Field.new("content-type", "application/grpc+proto"),
-        http.H2Field.new("grpc-accept-encoding", accept_enc),
-        http.H2Field.new("grpc-status", err.status.code_str()),
-    ]
-    let encoded_msg = percent_encode_grpc_message(err.message)
-    if !encoded_msg.is_empty() {
-        fields.push(http.H2Field.new("grpc-message", encoded_msg))
-    }
-    fields
-}
-
 priv fn send_http_status_rejection(
     mut p: ConnProto,
     stream_id: u32,
@@ -199,28 +210,19 @@ priv fn send_http_status_rejection(
     }
 }
 
-priv fn send_grpc_error_trailers_with_enc(
-    mut p: ConnProto,
-    stream_id: u32,
-    err: GrpcError,
-    peer_end_stream: bool,
-    accept_enc: str,
-) {
-    let fields = error_trailers_fields_with_enc(err, accept_enc)
-    let res = try { p.h2.send_headers(stream_id, move fields, true, mut p.tx)? }
-    match res {
-        .Ok(_) => if !peer_end_stream { reset_stream_bounded(mut p, stream_id, http.H2Code.NoError) }
-        .Err(h2e) => if h2e.stream == 0 { mark_closing(mut p) }
-    }
-}
-
 priv fn send_grpc_error_trailers(
     mut p: ConnProto,
     stream_id: u32,
     err: GrpcError,
     peer_end_stream: bool,
 ) {
-    send_grpc_error_trailers_with_enc(mut p, stream_id, err, peer_end_stream, "identity,gzip")
+    let st = grpc.Status.new(err.status, clamp_grpc_message_raw(err.message))
+    let fields = grpc.trailers_only_headers(st, grpc.Metadata.new())
+    let res = try { p.h2.send_headers(stream_id, move fields, true, mut p.tx)? }
+    match res {
+        .Ok(_) => if !peer_end_stream { reset_stream_bounded(mut p, stream_id, http.H2Code.NoError) }
+        .Err(h2e) => if h2e.stream == 0 { mark_closing(mut p) }
+    }
 }
 
 priv fn send_grpc_ok_response(
@@ -246,11 +248,7 @@ priv fn send_grpc_ok_response(
             return
         }
     }
-    let headers: Vec<http.H2Field> = [
-        http.H2Field.new(":status", "200"),
-        http.H2Field.new("content-type", "application/grpc+proto"),
-        http.H2Field.new("grpc-accept-encoding", "identity,gzip"),
-    ]
+    let headers = grpc.response_headers(grpc.Compression.Identity, grpc.Metadata.new())
     let hres = try { p.h2.send_headers(stream_id, move headers, false, mut p.tx)? }
     if hres is .Err(h2e) {
         if h2e.stream == 0 { mark_closing(mut p) }
@@ -261,7 +259,7 @@ priv fn send_grpc_ok_response(
         if h2e.stream == 0 { mark_closing(mut p) } else { reset_stream_bounded(mut p, stream_id, http.H2Code.Internal) }
         return
     }
-    let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "0")]
+    let trailers = grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new())
     let tres = try { p.h2.send_trailers(stream_id, move trailers, mut p.tx)? }
     if tres is .Err(h2e) {
         if h2e.stream == 0 { mark_closing(mut p) } else { reset_stream_bounded(mut p, stream_id, http.H2Code.Internal) }
@@ -377,4 +375,51 @@ priv fn sync_conn_interest(mut r: Reactor, mut c: ConnEntry, slot: u64, gen: u32
         try { std.sys.Poll.modify_fd(mut r.poll, c.fd.borrow(), tok, want)? }
     }
     if res is .Ok(_) { c.interest = want } else { c.proto.state = ConnState.Dead }
+}
+
+priv fn expire_pending_streams(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    read_ns: u64,
+    read_body_ns: u64,
+    now_ns: u64,
+) -> bool {
+    let expired_ids: Vec<u32> = []
+    for ps in p.pending {
+        let timed_out_read = now_ns >= saturating_add_u64(ps.last_progress_ns, read_ns)
+        let timed_out_body = now_ns >= saturating_add_u64(ps.started_ns, read_body_ns)
+        let timed_out_rpc = if ps.deadline_ns is .Some(dl) { now_ns >= dl } else { false }
+        if timed_out_read || timed_out_body || timed_out_rpc {
+            expired_ids.push(ps.stream_id)
+        }
+    }
+    let changed = false
+    for sid in expired_ids {
+        if remove_pending_stream(mut p, mut global_rx_bytes, sid) is .Some(_) {
+            send_grpc_error_trailers(mut p, sid, GrpcError.deadline_exceeded("request stream read deadline exceeded"), false)
+            changed = true
+        }
+    }
+    let expired_otap: Vec<u32> = []
+    for i in 0..p.otap_streams.len() {
+        let os: view OtapStream = p.otap_streams[i]
+        let rpc_expired = if os.deadline_ns is .Some(dl) { now_ns >= dl } else { false }
+        let stalled_partial = otap_has_partial_rx(os) && now_ns >= saturating_add_u64(os.last_progress_ns, read_ns)
+        if rpc_expired || stalled_partial {
+            expired_otap.push(os.stream_id)
+        }
+    }
+    for sid in expired_otap {
+        let pend = match find_otap_stream(p.otap_streams, sid) {
+            .Some(idx) => p.otap_streams[idx].peer_end_stream
+            .None => false
+        }
+        otap_abort_stream(
+            mut p, mut global_rx_bytes, otap_dict_bytes, sid,
+            GrpcError.deadline_exceeded("OTAP stream deadline exceeded"), pend,
+        )
+        changed = true
+    }
+    changed
 }

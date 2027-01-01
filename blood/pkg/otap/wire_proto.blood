@@ -18,7 +18,7 @@ pub const PATH_ARROW_METRICS: str = "/opentelemetry.proto.arrow.v1.ArrowMetricsS
 pub enum Error {
     MalformedWire { message: str }
     InvalidUtf8 { message: str }
-    Arrow { err: arrow_ipc_read.ArrowError }
+    Arrow { err: arrow.Error }
     DeltaIdOverflow { context: str }
     BudgetExceeded { message: str }
     DuplicatePayload { payload_type: ArrowPayloadType }
@@ -30,7 +30,7 @@ pub enum Error {
 pub fn Error.is_resource_exhausted(e: Error) -> bool {
     match e {
         .BudgetExceeded { .. } | .LimitExceeded { .. } => true
-        .Arrow { err } => err.is_limit()
+        .Arrow { err } => err is arrow.Error.SizeLimit | arrow.Error.DepthLimit
         _ => false
     }
 }
@@ -249,6 +249,106 @@ priv fn proto_err(err: proto.Error, label: str) -> Error {
             message: "$label: protobuf decode error at offset ${err.at}"
         }
     }
+}
+
+/// Zero-copy span for one `ArrowPayload` inside a `BatchArrowRecords` wire slice.
+priv struct ArrowPayloadSpan {
+    priv schema_id: str
+    priv payload_type: ArrowPayloadType
+    priv rec_start: u64
+    priv rec_end: u64
+}
+
+/// Zero-copy decoded `BatchArrowRecords` referencing payload bytes in the original wire slice.
+priv struct BatchArrowRecordsSpans {
+    priv batch_id: i64
+    priv payloads: Vec<ArrowPayloadSpan>
+}
+
+priv fn decode_arrow_payload_span(
+    r: proto.Reader,
+    data: [u8],
+    max_record_bytes: u64,
+) -> ArrowPayloadSpan fails { Error } {
+    let schema_id = ""
+    let payload_type = ArrowPayloadType.Unknown
+    let rec_start: u64 = 0u64
+    let rec_end: u64 = 0u64
+    let cur = r
+    while (cur.next(data) catch { e => fail proto_err(e, "ArrowPayload") }) is .Some(f) {
+        match f.number() {
+            1u32 => {
+                schema_id = cur.string(data, f) catch { e => fail proto_err(e, "ArrowPayload.schema_id") }
+                if schema_id.len() > 256u64 {
+                    fail Error.LimitExceeded { message: "ArrowPayload.schema_id exceeds 256 bytes" }
+                }
+            }
+            2u32 => {
+                let raw = cur.enum_i32(data, f) catch { e => fail proto_err(e, "ArrowPayload.type") }
+                payload_type = ArrowPayloadType.from_i32(raw)
+            }
+            3u32 => {
+                let slice: [u8] = cur.bytes_view(data, f) catch { e => fail proto_err(e, "ArrowPayload.record") }
+                if slice.len > max_record_bytes {
+                    fail Error.LimitExceeded { message: "ArrowPayload.record exceeds batch byte limit" }
+                }
+                rec_end = f.end()
+                rec_start = rec_end - slice.len
+            }
+            _ => {}
+        }
+    }
+    if schema_id.is_empty() {
+        fail Error.MalformedWire { message: "ArrowPayload missing mandatory schema_id" }
+    }
+    ArrowPayloadSpan { schema_id, payload_type, rec_start, rec_end }
+}
+
+/// Decodes a protobuf `BatchArrowRecords` message into zero-copy spans over `wire`.
+priv fn decode_batch_arrow_records_spans(
+    wire: [u8],
+    max_payloads: u64,
+    max_bytes: u64,
+) -> BatchArrowRecordsSpans fails { Error } {
+    if wire.len > max_bytes {
+        fail Error.LimitExceeded { message: "BatchArrowRecords exceeds max_batch_bytes" }
+    }
+    let opts = proto.Options {
+        max_message_bytes: max_bytes
+        max_depth: 8u64
+        max_fields: max_payloads * 8u64 + 64u64
+        max_unknown_bytes: max_bytes
+        discard_unknown: true
+    }
+    let r = proto.Reader.new(wire, opts) catch { e => fail proto_err(e, "BatchArrowRecords") }
+    let batch_id: i64 = 0i64
+    let payloads: Vec<ArrowPayloadSpan> = []
+    let total_record_bytes: u64 = 0u64
+    while (r.next(wire) catch { e => fail proto_err(e, "BatchArrowRecords") }) is .Some(f) {
+        match f.number() {
+            1u32 => {
+                batch_id = r.int64(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.batch_id") }
+            }
+            2u32 => {
+                if payloads.len() >= max_payloads {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords exceeds max_payloads_per_batch" }
+                }
+                let child = r.child(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.arrow_payloads") }
+                let rem = if max_bytes >= total_record_bytes { max_bytes - total_record_bytes } else { 0u64 }
+                let p = decode_arrow_payload_span(child, wire, rem)?
+                total_record_bytes += p.rec_end - p.rec_start
+                payloads.push(move p)
+            }
+            3u32 => {
+                let h: [u8] = r.bytes_view(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.headers") }
+                if h.len > 65_536u64 {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords.headers exceeds 64 KiB" }
+                }
+            }
+            _ => {}
+        }
+    }
+    BatchArrowRecordsSpans { batch_id, payloads: move payloads }
 }
 
 priv fn decode_arrow_payload(

@@ -1,8 +1,0 @@
-Package {
-    name: "arrow_ipc_read"
-    caps: []
-    deps: []
-    test_deps: [
-        Dep { name: "verify", source: .Blood }
-    ]
-}

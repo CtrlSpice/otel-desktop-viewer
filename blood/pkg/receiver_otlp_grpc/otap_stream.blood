@@ -1,7 +1,7 @@
 namespace receiver_otlp_grpc
 
-// Bidirectional OTAP/gRPC stream lifecycle, per-stream serialized batch dispatch,
-// and `BatchStatus` DATA frame streaming.
+// Bidirectional OTAP/gRPC stream lifecycle, bounded & compacted per-stream batch queue,
+// connection/server dictionary byte accounting, and `BatchStatus` DATA frame streaming.
 
 /// One queued complete 5-byte-framed OTAP `BatchArrowRecords` waiting for its stream's `Session`.
 priv struct OtapQueuedFrame {
@@ -15,7 +15,7 @@ priv struct OtapQueuedFrame {
 priv struct OtapStream {
     priv stream_id: u32
     priv signal: ingest.SignalKind
-    priv encoding: GrpcEncoding
+    priv encoding: grpc.Compression
     priv deadline_ns: Option<u64>
     priv last_progress_ns: u64
     priv rx_buf: Vec<u8>
@@ -23,6 +23,7 @@ priv struct OtapStream {
     priv queued: Vec<OtapQueuedFrame>
     priv queued_at: u64
     priv session: Option<otap.Session>
+    priv accounted_dict_bytes: u64
     priv peer_end_stream: bool
     priv headers_sent: bool
 }
@@ -35,17 +36,9 @@ priv fn otap_buffered_bytes(s: OtapStream) -> u64 {
     total
 }
 
-priv fn otap_in_flight(s: OtapStream) -> bool {
-    s.session is .None
-}
-
-priv fn otap_has_queued(s: OtapStream) -> bool {
-    s.queued_at < s.queued.len()
-}
-
-priv fn otap_has_partial_rx(s: OtapStream) -> bool {
-    s.rx_at < s.rx_buf.len()
-}
+priv fn otap_in_flight(s: OtapStream) -> bool { s.session is .None }
+priv fn otap_has_queued(s: OtapStream) -> bool { s.queued_at < s.queued.len() }
+priv fn otap_has_partial_rx(s: OtapStream) -> bool { s.rx_at < s.rx_buf.len() }
 
 priv fn find_otap_stream(streams: Vec<OtapStream>, stream_id: u32) -> Option<u64> {
     for i in 0..streams.len() {
@@ -59,18 +52,14 @@ priv fn find_otap_stream(streams: Vec<OtapStream>, stream_id: u32) -> Option<u64
 priv fn otap_in_flight_count(streams: Vec<OtapStream>) -> u64 {
     let n: u64 = 0
     for i in 0..streams.len() {
-        if otap_in_flight(streams[i]) {
-            n += 1
-        }
+        if otap_in_flight(streams[i]) { n += 1 }
     }
     n
 }
 
 priv fn otap_has_unended_streams(streams: Vec<OtapStream>) -> bool {
     for i in 0..streams.len() {
-        if !streams[i].peer_end_stream {
-            return true
-        }
+        if !streams[i].peer_end_stream { return true }
     }
     false
 }
@@ -78,6 +67,7 @@ priv fn otap_has_unended_streams(streams: Vec<OtapStream>) -> bool {
 priv fn remove_otap_stream(
     mut p: ConnProto,
     mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     stream_id: u32,
 ) -> Option<OtapStream> {
     let .Some(idx) = find_otap_stream(p.otap_streams, stream_id) else {
@@ -90,6 +80,10 @@ priv fn remove_otap_stream(
         p.otap_streams.swap_remove(idx) catch { std.NotFound { .. } => return .None }
     }
     refund_pending_rx_bytes(mut p, mut global_rx_bytes, otap_buffered_bytes(taken))
+    p.otap_conn_dict_bytes = saturating_sub_u64(p.otap_conn_dict_bytes, taken.accounted_dict_bytes)
+    if taken.session is .Some(sess) {
+        release_work_bytes(otap_dict_bytes, sess.total_dict_bytes())
+    }
     .Some(move taken)
 }
 
@@ -106,11 +100,7 @@ priv fn build_otap_session_config(config: ServerConfig) -> otap.SessionConfig {
 }
 
 priv fn send_otap_response_headers(mut p: ConnProto, stream_id: u32) -> bool {
-    let headers: Vec<http.H2Field> = [
-        http.H2Field.new(":status", "200"),
-        http.H2Field.new("content-type", "application/grpc+proto"),
-        http.H2Field.new("grpc-accept-encoding", "identity,gzip,zstd"),
-    ]
+    let headers = grpc.response_headers(grpc.Compression.Identity, grpc.Metadata.new())
     let res = try { p.h2.send_headers(stream_id, move headers, false, mut p.tx)? }
     match res {
         .Ok(_) => true
@@ -121,16 +111,13 @@ priv fn send_otap_response_headers(mut p: ConnProto, stream_id: u32) -> bool {
     }
 }
 
-priv fn send_otap_trailers(mut p: ConnProto, stream_id: u32, status: GrpcStatus, message: str, peer_end: bool) {
-    let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", status.code_str())]
-    let enc = percent_encode_grpc_message(message)
-    if !enc.is_empty() {
-        trailers.push(http.H2Field.new("grpc-message", enc))
-    }
+priv fn send_otap_trailers(mut p: ConnProto, stream_id: u32, status: grpc.Code, message: str, peer_end: bool) {
+    let st = grpc.Status.new(status, clamp_grpc_message_raw(message))
+    let trailers = grpc.response_trailers(st, grpc.Metadata.new())
     let res = try { p.h2.send_trailers(stream_id, move trailers, mut p.tx)? }
     match res {
         .Ok(_) => {
-            if status == GrpcStatus.Ok && p.server_resets > 0 {
+            if status == grpc.Code.Ok && p.server_resets > 0 {
                 p.server_resets -= 1
             }
             if !peer_end {
@@ -138,11 +125,7 @@ priv fn send_otap_trailers(mut p: ConnProto, stream_id: u32, status: GrpcStatus,
             }
         }
         .Err(h2e) => {
-            if h2e.stream == 0 {
-                mark_closing(mut p)
-            } else {
-                reset_stream_bounded(mut p, stream_id, http.H2Code.Internal)
-            }
+            if h2e.stream == 0 { mark_closing(mut p) } else { reset_stream_bounded(mut p, stream_id, http.H2Code.Internal) }
         }
     }
 }
@@ -150,18 +133,19 @@ priv fn send_otap_trailers(mut p: ConnProto, stream_id: u32, status: GrpcStatus,
 priv fn otap_abort_stream(
     mut p: ConnProto,
     mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     stream_id: u32,
     err: GrpcError,
     peer_end: bool,
 ) {
-    let headers_sent = match remove_otap_stream(mut p, mut global_rx_bytes, stream_id) {
+    let headers_sent = match remove_otap_stream(mut p, mut global_rx_bytes, otap_dict_bytes, stream_id) {
         .Some(st) => st.headers_sent
         .None => false
     }
     if headers_sent {
         send_otap_trailers(mut p, stream_id, err.status, err.message, peer_end)
     } else {
-        send_grpc_error_trailers_with_enc(mut p, stream_id, err, peer_end, "identity,gzip,zstd")
+        send_grpc_error_trailers(mut p, stream_id, err, peer_end)
     }
 }
 
@@ -169,20 +153,14 @@ priv fn otap_open_stream(
     mut p: ConnProto,
     stream_id: u32,
     signal: ingest.SignalKind,
-    encoding: GrpcEncoding,
+    encoding: grpc.Compression,
     deadline_ns: Option<u64>,
     end_stream: bool,
     config: ServerConfig,
     now_ns: u64,
 ) {
     if end_stream {
-        // Empty bidirectional OTAP stream: respond cleanly with Trailers-Only grpc-status: 0.
-        let fields: Vec<http.H2Field> = [
-            http.H2Field.new(":status", "200"),
-            http.H2Field.new("content-type", "application/grpc+proto"),
-            http.H2Field.new("grpc-accept-encoding", "identity,gzip,zstd"),
-            http.H2Field.new("grpc-status", "0"),
-        ]
+        let fields = grpc.trailers_only_headers(grpc.Status.ok(), grpc.Metadata.new())
         let res = try { p.h2.send_headers(stream_id, move fields, true, mut p.tx)? }
         if res is .Err(h2e) {
             if h2e.stream == 0 { mark_closing(mut p) }
@@ -204,20 +182,46 @@ priv fn otap_open_stream(
         queued: []
         queued_at: 0
         session: .Some(move sess)
+        accounted_dict_bytes: 0
         peer_end_stream: false
         headers_sent: true
     })
 }
 
+priv fn compact_otap_queue(mut st: OtapStream) {
+    if st.queued_at == st.queued.len() {
+        st.queued.clear()
+        st.queued_at = 0
+        return
+    }
+    if st.queued_at >= OTAP_QUEUED_COMPACT_THRESHOLD && st.queued_at * 2u64 >= st.queued.len() {
+        let old_q = std.mem.replace(mut st.queued, [])
+        let start = st.queued_at
+        let fresh: Vec<OtapQueuedFrame> = Vec.with_capacity<OtapQueuedFrame>(old_q.len() - start)
+        let pos: u64 = 0
+        for qf in move old_q {
+            if pos >= start {
+                fresh.push(move qf)
+            }
+            pos += 1
+        }
+        st.queued = move fresh
+        st.queued_at = 0
+    }
+}
+
 priv fn otap_dispatch_next(
     mut p: ConnProto,
     mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    otap_conn_dict_cap: u64,
     slot: u64,
     gen: u32,
     stream_id: u32,
     work_ch: std.sync.Channel<GrpcWorkItem>,
     queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     queued_bytes_cap: u64,
+    config: ServerConfig,
 ) needs { ingest.TelemetrySink } {
     let .Some(idx) = find_otap_stream(p.otap_streams, stream_id) else {
         return
@@ -232,12 +236,14 @@ priv fn otap_dispatch_next(
     )
     let reserved = frame.payload.len()
     if !try_reserve_work_bytes(queued_bytes, reserved, queued_bytes_cap) {
-        // Put frame back and abort stream with RESOURCE_EXHAUSTED.
         let sig = p.otap_streams[idx].signal
         let pend = p.otap_streams[idx].peer_end_stream
         p.otap_streams[idx].queued[qidx] = move frame
         ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: sig })
-        otap_abort_stream(mut p, mut global_rx_bytes, stream_id, GrpcError.resource_exhausted("gRPC receiver byte budget exceeded"), pend)
+        otap_abort_stream(
+            mut p, mut global_rx_bytes, otap_dict_bytes, stream_id,
+            GrpcError.resource_exhausted("gRPC receiver byte budget exceeded"), pend,
+        )
         return
     }
     let .Some(sess) = std.mem.replace(mut p.otap_streams[idx].session, .None) else {
@@ -246,15 +252,16 @@ priv fn otap_dispatch_next(
         return
     }
     p.otap_streams[idx].queued_at += 1
-    if p.otap_streams[idx].queued_at == p.otap_streams[idx].queued.len() {
-        p.otap_streams[idx].queued.clear()
-        p.otap_streams[idx].queued_at = 0
-    }
+    compact_otap_queue(mut p.otap_streams[idx])
     refund_pending_rx_bytes(mut p, mut global_rx_bytes, reserved)
     let enc = p.otap_streams[idx].encoding
     let dl = p.otap_streams[idx].deadline_ns
     let sig = p.otap_streams[idx].signal
     let pend = p.otap_streams[idx].peer_end_stream
+    let sess_dict_bytes = sess.total_dict_bytes()
+    let other_conn_dict = saturating_sub_u64(p.otap_conn_dict_bytes, p.otap_streams[idx].accounted_dict_bytes)
+    let conn_rem_dict = saturating_sub_u64(otap_conn_dict_cap, other_conn_dict)
+    let max_dict_bytes = std.num.min<u64>(config.otap_max_dictionary_bytes, conn_rem_dict)
     let item = GrpcWorkItem.Otap {
         conn_slot: slot
         conn_gen: gen
@@ -263,6 +270,7 @@ priv fn otap_dispatch_next(
         compressed: frame.compressed
         payload: move frame.payload
         reserved_bytes: reserved
+        max_dict_bytes
         deadline_ns: dl
         session: move sess
     }
@@ -270,13 +278,21 @@ priv fn otap_dispatch_next(
         .Ok(_) => {}
         .Err(.Full { .. }) => {
             release_work_bytes(queued_bytes, reserved)
+            release_work_bytes(otap_dict_bytes, sess_dict_bytes)
             ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: sig })
-            otap_abort_stream(mut p, mut global_rx_bytes, stream_id, GrpcError.resource_exhausted("gRPC receiver overloaded"), pend)
+            otap_abort_stream(
+                mut p, mut global_rx_bytes, otap_dict_bytes, stream_id,
+                GrpcError.resource_exhausted("gRPC receiver overloaded"), pend,
+            )
         }
         .Err(.Closed { .. }) => {
             release_work_bytes(queued_bytes, reserved)
+            release_work_bytes(otap_dict_bytes, sess_dict_bytes)
             ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: sig })
-            otap_abort_stream(mut p, mut global_rx_bytes, stream_id, GrpcError.unavailable("gRPC receiver shutting down"), pend)
+            otap_abort_stream(
+                mut p, mut global_rx_bytes, otap_dict_bytes, stream_id,
+                GrpcError.unavailable("gRPC receiver shutting down"), pend,
+            )
         }
     }
 }
@@ -284,6 +300,8 @@ priv fn otap_dispatch_next(
 priv fn otap_feed_data(
     mut p: ConnProto,
     mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    otap_conn_dict_cap: u64,
     slot: u64,
     gen: u32,
     stream_id: u32,
@@ -308,7 +326,10 @@ priv fn otap_feed_data(
         || chunk_len > total_rx_cap - global_rx_bytes {
         let sig = p.otap_streams[idx].signal
         ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: sig })
-        otap_abort_stream(mut p, mut global_rx_bytes, stream_id, GrpcError.resource_exhausted("receive buffer limit exceeded"), end_stream)
+        otap_abort_stream(
+            mut p, mut global_rx_bytes, otap_dict_bytes, stream_id,
+            GrpcError.resource_exhausted("receive buffer limit exceeded"), end_stream,
+        )
         return
     }
     if chunk_len > 0 {
@@ -319,7 +340,7 @@ priv fn otap_feed_data(
         p.last_meaningful_ns = now_ns
         p.partial_frame_since_ns = .None
     }
-    // Extract every complete 5-byte gRPC frame currently buffered on this bidi stream.
+    let max_queued = effective_otap_max_queued_frames(config)
     loop {
         let view_opt = extract_next_grpc_frame(
             p.otap_streams[idx].rx_buf.view_of(),
@@ -328,27 +349,35 @@ priv fn otap_feed_data(
         ) catch {
             err => {
                 let sig = p.otap_streams[idx].signal
-                let sample = if err.status == GrpcStatus.ResourceExhausted {
+                let sample = if err.status == grpc.Code.ResourceExhausted {
                     ingest.RejectionSample.BudgetExceeded { signal: sig }
                 } else {
                     ingest.RejectionSample.MalformedWire { signal: sig }
                 }
                 ingest.TelemetrySink.record_rejection(sample)
-                otap_abort_stream(mut p, mut global_rx_bytes, stream_id, err, end_stream)
+                otap_abort_stream(mut p, mut global_rx_bytes, otap_dict_bytes, stream_id, err, end_stream)
                 return
             }
         }
         let .Some(fv) = view_opt else { break }
+        let live_queued = p.otap_streams[idx].queued.len() - p.otap_streams[idx].queued_at
+        if live_queued >= max_queued {
+            let sig = p.otap_streams[idx].signal
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: sig })
+            otap_abort_stream(
+                mut p, mut global_rx_bytes, otap_dict_bytes, stream_id,
+                GrpcError.resource_exhausted("OTAP stream queued frame limit exceeded"), end_stream,
+            )
+            return
+        }
         let payload: Vec<u8> = Vec.with_capacity_u8(fv.payload_len)
         if fv.payload_len > 0 {
             payload.push_bytes(p.otap_streams[idx].rx_buf.view_of()[fv.payload_offset..(fv.payload_offset + fv.payload_len)])
         }
         p.otap_streams[idx].rx_at = fv.payload_offset + fv.payload_len
-        // Refund the 5-byte gRPC frame header; payload bytes stay accounted in `queued`.
         refund_pending_rx_bytes(mut p, mut global_rx_bytes, GRPC_FRAME_HEADER_LEN)
         p.otap_streams[idx].queued.push(OtapQueuedFrame { compressed: fv.compressed, payload: move payload })
     }
-    // Compact rx_buf once all buffered bytes are consumed.
     if p.otap_streams[idx].rx_at == p.otap_streams[idx].rx_buf.len() {
         p.otap_streams[idx].rx_buf.clear()
         p.otap_streams[idx].rx_at = 0
@@ -370,27 +399,34 @@ priv fn otap_feed_data(
         if otap_has_partial_rx(p.otap_streams[idx]) {
             let sig = p.otap_streams[idx].signal
             ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: sig })
-            otap_abort_stream(mut p, mut global_rx_bytes, stream_id, GrpcError.invalid_argument("truncated OTAP gRPC frame at end of stream"), true)
+            otap_abort_stream(
+                mut p, mut global_rx_bytes, otap_dict_bytes, stream_id,
+                GrpcError.invalid_argument("truncated OTAP gRPC frame at end of stream"), true,
+            )
             return
         }
     }
-    otap_dispatch_next(mut p, mut global_rx_bytes, slot, gen, stream_id, work_ch, queued_bytes, queued_bytes_cap)
-    // If peer closed with nothing queued or in flight, close response stream cleanly with grpc-status: 0.
+    otap_dispatch_next(
+        mut p, mut global_rx_bytes, otap_dict_bytes, otap_conn_dict_cap,
+        slot, gen, stream_id, work_ch, queued_bytes, queued_bytes_cap, config,
+    )
     if find_otap_stream(p.otap_streams, stream_id) is .Some(i2) {
         if p.otap_streams[i2].peer_end_stream
             && !otap_in_flight(p.otap_streams[i2])
             && !otap_has_queued(p.otap_streams[i2]) {
-            let _ = remove_otap_stream(mut p, mut global_rx_bytes, stream_id)
-            send_otap_trailers(mut p, stream_id, GrpcStatus.Ok, "", true)
+            let _ = remove_otap_stream(mut p, mut global_rx_bytes, otap_dict_bytes, stream_id)
+            send_otap_trailers(mut p, stream_id, grpc.Code.Ok, "", true)
         }
     }
 }
 
-/// Reactor-side completion handler: emits `BatchStatus` DATA frame, restores `Session`,
-/// dispatches next queued frame, or closes response stream with `grpc-status: 0` on half-close.
+/// Reactor-side completion handler: restores `Session` & updates connection dict accounting,
+/// emits `BatchStatus` DATA frame, dispatches next queued frame, or closes on half-close.
 priv fn otap_handle_completion(
     mut p: ConnProto,
     mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    otap_conn_dict_cap: u64,
     slot: u64,
     gen: u32,
     stream_id: u32,
@@ -400,35 +436,49 @@ priv fn otap_handle_completion(
     work_ch: std.sync.Channel<GrpcWorkItem>,
     queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     queued_bytes_cap: u64,
+    config: ServerConfig,
 ) needs { ingest.TelemetrySink } {
+    let new_dict = session.total_dict_bytes()
     let .Some(idx) = find_otap_stream(p.otap_streams, stream_id) else {
+        release_work_bytes(otap_dict_bytes, new_dict)
         return
     }
+    let old_dict = p.otap_streams[idx].accounted_dict_bytes
+    p.otap_conn_dict_bytes = saturating_sub_u64(p.otap_conn_dict_bytes, old_dict) + new_dict
+    p.otap_streams[idx].accounted_dict_bytes = new_dict
     p.otap_streams[idx].session = .Some(move session)
     let pend = p.otap_streams[idx].peer_end_stream
     if fatal_err is .Some(err) {
-        otap_abort_stream(mut p, mut global_rx_bytes, stream_id, err, pend)
+        otap_abort_stream(mut p, mut global_rx_bytes, otap_dict_bytes, stream_id, err, pend)
+        return
+    }
+    if p.otap_conn_dict_bytes > otap_conn_dict_cap {
+        let sig = p.otap_streams[idx].signal
+        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: sig })
+        otap_abort_stream(
+            mut p, mut global_rx_bytes, otap_dict_bytes, stream_id,
+            GrpcError.resource_exhausted("OTAP connection dictionary byte cap exceeded"), pend,
+        )
         return
     }
     if !framed_status.is_empty() {
         let dres = try { p.h2.send_data(stream_id, framed_status.view_of(), false, mut p.tx)? }
         if dres is .Err(h2e) {
-            let _ = remove_otap_stream(mut p, mut global_rx_bytes, stream_id)
-            if h2e.stream == 0 {
-                mark_closing(mut p)
-            } else {
-                reset_stream_bounded(mut p, stream_id, http.H2Code.Internal)
-            }
+            let _ = remove_otap_stream(mut p, mut global_rx_bytes, otap_dict_bytes, stream_id)
+            if h2e.stream == 0 { mark_closing(mut p) } else { reset_stream_bounded(mut p, stream_id, http.H2Code.Internal) }
             return
         }
     }
-    otap_dispatch_next(mut p, mut global_rx_bytes, slot, gen, stream_id, work_ch, queued_bytes, queued_bytes_cap)
+    otap_dispatch_next(
+        mut p, mut global_rx_bytes, otap_dict_bytes, otap_conn_dict_cap,
+        slot, gen, stream_id, work_ch, queued_bytes, queued_bytes_cap, config,
+    )
     if find_otap_stream(p.otap_streams, stream_id) is .Some(i2) {
         if p.otap_streams[i2].peer_end_stream
             && !otap_in_flight(p.otap_streams[i2])
             && !otap_has_queued(p.otap_streams[i2]) {
-            let _ = remove_otap_stream(mut p, mut global_rx_bytes, stream_id)
-            send_otap_trailers(mut p, stream_id, GrpcStatus.Ok, "", true)
+            let _ = remove_otap_stream(mut p, mut global_rx_bytes, otap_dict_bytes, stream_id)
+            send_otap_trailers(mut p, stream_id, grpc.Code.Ok, "", true)
         }
     }
 }

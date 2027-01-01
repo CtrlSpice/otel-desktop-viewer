@@ -76,9 +76,6 @@ fi
 if [ -d "$ROOT/pkg/coalescer" ]; then
   copy_pkg "pkg/coalescer"
 fi
-if [ -d "$ROOT/pkg/arrow_ipc_read" ]; then
-  copy_pkg "pkg/arrow_ipc_read"
-fi
 if [ -d "$ROOT/pkg/otap" ]; then
   copy_pkg "pkg/otap"
 fi

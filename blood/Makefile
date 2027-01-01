@@ -53,7 +53,7 @@ bench: $(DUCKDB_STAMP)
 
 verify: $(DUCKDB_STAMP)
 	$(BLOOD) test
-	$(BLOOD) test --fuzz 50 pkg/ids pkg/hostguard pkg/signals pkg/self_telemetry pkg/metrics_math pkg/variant pkg/redaction pkg/session pkg/arrow_ipc_read pkg/otap pkg/receiver_otlp_http pkg/receiver_otlp_grpc pkg/mcp_server pkg/read_state pkg/query_ast pkg/shell_state
+	$(BLOOD) test --fuzz 50 pkg/ids pkg/hostguard pkg/signals pkg/self_telemetry pkg/metrics_math pkg/variant pkg/redaction pkg/session pkg/otap pkg/receiver_otlp_http pkg/receiver_otlp_grpc pkg/mcp_server pkg/read_state pkg/query_ast pkg/shell_state
 	$(BLOOD) test --guard pkg/duckdb_sys
 
 build: $(DUCKDB_STAMP)
