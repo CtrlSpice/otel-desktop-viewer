@@ -156,11 +156,63 @@ pub fn ServiceIdentityRef.parse(raw: str) -> ServiceIdentityRef fails { CliViewE
 
 pub fn ServiceIdentityRef.as_str(r: ServiceIdentityRef) -> view str { r.hex64 }
 
-/// Validated running-viewer HTTP/HTTPS endpoint URL (`--endpoint`).
+/// Validated running-viewer HTTP/HTTPS endpoint URL (`--endpoint` or sidecar).
+/// Enforces explicit scheme (`http://` or `https://`), non-empty valid host, explicit port
+/// in `1..=65535`, no userinfo, no backslash, no query/fragment, and no path prefix.
 @derive(Eq, Show)
 pub struct ViewerEndpoint {
     priv base_url: str
+    priv host: str
+    priv port: u16
     priv is_http: bool
+    priv loopback: bool
+}
+
+priv fn parse_endpoint_port(b: [u8], raw: str) -> u16 fails { CliViewError } {
+    if b.len == 0u64 || b.len > 5u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": port must be in 1..=65535")
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": port must be numeric")
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    if acc == 0u64 || acc > 65_535u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": port must be in 1..=65535")
+    }
+    acc.to_u16()
+}
+
+priv fn validate_endpoint_hostname(b: [u8], raw: str) fails { CliViewError } {
+    if b.len == 0u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
+    }
+    if b[0u64] == '.' || b[0u64] == '-' || b[b.len - 1u64] == '.' || b[b.len - 1u64] == '-' {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": invalid host")
+    }
+    let prev_dot = false
+    for i in 0u64..b.len {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '-'
+        if !ok {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": invalid character in host")
+        }
+        if c == '.' {
+            if prev_dot {
+                fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": empty host label")
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
 }
 
 pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
@@ -171,7 +223,7 @@ pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
     let b: [u8] = trimmed
     for i in 0u64..b.len {
         let c = b[i]
-        if c <= 0x20u8 || c == 0x7fu8 || c == '?' || c == '#' {
+        if c <= 0x20u8 || c == 0x7fu8 || c == '?' || c == '#' || c == '\\' {
             fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\"")
         }
     }
@@ -185,7 +237,7 @@ pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
     if rest.len == 0u64 {
         fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
     }
-    // Find end of authority (first '/').
+    // Find end of authority (first '/'). Only bare trailing slashes are allowed; reject path prefixes.
     let auth_end: u64 = rest.len
     for i in 0u64..rest.len {
         if rest[i] == '/' {
@@ -196,27 +248,92 @@ pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
     if auth_end == 0u64 {
         fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
     }
+    for i in auth_end..rest.len {
+        if rest[i] != '/' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": path prefix is not allowed")
+        }
+    }
+    let auth: [u8] = rest[0u64..auth_end]
     // Reject embedded credentials (`user:pass@host`).
-    for i in 0u64..auth_end {
-        if rest[i] == '@' {
+    for i in 0u64..auth.len {
+        if auth[i] == '@' {
             fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": userinfo is not allowed")
         }
     }
-    // Strip trailing slashes so `/mcp` and `/healthz` append cleanly.
-    let end = b.len
-    while end > scheme_len + auth_end && b[end - 1u64] == '/' {
-        end -= 1u64
+
+    let host_str: str = ""
+    let port_u16: u16 = 0u16
+    let is_lb = false
+    if auth[0u64] == '[' {
+        let close_opt: Option<u64> = .None
+        for i in 1u64..auth.len {
+            if auth[i] == ']' {
+                close_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(close_idx) = close_opt else {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": unclosed IPv6 bracket")
+        }
+        if close_idx <= 1u64 {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": empty IPv6 host")
+        }
+        if close_idx + 2u64 > auth.len || auth[close_idx + 1u64] != ':' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": explicit port required")
+        }
+        let ipv6_buf = std.bytes.Bytes.new()
+        ipv6_buf.push_bytes(auth[1u64..close_idx])
+        let ipv6_inner = ipv6_buf.into_str_lossy()
+        let _parsed_v6 = std.sys.Ipv6Addr.parse(ipv6_inner) catch {
+            _ => fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": invalid IPv6 host")
+        }
+        port_u16 = parse_endpoint_port(auth[(close_idx + 2u64)..auth.len], raw)?
+        let hb = std.bytes.Bytes.new()
+        hb.push_bytes(auth[0u64..(close_idx + 1u64)])
+        host_str = hb.into_str_lossy()
+        is_lb = eq_ignore_ascii_case(host_str, "[::1]")
+    } else {
+        let colon_opt: Option<u64> = .None
+        for i in 0u64..auth.len {
+            let c = auth[i]
+            if c == '[' || c == ']' {
+                fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": unexpected bracket in host")
+            }
+            if c == ':' {
+                if colon_opt.is_some() {
+                    fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": multiple colons in authority")
+                }
+                colon_opt = .Some(i)
+            }
+        }
+        let .Some(colon_idx) = colon_opt else {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": explicit port required")
+        }
+        let host_bytes = auth[0u64..colon_idx]
+        validate_endpoint_hostname(host_bytes, raw)?
+        port_u16 = parse_endpoint_port(auth[(colon_idx + 1u64)..auth.len], raw)?
+        let hb = std.bytes.Bytes.new()
+        hb.push_bytes(host_bytes)
+        host_str = hb.into_str_lossy()
+        is_lb = eq_ignore_ascii_case(host_str, "127.0.0.1") || eq_ignore_ascii_case(host_str, "localhost")
     }
+
     let norm = std.bytes.Bytes.new()
-    norm.push_bytes(b[0u64..end])
+    norm.push_bytes(b[0u64..(scheme_len + auth_end)])
     ViewerEndpoint {
         base_url: norm.into_str_lossy()
+        host: move host_str
+        port: port_u16
         is_http: is_http
+        loopback: is_lb
     }
 }
 
 pub fn ViewerEndpoint.base_url(e: ViewerEndpoint) -> view str { e.base_url }
+pub fn ViewerEndpoint.host(e: ViewerEndpoint) -> view str { e.host }
+pub fn ViewerEndpoint.port(e: ViewerEndpoint) -> u16 { e.port }
 pub fn ViewerEndpoint.is_http(e: ViewerEndpoint) -> bool { e.is_http }
+pub fn ViewerEndpoint.is_loopback(e: ViewerEndpoint) -> bool { e.loopback }
 pub fn ViewerEndpoint.mcp_url(e: ViewerEndpoint) -> str { "${e.base_url}/mcp" }
 pub fn ViewerEndpoint.healthz_url(e: ViewerEndpoint) -> str { "${e.base_url}/healthz" }
 
@@ -309,7 +426,7 @@ pub fn compute_step_buckets(span_ns: u64, step_ns: u64) -> u64 {
 }
 
 // ============================================================================
-// Closed Domain Sum Types (OutputFormat, WhereScope, SignalKind, ProxyResolution)
+// Closed Domain Sum Types (OutputFormat, MetricWhereScope, SignalKind, ProxyResolution)
 // ============================================================================
 
 @derive(Copy, Eq, Hash, Show)
@@ -318,21 +435,18 @@ pub enum OutputFormat {
     Json
 }
 
+/// Valid attribute scopes for `metric --where` (illegal `span`/`log` scopes are unrepresentable).
 @derive(Copy, Eq, Hash, Show)
-pub enum WhereScope {
+pub enum MetricWhereScope {
     Any
-    Span
-    Log
     Datapoint
     Resource
     Scope
 }
 
-pub fn WhereScope.label(s: WhereScope) -> str {
+pub fn MetricWhereScope.label(s: MetricWhereScope) -> str {
     match s {
         .Any => ""
-        .Span => "span"
-        .Log => "log"
         .Datapoint => "datapoint"
         .Resource => "resource"
         .Scope => "scope"
@@ -340,14 +454,14 @@ pub fn WhereScope.label(s: WhereScope) -> str {
 }
 
 @derive(Eq, Show)
-pub struct WhereSpec {
-    pub scope: WhereScope
+pub struct MetricWhereSpec {
+    pub scope: MetricWhereScope
     pub key: str
     pub value: str
 }
 
 /// Parses `[scope.]key=value` for `--where` on `metric` (allowed scopes: `datapoint`, `resource`, `scope`).
-pub fn parse_metric_where_spec(raw: str) -> WhereSpec fails { CliViewError } {
+pub fn parse_metric_where_spec(raw: str) -> MetricWhereSpec fails { CliViewError } {
     let b: [u8] = raw
     let eq_pos: Option<u64> = .None
     for i in 0u64..b.len {
@@ -373,26 +487,26 @@ pub fn parse_metric_where_spec(raw: str) -> WhereSpec fails { CliViewError } {
         if k.is_empty() {
             fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
         }
-        return WhereSpec { scope: .Datapoint, key: move k, value: move val }
+        return MetricWhereSpec { scope: .Datapoint, key: move k, value: move val }
     }
     if lhs.starts_with("resource.") {
         let k = slice_from(lhs, 9u64)
         if k.is_empty() {
             fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
         }
-        return WhereSpec { scope: .Resource, key: move k, value: move val }
+        return MetricWhereSpec { scope: .Resource, key: move k, value: move val }
     }
     if lhs.starts_with("scope.") {
         let k = slice_from(lhs, 6u64)
         if k.is_empty() {
             fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
         }
-        return WhereSpec { scope: .Scope, key: move k, value: move val }
+        return MetricWhereSpec { scope: .Scope, key: move k, value: move val }
     }
     if lhs.starts_with("span.") || lhs.starts_with("log.") {
         fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": valid scopes for metric are datapoint, resource, scope")
     }
-    WhereSpec { scope: .Any, key: move lhs, value: move val }
+    MetricWhereSpec { scope: .Any, key: move lhs, value: move val }
 }
 
 /// Normalizes `--by` comma-separated metric grouping keys (matching Go `viewerquery.NormalizeMetricGroupByKeys`).
@@ -696,7 +810,16 @@ pub fn parse_duration_ns(raw: str) -> u64 fails { CliViewError } {
         if int_part > std.u64.MAX / unit_ns {
             fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
         }
-        let part_ns = int_part * unit_ns + (frac_num * (unit_ns / frac_scale))
+        let base_ns = int_part * unit_ns
+        let frac_ns = if unit_ns >= frac_scale {
+            frac_num * (unit_ns / frac_scale)
+        } else {
+            frac_num / (frac_scale / unit_ns)
+        }
+        if frac_ns > std.u64.MAX - base_ns {
+            fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+        }
+        let part_ns = base_ns + frac_ns
         if total_ns > std.u64.MAX - part_ns {
             fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
         }
@@ -951,6 +1074,64 @@ pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
     if b >= a { 0u64 } else { a - b }
 }
 
+pub fn sat_add_one_u64(n: u64) -> u64 {
+    if n < std.u64.MAX { n + 1u64 } else { std.u64.MAX }
+}
+
+/// Zero-allocation ASCII case-insensitive string equality.
+pub fn eq_ignore_ascii_case(a: view str, b: view str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    for i in 0u64..ab.len {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates JSON and compacts it onto a single line (no raw `\r` or `\n`) so
+/// newline-delimited JSON-RPC stdio framing can never be corrupted.
+pub fn compact_json_single_line(raw: str) -> str fails { CliViewError } {
+    let _doc = std.json.Doc.parse(raw) catch {
+        e => fail CliViewError.invalid("invalid_json", "invalid JSON payload: ${e}")
+    }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let in_string = false
+    let escaped = false
+    for i in 0u64..b.len {
+        let c = b[i]
+        if in_string {
+            if c == '\r' || c == '\n' {
+                fail CliViewError.invalid("invalid_json", "unescaped newline in JSON string")
+            }
+            out.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+        } else {
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                continue
+            }
+            out.push_byte(c)
+            if c == '"' {
+                in_string = true
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
 priv fn eq_bytes(a: [u8], b: str) -> bool {
     let bb: [u8] = b
     if a.len != bb.len {
@@ -1074,7 +1255,11 @@ pub fn parse_f64_strict(s: str) -> f64 fails { CliViewError } {
     if s.is_empty() || s.trim() != s {
         fail CliViewError.invalid("invalid_float", "invalid float \"${s}\"")
     }
-    std.num.parse_f64(s) catch {
+    let v = std.num.parse_f64(s) catch {
         _ => fail CliViewError.invalid("invalid_float", "invalid float \"${s}\"")
     }
+    if !std.f64.is_finite(v) {
+        fail CliViewError.invalid("invalid_float", "invalid non-finite float \"${s}\"")
+    }
+    v
 }

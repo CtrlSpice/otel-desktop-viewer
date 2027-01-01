@@ -1,7 +1,8 @@
 # cli_views compile-fail and caps:[] purity proofs (sourced by scripts/run_compile_fail_tests.sh)
 # Uses structured `blood check --json` + `jq` assertions instead of brittle text grepping.
 
-CLI_VIEWS_DEPS='        Dep { name: "cli_views" }'
+CLI_VIEWS_DEPS='        Dep { name: "cli_views" }
+        Dep { name: "ids" }'
 CLI_VIEWS_PURE_LIB='    caps: []'
 CLI_VIEWS_PURE_ENTRY='    caps: []
     entry: "probe.main"'
@@ -77,33 +78,33 @@ pub fn valid_cli_views() -> str fails { cli_views.CliViewError } {
 }
 ' "$CLI_VIEWS_PURE_LIB"
 
-# 1. Cannot forge sealed NormalizedTraceId directly.
+# 1. Cannot forge sealed NormalizedTraceId directly (real priv field `inner`).
 run_cli_views_json_negative "forge_normalized_trace_id" \
   '.ok == false and (.diagnostics | length > 0) and any(.diagnostics[]; contains("rejected privacy_violation:"))' \
   'namespace probe
 
-pub fn forge() -> cli_views.NormalizedTraceId {
-    cli_views.NormalizedTraceId { hex_str: "00000000000000000000000000000000", uuid_str: "bad" }
+pub fn forge(tid: ids.TraceId) -> cli_views.NormalizedTraceId {
+    cli_views.NormalizedTraceId { inner: tid }
 }
 '
 
-# 2. Cannot forge sealed NormalizedSpanId directly.
+# 2. Cannot forge sealed NormalizedSpanId directly (real priv field `inner`).
 run_cli_views_json_negative "forge_normalized_span_id" \
   '.ok == false and (.diagnostics | length > 0) and any(.diagnostics[]; contains("rejected privacy_violation:"))' \
   'namespace probe
 
-pub fn forge() -> cli_views.NormalizedSpanId {
-    cli_views.NormalizedSpanId { hex_str: "0000000000000000", raw_u64: 0u64 }
+pub fn forge(sid: ids.SpanId) -> cli_views.NormalizedSpanId {
+    cli_views.NormalizedSpanId { inner: sid }
 }
 '
 
-# 3. Cannot forge sealed DetailRef directly.
+# 3. Cannot forge sealed DetailRef directly (real priv field `inner`).
 run_cli_views_json_negative "forge_detail_ref" \
   '.ok == false and (.diagnostics | length > 0) and any(.diagnostics[]; contains("rejected privacy_violation:"))' \
   'namespace probe
 
-pub fn forge() -> cli_views.DetailRef {
-    cli_views.DetailRef { uuid_str: "not-a-uuid" }
+pub fn forge(u: ids.EntityUuid) -> cli_views.DetailRef {
+    cli_views.DetailRef { inner: u }
 }
 '
 
@@ -117,13 +118,13 @@ pub fn forge() -> cli_views.ServiceIdentityRef {
 }
 '
 
-# 5. Cannot forge sealed ViewerEndpoint directly.
+# 5. Cannot forge sealed ViewerEndpoint directly (all real priv fields).
 run_cli_views_json_negative "forge_viewer_endpoint" \
   '.ok == false and (.diagnostics | length > 0) and any(.diagnostics[]; contains("rejected privacy_violation:"))' \
   'namespace probe
 
 pub fn forge() -> cli_views.ViewerEndpoint {
-    cli_views.ViewerEndpoint { base_url: "file:///etc/passwd", is_http: true }
+    cli_views.ViewerEndpoint { base_url: "file:///etc/passwd", host: "evil", port: 80u16, is_http: true, loopback: false }
 }
 '
 

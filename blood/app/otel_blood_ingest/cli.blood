@@ -23,23 +23,38 @@ priv fn open_target_coordinator(
     }
 }
 
-priv fn resolve_db_target(
+priv enum DbTargetResolution {
+    Target(DbTarget)
+    Unspecified
+}
+
+priv fn validate_db_target_flags(
     db_path: str
     sessions_dir: str
-) -> DbTarget fails { CliError } {
+) -> DbTargetResolution fails { CliError } {
     if !db_path.is_empty() && !sessions_dir.is_empty() {
         fail cli_err("cannot pass both --db and --sessions-dir")
     }
     if !sessions_dir.is_empty() {
-        return .Managed { sessions_dir: sessions_dir.clone() }
+        return .Target(.Managed { sessions_dir: sessions_dir.clone() })
     }
     if db_path.is_empty() {
-        fail cli_err("missing required flag --db <path> or --sessions-dir <dir>")
+        return .Unspecified
     }
-    if db_path == ":memory:" {
+    if cli_views.eq_ignore_ascii_case(db_path.trim(), ":memory:") {
         fail cli_err("--db cannot be :memory:")
     }
-    .Pinned { db_path: db_path.clone() }
+    .Target(.Pinned { db_path: db_path.clone() })
+}
+
+priv fn resolve_db_target(
+    db_path: str
+    sessions_dir: str
+) -> DbTarget fails { CliError } {
+    match validate_db_target_flags(db_path, sessions_dir)? {
+        .Target(t) => t
+        .Unspecified => fail cli_err("missing required flag --db <path> or --sessions-dir <dir>")
+    }
 }
 
 priv fn format_database_list_json(list: session.DatabaseList) -> str {
@@ -234,6 +249,10 @@ pub fn run_subcommand_capture(
         return (1u8, "", "error: ${e.message}")
     }
 
+    let target_res = validate_db_target_flags(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+
     if endpoint_opt is .Some(ep) {
         let proxy_args = CliReadArgs {
             service_opt: move service_opt, name_opt: move name_opt, status_opt: move status_opt,
@@ -247,8 +266,25 @@ pub fn run_subcommand_capture(
         return proxy_existing_read_subcommand(ep, subcmd, proxy_args)
     }
 
-    let target = resolve_db_target(db_path, sessions_dir) catch {
-        e => return (1u8, "", "error: ${e.message}")
+    let target = match move target_res {
+        .Target(t) => t
+        .Unspecified => {
+            if subcmd != "retention" && subcmd != "clear" && subcmd != "db" {
+                if discover_viewer_endpoint("", "") is .Some(ep) {
+                    let proxy_args = CliReadArgs {
+                        service_opt: move service_opt, name_opt: move name_opt, status_opt: move status_opt,
+                        trace_id_opt: move trace_id_opt, span_id_opt: move span_id_opt, log_id_opt: move log_id_opt,
+                        metric_id_opt: move metric_id_opt, series_id_opt: move series_id_opt, run_id_opt: move run_id_opt,
+                        case_id_opt: move case_id_opt, step_id_opt: move step_id_opt, severity_min_opt: move severity_min_opt,
+                        body_opt: move body_opt, mode_opt: move mode_opt, kind_opt: move kind_opt, sql_opt: move sql_opt,
+                        format_opt: move format_opt, limit_opt: limit_opt, count_only: count_only, detail_flag: detail_flag,
+                        positionals: move positionals
+                    }
+                    return proxy_existing_read_subcommand(ep, subcmd, proxy_args)
+                }
+            }
+            return (1u8, "", "error: missing required flag --db <path> or --sessions-dir <dir>")
+        }
     }
     let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
         e => return (1u8, "", "error: ${e.message}")
@@ -782,16 +818,23 @@ priv fn run_mcp_stdio_subcommand(
         std.sys.Stdio.eprintln("error: ${e.message}")
         return 1u8
     }
+    let target_res = validate_db_target_flags(db_path, sessions_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1u8
+        }
+    }
     if endpoint_opt is .Some(ep) {
         return run_mcp_stdio_proxy(ep)
     }
 
-    let target = resolve_db_target(db_path, sessions_dir) catch {
-        e => {
-            if discover_viewer_endpoint(db_path, sessions_dir) is .Some(ep) {
+    let target = match move target_res {
+        .Target(t) => t
+        .Unspecified => {
+            if discover_viewer_endpoint("", "") is .Some(ep) {
                 return run_mcp_stdio_proxy(ep)
             }
-            std.sys.Stdio.eprintln("error: ${e.message}")
+            std.sys.Stdio.eprintln("error: missing required flag --db <path> or --sessions-dir <dir>")
             return 1u8
         }
     }

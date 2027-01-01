@@ -19,6 +19,7 @@ pub struct MetricSeriesCatalogItem {
     pub series_ref: str
     pub service_name: str
     pub attributes: Vec<OtelKv>
+    pub resource_attrs: Vec<OtelKv> = []
     pub datapoint_count: u64
     pub first_timestamp_ns: Option<u64>
     pub last_timestamp_ns: Option<u64>
@@ -35,8 +36,9 @@ priv fn match_metric_where_single(
     entry: MetricSeriesCatalogItem
     resource_attrs: [OtelKv]
     scope_attrs: [OtelKv]
-    spec: WhereSpec
+    spec: MetricWhereSpec
 ) -> bool {
+    let eff_res = if entry.resource_attrs.is_empty() { resource_attrs } else { entry.resource_attrs.view_of() }
     match spec.scope {
         .Datapoint => match lookup_attr_text(entry.attributes.view_of(), spec.key) {
             .Some(v) => v == spec.value
@@ -44,7 +46,7 @@ priv fn match_metric_where_single(
         }
         .Resource => {
             if spec.key == "service" || spec.key == "service.name" {
-                if lookup_attr_text(resource_attrs, spec.key) is .Some(v) {
+                if lookup_attr_text(eff_res, spec.key) is .Some(v) {
                     if v == spec.value { return true }
                 }
                 if !entry.service_name.is_empty() && entry.service_name == spec.value {
@@ -52,7 +54,7 @@ priv fn match_metric_where_single(
                 }
                 return false
             }
-            match lookup_attr_text(resource_attrs, spec.key) {
+            match lookup_attr_text(eff_res, spec.key) {
                 .Some(v) => v == spec.value
                 .None => false
             }
@@ -61,11 +63,11 @@ priv fn match_metric_where_single(
             .Some(v) => v == spec.value
             .None => false
         }
-        .Any | .Span | .Log => {
+        .Any => {
             if lookup_attr_text(entry.attributes.view_of(), spec.key) is .Some(v) && v == spec.value {
                 return true
             }
-            if lookup_attr_text(resource_attrs, spec.key) is .Some(v) && v == spec.value {
+            if lookup_attr_text(eff_res, spec.key) is .Some(v) && v == spec.value {
                 return true
             }
             if (spec.key == "service" || spec.key == "service.name") && !entry.service_name.is_empty() && entry.service_name == spec.value {
@@ -80,7 +82,7 @@ pub fn filter_metric_series(
     series: [MetricSeriesCatalogItem]
     resource_attrs: [OtelKv]
     scope_attrs: [OtelKv]
-    specs: [WhereSpec]
+    specs: [MetricWhereSpec]
 ) -> Vec<MetricSeriesCatalogItem> {
     let out: Vec<MetricSeriesCatalogItem> = []
     for i in 0u64..series.len {
@@ -126,6 +128,7 @@ pub fn group_metric_series(
         for ki in 0u64..keys.len {
             if ki > 0u64 { label_buf.push_str(", ") }
             let key = keys[ki]
+            let eff_res = if entry.resource_attrs.is_empty() { resource_attrs } else { entry.resource_attrs.view_of() }
             let val_opt: Option<str> = lookup_attr_text(entry.attributes.view_of(), key)
             let resolved: str = match val_opt {
                 .Some(v) => v
@@ -134,13 +137,16 @@ pub fn group_metric_series(
                         let alt = if key == "service" { "service.name" } else { "service" }
                         match lookup_attr_text(entry.attributes.view_of(), alt) {
                             .Some(av) => av
-                            .None => match lookup_attr_text(resource_attrs, "service.name") {
+                            .None => match lookup_attr_text(eff_res, "service.name") {
                                 .Some(rv) => rv
                                 .None => if !entry.service_name.is_empty() { entry.service_name.clone() } else { "(absent)" }
                             }
                         }
                     } else {
-                        "(absent)"
+                        match lookup_attr_text(eff_res, key) {
+                            .Some(rv) => rv
+                            .None => "(absent)"
+                        }
                     }
                 }
             }
@@ -762,6 +768,23 @@ pub fn compute_scalar_bucket_peaks(buckets: [ScalarBucketView]) -> Vec<PeakEntry
     out
 }
 
+@derive(Copy, Eq, Show)
+priv struct QuantilePeakAcc {
+    q: f64
+    max_val: f64
+    bucket_start_ns: i64
+}
+
+priv fn cmp_quantile_peak_acc(a: QuantilePeakAcc, b: QuantilePeakAcc) -> std.Ordering {
+    if a.q < b.q {
+        .Less
+    } else if a.q > b.q {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
 /// Computes `PEAKS` rows over multi-bucket histogram views (`maxCount`, `maxQ<q>`)
 /// matching Go's `formatHistogramBucketPeaks`.
 pub fn compute_histogram_bucket_peaks(buckets: [HistogramBucketView]) -> Vec<PeakEntry> {
@@ -769,8 +792,7 @@ pub fn compute_histogram_bucket_peaks(buckets: [HistogramBucketView]) -> Vec<Pea
         return []
     }
     let max_cnt: Option<(f64, i64)> = .None
-    let q_keys: Vec<f64> = []
-    let q_vals: Vec<(f64, i64)> = []
+    let q_peaks: Vec<QuantilePeakAcc> = []
     for i in 0u64..buckets.len {
         let bk = buckets[i]
         let cnt_f = bk.count.to_f64()
@@ -779,48 +801,42 @@ pub fn compute_histogram_bucket_peaks(buckets: [HistogramBucketView]) -> Vec<Pea
         }
         for qi in 0u64..bk.quantiles.len() {
             let qp = bk.quantiles[qi]
-            if qp.value is .Some(v) && !std.f64.is_nan(v) && !std.f64.is_infinite(v) {
+            if qp.value is .Some(v) && std.f64.is_finite(v) {
                 let found: Option<u64> = .None
-                for k in 0u64..q_keys.len() {
-                    if q_keys[k] == qp.q {
+                for k in 0u64..q_peaks.len() {
+                    if q_peaks[k].q == qp.q {
                         found = .Some(k)
                         break
                     }
                 }
                 match found {
                     .Some(k) => {
-                        if v > q_vals[k].0 {
-                            q_vals[k] = (v, bk.timestamp_ns)
+                        if v > q_peaks[k].max_val {
+                            q_peaks[k].max_val = v
+                            q_peaks[k].bucket_start_ns = bk.timestamp_ns
                         }
                     }
                     .None => {
-                        q_keys.push(qp.q)
-                        q_vals.push((v, bk.timestamp_ns))
+                        q_peaks.push(QuantilePeakAcc {
+                            q: qp.q
+                            max_val: v
+                            bucket_start_ns: bk.timestamp_ns
+                        })
                     }
                 }
             }
         }
     }
+    if q_peaks.len() > 1u64 {
+        q_peaks.sort_by(cmp_quantile_peak_acc)
+    }
     let out: Vec<PeakEntry> = []
     if max_cnt is .Some((v, ts)) {
         out.push(PeakEntry { label: "maxCount", value: v, bucket_start_ns: ts })
     }
-    // Emit quantiles sorted ascending by q.
-    let used: Vec<bool> = Vec.filled<bool>(q_keys.len(), false)
-    for _ in 0u64..q_keys.len() {
-        let best_i: Option<u64> = .None
-        for k in 0u64..q_keys.len() {
-            if used[k] { continue }
-            if best_i is .None || (best_i is .Some(bi) && q_keys[k] < q_keys[bi]) {
-                best_i = .Some(k)
-            }
-        }
-        if best_i is .Some(bi) {
-            used[bi] = true
-            let qk = q_keys[bi]
-            let (qv, qts) = q_vals[bi]
-            out.push(PeakEntry { label: "maxQ${qk}", value: qv, bucket_start_ns: qts })
-        }
+    for k in 0u64..q_peaks.len() {
+        let p = q_peaks[k]
+        out.push(PeakEntry { label: "maxQ${p.q}", value: p.max_val, bucket_start_ns: p.bucket_start_ns })
     }
     out
 }

@@ -12,8 +12,11 @@ priv const PROXY_TOTAL_TIMEOUT_MS: u64 = 60_000u64
 priv const PROXY_IDLE_TIMEOUT_MS: u64 = 30_000u64
 priv const PROXY_HEALTHZ_TIMEOUT_MS: u64 = 1_500u64
 priv const PROXY_MAX_RESPONSE_BYTES: u64 = 33_554_432u64
+priv const PROXY_IDENTITY_MAX_BYTES: u64 = 16_384u64
+priv const PROXY_CLOSE_MAX_BYTES: u64 = 4_096u64
+priv const MAX_SIDECAR_FILE_BYTES: u64 = 4_096u64
 priv const SQL_PAGE_LIMIT: u64 = 500u64
-priv const DEFAULT_PAGINATION_MAX_ROWS: u64 = 25_000u64
+priv const COMPLETE_PAGINATION_MAX_ROWS: u64 = 1_000_000u64
 
 // ----------------------------------------------------------------------------
 // Flag Parsing Helpers (supports both `--flag value` and `--flag=value`)
@@ -97,39 +100,226 @@ priv struct ViewerEndpointRegistration {
     bound_port: u16
 }
 
-/// Writes local viewer endpoint sidecar file(s) when `serve` starts so secondary CLI
-/// terminals opening the same locked `.duckdb` file can automatically proxy to `/mcp`.
+priv struct RegisteredSidecar {
+    path: str
+    nonce: str
+}
+
+priv fn sidecar_random_hex(n_bytes: u64) -> Option<str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n_bytes) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let out: str = ""
+    for i in 0u64..raw.len() {
+        std.text.push_hex_u64(mut out, raw.items.get(i).to_u64(), 2u64)
+    }
+    .Some(move out)
+}
+
+priv fn sidecar_remove_best_effort(os_path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_os(os_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn sidecar_sync_dir_best_effort(os_path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(os_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn sidecar_mode_is_private(st: std.sys.Stat) -> bool {
+    std.os.windows() || (st.mode & 0o077u16) == 0u16
+}
+
+/// Writes `payload` to `dst_path` safely: refuses existing non-regular targets (e.g. symlinks),
+/// stages into a `.CreateNew` `0600` sibling temp file, fsyncs, re-checks `lstat`, and renames.
+priv fn write_sidecar_atomic_0600(
+    dst_path: str
+    payload: str
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let dst_os = std.path.OsPath.from_str(dst_path)
+    let dst_st = try { std.sys.Fs.stat_os(dst_os)? }
+    if dst_st is .Ok(st) && !(st.kind is .File) {
+        return false
+    }
+    let flavor = std.path.host_flavor()
+    let parent_dir = match std.path.parent_view_in(flavor, dst_path) {
+        .Some(p) if !p.is_empty() => p.to_owned()
+        _ => "."
+    }
+    let .Some(suffix) = sidecar_random_hex(8u64) else {
+        return false
+    }
+    let tmp_path = std.path.join(parent_dir, ".viewer-endpoint.tmp-${suffix}")
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 0o600u32) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let write_res = try {
+        let raw_bytes: [u8] = payload
+        std.sys.Fs.write_all(fd, raw_bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let close_res = try { std.sys.Fs.close(move fd)? }
+    if write_res.is_err() || close_res.is_err() {
+        let _removed = sidecar_remove_best_effort(tmp_os)
+        return false
+    }
+    let pre_rename_st = try { std.sys.Fs.stat_os(dst_os)? }
+    if pre_rename_st is .Ok(st) && !(st.kind is .File) {
+        let _removed = sidecar_remove_best_effort(tmp_os)
+        return false
+    }
+    let rename_res = try { std.sys.Fs.rename_os(tmp_os, dst_os)? }
+    if rename_res.is_err() {
+        let _removed = sidecar_remove_best_effort(tmp_os)
+        return false
+    }
+    let _synced = sidecar_sync_dir_best_effort(std.path.OsPath.from_str(parent_dir))
+    true
+}
+
+/// Reads and validates a `.viewer-endpoint` sidecar safely using `lstat`, `O_NOFOLLOW | O_NONBLOCK`,
+/// `fstat` re-verification, `0600` private permission check, 4 KiB cap, and strict JSON parsing.
+priv fn read_sidecar_endpoint_file(path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    let st = match try { std.sys.Fs.stat_os(os_path)? } {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if !(st.kind is .File) || st.len == 0u64 || st.len > MAX_SIDECAR_FILE_BYTES || !sidecar_mode_is_private(st) {
+        return .None
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let buf: Vec<u8> = []
+    let read_ok = match try { std.sys.Fs.stat_fd(fd)? } {
+        .Ok(st_fd) if (st_fd.kind is .File)
+            && st_fd.len > 0u64
+            && st_fd.len <= MAX_SIDECAR_FILE_BYTES
+            && sidecar_mode_is_private(st_fd) => {
+            let total: u64 = 0u64
+            let ok = true
+            loop {
+                let chunk = std.bytes.Bytes.new()
+                let n = match try { std.sys.Fs.read_some(fd, mut chunk)? } {
+                    .Ok(got) => got
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+                if n == 0u64 {
+                    break
+                }
+                total += n
+                if total > MAX_SIDECAR_FILE_BYTES {
+                    ok = false
+                    break
+                }
+                buf.push_bytes(chunk.view_of())
+            }
+            ok
+        }
+        _ => false
+    }
+    let _closed = try { std.sys.Fs.close(move fd)? }
+    if !read_ok || buf.is_empty() {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(buf.view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    let doc = std.json.Doc.parse(text.trim()) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    let .Some(url_node) = root.get("url") else { return .None }
+    let .Some(url) = url_node.as_str() else { return .None }
+    let .Some(nonce_node) = root.get("nonce") else { return .None }
+    let .Some(nonce) = nonce_node.as_str() else { return .None }
+    if url.trim().is_empty() || nonce.trim().is_empty() {
+        return .None
+    }
+    .Some((move url, move nonce))
+}
+
+/// Writes local viewer endpoint sidecar file(s) atomically with mode `0600` when `serve` starts
+/// so secondary CLI terminals opening the same locked `.duckdb` file can safely proxy to `/mcp`.
 priv fn register_viewer_endpoint(
     reg: ViewerEndpointRegistration
-) -> Vec<str> needs { std.sys.Fs } {
-    let connect_host = if reg.host_str == "0.0.0.0" || reg.host_str.is_empty() { "127.0.0.1" } else { reg.host_str }
-    let payload = "http://${connect_host}:${reg.bound_port}\n"
-    let raw_bytes: [u8] = payload
-    let data: Vec<u8> = Vec.with_capacity<u8>(raw_bytes.len)
-    for i in 0u64..raw_bytes.len { data.push(raw_bytes[i]) }
+) -> Vec<RegisteredSidecar> needs { std.sys.Fs, std.sys.Random } {
+    let .Some(nonce) = sidecar_random_hex(16u64) else {
+        return []
+    }
+    let connect_host = if reg.host_str == "0.0.0.0" || reg.host_str.is_empty() {
+        "127.0.0.1"
+    } else if reg.host_str == "::" || reg.host_str == "[::]" {
+        "[::1]"
+    } else if reg.host_str.contains(":") && !reg.host_str.starts_with("[") {
+        "[${reg.host_str}]"
+    } else {
+        reg.host_str
+    }
+    let url = "http://${connect_host}:${reg.bound_port}"
+    let pid = std.os.current_pid()
+    let target_key = if !reg.active_db.is_empty() {
+        reg.active_db.clone()
+    } else if !reg.db_path.is_empty() {
+        reg.db_path.clone()
+    } else {
+        reg.sessions_dir.clone()
+    }
+    let pb = std.bytes.Bytes.new()
+    pb.push_str("{\"url\":")
+    std.json.push_str(mut pb, url)
+    pb.push_str(",\"nonce\":")
+    std.json.push_str(mut pb, nonce)
+    pb.push_str(",\"pid\":")
+    pb.push_u64(pid.to_u64())
+    pb.push_str(",\"target\":")
+    std.json.push_str(mut pb, target_key)
+    pb.push_str("}\n")
+    let payload = pb.into_str_lossy()
+
     let candidates = sidecar_paths_for(reg.db_path, reg.sessions_dir, reg.active_db)
-    let written: Vec<str> = []
+    let written: Vec<RegisteredSidecar> = []
     for i in 0u64..candidates.len() {
         let p = candidates[i]
-        match try { std.sys.Fs.write(p, data)? } {
-            .Ok(_) => written.push(p.clone())
-            .Err(std.sys.IoError { .. }) => {}
+        if write_sidecar_atomic_0600(p, payload) {
+            written.push(RegisteredSidecar { path: p.clone(), nonce: nonce.clone() })
         }
     }
     written
 }
 
-/// Removes sidecar endpoint file(s) cleanly on `serve` shutdown.
-priv fn unregister_viewer_endpoint(paths: Vec<str>) needs { std.sys.Fs } {
-    for i in 0u64..paths.len() {
-        match try { std.sys.Fs.remove(paths[i])? } {
-            .Ok(_) => {}
-            .Err(std.sys.IoError { .. }) => {}
+/// Removes sidecar endpoint file(s) on `serve` shutdown ONLY when the regular file still carries
+/// our own registration `nonce` (never unlinking a replacement viewer's sidecar or a symlink).
+priv fn unregister_viewer_endpoint(regs: Vec<RegisteredSidecar>) needs { std.sys.Fs } {
+    for i in 0u64..regs.len() {
+        let reg = regs[i]
+        if read_sidecar_endpoint_file(reg.path) is .Some((_, cur_nonce)) && cur_nonce == reg.nonce {
+            let _removed = sidecar_remove_best_effort(std.path.OsPath.from_str(reg.path))
         }
     }
 }
 
-priv fn probe_viewer_healthz(
+/// Verifies that `ep` is an authentic `otel-desktop-viewer` instance:
+/// 1. `GET /healthz` returns HTTP 200 (redirects are disabled by `http.ClientFetch`, body capped at 4 KiB).
+/// 2. `POST /mcp` `initialize` returns HTTP 200 with `result.serverInfo.name == "otel-desktop-viewer"`
+///    (body capped at 16 KiB) and cleanly closes any allocated probe session.
+priv fn probe_viewer_identity(
     ep: cli_views.ViewerEndpoint
 ) -> bool needs {
     std.sys.Clock
@@ -153,13 +343,67 @@ priv fn probe_viewer_healthz(
         http.DnsLookup
         http.ClientFetch(cfg)
     } {
-        let req = http.ClientRequest.get(ep.healthz_url())
+        let hreq = http.ClientRequest.get(ep.healthz_url())
             .with_timeout(timeout)
-            .with_max_response_bytes(4096u64)
-        match try { http.Client.execute(req)? } {
-            .Ok(resp) => resp.is_ok()
+            .with_max_response_bytes(PROXY_CLOSE_MAX_BYTES)
+        let hok = match try { http.Client.execute(hreq)? } {
+            .Ok(resp) => resp.status == 200u16
             .Err(_) => false
         }
+        if !hok {
+            return false
+        }
+        let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"otel-blood-cli-probe\",\"version\":\"0.1.0\"}}}"
+        let mreq_res = try {
+            http.ClientRequest.post(ep.mcp_url())
+                .with_header("Content-Type", "application/json")?
+                .with_json_body(init_body)
+                .with_timeout(timeout)
+                .with_max_response_bytes(PROXY_IDENTITY_MAX_BYTES)
+        }
+        let .Ok(mreq) = mreq_res else { return false }
+        let mresp = match try { http.Client.execute(mreq)? } {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        let sid_hdr = mresp.header("Mcp-Session-Id")
+        let is_viewer = if mresp.status == 200u16 {
+            match try { mresp.text()? } {
+                .Ok(body) => match try { std.json.Doc.parse(body)? } {
+                    .Ok(doc) => match doc.root().get("result") {
+                        .Some(res) => match res.get("serverInfo") {
+                            .Some(info) => match info.get("name") {
+                                .Some(nm) => nm.as_str() == .Some("otel-desktop-viewer")
+                                .None => false
+                            }
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    .Err(_) => false
+                }
+                .Err(_) => false
+            }
+        } else {
+            false
+        }
+        if sid_hdr is .Some(sid) && !sid.is_empty() {
+            let dreq_res = try {
+                http.ClientRequest.delete(ep.mcp_url())
+                    .with_header("Mcp-Session-Id", sid)?
+                    .with_timeout(timeout)
+                    .with_max_response_bytes(PROXY_CLOSE_MAX_BYTES)
+            }
+            if dreq_res is .Ok(dreq) {
+                let _closed: bool = try {
+                    let _resp = http.Client.execute(dreq)?
+                    true
+                } catch {
+                    http.ClientError.Request { .. } | http.ClientError.Response { .. } => false
+                }
+            }
+        }
+        is_viewer
     }
 }
 
@@ -176,26 +420,22 @@ priv fn discover_viewer_endpoint(
     std.sys.Random
     std.sys.TlsRoots
 } {
-    // 1. Check explicit OTEL_DESKTOP_ENDPOINT environment variable.
+    // 1. Check explicit OTEL_DESKTOP_ENDPOINT environment variable (loopback-only for auto-discovery).
     let env_res = try { std.os.env("OTEL_DESKTOP_ENDPOINT")? }
     if env_res is .Ok(raw_env) && !raw_env.trim().is_empty() {
-        if try { cli_views.ViewerEndpoint.parse(raw_env)? } is .Ok(ep) {
-            if probe_viewer_healthz(ep) {
+        if try { cli_views.ViewerEndpoint.parse(raw_env)? } is .Ok(ep) && ep.is_loopback() {
+            if probe_viewer_identity(ep) {
                 return .Some(move ep)
             }
         }
     }
-    // 2. Check sidecar file(s) written by the running viewer holding the DB lock.
+    // 2. Check symlink-safe, 0600, loopback-only sidecar file(s) written by the running viewer.
     let candidates = sidecar_paths_for(db_path, sessions_dir, "")
     for i in 0u64..candidates.len() {
-        let text_opt: Option<str> = try { std.sys.Fs.read_text(candidates[i])? }
-        if text_opt is .Some(raw) {
-            let trimmed = raw.trim()
-            if !trimmed.is_empty() {
-                if try { cli_views.ViewerEndpoint.parse(trimmed)? } is .Ok(ep) {
-                    if probe_viewer_healthz(ep) {
-                        return .Some(move ep)
-                    }
+        if read_sidecar_endpoint_file(candidates[i]) is .Some((raw_url, _nonce)) {
+            if try { cli_views.ViewerEndpoint.parse(raw_url)? } is .Ok(ep) && ep.is_loopback() {
+                if probe_viewer_identity(ep) {
+                    return .Some(move ep)
                 }
             }
         }
@@ -241,7 +481,7 @@ priv fn McpProxySession.post_raw(
     s: McpProxySession
     body_json: str
     send_session_id: bool
-) -> (u16, Option<str>, str) needs {
+) -> (u16, Option<str>, Option<str>, str) needs {
     std.sys.Clock
     std.sys.Dns
     std.sys.Net
@@ -280,10 +520,11 @@ priv fn McpProxySession.post_raw(
             e => fail cli_err("failed to contact viewer at ${s.endpoint.base_url()}: ${e}")
         }
         let sid_hdr = resp.header("Mcp-Session-Id")
+        let ct_hdr = resp.header("Content-Type")
         let text = resp.text() catch {
             e => fail cli_err("failed to decode viewer response: ${e}")
         }
-        (resp.status, move sid_hdr, move text)
+        (resp.status, move sid_hdr, move ct_hdr, move text)
     }
 }
 
@@ -303,7 +544,7 @@ priv fn McpProxySession.connect(
         next_id: 2u64
     }
     let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"otel-blood-cli\",\"version\":\"0.1.0\"}}}"
-    let (status, sid_hdr, body) = sess.post_raw(init_req, false)?
+    let (status, sid_hdr, _ct_hdr, body) = sess.post_raw(init_req, false)?
     if status < 200u16 || status >= 300u16 {
         fail cli_err("viewer MCP initialize failed with HTTP ${status}: ${body}")
     }
@@ -345,6 +586,7 @@ priv fn McpProxySession.close(
                     total_ms: PROXY_HEALTHZ_TIMEOUT_MS
                     idle_ms: PROXY_HEALTHZ_TIMEOUT_MS
                 })
+                .with_max_response_bytes(PROXY_CLOSE_MAX_BYTES)
         }
         if req_res is .Ok(req) {
             match try { http.Client.execute(req)? } {
@@ -392,7 +634,7 @@ priv fn McpProxySession.call_tool_once(
     b.push_str(",\"arguments\":")
     b.push_str(args_json)
     b.push_str("}}")
-    let (status, _sid, body) = s.post_raw(b.into_str_lossy(), true)?
+    let (status, _sid, _ct, body) = s.post_raw(b.into_str_lossy(), true)?
     if status < 200u16 || status >= 300u16 {
         fail cli_err("viewer MCP tool '${tool_name}' returned HTTP ${status}: ${body}")
     }
@@ -483,6 +725,71 @@ priv fn write_stdio_jsonrpc_line(mut writer: std.io.StdoutWriter, line: str) -> 
     wres.is_ok()
 }
 
+priv fn is_sse_content_type(ct_opt: Option<str>) -> bool {
+    let .Some(ct) = ct_opt else { return false }
+    let low = cli_views.ascii_lower(ct.trim())
+    low == "text/event-stream" || low.starts_with("text/event-stream;")
+}
+
+priv fn format_jsonrpc_proxy_error(id_raw: str, msg: str) -> str {
+    let eb = std.bytes.Bytes.new()
+    eb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    eb.push_str(id_raw)
+    eb.push_str(",\"error\":{\"code\":-32000,\"message\":")
+    std.json.push_str(mut eb, msg)
+    eb.push_str("}}")
+    eb.into_str_lossy()
+}
+
+priv fn extract_sse_jsonrpc_events(body: str) -> Result<Vec<str>, CliError> {
+    let b: [u8] = body
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_data = false
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= b.len {
+        if pos == b.len || b[pos] == '\n' {
+            let line_end = if pos > start && b[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+            if line_end == start {
+                if has_data {
+                    let compacted = cli_views.compact_json_single_line(cur.into_str_lossy()) catch {
+                        e => return .Err(cli_err("invalid JSON in SSE event: ${e.message}"))
+                    }
+                    out.push(move compacted)
+                    cur = std.bytes.Bytes.new()
+                    has_data = false
+                }
+            } else {
+                let lb = std.bytes.Bytes.new()
+                lb.push_bytes(b[start..line_end])
+                let line = lb.into_str_lossy()
+                if line.starts_with("data:") {
+                    let slice_start: u64 = if line.starts_with("data: ") { 6u64 } else { 5u64 }
+                    let lbytes: [u8] = line
+                    if has_data {
+                        cur.push_byte('\n')
+                    }
+                    cur.push_bytes(lbytes[slice_start..lbytes.len])
+                    has_data = true
+                }
+            }
+            start = pos + 1u64
+        }
+        pos += 1u64
+    }
+    if has_data {
+        let compacted = cli_views.compact_json_single_line(cur.into_str_lossy()) catch {
+            e => return .Err(cli_err("invalid JSON in SSE event: ${e.message}"))
+        }
+        out.push(move compacted)
+    }
+    if out.is_empty() {
+        return .Err(cli_err("viewer MCP SSE stream contained no JSON-RPC data frames"))
+    }
+    .Ok(move out)
+}
+
 /// Runs `otel-blood-ingest mcp` in stdio-to-HTTP proxy mode forwarding newline-delimited
 /// JSON-RPC 2.0 lines directly to a running viewer's Streamable HTTP `/mcp` endpoint.
 priv fn run_mcp_stdio_proxy(
@@ -524,20 +831,25 @@ priv fn run_mcp_stdio_proxy(
         if trimmed.is_empty() {
             continue
         }
-        let is_init = match try { std.json.Doc.parse(trimmed)? } {
-            .Ok(doc) => match doc.root().get("method") {
-                .Some(m) => m.as_str() == .Some("initialize")
-                .None => false
+        let is_init = false
+        let req_id_raw: str = "null"
+        if try { std.json.Doc.parse(trimmed)? } is .Ok(doc) {
+            let root = doc.root()
+            if root.get("method") is .Some(m) && m.as_str() == .Some("initialize") {
+                is_init = true
             }
-            .Err(_) => false
+            if root.get("id") is .Some(idn) {
+                if try { std.bytes.to_str(idn.raw_bytes())? } is .Ok(raw_s) {
+                    if try { cli_views.compact_json_single_line(raw_s)? } is .Ok(c_id) {
+                        req_id_raw = move c_id
+                    }
+                }
+            }
         }
-        let (status, sid_hdr, body) = sess.post_raw(trimmed, !is_init) catch {
+        let (status, sid_hdr, ct_hdr, body) = sess.post_raw(trimmed, !is_init) catch {
             e => {
-                let eb = std.bytes.Bytes.new()
-                eb.push_str("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":")
-                std.json.push_str(mut eb, e.message)
-                eb.push_str("}}")
-                if !write_stdio_jsonrpc_line(mut writer, eb.into_str_lossy()) { return 1u8 }
+                let err_line = format_jsonrpc_proxy_error(req_id_raw, e.message)
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
                 continue
             }
         }
@@ -549,7 +861,33 @@ priv fn run_mcp_stdio_proxy(
         if status == 202u16 || body.trim().is_empty() {
             continue
         }
-        if !write_stdio_jsonrpc_line(mut writer, body) {
+        if is_sse_content_type(ct_hdr) {
+            match extract_sse_jsonrpc_events(body) {
+                .Ok(events) => {
+                    for ei in 0u64..events.len() {
+                        if !write_stdio_jsonrpc_line(mut writer, events[ei]) {
+                            return 1u8
+                        }
+                    }
+                }
+                .Err(e) => {
+                    let err_line = format_jsonrpc_proxy_error(req_id_raw, e.message)
+                    if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+                }
+            }
+            continue
+        }
+        let compact_line = cli_views.compact_json_single_line(body) catch {
+            e => {
+                let err_line = format_jsonrpc_proxy_error(
+                    req_id_raw
+                    "viewer MCP HTTP ${status} returned non-JSON body: ${e.message}"
+                )
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+                continue
+            }
+        }
+        if !write_stdio_jsonrpc_line(mut writer, compact_line) {
             return 1u8
         }
     }
@@ -809,12 +1147,19 @@ priv fn json_node_to_sql_val(n: std.json.DocNode) -> SqlVal {
     .Str(move raw)
 }
 
-/// Paginates an ordered SQL query using `LIMIT 500 OFFSET N` across both Local and Proxy engines.
-priv fn sql_query_all(base_sql: str, max_rows: u64) -> Vec<Vec<SqlVal>> needs { ReadSql } fails { CliError } {
+priv struct SqlRows {
+    rows: Vec<Vec<SqlVal>>
+    truncated: bool
+}
+
+/// Paginates an ordered SQL query up to `limit` rows using `sat_add_one_u64(limit)` so
+/// `truncated` is exact and `limit + 1` can never overflow `u64`.
+priv fn sql_query_bounded(base_sql: str, limit: u64) -> SqlRows needs { ReadSql } fails { CliError } {
+    let fetch_cap = cli_views.sat_add_one_u64(limit)
     let out: Vec<Vec<SqlVal>> = []
     let offset: u64 = 0u64
     loop {
-        let remain = if max_rows > out.len() { max_rows - out.len() } else { 0u64 }
+        let remain = if fetch_cap > out.len() { fetch_cap - out.len() } else { 0u64 }
         if remain == 0u64 {
             break
         }
@@ -830,7 +1175,45 @@ priv fn sql_query_all(base_sql: str, max_rows: u64) -> Vec<Vec<SqlVal>> needs { 
         }
         offset += got
     }
-    out
+    let truncated = out.len() > limit
+    if truncated {
+        let trimmed: Vec<Vec<SqlVal>> = Vec.with_capacity<Vec<SqlVal>>(limit)
+        for i in 0u64..limit {
+            trimmed.push(out[i].clone())
+        }
+        return SqlRows { rows: move trimmed, truncated: true }
+    }
+    SqlRows { rows: move out, truncated: false }
+}
+
+/// Paginates an ordered SQL query to completion (never silently dropping rows).
+/// Fails explicitly if the result exceeds `COMPLETE_PAGINATION_MAX_ROWS`.
+priv fn sql_query_complete(base_sql: str) -> Vec<Vec<SqlVal>> needs { ReadSql } fails { CliError } {
+    let res = sql_query_bounded(base_sql, COMPLETE_PAGINATION_MAX_ROWS)?
+    if res.truncated {
+        fail cli_err("query exceeded maximum supported row count (${COMPLETE_PAGINATION_MAX_ROWS}); narrow the time window or filter")
+    }
+    res.rows
+}
+
+priv fn cli_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([
+            0x6fu8, 0x74u8, 0x65u8, 0x6cu8, 0x5fu8, 0x63u8, 0x6cu8, 0x69u8,
+            0x5fu8, 0x73u8, 0x69u8, 0x70u8, 0x5fu8, 0x6bu8, 0x65u8, 0x79u8
+        ])
+    }
+}
+
+priv fn parse_cli_limit(raw: str) -> u64 fails { CliError } {
+    let lim = parse_u64_strict(raw, "--limit")?
+    if lim == 0u64 {
+        fail cli_err("--limit must be greater than zero")
+    }
+    if lim == std.u64.MAX {
+        fail cli_err("--limit is too large")
+    }
+    lim
 }
 
 priv fn sql_query_one_page(sql: str, limit: u64) -> SqlPage needs { ReadSql } fails { CliError } {
@@ -1007,33 +1390,34 @@ priv fn row_bool(row: [SqlVal], col: u64) -> bool {
     row_opt_bool(row, col) ?? false
 }
 
-priv fn row_blob(row: [SqlVal], col: u64) -> Vec<u8> {
+priv fn row_blob(row: [SqlVal], col: u64) -> Vec<u8> fails { CliError } {
     if col >= row.len { return [] }
     match row[col] {
+        .Null => []
         .Blob(bs) => bs.clone()
         .Str(s) => match cli_views.decode_hex_blob(s) {
             .Ok(bs) => move bs
-            .Err(_) => []
+            .Err(e) => fail cli_err("failed to decode hex blob at column ${col}: ${e.message}")
         }
-        _ => []
+        _ => fail cli_err("unexpected non-blob column value at column ${col}")
     }
 }
 
-priv fn row_variant(row: [SqlVal], meta_col: u64, val_col: u64) -> cli_views.OtelValue {
-    let meta = row_blob(row, meta_col)
-    let val = row_blob(row, val_col)
+priv fn row_variant(row: [SqlVal], meta_col: u64, val_col: u64) -> cli_views.OtelValue fails { CliError } {
+    let meta = row_blob(row, meta_col)?
+    let val = row_blob(row, val_col)?
     match cli_views.decode_parquet_variant(meta.view_of(), val.view_of()) {
         .Ok(v) => move v
-        .Err(_) => .Empty
+        .Err(e) => fail cli_err("failed to decode Parquet VARIANT value: ${e.message}")
     }
 }
 
-priv fn row_attrs(row: [SqlVal], meta_col: u64, val_col: u64) -> Vec<cli_views.OtelKv> {
-    let meta = row_blob(row, meta_col)
-    let val = row_blob(row, val_col)
+priv fn row_attrs(row: [SqlVal], meta_col: u64, val_col: u64) -> Vec<cli_views.OtelKv> fails { CliError } {
+    let meta = row_blob(row, meta_col)?
+    let val = row_blob(row, val_col)?
     match cli_views.decode_parquet_attrs(meta.view_of(), val.view_of()) {
         .Ok(kvs) => move kvs
-        .Err(_) => []
+        .Err(e) => fail cli_err("failed to decode Parquet VARIANT attributes: ${e.message}")
     }
 }
 
@@ -1334,9 +1718,10 @@ priv layer ReadSql.Auto(
     fn is_proxy() -> bool { handle.proxy_sess.is_some() }
 }
 
-/// Opens a `ReadSqlHandle` choosing HTTP `/mcp` proxy mode when `--endpoint` is given
-/// or when local `.duckdb` open fails due to a file lock and a running local viewer is
-/// discovered via env/sidecar, and direct local DuckDB mode otherwise.
+/// Opens a `ReadSqlHandle` choosing HTTP `/mcp` proxy mode when `--endpoint` is given,
+/// when no `--db`/`--sessions-dir` was forced and a local loopback viewer is discovered, or
+/// when opening a valid local `.duckdb` fails due to a file lock and a running local viewer is
+/// discovered via env/sidecar. Invalid DB flag combinations fail immediately without fallback.
 priv fn open_read_sql_handle(
     common: CommonTargetFlags
 ) -> ReadSqlHandle needs {
@@ -1350,6 +1735,9 @@ priv fn open_read_sql_handle(
     std.sys.Random
     std.sys.TlsRoots
 } fails { CliError } {
+    // Always reject conflicting `--db` + `--sessions-dir` or `--db :memory:` immediately.
+    let target_res = validate_db_target_flags(common.db_path, common.sessions_dir)?
+
     if common.endpoint_opt is .Some(ep) {
         let sess = McpProxySession.connect(ep)?
         let shared = std.sync.Shared.new_mutex<McpProxySession>(move sess)
@@ -1357,14 +1745,15 @@ priv fn open_read_sql_handle(
         return ReadSqlHandle { local_coord: .None, proxy_sess: .Some(move shared), db_size: db_sz }
     }
 
-    let target = resolve_db_target(common.db_path, common.sessions_dir) catch {
-        e => {
-            if let_discovered_ep(common.db_path, common.sessions_dir) is .Some(ep) {
+    let target = match move target_res {
+        .Target(t) => t
+        .Unspecified => {
+            if discover_viewer_endpoint("", "") is .Some(ep) {
                 let sess = McpProxySession.connect(ep)?
                 let shared = std.sync.Shared.new_mutex<McpProxySession>(move sess)
                 return ReadSqlHandle { local_coord: .None, proxy_sess: .Some(move shared), db_size: 0u64 }
             }
-            fail e
+            fail cli_err("missing required flag --db <path> or --sessions-dir <dir>")
         }
     }
     let ddl_dir = resolve_ddl_dir(common.ddl_dir)?
@@ -1397,22 +1786,6 @@ priv fn open_read_sql_handle(
     }
 }
 
-priv fn let_discovered_ep(
-    db_path: str
-    sessions_dir: str
-) -> Option<cli_views.ViewerEndpoint> needs {
-    std.sys.Clock
-    std.sys.Dns
-    std.sys.Env
-    std.sys.Fs
-    std.sys.Net
-    std.sys.Poll
-    std.sys.Random
-    std.sys.TlsRoots
-} {
-    discover_viewer_endpoint(db_path, sessions_dir)
-}
-
 // ----------------------------------------------------------------------------
 // Subcommand 1: `trace <trace-id>`
 // ----------------------------------------------------------------------------
@@ -1420,7 +1793,7 @@ priv fn let_discovered_ep(
 priv fn load_trace_overview(tid: cli_views.NormalizedTraceId) -> cli_views.TraceOverviewView needs { ReadSql } fails { CliError } {
     let tid_uuid = tid.uuid()
     let span_sql = "select lower(lpad(hex(span_id), 16, '0')), case when parent_span_id is null then null else lower(lpad(hex(parent_span_id), 16, '0')) end, coalesce(service_name, ''), coalesce(name, ''), coalesce(status_code, 0), start_time, end_time from spans where trace_id = '${tid_uuid}'::uuid order by start_time asc, span_id asc"
-    let srows = sql_query_all(span_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let srows = sql_query_complete(span_sql)?
     if srows.is_empty() {
         fail cli_err("trace ${tid.hex()} was not found")
     }
@@ -1453,11 +1826,11 @@ priv fn load_trace_overview(tid: cli_views.NormalizedTraceId) -> cli_views.Trace
     cli_views.compute_trace_self_durations(mut spans)
 
     let log_sql = "select coalesce(nullif(timestamp, 0), observed_timestamp) as eff_ts, case when span_id is null then null else lower(lpad(hex(span_id), 16, '0')) end, coalesce(severity_text, ''), coalesce(severity_number, 0), coalesce(service_name, ''), coalesce(event_name, ''), ${pv_meta_sql("body")}, ${pv_val_sql("body")}, id from logs where trace_id = '${tid_uuid}'::uuid order by eff_ts asc, id asc"
-    let lrows = sql_query_all(log_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let lrows = sql_query_complete(log_sql)?
     let logs: Vec<cli_views.TraceOverviewLog> = Vec.with_capacity<cli_views.TraceOverviewLog>(lrows.len())
     for i in 0u64..lrows.len() {
         let r = lrows[i].view_of()
-        let body_val = row_variant(r, 6u64, 7u64)
+        let body_val = row_variant(r, 6u64, 7u64)?
         logs.push(cli_views.TraceOverviewLog {
             timestamp_ns: row_u64(r, 0u64)
             span_id: row_opt_str(r, 1u64)
@@ -1530,7 +1903,7 @@ priv fn run_trace_cmd(args: [str]) -> (u8, str, str) needs {
 
 priv fn load_log_detail_rows(where_clause: str) -> Vec<cli_views.LogDetailView> needs { ReadSql } fails { CliError } {
     let sql = "select id::varchar, coalesce(timestamp, 0), coalesce(observed_timestamp, 0), case when trace_id is null then null else replace(trace_id::varchar, '-', '') end, case when span_id is null then null else lower(lpad(hex(span_id), 16, '0')) end, coalesce(severity_text, ''), coalesce(severity_number, 0), coalesce(flags, 0), coalesce(event_name, ''), coalesce(dropped_attributes_count, 0), ${pv_meta_sql("body")}, ${pv_val_sql("body")}, ${pv_meta_sql("attributes")}, ${pv_val_sql("attributes")}, coalesce(resource.id::varchar, ''), coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0), ${pv_meta_sql("resource.attributes")}, ${pv_val_sql("resource.attributes")}, coalesce(scope.id::varchar, ''), coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0), ${pv_meta_sql("scope.attributes")}, ${pv_val_sql("scope.attributes")} from logs where ${where_clause} order by coalesce(nullif(timestamp, 0), observed_timestamp) asc, id asc"
-    let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rows = sql_query_complete(sql)?
     let out: Vec<cli_views.LogDetailView> = Vec.with_capacity<cli_views.LogDetailView>(rows.len())
     for i in 0u64..rows.len() {
         let r = rows[i].view_of()
@@ -1545,13 +1918,13 @@ priv fn load_log_detail_rows(where_clause: str) -> Vec<cli_views.LogDetailView> 
             flags: row_u64(r, 7u64).to_u32()
             event_name: row_str(r, 8u64)
             dropped_attributes_count: row_u64(r, 9u64).to_u32()
-            body: row_variant(r, 10u64, 11u64)
-            attributes: row_attrs(r, 12u64, 13u64)
+            body: row_variant(r, 10u64, 11u64)?
+            attributes: row_attrs(r, 12u64, 13u64)?
             resource: cli_views.OtlpResourceRecord {
                 id: row_str(r, 14u64)
                 schema_url: row_str(r, 15u64)
                 dropped_attributes_count: row_u64(r, 16u64).to_u32()
-                attributes: row_attrs(r, 17u64, 18u64)
+                attributes: row_attrs(r, 17u64, 18u64)?
             }
             scope: cli_views.OtlpScopeRecord {
                 id: row_str(r, 19u64)
@@ -1559,7 +1932,7 @@ priv fn load_log_detail_rows(where_clause: str) -> Vec<cli_views.LogDetailView> 
                 version: row_str(r, 21u64)
                 schema_url: row_str(r, 22u64)
                 dropped_attributes_count: row_u64(r, 23u64).to_u32()
-                attributes: row_attrs(r, 24u64, 25u64)
+                attributes: row_attrs(r, 24u64, 25u64)?
             }
         })
     }
@@ -1580,7 +1953,7 @@ priv fn load_span_detail_for(
     let r = page.rows[0u64].view_of()
 
     let ev_sql = "select coalesce(e.timestamp, 0), coalesce(e.name, ''), coalesce(e.dropped_attributes_count, 0), ${pv_meta_sql("e.attributes")}, ${pv_val_sql("e.attributes")}, coalesce(e.ordinal, 0) from (select unnest(events) as e from spans where trace_id = '${tid_uuid}'::uuid and span_id = ${sid_u64}::ubigint) t order by coalesce(e.ordinal, 0) asc"
-    let ev_rows = sql_query_all(ev_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let ev_rows = sql_query_complete(ev_sql)?
     let events: Vec<cli_views.OtlpEventRecord> = Vec.with_capacity<cli_views.OtlpEventRecord>(ev_rows.len())
     for i in 0u64..ev_rows.len() {
         let er = ev_rows[i].view_of()
@@ -1588,12 +1961,12 @@ priv fn load_span_detail_for(
             timestamp_ns: row_u64(er, 0u64)
             name: row_str(er, 1u64)
             dropped_attributes_count: row_u64(er, 2u64).to_u32()
-            attributes: row_attrs(er, 3u64, 4u64)
+            attributes: row_attrs(er, 3u64, 4u64)?
         })
     }
 
     let lk_sql = "select case when l.linked_trace_id is null then null else replace(l.linked_trace_id::varchar, '-', '') end, case when l.linked_span_id is null then null else lower(lpad(hex(l.linked_span_id), 16, '0')) end, coalesce(l.trace_state, ''), coalesce(l.dropped_attributes_count, 0), coalesce(l.flags, 0), ${pv_meta_sql("l.attributes")}, ${pv_val_sql("l.attributes")}, coalesce(l.ordinal, 0) from (select unnest(links) as l from spans where trace_id = '${tid_uuid}'::uuid and span_id = ${sid_u64}::ubigint) t order by coalesce(l.ordinal, 0) asc"
-    let lk_rows = sql_query_all(lk_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let lk_rows = sql_query_complete(lk_sql)?
     let links: Vec<cli_views.OtlpLinkRecord> = Vec.with_capacity<cli_views.OtlpLinkRecord>(lk_rows.len())
     for i in 0u64..lk_rows.len() {
         let lr = lk_rows[i].view_of()
@@ -1603,7 +1976,7 @@ priv fn load_span_detail_for(
             trace_state: row_str(lr, 2u64)
             dropped_attributes_count: row_u64(lr, 3u64).to_u32()
             flags: row_u64(lr, 4u64).to_u32()
-            attributes: row_attrs(lr, 5u64, 6u64)
+            attributes: row_attrs(lr, 5u64, 6u64)?
         })
     }
 
@@ -1624,14 +1997,14 @@ priv fn load_span_detail_for(
         dropped_links_count: row_u64(r, 11u64).to_u32()
         status_code: row_i64(r, 12u64).to_i32()
         status_message: row_str(r, 13u64)
-        attributes: row_attrs(r, 14u64, 15u64)
+        attributes: row_attrs(r, 14u64, 15u64)?
         events: move events
         links: move links
         resource: cli_views.OtlpResourceRecord {
             id: row_str(r, 16u64)
             schema_url: row_str(r, 17u64)
             dropped_attributes_count: row_u64(r, 18u64).to_u32()
-            attributes: row_attrs(r, 19u64, 20u64)
+            attributes: row_attrs(r, 19u64, 20u64)?
         }
         scope: cli_views.OtlpScopeRecord {
             id: row_str(r, 21u64)
@@ -1639,7 +2012,7 @@ priv fn load_span_detail_for(
             version: row_str(r, 23u64)
             schema_url: row_str(r, 24u64)
             dropped_attributes_count: row_u64(r, 25u64).to_u32()
-            attributes: row_attrs(r, 26u64, 27u64)
+            attributes: row_attrs(r, 26u64, 27u64)?
         }
     }
     .Some((move span_view, move logs))
@@ -1679,12 +2052,10 @@ priv fn load_span_command_view(
     }
 
     let sum_sql = "select replace(trace_id::varchar, '-', ''), lower(lpad(hex(span_id), 16, '0')), case when parent_span_id is null then null else lower(lpad(hex(parent_span_id), 16, '0')) end, coalesce(service_name, ''), coalesce(name, ''), coalesce(start_time, 0), coalesce(end_time, 0) from spans where span_id = ${sid_u64}::ubigint order by start_time desc, trace_id asc"
-    let rows = sql_query_all(sum_sql, limit + 1u64)?
-    let truncated = rows.len() > limit
-    let take = if truncated { limit } else { rows.len() }
-    let summaries: Vec<cli_views.SpanSummaryRow> = Vec.with_capacity<cli_views.SpanSummaryRow>(take)
-    for i in 0u64..take {
-        let r = rows[i].view_of()
+    let sum_res = sql_query_bounded(sum_sql, limit)?
+    let summaries: Vec<cli_views.SpanSummaryRow> = Vec.with_capacity<cli_views.SpanSummaryRow>(sum_res.rows.len())
+    for i in 0u64..sum_res.rows.len() {
+        let r = sum_res.rows[i].view_of()
         let st = row_u64(r, 5u64)
         let en = row_u64(r, 6u64)
         summaries.push(cli_views.SpanSummaryRow {
@@ -1701,7 +2072,7 @@ priv fn load_span_command_view(
         span_id: sid.hex()
         match_count: match_count
         summaries: move summaries
-        truncated: truncated
+        truncated: sum_res.truncated
     }
 }
 
@@ -1720,10 +2091,7 @@ priv fn run_span_cmd(args: [str]) -> (u8, str, str) needs {
                 // handled
             } else if k == "--limit" {
                 let raw = take_flag_str(args, mut i, "--limit", iv)?
-                limit = parse_u64_strict(raw, "--limit")?
-                if limit == 0u64 {
-                    fail cli_err("--limit must be greater than zero")
-                }
+                limit = parse_cli_limit(raw)?
             } else if k.starts_with("-") {
                 fail cli_err("unknown flag for span: ${k}")
             } else {
@@ -1840,9 +2208,8 @@ priv fn load_stats_view() -> cli_views.StatsView needs { ReadSql } fails { CliEr
         1u64
     )?
 
-    let rej_rows = sql_query_all(
+    let rej_rows = sql_query_complete(
         "select signal, kind, occurrences, first_seen, last_seen, array_to_string(list_transform(samples, lambda s: coalesce(s.\"traceID\", '') || ':' || coalesce(s.\"spanID\", '')), '|') from ingest_rejections order by last_seen desc"
-        500u64
     )?
     let rejections: Vec<cli_views.StatsRejectionRow> = Vec.with_capacity<cli_views.StatsRejectionRow>(rej_rows.len())
     for i in 0u64..rej_rows.len() {
@@ -2055,18 +2422,16 @@ priv fn load_services_view(
     limit: u64
 ) -> cli_views.ServicesView needs { ReadSql } fails { CliError } {
     let sql = build_services_rows_sql(win.start_ns(), win.end_ns(), .None)
-    let rows = sql_query_all(sql, limit + 1u64)?
-    let truncated = rows.len() > limit
-    let take = if truncated { limit } else { rows.len() }
-    let services: Vec<cli_views.ServiceSummaryView> = Vec.with_capacity<cli_views.ServiceSummaryView>(take)
-    for i in 0u64..take {
-        services.push(parse_service_summary_row(rows[i].view_of()))
+    let res = sql_query_bounded(sql, limit)?
+    let services: Vec<cli_views.ServiceSummaryView> = Vec.with_capacity<cli_views.ServiceSummaryView>(res.rows.len())
+    for i in 0u64..res.rows.len() {
+        services.push(parse_service_summary_row(res.rows[i].view_of()))
     }
     cli_views.ServicesView {
         start_time_ns: win.start_ns()
         end_time_ns: win.end_ns()
         services: move services
-        truncated: truncated
+        truncated: res.truncated
     }
 }
 
@@ -2076,31 +2441,42 @@ priv fn load_service_connections_view(
     limit: u64
     offset: u64
     all_time: bool
-) -> cli_views.ServiceConnectionsView needs { ReadSql } fails { CliError } {
+) -> cli_views.ServiceConnectionsView needs { ReadSql, std.sys.Random } fails { CliError } {
     let sp_time = time_cond_sql("s.start_time", win.start_ns(), win.end_ns())
     let id_lit = sql_quote_str(service_ref.as_str().to_owned())
-    let edges_sql = "with selected_spans as (select s.trace_id, s.span_id, s.parent_span_id, s.status_code, sr.service_ref as identity from spans s join search_service_resources sr on sr.resource_id = s.resource.id where ${sp_time}), connections as (select p.identity as source, c.identity as target, c.trace_id, c.status_code from selected_spans c join selected_spans p on p.trace_id = c.trace_id and p.span_id = c.parent_span_id where p.identity <> c.identity) select source, target, count(*)::ubigint as span_count, count(distinct trace_id)::ubigint as trace_count, count(*) filter (where status_code = 2)::ubigint as error_count from connections where source = ${id_lit} or target = ${id_lit} group by source, target order by source asc, target asc limit ${limit + 1u64} offset ${offset}"
-    let erows = sql_query_all(edges_sql, limit + 1u64)?
-    let truncated = erows.len() > limit
-    let take = if truncated { limit } else { erows.len() }
+    let fetch_lim = cli_views.sat_add_one_u64(limit)
+    let edges_sql = "with selected_spans as (select s.trace_id, s.span_id, s.parent_span_id, s.status_code, sr.service_ref as identity from spans s join search_service_resources sr on sr.resource_id = s.resource.id where ${sp_time}), connections as (select p.identity as source, c.identity as target, c.trace_id, c.status_code from selected_spans c join selected_spans p on p.trace_id = c.trace_id and p.span_id = c.parent_span_id where p.identity <> c.identity) select source, target, count(*)::ubigint as span_count, count(distinct trace_id)::ubigint as trace_count, count(*) filter (where status_code = 2)::ubigint as error_count from connections where source = ${id_lit} or target = ${id_lit} group by source, target order by source asc, target asc limit ${fetch_lim} offset ${offset}"
+    let eres = sql_query_bounded(edges_sql, limit)?
+    let erows = move eres.rows
+    let truncated = eres.truncated
+    let take = erows.len()
 
+    let sip_key = cli_sip_key()
+    let needed_seen = std.SecureMap.with_key<str, bool>(sip_key)
     let needed_refs: Vec<str> = []
     for i in 0u64..take {
         let r = erows[i].view_of()
         let src = row_str(r, 0u64)
         let dst = row_str(r, 1u64)
-        let has_src = for k in 0u64..needed_refs.len() { if needed_refs[k] == src { break true } } else { false }
-        if !has_src { needed_refs.push(move src) }
-        let has_dst = for k in 0u64..needed_refs.len() { if needed_refs[k] == dst { break true } } else { false }
-        if !has_dst { needed_refs.push(move dst) }
+        if !needed_seen.contains(src) {
+            needed_seen.insert(src.clone(), true)
+            needed_refs.push(move src)
+        }
+        if !needed_seen.contains(dst) {
+            needed_seen.insert(dst.clone(), true)
+            needed_refs.push(move dst)
+        }
     }
 
+    let summary_idx = std.SecureMap.with_key<str, u64>(sip_key)
     let summaries: Vec<cli_views.ServiceSummaryView> = []
     if !needed_refs.is_empty() {
         let sum_sql = build_services_rows_sql(win.start_ns(), win.end_ns(), .Some(needed_refs.clone()))
-        let srows = sql_query_all(sum_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+        let srows = sql_query_complete(sum_sql)?
         for i in 0u64..srows.len() {
-            summaries.push(parse_service_summary_row(srows[i].view_of()))
+            let sv = parse_service_summary_row(srows[i].view_of())
+            summary_idx.insert(sv.service_identity.clone(), summaries.len())
+            summaries.push(move sv)
         }
     }
 
@@ -2109,20 +2485,10 @@ priv fn load_service_connections_view(
         let r = erows[i].view_of()
         let src_id = row_str(r, 0u64)
         let dst_id = row_str(r, 1u64)
-        let src_opt: Option<cli_views.ServiceSummaryView> = .None
-        let dst_opt: Option<cli_views.ServiceSummaryView> = .None
-        for k in 0u64..summaries.len() {
-            if summaries[k].service_identity == src_id {
-                src_opt = .Some(summaries[k].clone())
-            }
-            if summaries[k].service_identity == dst_id {
-                dst_opt = .Some(summaries[k].clone())
-            }
-        }
-        if src_opt is .Some(src_v) && dst_opt is .Some(dst_v) {
+        if summary_idx.get_cloned(src_id) is .Some(si) && summary_idx.get_cloned(dst_id) is .Some(di) {
             edges.push(cli_views.ServiceConnectionEdgeView {
-                source: move src_v
-                target: move dst_v
+                source: summaries[si].clone()
+                target: summaries[di].clone()
                 span_count: row_u64(r, 2u64)
                 trace_count: row_u64(r, 3u64)
                 error_span_count: row_u64(r, 4u64)
@@ -2160,10 +2526,7 @@ priv fn run_services_cmd(args: [str]) -> (u8, str, str) needs {
                 // handled
             } else if k == "--limit" {
                 let raw = take_flag_str(args, mut i, "--limit", iv)?
-                limit = parse_u64_strict(raw, "--limit")?
-                if limit == 0u64 {
-                    fail cli_err("--limit must be greater than zero")
-                }
+                limit = parse_cli_limit(raw)?
             } else if k == "--offset" {
                 let raw = take_flag_str(args, mut i, "--offset", iv)?
                 offset = parse_u64_strict(raw, "--offset")?
@@ -2282,7 +2645,7 @@ priv fn build_attr_location_sql(
     loc: cli_views.AttrLocation
     win: cli_views.TimeWindow
     service_opt: Option<str>
-    keys_only: bool
+    target_key_opt: Option<str>
 ) -> str {
     let st = win.start_ns()
     let en = win.end_ns()
@@ -2335,10 +2698,14 @@ priv fn build_attr_location_sql(
         }
     }
 
-    if keys_only {
-        "select distinct ${pv_meta_sql(attr_expr)} as pm, ${pv_val_sql(attr_expr)} as pv from ${from_sql} where ${where_sql} and (${attr_expr}) is not null"
-    } else {
-        "select ${rec_id_expr} as rec_id, ${pv_meta_sql(attr_expr)} as pm, ${pv_val_sql(attr_expr)} as pv from ${from_sql} where ${where_sql} and (${attr_expr}) is not null"
+    match target_key_opt {
+        .None => {
+            "select distinct ${pv_meta_sql(attr_expr)} as pm, ${pv_val_sql(attr_expr)} as pv from ${from_sql} where ${where_sql} and (${attr_expr}) is not null"
+        }
+        .Some(tkey) => {
+            let key_lit = sql_quote_str(tkey)
+            "select ${rec_id_expr} as rec_id, ${pv_meta_sql(attr_expr)} as pm, ${pv_val_sql(attr_expr)} as pv from ${from_sql} where ${where_sql} and (${attr_expr}) is not null and variant_type(${attr_expr}) = 'OBJECT' and list_contains(variant_keys(${attr_expr}), ${key_lit})"
+        }
     }
 }
 
@@ -2368,32 +2735,31 @@ priv fn load_attr_keys_view(
     service_opt: Option<str>
     win: cli_views.TimeWindow
     limit: u64
-) -> cli_views.AttrKeysView needs { ReadSql } fails { CliError } {
+) -> cli_views.AttrKeysView needs { ReadSql, std.sys.Random } fails { CliError } {
     let locs = attr_owner_locations(sig_opt, owner_opt)
+    let sip_key = cli_sip_key()
+    let entry_idx = std.SecureMap.with_key<str, u64>(sip_key)
     let entries: Vec<cli_views.AttrKeyEntry> = []
     for li in 0u64..locs.len() {
         let loc = locs[li]
-        let sql = build_attr_location_sql(loc, win, service_opt, true)
-        let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+        let sql = build_attr_location_sql(loc, win, service_opt, .None)
+        let rows = sql_query_complete(sql)?
         for ri in 0u64..rows.len() {
-            let attrs = row_attrs(rows[ri].view_of(), 0u64, 1u64)
+            let attrs = row_attrs(rows[ri].view_of(), 0u64, 1u64)?
             for ai in 0u64..attrs.len() {
                 let k = attrs[ai].key
                 let kind = attrs[ai].value.kind_label()
-                let found: Option<u64> = .None
-                for ei in 0u64..entries.len() {
-                    if entries[ei].key == k && entries[ei].kind == kind {
-                        found = .Some(ei)
-                        break
-                    }
-                }
-                match found {
+                let map_key = "${kind}\x00${k}"
+                match entry_idx.get_cloned(map_key) {
                     .Some(ei) => push_unique_location(mut entries[ei].found_on, loc)
-                    .None => entries.push(cli_views.AttrKeyEntry {
-                        key: k.clone()
-                        kind: move kind
-                        found_on: [loc.clone()]
-                    })
+                    .None => {
+                        entry_idx.insert(move map_key, entries.len())
+                        entries.push(cli_views.AttrKeyEntry {
+                            key: k.clone()
+                            kind: move kind
+                            found_on: [loc.clone()]
+                        })
+                    }
                 }
             }
         }
@@ -2402,8 +2768,8 @@ priv fn load_attr_keys_view(
         entries.sort_by(cmp_attr_key_entry)
     }
     let truncated = entries.len() > limit
-    let out: Vec<cli_views.AttrKeyEntry> = Vec.with_capacity<cli_views.AttrKeyEntry>(if truncated { limit } else { entries.len() })
     let take = if truncated { limit } else { entries.len() }
+    let out: Vec<cli_views.AttrKeyEntry> = Vec.with_capacity<cli_views.AttrKeyEntry>(take)
     for i in 0u64..take {
         out.push(entries[i].clone())
     }
@@ -2418,12 +2784,13 @@ priv struct AttrValAcc {
     kind: str
     value: cli_views.OtelValue
     found_on: Vec<cli_views.AttrLocation>
-    record_ids: Vec<str>
+    rec_seen: std.SecureMap<str, bool>
+    rec_count: u64
 }
 
 priv fn cmp_attr_val_acc(a: AttrValAcc, b: AttrValAcc) -> std.Ordering {
-    if a.record_ids.len() > b.record_ids.len() { return .Less }
-    if a.record_ids.len() < b.record_ids.len() { return .Greater }
+    if a.rec_count > b.rec_count { return .Less }
+    if a.rec_count < b.rec_count { return .Greater }
     let kc = std.Ord.cmp(a.kind, b.kind)
     if kc != .Equal { return kc }
     std.Ord.cmp(a.identity, b.identity)
@@ -2436,58 +2803,50 @@ priv fn load_attr_values_view(
     service_opt: Option<str>
     win: cli_views.TimeWindow
     limit: u64
-) -> cli_views.AttrValuesView needs { ReadSql } fails { CliError } {
+) -> cli_views.AttrValuesView needs { ReadSql, std.sys.Random } fails { CliError } {
     let locs = attr_owner_locations(sig_opt, owner_opt)
+    let sip_key = cli_sip_key()
+    let acc_idx = std.SecureMap.with_key<str, u64>(sip_key)
     let accs: Vec<AttrValAcc> = []
-    let all_rec_ids: Vec<str> = []
+    let all_rec_seen = std.SecureMap.with_key<str, bool>(sip_key)
+    let denom: u64 = 0u64
 
     for li in 0u64..locs.len() {
         let loc = locs[li]
-        let sql = build_attr_location_sql(loc, win, service_opt, false)
-        let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+        let sql = build_attr_location_sql(loc, win, service_opt, .Some(target_key.clone()))
+        let rows = sql_query_complete(sql)?
         for ri in 0u64..rows.len() {
             let r = rows[ri].view_of()
             let rec_id = row_str(r, 0u64)
-            let attrs = row_attrs(r, 1u64, 2u64)
+            let attrs = row_attrs(r, 1u64, 2u64)?
             for ai in 0u64..attrs.len() {
                 if attrs[ai].key != target_key { continue }
                 let val = attrs[ai].value
                 let ident = cli_views.format_tagged_value_json(val)
                 let kind = val.kind_label()
-                let seen_rec_global = for k in 0u64..all_rec_ids.len() {
-                    if all_rec_ids[k] == rec_id { break true }
-                } else {
-                    false
+                if !all_rec_seen.contains(rec_id) {
+                    all_rec_seen.insert(rec_id.clone(), true)
+                    denom += 1u64
                 }
-                if !seen_rec_global {
-                    all_rec_ids.push(rec_id.clone())
-                }
-                let found: Option<u64> = .None
-                for ei in 0u64..accs.len() {
-                    if accs[ei].identity == ident {
-                        found = .Some(ei)
-                        break
-                    }
-                }
-                match found {
+                match acc_idx.get_cloned(ident) {
                     .Some(ei) => {
                         push_unique_location(mut accs[ei].found_on, loc)
-                        let seen_rec = for k in 0u64..accs[ei].record_ids.len() {
-                            if accs[ei].record_ids[k] == rec_id { break true }
-                        } else {
-                            false
-                        }
-                        if !seen_rec {
-                            accs[ei].record_ids.push(rec_id.clone())
+                        if !accs[ei].rec_seen.contains(rec_id) {
+                            accs[ei].rec_seen.insert(rec_id.clone(), true)
+                            accs[ei].rec_count += 1u64
                         }
                     }
                     .None => {
+                        let rmap = std.SecureMap.with_key<str, bool>(sip_key)
+                        rmap.insert(rec_id.clone(), true)
+                        acc_idx.insert(ident.clone(), accs.len())
                         accs.push(AttrValAcc {
                             identity: move ident
                             kind: move kind
                             value: val.clone()
                             found_on: [loc.clone()]
-                            record_ids: [rec_id.clone()]
+                            rec_seen: move rmap
+                            rec_count: 1u64
                         })
                     }
                 }
@@ -2498,13 +2857,12 @@ priv fn load_attr_values_view(
     if accs.len() > 1u64 {
         accs.sort_by(cmp_attr_val_acc)
     }
-    let denom = all_rec_ids.len()
     let truncated = accs.len() > limit
     let take = if truncated { limit } else { accs.len() }
     let out: Vec<cli_views.AttrValueEntry> = Vec.with_capacity<cli_views.AttrValueEntry>(take)
     for i in 0u64..take {
         let a = accs[i]
-        let cnt = a.record_ids.len()
+        let cnt = a.rec_count
         let freq = if denom == 0u64 { 0.0 } else { cnt.to_f64() / denom.to_f64() }
         out.push(cli_views.AttrValueEntry {
             value: a.value.clone()
@@ -2548,10 +2906,7 @@ priv fn run_attributes_cmd(args: [str]) -> (u8, str, str) needs {
                 service_opt = .Some(take_flag_str(args, mut i, "--service", iv)?)
             } else if k == "--limit" {
                 let raw = take_flag_str(args, mut i, "--limit", iv)?
-                limit = parse_u64_strict(raw, "--limit")?
-                if limit == 0u64 {
-                    fail cli_err("--limit must be greater than zero")
-                }
+                limit = parse_cli_limit(raw)?
             } else if k.starts_with("-") {
                 fail cli_err("unknown flag for attributes: ${k}")
             } else {
@@ -2635,53 +2990,76 @@ priv fn run_attributes_cmd(args: [str]) -> (u8, str, str) needs {
 priv fn load_otlp_spans(
     tid: cli_views.NormalizedTraceId
     sid_opt: Option<cli_views.NormalizedSpanId>
-) -> Vec<cli_views.OtlpSpanRecord> needs { ReadSql } fails { CliError } {
+) -> Vec<cli_views.OtlpSpanRecord> needs { ReadSql, std.sys.Random } fails { CliError } {
     let tid_uuid = tid.uuid()
     let span_pred = match sid_opt {
         .Some(sid) => "trace_id = '${tid_uuid}'::uuid and span_id = ${sid.u64()}::ubigint"
         .None => "trace_id = '${tid_uuid}'::uuid"
     }
     let sql = "select replace(trace_id::varchar, '-', ''), lower(lpad(hex(span_id), 16, '0')), case when parent_span_id is null then null else lower(lpad(hex(parent_span_id), 16, '0')) end, coalesce(trace_state, ''), coalesce(name, ''), coalesce(kind, 0), coalesce(start_time, 0), coalesce(end_time, 0), coalesce(dropped_attributes_count, 0), coalesce(dropped_events_count, 0), coalesce(dropped_links_count, 0), coalesce(status_code, 0), coalesce(status_message, ''), coalesce(flags, 0), ${pv_meta_sql("attributes")}, ${pv_val_sql("attributes")}, coalesce(resource.id::varchar, ''), coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0), ${pv_meta_sql("resource.attributes")}, ${pv_val_sql("resource.attributes")}, coalesce(scope.id::varchar, ''), coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0), ${pv_meta_sql("scope.attributes")}, ${pv_val_sql("scope.attributes")} from spans where ${span_pred} order by start_time asc, span_id asc"
-    let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rows = sql_query_complete(sql)?
     if rows.is_empty() {
         return []
     }
 
+    let sip_key = cli_sip_key()
     let ev_sql = "select lower(lpad(hex(span_id), 16, '0')), coalesce(e.timestamp, 0), coalesce(e.name, ''), coalesce(e.dropped_attributes_count, 0), ${pv_meta_sql("e.attributes")}, ${pv_val_sql("e.attributes")}, coalesce(e.ordinal, 0) from (select span_id, unnest(events) as e from spans where ${span_pred}) t order by span_id asc, coalesce(e.ordinal, 0) asc"
-    let ev_rows = sql_query_all(ev_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let ev_rows = sql_query_complete(ev_sql)?
+    let ev_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    let ev_groups: Vec<Vec<cli_views.OtlpEventRecord>> = []
+    for ei in 0u64..ev_rows.len() {
+        let er = ev_rows[ei].view_of()
+        let sid_k = row_str(er, 0u64)
+        let ev_rec = cli_views.OtlpEventRecord {
+            timestamp_ns: row_u64(er, 1u64)
+            name: row_str(er, 2u64)
+            dropped_attributes_count: row_u64(er, 3u64).to_u32()
+            attributes: row_attrs(er, 4u64, 5u64)?
+        }
+        match ev_idx.get_cloned(sid_k) {
+            .Some(gi) => ev_groups[gi].push(move ev_rec)
+            .None => {
+                ev_idx.insert(move sid_k, ev_groups.len())
+                ev_groups.push([move ev_rec])
+            }
+        }
+    }
 
     let lk_sql = "select lower(lpad(hex(span_id), 16, '0')), case when l.linked_trace_id is null then null else replace(l.linked_trace_id::varchar, '-', '') end, case when l.linked_span_id is null then null else lower(lpad(hex(l.linked_span_id), 16, '0')) end, coalesce(l.trace_state, ''), coalesce(l.dropped_attributes_count, 0), coalesce(l.flags, 0), ${pv_meta_sql("l.attributes")}, ${pv_val_sql("l.attributes")}, coalesce(l.ordinal, 0) from (select span_id, unnest(links) as l from spans where ${span_pred}) t order by span_id asc, coalesce(l.ordinal, 0) asc"
-    let lk_rows = sql_query_all(lk_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let lk_rows = sql_query_complete(lk_sql)?
+    let lk_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    let lk_groups: Vec<Vec<cli_views.OtlpLinkRecord>> = []
+    for li in 0u64..lk_rows.len() {
+        let lr = lk_rows[li].view_of()
+        let sid_k = row_str(lr, 0u64)
+        let lk_rec = cli_views.OtlpLinkRecord {
+            trace_id_hex: row_opt_str(lr, 1u64)
+            span_id_hex: row_opt_str(lr, 2u64)
+            trace_state: row_str(lr, 3u64)
+            dropped_attributes_count: row_u64(lr, 4u64).to_u32()
+            flags: row_u64(lr, 5u64).to_u32()
+            attributes: row_attrs(lr, 6u64, 7u64)?
+        }
+        match lk_idx.get_cloned(sid_k) {
+            .Some(gi) => lk_groups[gi].push(move lk_rec)
+            .None => {
+                lk_idx.insert(move sid_k, lk_groups.len())
+                lk_groups.push([move lk_rec])
+            }
+        }
+    }
 
     let out: Vec<cli_views.OtlpSpanRecord> = Vec.with_capacity<cli_views.OtlpSpanRecord>(rows.len())
     for i in 0u64..rows.len() {
         let r = rows[i].view_of()
         let sid_hex = row_str(r, 1u64)
-        let evs: Vec<cli_views.OtlpEventRecord> = []
-        for ei in 0u64..ev_rows.len() {
-            let er = ev_rows[ei].view_of()
-            if row_str(er, 0u64) == sid_hex {
-                evs.push(cli_views.OtlpEventRecord {
-                    timestamp_ns: row_u64(er, 1u64)
-                    name: row_str(er, 2u64)
-                    dropped_attributes_count: row_u64(er, 3u64).to_u32()
-                    attributes: row_attrs(er, 4u64, 5u64)
-                })
-            }
+        let evs: Vec<cli_views.OtlpEventRecord> = match ev_idx.get_cloned(sid_hex) {
+            .Some(gi) => ev_groups[gi].clone()
+            .None => []
         }
-        let lks: Vec<cli_views.OtlpLinkRecord> = []
-        for li in 0u64..lk_rows.len() {
-            let lr = lk_rows[li].view_of()
-            if row_str(lr, 0u64) == sid_hex {
-                lks.push(cli_views.OtlpLinkRecord {
-                    trace_id_hex: row_opt_str(lr, 1u64)
-                    span_id_hex: row_opt_str(lr, 2u64)
-                    trace_state: row_str(lr, 3u64)
-                    dropped_attributes_count: row_u64(lr, 4u64).to_u32()
-                    flags: row_u64(lr, 5u64).to_u32()
-                    attributes: row_attrs(lr, 6u64, 7u64)
-                })
-            }
+        let lks: Vec<cli_views.OtlpLinkRecord> = match lk_idx.get_cloned(sid_hex) {
+            .Some(gi) => lk_groups[gi].clone()
+            .None => []
         }
         out.push(cli_views.OtlpSpanRecord {
             trace_id_hex: row_str(r, 0u64)
@@ -2698,14 +3076,14 @@ priv fn load_otlp_spans(
             status_code: row_i64(r, 11u64).to_i32()
             status_message: row_str(r, 12u64)
             flags: row_u64(r, 13u64).to_u32()
-            attributes: row_attrs(r, 14u64, 15u64)
+            attributes: row_attrs(r, 14u64, 15u64)?
             events: move evs
             links: move lks
             resource: cli_views.OtlpResourceRecord {
                 id: row_str(r, 16u64)
                 schema_url: row_str(r, 17u64)
                 dropped_attributes_count: row_u64(r, 18u64).to_u32()
-                attributes: row_attrs(r, 19u64, 20u64)
+                attributes: row_attrs(r, 19u64, 20u64)?
             }
             scope: cli_views.OtlpScopeRecord {
                 id: row_str(r, 21u64)
@@ -2713,7 +3091,7 @@ priv fn load_otlp_spans(
                 version: row_str(r, 23u64)
                 schema_url: row_str(r, 24u64)
                 dropped_attributes_count: row_u64(r, 25u64).to_u32()
-                attributes: row_attrs(r, 26u64, 27u64)
+                attributes: row_attrs(r, 26u64, 27u64)?
             }
         })
     }
@@ -2725,7 +3103,7 @@ priv fn load_exemplars_for_metric(
     datapoint_filter_sql: str
 ) -> Vec<(str, cli_views.OtlpExemplarRecord)> needs { ReadSql } fails { CliError } {
     let sql = "select metric_datapoint_id::varchar, coalesce(timestamp, 0), int_value, ${double_bits_hex_sql("double_value")}, case when trace_id is null then null else replace(trace_id::varchar, '-', '') end, case when span_id is null then null else lower(lpad(hex(span_id), 16, '0')) end, ${pv_meta_sql("attributes")}, ${pv_val_sql("attributes")}, exemplar_ordinal from exemplars where metric_id = '${metric_uuid}'::uuid ${datapoint_filter_sql} order by metric_datapoint_id asc, exemplar_ordinal asc"
-    let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rows = sql_query_complete(sql)?
     let out: Vec<(str, cli_views.OtlpExemplarRecord)> = Vec.with_capacity<(str, cli_views.OtlpExemplarRecord)>(rows.len())
     for i in 0u64..rows.len() {
         let r = rows[i].view_of()
@@ -2743,7 +3121,7 @@ priv fn load_exemplars_for_metric(
                 value: val
                 trace_id_hex: row_opt_str(r, 4u64)
                 span_id_hex: row_opt_str(r, 5u64)
-                filtered_attributes: row_attrs(r, 6u64, 7u64)
+                filtered_attributes: row_attrs(r, 6u64, 7u64)?
             }
         ))
     }
@@ -2754,7 +3132,8 @@ priv fn load_otlp_metric_datapoints(
     metric_uuid: str
     series_opt: Option<cli_views.DetailRef>
     dp_opt: Option<cli_views.DetailRef>
-) -> Vec<cli_views.OtlpMetricDatapointRecord> needs { ReadSql } fails { CliError } {
+    win_opt: Option<cli_views.TimeWindow>
+) -> Vec<cli_views.OtlpMetricDatapointRecord> needs { ReadSql, std.sys.Random } fails { CliError } {
     let extra = std.bytes.Bytes.new()
     if series_opt is .Some(sr) {
         extra.push_str(" and series_id = '${sr.uuid()}'::uuid")
@@ -2762,15 +3141,33 @@ priv fn load_otlp_metric_datapoints(
     if dp_opt is .Some(dr) {
         extra.push_str(" and id = '${dr.uuid()}'::uuid")
     }
+    if win_opt is .Some(win) {
+        let tc = time_cond_sql("timestamp", win.start_ns(), win.end_ns())
+        extra.push_str(" and (${tc})")
+    }
     let extra_sql = extra.into_str_lossy()
     let ex_filter = match dp_opt {
         .Some(dr) => "and metric_datapoint_id = '${dr.uuid()}'::uuid"
         .None => ""
     }
     let ex_pairs = load_exemplars_for_metric(metric_uuid, ex_filter)?
+    let sip_key = cli_sip_key()
+    let ex_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    let ex_groups: Vec<Vec<cli_views.OtlpExemplarRecord>> = []
+    for ei in 0u64..ex_pairs.len() {
+        let dp_k = ex_pairs[ei].0
+        let ex_rec = ex_pairs[ei].1.clone()
+        match ex_idx.get_cloned(dp_k) {
+            .Some(gi) => ex_groups[gi].push(move ex_rec)
+            .None => {
+                ex_idx.insert(dp_k.clone(), ex_groups.len())
+                ex_groups.push([move ex_rec])
+            }
+        }
+    }
 
     let sql = "select id::varchar, record_id::varchar, coalesce(timestamp, 0), coalesce(start_time, 0), coalesce(flags, 0), coalesce(value_type, ''), int_value, ${double_bits_hex_sql("double_value")}, coalesce(count, 0), ${double_bits_hex_sql("sum")}, ${double_bits_hex_sql("min")}, ${double_bits_hex_sql("max")}, coalesce(array_to_string(list_transform(bucket_counts, lambda x: cast(x as varchar)), ','), ''), coalesce(array_to_string(list_transform(explicit_bounds, lambda x: lower(hex(cast(x as double)::bit::blob))), ','), ''), coalesce(scale, 0), coalesce(zero_count, 0), ${double_bits_hex_sql("coalesce(zero_threshold, 0.0)")}, coalesce(positive_bucket_offset, 0), coalesce(array_to_string(list_transform(positive_bucket_counts, lambda x: cast(x as varchar)), ','), ''), coalesce(negative_bucket_offset, 0), coalesce(array_to_string(list_transform(negative_bucket_counts, lambda x: cast(x as varchar)), ','), ''), ${pv_meta_sql("attributes")}, ${pv_val_sql("attributes")} from metric_points where metric_id = '${metric_uuid}'::uuid ${extra_sql} order by timestamp asc, id asc"
-    let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rows = sql_query_complete(sql)?
     let out: Vec<cli_views.OtlpMetricDatapointRecord> = Vec.with_capacity<cli_views.OtlpMetricDatapointRecord>(rows.len())
     for i in 0u64..rows.len() {
         let r = rows[i].view_of()
@@ -2787,11 +3184,9 @@ priv fn load_otlp_metric_datapoints(
         } else {
             .Empty
         }
-        let exs: Vec<cli_views.OtlpExemplarRecord> = []
-        for ei in 0u64..ex_pairs.len() {
-            if ex_pairs[ei].0 == dp_id {
-                exs.push(ex_pairs[ei].1.clone())
-            }
+        let exs: Vec<cli_views.OtlpExemplarRecord> = match ex_idx.get_cloned(dp_id) {
+            .Some(gi) => ex_groups[gi].clone()
+            .None => []
         }
         out.push(cli_views.OtlpMetricDatapointRecord {
             id: move dp_id
@@ -2813,7 +3208,7 @@ priv fn load_otlp_metric_datapoints(
             positive_counts: row_u64_csv(r, 18u64)
             negative_offset: row_i64(r, 19u64).to_i32()
             negative_counts: row_u64_csv(r, 20u64)
-            attributes: row_attrs(r, 21u64, 22u64)
+            attributes: row_attrs(r, 21u64, 22u64)?
             exemplars: move exs
         })
     }
@@ -2825,13 +3220,17 @@ priv fn load_otlp_metric_records(
     series_opt: Option<cli_views.DetailRef>
     dp_opt: Option<cli_views.DetailRef>
     include_datapoints: bool
-) -> Vec<cli_views.OtlpMetricRecord> needs { ReadSql } fails { CliError } {
+) -> Vec<cli_views.OtlpMetricRecord> needs { ReadSql, std.sys.Random } fails { CliError } {
     let m_uuid = mref.uuid()
     let dps: Vec<cli_views.OtlpMetricDatapointRecord> = if include_datapoints {
-        load_otlp_metric_datapoints(m_uuid, series_opt, dp_opt)?
+        load_otlp_metric_datapoints(m_uuid, series_opt, dp_opt, .None)?
     } else {
         []
     }
+
+    let sip_key = cli_sip_key()
+    let dp_by_rec_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    let dp_by_rec_groups: Vec<Vec<cli_views.OtlpMetricDatapointRecord>> = []
 
     let rec_sql = if !include_datapoints {
         "select record_id::varchar, name, coalesce(description, ''), coalesce(unit, ''), metric_type, aggregation_temporality, is_monotonic, ${pv_meta_sql("metadata")}, ${pv_val_sql("metadata")}, coalesce(resource.id::varchar, ''), coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0), ${pv_meta_sql("resource.attributes")}, ${pv_val_sql("resource.attributes")}, coalesce(scope.id::varchar, ''), coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0), ${pv_meta_sql("scope.attributes")}, ${pv_val_sql("scope.attributes")} from metric_records where id = '${m_uuid}'::uuid order by received_order desc limit 1"
@@ -2842,32 +3241,36 @@ priv fn load_otlp_metric_records(
         "select record_id::varchar, name, coalesce(description, ''), coalesce(unit, ''), metric_type, aggregation_temporality, is_monotonic, ${pv_meta_sql("metadata")}, ${pv_val_sql("metadata")}, coalesce(resource.id::varchar, ''), coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0), ${pv_meta_sql("resource.attributes")}, ${pv_val_sql("resource.attributes")}, coalesce(scope.id::varchar, ''), coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0), ${pv_meta_sql("scope.attributes")}, ${pv_val_sql("scope.attributes")} from metric_records where id = '${m_uuid}'::uuid order by received_order desc limit 1"
     } else {
         let rb = std.bytes.Bytes.new()
-        let seen_rids: Vec<str> = []
+        let first_rid = true
         for i in 0u64..dps.len() {
             let rid = dps[i].record_id
-            let dup = for k in 0u64..seen_rids.len() { if seen_rids[k] == rid { break true } } else { false }
-            if !dup {
-                if !seen_rids.is_empty() { rb.push_str(", ") }
-                rb.push_str("'${rid}'::uuid")
-                seen_rids.push(rid.clone())
+            match dp_by_rec_idx.get_cloned(rid) {
+                .Some(gi) => dp_by_rec_groups[gi].push(dps[i].clone())
+                .None => {
+                    if !first_rid { rb.push_str(", ") }
+                    first_rid = false
+                    rb.push_str("'${rid}'::uuid")
+                    dp_by_rec_idx.insert(rid.clone(), dp_by_rec_groups.len())
+                    dp_by_rec_groups.push([dps[i].clone()])
+                }
             }
         }
         let in_list = rb.into_str_lossy()
         "select record_id::varchar, name, coalesce(description, ''), coalesce(unit, ''), metric_type, aggregation_temporality, is_monotonic, ${pv_meta_sql("metadata")}, ${pv_val_sql("metadata")}, coalesce(resource.id::varchar, ''), coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0), ${pv_meta_sql("resource.attributes")}, ${pv_val_sql("resource.attributes")}, coalesce(scope.id::varchar, ''), coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0), ${pv_meta_sql("scope.attributes")}, ${pv_val_sql("scope.attributes")} from metric_records where id = '${m_uuid}'::uuid and record_id in (${in_list}) order by received_order asc, record_id asc"
     }
 
-    let rrows = sql_query_all(rec_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rrows = sql_query_complete(rec_sql)?
     let out: Vec<cli_views.OtlpMetricRecord> = Vec.with_capacity<cli_views.OtlpMetricRecord>(rrows.len())
     for i in 0u64..rrows.len() {
         let r = rrows[i].view_of()
         let rec_id = row_str(r, 0u64)
-        let rec_dps: Vec<cli_views.OtlpMetricDatapointRecord> = []
-        if include_datapoints {
-            for di in 0u64..dps.len() {
-                if dps[di].record_id == rec_id {
-                    rec_dps.push(dps[di].clone())
-                }
+        let rec_dps: Vec<cli_views.OtlpMetricDatapointRecord> = if include_datapoints {
+            match dp_by_rec_idx.get_cloned(rec_id) {
+                .Some(gi) => dp_by_rec_groups[gi].clone()
+                .None => []
             }
+        } else {
+            []
         }
         out.push(cli_views.OtlpMetricRecord {
             record_id: move rec_id
@@ -2877,12 +3280,12 @@ priv fn load_otlp_metric_records(
             metric_type: row_str(r, 4u64)
             aggregation_temporality: row_i64(r, 5u64).to_i32()
             is_monotonic: row_bool(r, 6u64)
-            metadata: row_attrs(r, 7u64, 8u64)
+            metadata: row_attrs(r, 7u64, 8u64)?
             resource: cli_views.OtlpResourceRecord {
                 id: row_str(r, 9u64)
                 schema_url: row_str(r, 10u64)
                 dropped_attributes_count: row_u64(r, 11u64).to_u32()
-                attributes: row_attrs(r, 12u64, 13u64)
+                attributes: row_attrs(r, 12u64, 13u64)?
             }
             scope: cli_views.OtlpScopeRecord {
                 id: row_str(r, 14u64)
@@ -2890,7 +3293,7 @@ priv fn load_otlp_metric_records(
                 version: row_str(r, 16u64)
                 schema_url: row_str(r, 17u64)
                 dropped_attributes_count: row_u64(r, 18u64).to_u32()
-                attributes: row_attrs(r, 19u64, 20u64)
+                attributes: row_attrs(r, 19u64, 20u64)?
             }
             datapoints: move rec_dps
             include_datapoints: include_datapoints
@@ -3116,7 +3519,7 @@ priv fn load_metric_descriptors(
         }
     }
     let sql = "select id::varchar, coalesce(service_name, ''), name, coalesce(description, ''), coalesce(unit, ''), metric_type, aggregation_temporality, is_monotonic, ${pv_meta_sql("metadata")}, ${pv_val_sql("metadata")}, coalesce(resource.id::varchar, ''), coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0), ${pv_meta_sql("resource.attributes")}, ${pv_val_sql("resource.attributes")}, coalesce(scope.id::varchar, ''), coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0), ${pv_meta_sql("scope.attributes")}, ${pv_val_sql("scope.attributes")} from metrics where ${where_sql} order by service_name asc, id asc"
-    let rows = sql_query_all(sql, 200u64)?
+    let rows = sql_query_complete(sql)?
     let out: Vec<LoadedMetricMeta> = Vec.with_capacity<LoadedMetricMeta>(rows.len())
     for i in 0u64..rows.len() {
         let r = rows[i].view_of()
@@ -3129,12 +3532,12 @@ priv fn load_metric_descriptors(
             metric_type: row_str(r, 5u64)
             temporality_code: row_i64(r, 6u64).to_i32()
             is_monotonic: row_bool(r, 7u64)
-            metadata: row_attrs(r, 8u64, 9u64)
+            metadata: row_attrs(r, 8u64, 9u64)?
             resource: cli_views.OtlpResourceRecord {
                 id: row_str(r, 10u64)
                 schema_url: row_str(r, 11u64)
                 dropped_attributes_count: row_u64(r, 12u64).to_u32()
-                attributes: row_attrs(r, 13u64, 14u64)
+                attributes: row_attrs(r, 13u64, 14u64)?
             }
             scope: cli_views.OtlpScopeRecord {
                 id: row_str(r, 15u64)
@@ -3142,7 +3545,7 @@ priv fn load_metric_descriptors(
                 version: row_str(r, 17u64)
                 schema_url: row_str(r, 18u64)
                 dropped_attributes_count: row_u64(r, 19u64).to_u32()
-                attributes: row_attrs(r, 20u64, 21u64)
+                attributes: row_attrs(r, 20u64, 21u64)?
             }
         })
     }
@@ -3155,7 +3558,7 @@ priv fn load_series_catalog_for_metric(
 ) -> Vec<cli_views.MetricSeriesCatalogItem> needs { ReadSql } fails { CliError } {
     let tc = time_cond_sql("d.timestamp", win.start_ns(), win.end_ns())
     let sql = "select d.series_id::varchar, count(*)::ubigint, min(d.timestamp), max(d.timestamp), ${pv_meta_sql("first(d.attributes order by d.timestamp asc, d.id asc)")}, ${pv_val_sql("first(d.attributes order by d.timestamp asc, d.id asc)")} from metric_points d where d.metric_id = '${desc.metric_ref}'::uuid and ${tc} group by d.series_id order by d.series_id asc"
-    let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rows = sql_query_complete(sql)?
     let out: Vec<cli_views.MetricSeriesCatalogItem> = Vec.with_capacity<cli_views.MetricSeriesCatalogItem>(rows.len())
     for i in 0u64..rows.len() {
         let r = rows[i].view_of()
@@ -3165,7 +3568,8 @@ priv fn load_series_catalog_for_metric(
             datapoint_count: row_u64(r, 1u64)
             first_timestamp_ns: row_opt_u64(r, 2u64)
             last_timestamp_ns: row_opt_u64(r, 3u64)
-            attributes: row_attrs(r, 4u64, 5u64)
+            attributes: row_attrs(r, 4u64, 5u64)?
+            resource_attrs: desc.resource.attributes.clone()
         })
     }
     out
@@ -3198,12 +3602,15 @@ priv fn load_metric_points_for_descs(
     descs: [LoadedMetricMeta]
     win: cli_views.TimeWindow
     series_filter_opt: Option<Vec<str>>
-) -> Vec<RawMetricPointRow> needs { ReadSql } fails { CliError } {
+) -> Vec<RawMetricPointRow> needs { ReadSql, std.sys.Random } fails { CliError } {
     if descs.len == 0u64 { return [] }
+    let sip_key = cli_sip_key()
+    let desc_svc = std.SecureMap.with_key<str, str>(sip_key)
     let mb = std.bytes.Bytes.new()
     for i in 0u64..descs.len {
         if i > 0u64 { mb.push_str(", ") }
         mb.push_str("'${descs[i].metric_ref}'::uuid")
+        desc_svc.insert(descs[i].metric_ref.clone(), descs[i].service_name.clone())
     }
     let metric_in = mb.into_str_lossy()
     let series_clause = match series_filter_opt {
@@ -3224,16 +3631,12 @@ priv fn load_metric_points_for_descs(
     }
     let tc = time_cond_sql("timestamp", win.start_ns(), win.end_ns())
     let sql = "select metric_id::varchar, series_id::varchar, id::varchar, coalesce(timestamp, 0), coalesce(start_time, 0), coalesce(value_type, ''), int_value, double_value, coalesce(count, 0), sum, min, max, coalesce(array_to_string(list_transform(bucket_counts, lambda x: cast(x as varchar)), ','), ''), coalesce(array_to_string(list_transform(explicit_bounds, lambda x: lower(hex(cast(x as double)::bit::blob))), ','), ''), coalesce(scale, 0), coalesce(zero_count, 0), coalesce(zero_threshold, 0.0), coalesce(positive_bucket_offset, 0), coalesce(array_to_string(list_transform(positive_bucket_counts, lambda x: cast(x as varchar)), ','), ''), coalesce(negative_bucket_offset, 0), coalesce(array_to_string(list_transform(negative_bucket_counts, lambda x: cast(x as varchar)), ','), '') from metric_points where metric_id in (${metric_in}) and ${tc} ${series_clause} order by series_id asc, timestamp asc, id asc"
-    let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rows = sql_query_complete(sql)?
     let out: Vec<RawMetricPointRow> = Vec.with_capacity<RawMetricPointRow>(rows.len())
     for i in 0u64..rows.len() {
         let r = rows[i].view_of()
         let mref = row_str(r, 0u64)
-        let svc = for d in 0u64..descs.len {
-            if descs[d].metric_ref == mref { break descs[d].service_name.clone() }
-        } else {
-            ""
-        }
+        let svc = desc_svc.get_cloned(mref) ?? ""
         let pid_str = row_str(r, 2u64)
         let pid = ids.EntityUuid.from_uuid(pid_str) catch {
             e => fail cli_err("invalid metric datapoint UUID '${pid_str}': ${e}")
@@ -3334,15 +3737,90 @@ priv fn compute_series_scalar_stats(pts: [metrics_math.ScalarPoint]) -> cli_view
     }
 }
 
-priv fn reduce_histogram_points_to_buckets(
-    desc: LoadedMetricMeta
+priv struct ExplicitBucketAcc {
+    bucket_start_ns: i64
+    items: Vec<metrics_math.AlignedHistogram>
+}
+
+priv struct ExpBucketAcc {
+    bucket_start_ns: i64
+    items: Vec<metrics_math.DeltaExpBuckets>
+}
+
+priv struct FoldedExpBucketAcc {
+    bucket_start_ns: i64
+    items: Vec<metrics_math.ZeroFoldedExpBuckets>
+}
+
+priv fn cmp_explicit_bucket_acc(a: ExplicitBucketAcc, b: ExplicitBucketAcc) -> std.Ordering {
+    if a.bucket_start_ns < b.bucket_start_ns { .Less } else if a.bucket_start_ns > b.bucket_start_ns { .Greater } else { .Equal }
+}
+
+priv fn cmp_exp_bucket_acc(a: ExpBucketAcc, b: ExpBucketAcc) -> std.Ordering {
+    if a.bucket_start_ns < b.bucket_start_ns { .Less } else if a.bucket_start_ns > b.bucket_start_ns { .Greater } else { .Equal }
+}
+
+priv fn cmp_folded_exp_bucket_acc(a: FoldedExpBucketAcc, b: FoldedExpBucketAcc) -> std.Ordering {
+    if a.bucket_start_ns < b.bucket_start_ns { .Less } else if a.bucket_start_ns > b.bucket_start_ns { .Greater } else { .Equal }
+}
+
+priv fn build_quantile_pairs(quantiles: [f64], vals: [Option<f64>]) -> Vec<cli_views.QuantilePair> {
+    let qps: Vec<cli_views.QuantilePair> = Vec.with_capacity<cli_views.QuantilePair>(quantiles.len)
+    for qi in 0u64..quantiles.len {
+        let qv: Option<f64> = if qi < vals.len { vals[qi] } else { .None }
+        qps.push(cli_views.QuantilePair { q: quantiles[qi], value: qv })
+    }
+    qps
+}
+
+priv fn aligned_hist_to_bucket_view(
+    bucket_start_ns: i64
+    m: metrics_math.AlignedHistogram
+    quantiles: [f64]
+) -> cli_views.HistogramBucketView {
+    let ext = m.extents()
+    let mn: Option<f64> = match ext { .Some(e) => .Some(e.min), .None => .None }
+    let mx: Option<f64> = match ext { .Some(e) => .Some(e.max), .None => .None }
+    let qvals = m.quantiles(quantiles)
+    cli_views.HistogramBucketView {
+        timestamp_ns: bucket_start_ns
+        count: m.count()
+        sum: m.sum()
+        min: mn
+        max: mx
+        quantiles: build_quantile_pairs(quantiles, qvals.view_of())
+    }
+}
+
+priv fn folded_exp_to_bucket_view(
+    bucket_start_ns: i64
+    z: metrics_math.ZeroFoldedExpBuckets
+    quantiles: [f64]
+) -> cli_views.HistogramBucketView {
+    let ext = z.extents()
+    let mn: Option<f64> = match ext { .Some(e) => .Some(e.min), .None => .None }
+    let mx: Option<f64> = match ext { .Some(e) => .Some(e.max), .None => .None }
+    let qvals = z.quantiles(quantiles)
+    cli_views.HistogramBucketView {
+        timestamp_ns: bucket_start_ns
+        count: z.count()
+        sum: z.sum()
+        min: mn
+        max: mx
+        quantiles: build_quantile_pairs(quantiles, qvals.view_of())
+    }
+}
+
+/// Computes shared histogram grid `(width_ns, data_min_ts)` matching `get_metric_view.sql`.
+priv fn compute_histogram_grid(
     pts: [RawMetricPointRow]
     target_buckets: u64
-    quantiles: [f64]
     win_start: Option<ids.TimestampNs>
     win_end: Option<ids.TimestampNs>
-) -> Vec<cli_views.HistogramBucketView> needs { metrics_math.TimeZone } {
-    if pts.len == 0u64 { return [] }
+) -> Option<(u64, ids.TimestampNs)> {
+    if pts.len == 0u64 || target_buckets == 0u64 {
+        return .None
+    }
     let min_ts = pts[0u64].timestamp_ns
     let max_ts = pts[0u64].timestamp_ns
     for i in 1u64..pts.len {
@@ -3351,16 +3829,37 @@ priv fn reduce_histogram_points_to_buckets(
     }
     let eff_start = match win_start { .Some(t) => t.as_u64(), .None => min_ts }
     let eff_end = match win_end { .Some(t) => t.as_u64(), .None => max_ts }
-    let span_u = if eff_end > eff_start { eff_end - eff_start } else { 1u64 }
-    let span_i = if span_u > std.i64.MAX.to_u64() { std.i64.MAX } else { span_u.to_i64() }
-    let width_ns: u64 = if target_buckets <= 1u64 {
-        if span_u == 0u64 { 1u64 } else { span_u }
-    } else {
-        metrics_math.bucket_width_ns(span_i, target_buckets.to_i64()) ?? 1u64
+    if eff_end < eff_start {
+        return .None
     }
-    let wmin = ids.TimestampNs.from_u64(eff_start)
+    let raw_span = eff_end - eff_start
+    let span_i: i64 = if raw_span >= (std.i64.MAX.to_u64() - 1u64) {
+        std.i64.MAX
+    } else {
+        (raw_span + 1u64).to_i64()
+    }
+    let .Some(width_ns) = metrics_math.bucket_width_ns(span_i, target_buckets.to_i64()) else {
+        return .None
+    }
+    .Some((width_ns, ids.TimestampNs.from_u64(min_ts)))
+}
 
-    if desc.metric_type == "Histogram" {
+/// Reduces a single explicit `Histogram` series into per-bucket `AlignedHistogram` records,
+/// differencing cumulative readings strictly within this series (matching `get_metric_view.sql`).
+priv fn reduce_series_explicit_histogram(
+    temporality_code: i32
+    pts: [RawMetricPointRow]
+    width_ns: u64
+    target_buckets: u64
+    wmin: ids.TimestampNs
+    sip_key: std.crypto.SipKey
+    mut refused_buckets: std.SecureMap<i64, bool>
+) -> Vec<(i64, metrics_math.AlignedHistogram)> needs { metrics_math.TimeZone } {
+    if pts.len == 0u64 { return [] }
+    let deltas: Vec<metrics_math.AlignedHistogram> = if temporality_code == 2i32 {
+        if pts.len < 2u64 {
+            return []
+        }
         let raw_h: Vec<metrics_math.RawHistogramPoint> = Vec.with_capacity<metrics_math.RawHistogramPoint>(pts.len)
         for i in 0u64..pts.len {
             let p = pts[i]
@@ -3373,76 +3872,86 @@ priv fn reduce_histogram_points_to_buckets(
                 bucket_counts: p.bucket_counts.clone()
             })
         }
-        let deltas: Vec<metrics_math.AlignedHistogram> = if desc.temporality_code == 2i32 && raw_h.len() > 1u64 {
-            match try { metrics_math.AlignedHistogram.diff_cumulative(raw_h.view_of())? } {
-                .Ok(ds) => move ds
-                .Err(_) => return []
-            }
-        } else {
-            let out: Vec<metrics_math.AlignedHistogram> = []
-            for i in 0u64..raw_h.len() {
-                if try { metrics_math.AlignedHistogram.from_single(raw_h[i])? } is .Ok(a) {
-                    out.push(move a)
+        match try { metrics_math.AlignedHistogram.diff_cumulative(raw_h.view_of())? } {
+            .Ok(ds) => move ds
+            .Err(_) => {
+                // Mark buckets spanned by this series as refused due to bounds mismatch.
+                for i in 1u64..pts.len {
+                    let bs = metrics_math.bucket_start_for_timestamp(
+                        ids.TimestampNs.from_u64(pts[i].timestamp_ns)
+                        width_ns
+                        target_buckets
+                        wmin
+                    )
+                    refused_buckets.insert(bs, true)
                 }
-            }
-            out
-        }
-
-        let b_starts: Vec<i64> = []
-        let b_items: Vec<Vec<metrics_math.AlignedHistogram>> = []
-        let b_mins: Vec<Option<f64>> = []
-        let b_maxs: Vec<Option<f64>> = []
-        for i in 0u64..deltas.len() {
-            let d = deltas[i]
-            let bstart = metrics_math.bucket_start_for_timestamp(d.timestamp(), width_ns, target_buckets, wmin)
-            let pmin: Option<f64> = if i < pts.len { pts[i].min } else { .None }
-            let pmax: Option<f64> = if i < pts.len { pts[i].max } else { .None }
-            let found: Option<u64> = .None
-            for bi in 0u64..b_starts.len() {
-                if b_starts[bi] == bstart { found = .Some(bi); break }
-            }
-            match found {
-                .Some(bi) => {
-                    b_items[bi].push(d.clone())
-                    if pmin is .Some(v) {
-                        b_mins[bi] = match b_mins[bi] { .Some(cur) => .Some(if v < cur { v } else { cur }), .None => .Some(v) }
-                    }
-                    if pmax is .Some(v) {
-                        b_maxs[bi] = match b_maxs[bi] { .Some(cur) => .Some(if v > cur { v } else { cur }), .None => .Some(v) }
-                    }
-                }
-                .None => {
-                    b_starts.push(bstart)
-                    b_items.push([d.clone()])
-                    b_mins.push(pmin)
-                    b_maxs.push(pmax)
-                }
+                return []
             }
         }
-        let out: Vec<cli_views.HistogramBucketView> = Vec.with_capacity<cli_views.HistogramBucketView>(b_starts.len())
-        for bi in 0u64..b_starts.len() {
-            if try { metrics_math.AlignedHistogram.merge_all(b_items[bi].view_of())? } is .Ok(m) {
-                let qvals = m.quantiles(quantiles)
-                let qps: Vec<cli_views.QuantilePair> = Vec.with_capacity<cli_views.QuantilePair>(quantiles.len)
-                for qi in 0u64..quantiles.len {
-                    let qv: Option<f64> = if qi < qvals.len() { qvals[qi] } else { .None }
-                    qps.push(cli_views.QuantilePair { q: quantiles[qi], value: qv })
-                }
-                out.push(cli_views.HistogramBucketView {
-                    timestamp_ns: b_starts[bi]
-                    count: m.count()
-                    sum: m.sum()
-                    min: b_mins[bi]
-                    max: b_maxs[bi]
-                    quantiles: move qps
-                })
+    } else if temporality_code == 1i32 {
+        let ds: Vec<metrics_math.AlignedHistogram> = Vec.with_capacity<metrics_math.AlignedHistogram>(pts.len)
+        for i in 0u64..pts.len {
+            let p = pts[i]
+            let raw = metrics_math.RawHistogramPoint {
+                timestamp: ids.TimestampNs.from_u64(p.timestamp_ns)
+                start_time: ids.TimestampNs.from_u64(p.start_time_ns)
+                count: p.count
+                sum: p.sum
+                explicit_bounds: p.explicit_bounds.clone()
+                bucket_counts: p.bucket_counts.clone()
+            }
+            if try { metrics_math.AlignedHistogram.from_single(raw)? } is .Ok(a) {
+                ds.push(move a)
             }
         }
-        return out
+        move ds
+    } else {
+        return []
     }
 
-    // ExponentialHistogram
-    let deltas: Vec<metrics_math.DeltaExpBuckets> = if desc.temporality_code == 2i32 && pts.len > 1u64 {
+    let acc_idx = std.SecureMap.with_key<i64, u64>(sip_key)
+    let accs: Vec<ExplicitBucketAcc> = []
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        let bstart = metrics_math.bucket_start_for_timestamp(d.timestamp(), width_ns, target_buckets, wmin)
+        match acc_idx.get_cloned(bstart) {
+            .Some(bi) => accs[bi].items.push(d.clone())
+            .None => {
+                acc_idx.insert(bstart, accs.len())
+                accs.push(ExplicitBucketAcc { bucket_start_ns: bstart, items: [d.clone()] })
+            }
+        }
+    }
+    if accs.len() > 1u64 {
+        accs.sort_by(cmp_explicit_bucket_acc)
+    }
+    let out: Vec<(i64, metrics_math.AlignedHistogram)> = Vec.with_capacity<(i64, metrics_math.AlignedHistogram)>(accs.len())
+    for bi in 0u64..accs.len() {
+        let acc = accs[bi]
+        match try { metrics_math.AlignedHistogram.merge_all(acc.items.view_of())? } {
+            .Ok(m) => out.push((acc.bucket_start_ns, move m))
+            .Err(_) => refused_buckets.insert(acc.bucket_start_ns, true)
+        }
+    }
+    out
+}
+
+/// Reduces a single `ExponentialHistogram` series into per-bucket `ZeroFoldedExpBuckets`,
+/// differencing cumulative readings strictly within this series and using `d.timestamp()`
+/// (`pts[i + 1].timestamp`) so intervals are never shifted by one reading.
+priv fn reduce_series_exp_histogram(
+    temporality_code: i32
+    pts: [RawMetricPointRow]
+    width_ns: u64
+    target_buckets: u64
+    wmin: ids.TimestampNs
+    sip_key: std.crypto.SipKey
+) -> Vec<(i64, metrics_math.ZeroFoldedExpBuckets)> needs { metrics_math.TimeZone } {
+    if pts.len == 0u64 { return [] }
+    let deltas: Vec<metrics_math.DeltaExpBuckets> = if temporality_code == 2i32 {
+        if pts.len < 2u64 {
+            return []
+        }
         let raw_vec: Vec<metrics_math.RawExpBuckets> = Vec.with_capacity<metrics_math.RawExpBuckets>(pts.len)
         for i in 0u64..pts.len {
             let p = pts[i]
@@ -3465,8 +3974,8 @@ priv fn reduce_histogram_points_to_buckets(
             .Ok(aligned) => metrics_math.diff_cumulative(move aligned)
             .Err(_) => return []
         }
-    } else {
-        let ds: Vec<metrics_math.DeltaExpBuckets> = []
+    } else if temporality_code == 1i32 {
+        let ds: Vec<metrics_math.DeltaExpBuckets> = Vec.with_capacity<metrics_math.DeltaExpBuckets>(pts.len)
         for i in 0u64..pts.len {
             let p = pts[i]
             let raw = metrics_math.RawExpBuckets.new(
@@ -3487,59 +3996,33 @@ priv fn reduce_histogram_points_to_buckets(
                 ds.push(move d)
             }
         }
-        ds
+        move ds
+    } else {
+        return []
     }
 
-    let b_starts: Vec<i64> = []
-    let b_items: Vec<Vec<metrics_math.DeltaExpBuckets>> = []
-    let b_mins: Vec<Option<f64>> = []
-    let b_maxs: Vec<Option<f64>> = []
+    let acc_idx = std.SecureMap.with_key<i64, u64>(sip_key)
+    let accs: Vec<ExpBucketAcc> = []
     for i in 0u64..deltas.len() {
         let d = deltas[i]
-        let ts_ns = if i < pts.len { pts[i].timestamp_ns } else { eff_start }
-        let bstart = metrics_math.bucket_start_for_timestamp(ids.TimestampNs.from_u64(ts_ns), width_ns, target_buckets, wmin)
-        let pmin: Option<f64> = if i < pts.len { pts[i].min } else { .None }
-        let pmax: Option<f64> = if i < pts.len { pts[i].max } else { .None }
-        let found: Option<u64> = .None
-        for bi in 0u64..b_starts.len() {
-            if b_starts[bi] == bstart { found = .Some(bi); break }
-        }
-        match found {
-            .Some(bi) => {
-                b_items[bi].push(d.clone())
-                if pmin is .Some(v) {
-                    b_mins[bi] = match b_mins[bi] { .Some(cur) => .Some(if v < cur { v } else { cur }), .None => .Some(v) }
-                }
-                if pmax is .Some(v) {
-                    b_maxs[bi] = match b_maxs[bi] { .Some(cur) => .Some(if v > cur { v } else { cur }), .None => .Some(v) }
-                }
-            }
+        let bstart = metrics_math.bucket_start_for_timestamp(d.timestamp(), width_ns, target_buckets, wmin)
+        match acc_idx.get_cloned(bstart) {
+            .Some(bi) => accs[bi].items.push(d.clone())
             .None => {
-                b_starts.push(bstart)
-                b_items.push([d.clone()])
-                b_mins.push(pmin)
-                b_maxs.push(pmax)
+                acc_idx.insert(bstart, accs.len())
+                accs.push(ExpBucketAcc { bucket_start_ns: bstart, items: [d.clone()] })
             }
         }
     }
-    let out: Vec<cli_views.HistogramBucketView> = Vec.with_capacity<cli_views.HistogramBucketView>(b_starts.len())
-    for bi in 0u64..b_starts.len() {
-        if try { metrics_math.sum_time_bucket(b_items[bi].view_of())? } is .Ok(merged) {
+    if accs.len() > 1u64 {
+        accs.sort_by(cmp_exp_bucket_acc)
+    }
+    let out: Vec<(i64, metrics_math.ZeroFoldedExpBuckets)> = Vec.with_capacity<(i64, metrics_math.ZeroFoldedExpBuckets)>(accs.len())
+    for bi in 0u64..accs.len() {
+        let acc = accs[bi]
+        if try { metrics_math.sum_time_bucket(acc.items.view_of())? } is .Ok(merged) {
             let folded = metrics_math.fold_zero_threshold(merged)
-            let qvals = folded.quantiles(quantiles)
-            let qps: Vec<cli_views.QuantilePair> = Vec.with_capacity<cli_views.QuantilePair>(quantiles.len)
-            for qi in 0u64..quantiles.len {
-                let qv: Option<f64> = if qi < qvals.len() { qvals[qi] } else { .None }
-                qps.push(cli_views.QuantilePair { q: quantiles[qi], value: qv })
-            }
-            out.push(cli_views.HistogramBucketView {
-                timestamp_ns: b_starts[bi]
-                count: folded.count()
-                sum: folded.sum()
-                min: b_mins[bi]
-                max: b_maxs[bi]
-                quantiles: move qps
-            })
+            out.push((acc.bucket_start_ns, move folded))
         }
     }
     out
@@ -3554,40 +4037,77 @@ priv fn build_metric_view_payload(
     target_buckets: u64
     quantiles: [f64]
     selected_only: bool
-) -> cli_views.MetricViewPayload needs { metrics_math.TimeZone } {
+) -> cli_views.MetricViewPayload needs { metrics_math.TimeZone, std.sys.Random } {
     let first = descs[0u64]
-    let mt_opt = parse_mm_type(first.metric_type, first.temporality_code, first.is_monotonic)
-    let win_start: Option<ids.TimestampNs> = match win.start_ns() { .Some(t) => .Some(ids.TimestampNs.from_u64(t)), .None => .None }
-    let win_end: Option<ids.TimestampNs> = match win.end_ns() { .Some(t) => .Some(ids.TimestampNs.from_u64(t)), .None => .None }
+    let sip_key = cli_sip_key()
+    let desc_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    for di in 0u64..descs.len {
+        desc_idx.insert(descs[di].metric_ref.clone(), di)
+    }
+    let sel_set = std.SecureMap.with_key<str, bool>(sip_key)
+    for k in 0u64..selected_series.len {
+        sel_set.insert(selected_series[k].series_ref.clone(), true)
+    }
 
+    // Group points by series_ref once in O(N) instead of scanning all_pts per series.
+    let pts_by_series_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    let pts_by_series: Vec<Vec<RawMetricPointRow>> = []
+    let sel_pts_for_extent: Vec<RawMetricPointRow> = []
     let total_dps: u64 = 0u64
     let last_seen: Option<u64> = .None
     for i in 0u64..all_pts.len {
+        let pt = all_pts[i]
         total_dps += 1u64
-        let ts = all_pts[i].timestamp_ns
+        let ts = pt.timestamp_ns
         if last_seen is .None || (last_seen is .Some(prev) && ts > prev) {
             last_seen = .Some(ts)
         }
+        if !selected_only || sel_set.contains(pt.series_ref) {
+            sel_pts_for_extent.push(pt.clone())
+        }
+        match pts_by_series_idx.get_cloned(pt.series_ref) {
+            .Some(gi) => pts_by_series[gi].push(pt.clone())
+            .None => {
+                pts_by_series_idx.insert(pt.series_ref.clone(), pts_by_series.len())
+                pts_by_series.push([pt.clone()])
+            }
+        }
     }
 
+    let win_start: Option<ids.TimestampNs> = match win.start_ns() { .Some(t) => .Some(ids.TimestampNs.from_u64(t)), .None => .None }
+    let win_end: Option<ids.TimestampNs> = match win.end_ns() { .Some(t) => .Some(ids.TimestampNs.from_u64(t)), .None => .None }
     let is_hist = cli_views.is_histogram_metric_type(first.metric_type)
+    let hist_grid: Option<(u64, ids.TimestampNs)> = if is_hist {
+        compute_histogram_grid(sel_pts_for_extent.view_of(), target_buckets, win_start, win_end)
+    } else {
+        .None
+    }
+
     let all_scalar_views: Vec<Vec<metrics_math.ScalarViewBucket>> = []
     let sel_scalar_views: Vec<Vec<metrics_math.ScalarViewBucket>> = []
     let ts_views: Vec<cli_views.MetricTimeseriesView> = []
 
+    let agg_exp_idx = std.SecureMap.with_key<i64, u64>(sip_key)
+    let agg_exp_buckets: Vec<FoldedExpBucketAcc> = []
+    let agg_explicit_idx = std.SecureMap.with_key<i64, u64>(sip_key)
+    let agg_explicit_buckets: Vec<ExplicitBucketAcc> = []
+    let refused_buckets = std.SecureMap.with_key<i64, bool>(sip_key)
+
     // Compute per-series views for all series (so scalarAggregate.all matches all series).
     for si in 0u64..all_series.len {
         let s = all_series[si]
-        let is_selected = for k in 0u64..selected_series.len {
-            if selected_series[k].series_ref == s.series_ref { break true }
-        } else {
-            false
+        let is_selected = sel_set.contains(s.series_ref)
+        let s_pts: Vec<RawMetricPointRow> = match pts_by_series_idx.get_cloned(s.series_ref) {
+            .Some(gi) => pts_by_series[gi].clone()
+            .None => []
         }
-        let s_pts: Vec<RawMetricPointRow> = []
-        for pi in 0u64..all_pts.len {
-            if all_pts[pi].series_ref == s.series_ref {
-                s_pts.push(all_pts[pi].clone())
+        let s_desc = if !s_pts.is_empty() {
+            match desc_idx.get_cloned(s_pts[0u64].metric_ref) {
+                .Some(di) => descs[di]
+                .None => first
             }
+        } else {
+            first
         }
         let label_previews: Vec<str> = []
         for ai in 0u64..s.attributes.len() {
@@ -3596,6 +4116,7 @@ priv fn build_metric_view_payload(
         }
 
         if !is_hist {
+            let mt_opt = parse_mm_type(s_desc.metric_type, s_desc.temporality_code, s_desc.is_monotonic)
             let sp_vec: Vec<metrics_math.ScalarPoint> = Vec.with_capacity<metrics_math.ScalarPoint>(s_pts.len())
             for pi in 0u64..s_pts.len() {
                 sp_vec.push(metrics_math.ScalarPoint {
@@ -3636,7 +4157,51 @@ priv fn build_metric_view_payload(
                 })
             }
         } else if is_selected {
-            let hb = reduce_histogram_points_to_buckets(first, s_pts.view_of(), target_buckets, quantiles, win_start, win_end)
+            let hb: Vec<cli_views.HistogramBucketView> = []
+            if hist_grid is .Some((width_ns, wmin)) {
+                if s_desc.metric_type == "Histogram" {
+                    let per_series = reduce_series_explicit_histogram(
+                        s_desc.temporality_code
+                        s_pts.view_of()
+                        width_ns
+                        target_buckets
+                        wmin
+                        sip_key
+                        mut refused_buckets
+                    )
+                    for bi in 0u64..per_series.len() {
+                        let (bstart, mh) = per_series[bi]
+                        hb.push(aligned_hist_to_bucket_view(bstart, mh, quantiles))
+                        match agg_explicit_idx.get_cloned(bstart) {
+                            .Some(ai) => agg_explicit_buckets[ai].items.push(mh.clone())
+                            .None => {
+                                agg_explicit_idx.insert(bstart, agg_explicit_buckets.len())
+                                agg_explicit_buckets.push(ExplicitBucketAcc { bucket_start_ns: bstart, items: [mh.clone()] })
+                            }
+                        }
+                    }
+                } else {
+                    let per_series = reduce_series_exp_histogram(
+                        s_desc.temporality_code
+                        s_pts.view_of()
+                        width_ns
+                        target_buckets
+                        wmin
+                        sip_key
+                    )
+                    for bi in 0u64..per_series.len() {
+                        let (bstart, folded) = per_series[bi]
+                        hb.push(folded_exp_to_bucket_view(bstart, folded, quantiles))
+                        match agg_exp_idx.get_cloned(bstart) {
+                            .Some(ai) => agg_exp_buckets[ai].items.push(folded.clone())
+                            .None => {
+                                agg_exp_idx.insert(bstart, agg_exp_buckets.len())
+                                agg_exp_buckets.push(FoldedExpBucketAcc { bucket_start_ns: bstart, items: [folded.clone()] })
+                            }
+                        }
+                    }
+                }
+            }
             ts_views.push(cli_views.MetricTimeseriesView {
                 series_ref: s.series_ref.clone()
                 service_name: s.service_name.clone()
@@ -3658,20 +4223,32 @@ priv fn build_metric_view_payload(
     let merged_sel = metrics_math.merge_scalar_pool_buckets(sel_scalar_views.view_of())
     for i in 0u64..merged_sel.len() { scalar_sel.push(convert_scalar_bucket(merged_sel[i])) }
 
-    let hist_agg: Vec<cli_views.HistogramBucketView> = if is_hist {
-        let sel_pts: Vec<RawMetricPointRow> = []
-        for pi in 0u64..all_pts.len {
-            let sr = all_pts[pi].series_ref
-            let keep = for k in 0u64..selected_series.len {
-                if selected_series[k].series_ref == sr { break true }
-            } else {
-                false
+    let hist_agg: Vec<cli_views.HistogramBucketView> = []
+    if is_hist {
+        if first.metric_type == "Histogram" {
+            if agg_explicit_buckets.len() > 1u64 {
+                agg_explicit_buckets.sort_by(cmp_explicit_bucket_acc)
             }
-            if keep { sel_pts.push(all_pts[pi].clone()) }
+            for bi in 0u64..agg_explicit_buckets.len() {
+                let acc = agg_explicit_buckets[bi]
+                if refused_buckets.contains(acc.bucket_start_ns) {
+                    continue
+                }
+                if try { metrics_math.AlignedHistogram.merge_all(acc.items.view_of())? } is .Ok(m) {
+                    hist_agg.push(aligned_hist_to_bucket_view(acc.bucket_start_ns, m, quantiles))
+                }
+            }
+        } else {
+            if agg_exp_buckets.len() > 1u64 {
+                agg_exp_buckets.sort_by(cmp_folded_exp_bucket_acc)
+            }
+            for bi in 0u64..agg_exp_buckets.len() {
+                let acc = agg_exp_buckets[bi]
+                if try { metrics_math.ZeroFoldedExpBuckets.merge_series(acc.items.view_of())? } is .Ok(m) {
+                    hist_agg.push(folded_exp_to_bucket_view(acc.bucket_start_ns, m, quantiles))
+                }
+            }
         }
-        reduce_histogram_points_to_buckets(first, sel_pts.view_of(), target_buckets, quantiles, win_start, win_end)
-    } else {
-        []
     }
 
     cli_views.MetricViewPayload {
@@ -3755,7 +4332,7 @@ priv fn run_metric_cmd(args: [str]) -> (u8, str, str) needs {
     if step_raw.is_some() && buckets_opt.is_some() {
         return (1u8, "", "error: --step and --buckets cannot be used together")
     }
-    let where_specs: Vec<cli_views.WhereSpec> = []
+    let where_specs: Vec<cli_views.MetricWhereSpec> = []
     for wi in 0u64..where_raws.len() {
         let sp = cli_views.parse_metric_where_spec(where_raws[wi]) catch {
             e => return (1u8, "", "error: ${e.message}")
@@ -3803,15 +4380,23 @@ priv fn run_metric_cmd(args: [str]) -> (u8, str, str) needs {
             let sref = cli_views.DetailRef.parse(raw_sref, "series") catch {
                 e => return (1u8, "", "error: ${e.message}")
             }
-            // Locate which metric descriptor owns this series_ref.
+            // Locate which metric descriptor owns this series_ref (applying resolved_win & where_specs).
             let matched_desc: Option<LoadedMetricMeta> = .None
             let matched_dps: Vec<cli_views.OtlpMetricDatapointRecord> = []
             for di in 0u64..descs.len() {
-                let dps = load_otlp_metric_datapoints(descs[di].metric_ref, .Some(sref), .None) catch {
+                let d_cur = descs[di]
+                let exists_p = sql_query_one_page(
+                    "select count(*)::ubigint from metric_points where metric_id = '${d_cur.metric_ref}'::uuid and series_id = '${sref.uuid()}'::uuid"
+                    1u64
+                ) catch {
                     e => return (1u8, "", "error: ${e.message}")
                 }
-                if !dps.is_empty() {
-                    matched_desc = .Some(descs[di].clone())
+                let has_any = !exists_p.rows.is_empty() && row_u64(exists_p.rows[0u64].view_of(), 0u64) > 0u64
+                if has_any {
+                    let dps = load_otlp_metric_datapoints(d_cur.metric_ref, .Some(sref), .None, .Some(resolved_win)) catch {
+                        e => return (1u8, "", "error: ${e.message}")
+                    }
+                    matched_desc = .Some(d_cur.clone())
                     matched_dps = move dps
                     break
                 }
@@ -3819,7 +4404,43 @@ priv fn run_metric_cmd(args: [str]) -> (u8, str, str) needs {
             let .Some(desc) = matched_desc else {
                 return (1u8, "", "error: series ${sref.uuid()} was not found for metric '${target_arg}'")
             }
-            let attrs = if matched_dps.is_empty() { [] } else { matched_dps[0u64].attributes.clone() }
+            let attrs: Vec<cli_views.OtelKv> = if !matched_dps.is_empty() {
+                matched_dps[0u64].attributes.clone()
+            } else {
+                let attr_p = sql_query_one_page(
+                    "select ${pv_meta_sql("attributes")}, ${pv_val_sql("attributes")} from metric_points where metric_id = '${desc.metric_ref}'::uuid and series_id = '${sref.uuid()}'::uuid limit 1"
+                    1u64
+                ) catch {
+                    e => return (1u8, "", "error: ${e.message}")
+                }
+                if attr_p.rows.is_empty() {
+                    []
+                } else {
+                    row_attrs(attr_p.rows[0u64].view_of(), 0u64, 1u64) catch {
+                        e => return (1u8, "", "error: ${e.message}")
+                    }
+                }
+            }
+            if !where_specs.is_empty() {
+                let probe_item = cli_views.MetricSeriesCatalogItem {
+                    series_ref: sref.uuid()
+                    service_name: desc.service_name.clone()
+                    attributes: attrs.clone()
+                    resource_attrs: desc.resource.attributes.clone()
+                    datapoint_count: matched_dps.len()
+                    first_timestamp_ns: .None
+                    last_timestamp_ns: .None
+                }
+                let kept = cli_views.filter_metric_series(
+                    [move probe_item]
+                    desc.resource.attributes.view_of()
+                    desc.scope.attributes.view_of()
+                    where_specs.view_of()
+                )
+                if kept.is_empty() {
+                    return (1u8, "", "error: series ${sref.uuid()} did not match --where filter")
+                }
+            }
             let sview = cli_views.MetricSeriesDetailView {
                 metric_ref: desc.metric_ref.clone()
                 name: desc.name.clone()
@@ -4015,6 +4636,19 @@ priv fn eval_effective_passed_sql(res_alias: str, grade_alias: str) -> str {
     "case when ${grade_alias}.passed is not null then ${grade_alias}.passed when lower(coalesce(${res_alias}.status, '')) in ('pass', 'passed') then true when lower(coalesce(${res_alias}.status, '')) in ('fail', 'failed') then false else null end"
 }
 
+priv fn sql_escape_like_literal(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == '\\' || c == '%' || c == '_' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
 priv fn eval_query_filter_sql(datasets: [str], query_opt: Option<str>) -> str {
     let parts: Vec<str> = []
     if datasets.len > 0u64 {
@@ -4030,8 +4664,9 @@ priv fn eval_query_filter_sql(datasets: [str], query_opt: Option<str>) -> str {
     if query_opt is .Some(qraw) {
         let q = qraw.trim()
         if !q.is_empty() {
-            let pat = sql_quote_str("%${q}%")
-            parts.push("(lower(coalesce(e.evaluation, '')) like lower(${pat}) or lower(coalesce(e.name, '')) like lower(${pat}) or lower(coalesce(e.model, '')) like lower(${pat}) or lower(coalesce(e.agent, '')) like lower(${pat}) or lower(coalesce(e.source, '')) like lower(${pat}))")
+            let escaped = sql_escape_like_literal(q)
+            let pat = sql_quote_str("%${escaped}%")
+            parts.push("(lower(coalesce(e.evaluation, '')) like lower(${pat}) escape '\\' or lower(coalesce(e.name, '')) like lower(${pat}) escape '\\' or lower(coalesce(e.model, '')) like lower(${pat}) escape '\\' or lower(coalesce(e.agent, '')) like lower(${pat}) escape '\\' or lower(coalesce(e.source, '')) like lower(${pat}) escape '\\')")
         }
     }
     if parts.is_empty() {
@@ -4045,7 +4680,7 @@ priv fn eval_query_filter_sql(datasets: [str], query_opt: Option<str>) -> str {
     out.into_str_lossy()
 }
 
-priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { ReadSql } fails { CliError } {
+priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { ReadSql, std.sys.Random } fails { CliError } {
     let exp_sql = "select id::varchar, evaluation, name, coalesce(model, ''), coalesce(agent, ''), source, duration, total_tokens, cost, coalesce(cost_currency, '') from eval_experiments where id = '${run_uuid}'::uuid limit 1"
     let ep = sql_query_one_page(exp_sql, 1u64)?
     if ep.rows.is_empty() {
@@ -4056,7 +4691,7 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
 
     // Summary grades
     let sg_sql = "select experiment_id::varchar, coalesce(name, ''), coalesce(grader, ''), passed, score, coalesce(explanation, '') from eval_grades where experiment_id = '${run_uuid}'::uuid and target_kind = 'experiment' order by name asc"
-    let sg_rows = sql_query_all(sg_sql, 500u64)?
+    let sg_rows = sql_query_complete(sg_sql)?
     let summary_grades: Vec<cli_views.EvalGradeView> = Vec.with_capacity<cli_views.EvalGradeView>(sg_rows.len())
     for i in 0u64..sg_rows.len() {
         let r = sg_rows[i].view_of()
@@ -4073,28 +4708,28 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
     }
 
     // Run local tags & note
-    let tag_rows = sql_query_all("select tag from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key = '${run_uuid}' order by tag asc", 200u64)?
+    let tag_rows = sql_query_complete("select tag from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key = '${run_uuid}' order by tag asc")?
     let local_tags: Vec<str> = Vec.with_capacity<str>(tag_rows.len())
     for i in 0u64..tag_rows.len() { local_tags.push(row_str(tag_rows[i].view_of(), 0u64)) }
     let note_p = sql_query_one_page("select note from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key = '${run_uuid}' limit 1", 1u64)?
     let local_note = if note_p.rows.is_empty() { "" } else { row_str(note_p.rows[0u64].view_of(), 0u64) }
 
     // Comparable run IDs (same dataset)
-    let comp_rows = sql_query_all("select id::varchar from eval_experiments where evaluation = ${sql_quote_str(eval_dataset)} and id <> '${run_uuid}'::uuid order by id asc", 500u64)?
+    let comp_rows = sql_query_complete("select id::varchar from eval_experiments where evaluation = ${sql_quote_str(eval_dataset)} and id <> '${run_uuid}'::uuid order by id asc")?
     let comparable_run_ids: Vec<str> = Vec.with_capacity<str>(comp_rows.len())
     for i in 0u64..comp_rows.len() { comparable_run_ids.push(row_str(comp_rows[i].view_of(), 0u64)) }
 
     // Cases
     let cases_sql = "select c.id::varchar, coalesce(c.source_case_id, ''), coalesce(nullif(trim(c.source_case_id), ''), c.id::varchar), coalesce(c.ordinal, 0), coalesce(c.name, ''), ${pv_meta_sql("c.input")}, ${pv_val_sql("c.input")}, ${pv_meta_sql("c.target")}, ${pv_val_sql("c.target")}, ${pv_meta_sql("c.metadata")}, ${pv_val_sql("c.metadata")} from eval_cases c where c.experiment_id = '${run_uuid}'::uuid order by c.ordinal asc nulls last, c.id asc"
-    let crows = sql_query_all(cases_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let crows = sql_query_complete(cases_sql)?
 
     // Results
     let res_sql = "select r.experiment_id::varchar, r.id::varchar, r.case_id::varchar, coalesce(r.repeat_index, 0), coalesce(r.status, ''), ${eval_is_result_error_sql("r")}, coalesce(r.error_message, ''), r.duration, r.input_tokens, r.output_tokens, case when r.total_tokens is not null then r.total_tokens when r.input_tokens is not null or r.output_tokens is not null then coalesce(r.input_tokens, 0) + coalesce(r.output_tokens, 0) else null end, r.cost, coalesce(r.cost_currency, ''), case when r.trace_id is null then null else replace(r.trace_id::varchar, '-', '') end, case when r.span_id is null then null else lower(lpad(hex(r.span_id), 16, '0')) end, ${pv_meta_sql("r.output")}, ${pv_val_sql("r.output")} from eval_results r where r.experiment_id = '${run_uuid}'::uuid order by r.ordinal asc nulls last, r.repeat_index asc nulls last, r.id asc"
-    let rrows = sql_query_all(res_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rrows = sql_query_complete(res_sql)?
 
     // Result grades
     let gr_sql = "select experiment_id::varchar, result_id::varchar, case_id::varchar, coalesce(name, ''), coalesce(grader, ''), passed, score, coalesce(explanation, '') from eval_grades where experiment_id = '${run_uuid}'::uuid and target_kind = 'result' order by result_id asc, name asc"
-    let grows = sql_query_all(gr_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let grows = sql_query_complete(gr_sql)?
     let grades: Vec<cli_views.EvalGradeView> = Vec.with_capacity<cli_views.EvalGradeView>(grows.len())
     for i in 0u64..grows.len() {
         let r = grows[i].view_of()
@@ -4110,24 +4745,63 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
         })
     }
 
+    // Primary grader selection matching `load_eval_overview_view` & Go `evals/views.go`
+    // (`arg_min(metric_name, struct_pack(r := received_order, o := grade_ord))`).
+    let primary_cte = "with latest_result_records as materialized (select record_id, received_order, r.id as result_id from (select record_id, received_order, unnest(results) as r from eval_records where id = '${run_uuid}'::uuid) raw_results qualify row_number() over(partition by r.id order by received_order desc) = 1), ordered_result_grades as (select win.received_order, g_rows.ord as grade_ord, g_rows.g.result_id, coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name, g_rows.g.passed, g_rows.g.score from (select record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord from eval_records where id = '${run_uuid}'::uuid) g_rows join latest_result_records win on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id), ordered_summary_grades as (select sg.ord as grade_ord, coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name, sg.g.passed, sg.g.score from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from eval_experiments where id = '${run_uuid}'::uuid) sg), primary_result_grader as (select arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name, coalesce(bool_or(passed is not null), false) as any_grade_passed_rule from ordered_result_grades), primary_summary_grader as (select arg_min(metric_name, grade_ord) as metric_name, arg_min(passed, grade_ord) as first_passed, arg_min(score, grade_ord) as first_score, coalesce(bool_or(passed is not null), false) as any_summary_passed_rule from ordered_summary_grades)"
+    let pm_page = sql_query_one_page(
+        "${primary_cte} select coalesce((select metric_name from primary_result_grader), (select metric_name from primary_summary_grader), ''), coalesce((select any_grade_passed_rule from primary_result_grader), false), coalesce((select any_summary_passed_rule from primary_summary_grader), false), (select first_passed from primary_summary_grader), (select first_score from primary_summary_grader)"
+        1u64
+    )?
+    let primary_metric_name: str = if pm_page.rows.is_empty() { "" } else { row_str(pm_page.rows[0u64].view_of(), 0u64) }
+    let any_grade_passed_rule: bool = if pm_page.rows.is_empty() { false } else { row_bool(pm_page.rows[0u64].view_of(), 1u64) }
+    let any_summary_passed_rule: bool = if pm_page.rows.is_empty() { false } else { row_bool(pm_page.rows[0u64].view_of(), 2u64) }
+    let summary_first_passed: Option<bool> = if pm_page.rows.is_empty() { .None } else { row_opt_bool(pm_page.rows[0u64].view_of(), 3u64) }
+    let summary_first_score: Option<f64> = if pm_page.rows.is_empty() { .None } else { row_opt_f64(pm_page.rows[0u64].view_of(), 4u64) }
+
+    let sip_key = cli_sip_key()
+    let primary_grade_by_res = std.SecureMap.with_key<str, (Option<bool>, Option<f64>)>(sip_key)
+    let rpg_rows = sql_query_complete(
+        "${primary_cte} select g.result_id::varchar, g.passed, g.score from ordered_result_grades g join primary_result_grader prg on prg.metric_name = g.metric_name qualify row_number() over(partition by g.result_id order by g.grade_ord asc) = 1"
+    )?
+    for i in 0u64..rpg_rows.len() {
+        let r = rpg_rows[i].view_of()
+        primary_grade_by_res.insert(row_str(r, 0u64), (row_opt_bool(r, 1u64), row_opt_f64(r, 2u64)))
+    }
+
     // Steps (metadata + counts per result/case)
     let st_sql = "select id::varchar, experiment_id::varchar, case_id::varchar, result_id::varchar, coalesce(source_step_id, ''), coalesce(ordinal, step_order), parent_step_id, coalesce(kind, ''), coalesce(name, ''), coalesce(status, ''), ${eval_is_step_error_sql("eval_step_rows")}, coalesce(error_message, ''), case when trace_id is null then null else replace(trace_id::varchar, '-', '') end, case when span_id is null then null else lower(lpad(hex(span_id), 16, '0')) end, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, coalesce(cost_currency, '') from eval_step_rows where experiment_id = '${run_uuid}'::uuid order by step_order asc, id asc"
-    let strows = sql_query_all(st_sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let strows = sql_query_complete(st_sql)?
     let steps: Vec<cli_views.EvalStepRowView> = Vec.with_capacity<cli_views.EvalStepRowView>(strows.len())
+    let res_step_counts = std.SecureMap.with_key<str, u64>(sip_key)
+    let case_tool_counts = std.SecureMap.with_key<str, u64>(sip_key)
+    let case_tool_err = std.SecureMap.with_key<str, bool>(sip_key)
     for i in 0u64..strows.len() {
         let r = strows[i].view_of()
+        let cid = row_str(r, 2u64)
+        let rid = row_str(r, 3u64)
+        let kind = row_str(r, 7u64)
+        let has_err = row_bool(r, 10u64)
+        let prev_rc = res_step_counts.get_cloned(rid) ?? 0u64
+        res_step_counts.insert(rid.clone(), prev_rc + 1u64)
+        if cli_views.eq_ignore_ascii_case(kind.trim(), "tool") {
+            let prev_tc = case_tool_counts.get_cloned(cid) ?? 0u64
+            case_tool_counts.insert(cid.clone(), prev_tc + 1u64)
+            if has_err {
+                case_tool_err.insert(cid.clone(), true)
+            }
+        }
         steps.push(cli_views.EvalStepRowView {
             id: row_str(r, 0u64)
             run_id: row_str(r, 1u64)
-            case_id: row_str(r, 2u64)
-            result_id: row_str(r, 3u64)
+            case_id: move cid
+            result_id: move rid
             source_step_id: row_str(r, 4u64)
             ordinal: row_u64(r, 5u64)
             parent_step_id: row_opt_str(r, 6u64)
-            kind: row_str(r, 7u64)
+            kind: move kind
             name: row_str(r, 8u64)
             status: row_str(r, 9u64)
-            has_error: row_bool(r, 10u64)
+            has_error: has_err
             error_message: row_str(r, 11u64)
             trace_id: row_opt_str(r, 12u64)
             span_id: row_opt_str(r, 13u64)
@@ -4150,6 +4824,7 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
 
     // Build results with step counts
     let results: Vec<cli_views.EvalResultRowView> = Vec.with_capacity<cli_views.EvalResultRowView>(rrows.len())
+    let case_has_err = std.SecureMap.with_key<str, bool>(sip_key)
     let sum_res_dur: u64 = 0u64
     let any_res_dur = false
     let sum_res_tok: u64 = 0u64
@@ -4162,10 +4837,12 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
     for i in 0u64..rrows.len() {
         let r = rrows[i].view_of()
         let rid = row_str(r, 1u64)
-        let sc: u64 = 0u64
-        for si in 0u64..steps.len() {
-            if steps[si].result_id == rid { sc += 1u64 }
+        let cid = row_str(r, 2u64)
+        let has_err = row_bool(r, 5u64)
+        if has_err {
+            case_has_err.insert(cid.clone(), true)
         }
+        let sc = res_step_counts.get_cloned(rid) ?? 0u64
         let dur = row_opt_u64(r, 7u64)
         if dur is .Some(d) { sum_res_dur += d; any_res_dur = true }
         let tot = row_opt_u64(r, 10u64)
@@ -4183,10 +4860,10 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
         results.push(cli_views.EvalResultRowView {
             run_id: row_str(r, 0u64)
             id: move rid
-            case_id: row_str(r, 2u64)
+            case_id: move cid
             repeat_index: row_u64(r, 3u64)
             status: row_str(r, 4u64)
-            has_error: row_bool(r, 5u64)
+            has_error: has_err
             error_message: row_str(r, 6u64)
             duration_ns: dur
             input_tokens: row_opt_u64(r, 8u64)
@@ -4197,31 +4874,21 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
             trace_id: row_opt_str(r, 13u64)
             span_id: row_opt_str(r, 14u64)
             step_count: sc
-            output: row_variant(r, 15u64, 16u64)
+            output: row_variant(r, 15u64, 16u64)?
         })
     }
 
     // Build cases with tool counts & error flags
     let cases: Vec<cli_views.EvalCaseRowView> = Vec.with_capacity<cli_views.EvalCaseRowView>(crows.len())
+    let case_idx = std.SecureMap.with_key<str, u64>(sip_key)
     for i in 0u64..crows.len() {
         let r = crows[i].view_of()
         let cid = row_str(r, 0u64)
-        let inp = row_variant(r, 5u64, 6u64)
-        let has_err = for ri in 0u64..results.len() {
-            if results[ri].case_id == cid && results[ri].has_error { break true }
-        } else {
-            false
-        }
-        let tool_calls: u64 = 0u64
-        let has_tool_err = false
-        for si in 0u64..steps.len() {
-            if steps[si].case_id == cid {
-                if steps[si].kind == "tool" || steps[si].kind == "TOOL" {
-                    tool_calls += 1u64
-                    if steps[si].has_error { has_tool_err = true }
-                }
-            }
-        }
+        let inp = row_variant(r, 5u64, 6u64)?
+        let has_err = case_has_err.contains(cid)
+        let tool_calls = case_tool_counts.get_cloned(cid) ?? 0u64
+        let has_tool_err = case_tool_err.contains(cid)
+        case_idx.insert(cid.clone(), cases.len())
         cases.push(cli_views.EvalCaseRowView {
             id: move cid
             source_case_id: row_str(r, 1u64)
@@ -4235,24 +4902,15 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
             local_note: ""
             input_preview: cli_views.otel_value_as_text(inp)
             input: move inp
-            target: row_variant(r, 7u64, 8u64)
-            metadata: row_variant(r, 9u64, 10u64)
+            target: row_variant(r, 7u64, 8u64)?
+            metadata: row_variant(r, 9u64, 10u64)?
         })
-    }
-
-    // Compute exact Go pass metrics (passRate, passAt1, passPowK, passAtK, repeatScope)
-    let primary_metric_name: str = if !grades.is_empty() {
-        if !grades[0u64].name.is_empty() { grades[0u64].name.clone() } else if !grades[0u64].grader.is_empty() { grades[0u64].grader.clone() } else { "score" }
-    } else if !summary_grades.is_empty() {
-        if !summary_grades[0u64].name.is_empty() { summary_grades[0u64].name.clone() } else if !summary_grades[0u64].grader.is_empty() { summary_grades[0u64].grader.clone() } else { "score" }
-    } else {
-        ""
     }
 
     let passed_res: u64 = 0u64
     let failed_res: u64 = 0u64
     let error_res: u64 = 0u64
-    let has_pass_rule = false
+    let any_result_pass_rule = false
     let score_sum: f64 = 0.0
     let score_cnt: u64 = 0u64
 
@@ -4264,20 +4922,7 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
 
     for ri in 0u64..results.len() {
         let rr = results[ri]
-        // Lookup primary grade for this result
-        let pg_passed: Option<bool> = .None
-        let pg_score: Option<f64> = .None
-        for gi in 0u64..grades.len() {
-            let g = grades[gi]
-            if g.result_id is .Some(grid) && grid == rr.id {
-                let gname = if !g.name.is_empty() { g.name } else if !g.grader.is_empty() { g.grader } else { "score" }
-                if primary_metric_name.is_empty() || gname == primary_metric_name {
-                    pg_passed = g.passed
-                    pg_score = g.score
-                    break
-                }
-            }
-        }
+        let (pg_passed, pg_score) = primary_grade_by_res.get_cloned(rr.id) ?? (.None, .None)
         if pg_score is .Some(sc) {
             score_sum += sc
             score_cnt += 1u64
@@ -4285,16 +4930,17 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
         let eff_pass: Option<bool> = match pg_passed {
             .Some(b) => .Some(b)
             .None => {
-                if rr.status == "pass" || rr.status == "passed" || rr.status == "PASS" || rr.status == "PASSED" {
+                let st_low = cli_views.ascii_lower(rr.status.trim())
+                if st_low == "pass" || st_low == "passed" {
                     .Some(true)
-                } else if rr.status == "fail" || rr.status == "failed" || rr.status == "FAIL" || rr.status == "FAILED" {
+                } else if st_low == "fail" || st_low == "failed" {
                     .Some(false)
                 } else {
                     .None
                 }
             }
         }
-        if eff_pass.is_some() { has_pass_rule = true }
+        if eff_pass.is_some() { any_result_pass_rule = true }
         if rr.has_error {
             error_res += 1u64
         } else if eff_pass == .Some(true) {
@@ -4303,19 +4949,22 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
             failed_res += 1u64
         }
 
-        for ci in 0u64..cases.len() {
-            if cases[ci].id == rr.case_id {
-                case_trials[ci] += 1u64
-                if rr.has_error {
-                    case_errors[ci] += 1u64
-                } else if eff_pass == .Some(true) {
-                    case_passed[ci] += 1u64
-                } else if eff_pass == .Some(false) {
-                    case_failed[ci] += 1u64
-                }
-                break
+        if case_idx.get_cloned(rr.case_id) is .Some(ci) {
+            case_trials[ci] += 1u64
+            if rr.has_error {
+                case_errors[ci] += 1u64
+            } else if eff_pass == .Some(true) {
+                case_passed[ci] += 1u64
+            } else if eff_pass == .Some(false) {
+                case_failed[ci] += 1u64
             }
         }
+    }
+
+    let has_pass_rule = if !cases.is_empty() {
+        any_result_pass_rule || any_grade_passed_rule
+    } else {
+        any_summary_passed_rule
     }
 
     let unrun_cases: u64 = 0u64
@@ -4363,21 +5012,34 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
 
     let pass_at_1: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 {
         .Some(pass_at_1_sum / eval_cases_cnt.to_f64())
+    } else if has_pass_rule && cases.is_empty() {
+        .Some(if summary_first_passed == .Some(true) { 1.0 } else { 0.0 })
     } else {
         .None
     }
     let pass_pow_k: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 {
         .Some(passed_all_cases.to_f64() / eval_cases_cnt.to_f64())
+    } else if has_pass_rule && cases.is_empty() {
+        .Some(if summary_first_passed == .Some(true) { 1.0 } else { 0.0 })
     } else {
         .None
     }
     let pass_at_k: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 {
         .Some(passed_any_cases.to_f64() / eval_cases_cnt.to_f64())
+    } else if has_pass_rule && cases.is_empty() {
+        .Some(if summary_first_passed == .Some(true) { 1.0 } else { 0.0 })
     } else {
         .None
     }
     let pass_rate: Option<f64> = if has_pass_rule && (passed_res + failed_res + error_res) > 0u64 {
         .Some(passed_res.to_f64() / (passed_res + failed_res + error_res).to_f64())
+    } else {
+        .None
+    }
+    let primary_metric_mean: Option<f64> = if score_cnt > 0u64 {
+        .Some(score_sum / score_cnt.to_f64())
+    } else if cases.is_empty() {
+        summary_first_score
     } else {
         .None
     }
@@ -4409,7 +5071,7 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
         pass_at_k: pass_at_k
         repeat_scope: repeat_scope
         primary_metric_name: move primary_metric_name
-        primary_metric_mean: if score_cnt > 0u64 { .Some(score_sum / score_cnt.to_f64()) } else { .None }
+        primary_metric_mean: primary_metric_mean
         total_tokens: eff_tok
         total_cost: eff_cost
         cost_currency: move eff_curr
@@ -4430,7 +5092,7 @@ priv fn load_eval_run_view(run_uuid: str) -> cli_views.EvalRunViewData needs { R
     }
 }
 
-priv fn load_eval_case_view(run_uuids: [str], case_arg: str) -> cli_views.EvalCaseViewData needs { ReadSql } fails { CliError } {
+priv fn load_eval_case_view(run_uuids: [str], case_arg: str) -> cli_views.EvalCaseViewData needs { ReadSql, std.sys.Random } fails { CliError } {
     let run_views: Vec<cli_views.EvalRunViewData> = Vec.with_capacity<cli_views.EvalRunViewData>(run_uuids.len)
     for i in 0u64..run_uuids.len {
         run_views.push(load_eval_run_view(run_uuids[i])?)
@@ -4563,20 +5225,18 @@ priv fn load_eval_step_view(
                 total_tokens: row_opt_u64(r, 22u64)
                 cost: row_opt_f64(r, 23u64)
                 cost_currency: row_str(r, 24u64)
-                input: row_variant(r, 25u64, 26u64)
-                output: row_variant(r, 27u64, 28u64)
-                extras: row_variant(r, 29u64, 30u64)
+                input: row_variant(r, 25u64, 26u64)?
+                output: row_variant(r, 27u64, 28u64)?
+                extras: row_variant(r, 29u64, 30u64)?
             }
         }
     }
 
     let sum_sql = "select s.experiment_id::varchar, coalesce(e.name, ''), coalesce(e.model, ''), s.case_id::varchar, s.result_id::varchar, s.id::varchar, coalesce(s.ordinal, s.step_order), coalesce(s.kind, ''), coalesce(s.name, ''), coalesce(s.status, ''), s.duration from eval_step_rows s left join eval_experiments e on e.id = s.experiment_id where s.id = '${suuid}'::uuid ${run_pred} order by s.experiment_id asc, s.step_order asc"
-    let rows = sql_query_all(sum_sql, limit + 1u64)?
-    let truncated = rows.len() > limit
-    let take = if truncated { limit } else { rows.len() }
-    let sums: Vec<cli_views.EvalStepSummaryView> = Vec.with_capacity<cli_views.EvalStepSummaryView>(take)
-    for i in 0u64..take {
-        let r = rows[i].view_of()
+    let sum_res = sql_query_bounded(sum_sql, limit)?
+    let sums: Vec<cli_views.EvalStepSummaryView> = Vec.with_capacity<cli_views.EvalStepSummaryView>(sum_res.rows.len())
+    for i in 0u64..sum_res.rows.len() {
+        let r = sum_res.rows[i].view_of()
         sums.push(cli_views.EvalStepSummaryView {
             run_id: row_str(r, 0u64)
             run_name: row_str(r, 1u64)
@@ -4595,7 +5255,7 @@ priv fn load_eval_step_view(
         step_id: suuid
         match_count: cnt
         summaries: move sums
-        truncated: truncated
+        truncated: sum_res.truncated
     }
 }
 
@@ -4622,8 +5282,7 @@ priv fn run_eval_cmd(args: [str]) -> (u8, str, str) needs {
                 step_opt = .Some(take_flag_str(args, mut i, "--step", iv)?)
             } else if k == "--limit" {
                 let raw = take_flag_str(args, mut i, "--limit", iv)?
-                limit = parse_u64_strict(raw, "--limit")?
-                if limit == 0u64 { fail cli_err("--limit must be greater than zero") }
+                limit = parse_cli_limit(raw)?
             } else if k == "--delete" {
                 delete_flag = take_flag_bool(iv, "--delete")?
             } else if k == "--all" {
@@ -4829,7 +5488,8 @@ priv fn load_eval_overview_view(
     }
 
     let cases_sql = "${common_cte}, step_case_tools as (select s.experiment_id, ec.canonical_case_key, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::bigint as tool_call_count from eval_step_rows s join exp_cases ec on ec.experiment_id = s.experiment_id and ec.case_id = s.case_id where s.experiment_id in (select id from active_experiments) group by s.experiment_id, ec.canonical_case_key), hardest_cases as (select crr.canonical_case_key, coalesce(min(crr.case_name) filter (where crr.case_name is not null), min(crr.source_case_id) filter (where crr.source_case_id is not null), crr.canonical_case_key) as case_name, min(crr.case_ordinal) as min_ordinal, count(distinct crr.experiment_id)::ubigint as run_count, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0)::ubigint as evaluated_run_count, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials = crr.trial_count and crr.error_trials = 0)::ubigint as passed_all_runs, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials >= 1)::ubigint as passed_any_runs, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials = 0 and (crr.failed_trials + crr.error_trials) > 0)::ubigint as failed_all_runs, count(distinct crr.experiment_id) filter (where crr.error_trials > 0)::ubigint as error_runs, sum(crr.failed_trials)::bigint as failed_trials, sum(crr.error_trials)::bigint as error_trials, avg(case when crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0 then crr.passed_trials::double / crr.trial_count::double else null::double end) as pass_at_1, case when count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0) > 0 then count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials = crr.trial_count and crr.error_trials = 0)::double / count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0)::double else null::double end as pass_pow_k, case when count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0) > 0 then count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials >= 1)::double / count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0)::double else null::double end as pass_at_k, avg(crr.mean_score) as mean_score, case when count(distinct crr.single_currency) filter (where crr.total_cost is not null) <= 1 then avg(crr.total_cost) else null::double end as mean_cost, coalesce(case when count(distinct crr.single_currency) filter (where crr.total_cost is not null) = 1 then min(crr.single_currency) filter (where crr.total_cost is not null) else '' end, '') as cost_currency, round(avg(crr.total_duration::double))::ubigint as mean_duration, avg(case when crr.trial_count > 0 then coalesce(sct.tool_call_count, 0)::double else null::double end) as mean_tool_calls from case_run_rollups crr left join step_case_tools sct on sct.experiment_id = crr.experiment_id and sct.canonical_case_key = crr.canonical_case_key group by crr.canonical_case_key having count(distinct crr.experiment_id) >= ${min_runs}::bigint) select canonical_case_key, case_name, run_count, evaluated_run_count, passed_all_runs, passed_any_runs, failed_all_runs, error_runs, pass_at_1, pass_pow_k, pass_at_k, mean_score, mean_cost, cost_currency, mean_duration, mean_tool_calls from hardest_cases order by ${sort_sql}"
-    let crows = sql_query_all(cases_sql, limit)?
+    let crows_res = sql_query_bounded(cases_sql, limit)?
+    let crows = move crows_res.rows
     let cases: Vec<cli_views.EvalHardestCaseView> = Vec.with_capacity<cli_views.EvalHardestCaseView>(crows.len())
     for i in 0u64..crows.len() {
         let r = crows[i].view_of()
@@ -4873,7 +5533,8 @@ priv fn load_eval_case_outcomes_view(
     let eff_pass = eval_effective_passed_sql("r", "rpg")
 
     let sql = "with target_experiments as materialized (select e.id, e.evaluation, e.name, e.model, e.agent, e.observed_timestamp, e.start_time from eval_experiments e where ${target_where}), exp_cases as materialized (select raw_c.experiment_id, raw_c.c.id as case_id, nullif(trim(raw_c.c.source_case_id), '') as source_case_id, coalesce(nullif(trim(raw_c.c.source_case_id), ''), raw_c.c.id::varchar) as canonical_case_key, nullif(trim(raw_c.c.name), '') as case_name, raw_c.c.ordinal as case_ordinal, raw_c.c.input, raw_c.c.metadata from (select id as experiment_id, received_order, unnest(cases) as c from eval_records where id in (select id from target_experiments)) raw_c where coalesce(nullif(trim(raw_c.c.source_case_id), ''), raw_c.c.id::varchar) = ${key_lit} qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1), exp_results_all as materialized (select raw_r.experiment_id, raw_r.r.id as result_id, raw_r.r.case_id, raw_r.r.repeat_index, raw_r.r.ordinal, raw_r.r.status, raw_r.r.error_message, raw_r.r.start_time, raw_r.r.duration, raw_r.r.cost, nullif(trim(raw_r.r.cost_currency), '') as cost_currency from (select id as experiment_id, received_order, unnest(results) as r from eval_records where id in (select id from target_experiments)) raw_r qualify row_number() over(partition by raw_r.r.id order by raw_r.received_order desc) = 1), result_totals as (select experiment_id, min(start_time) as min_start_time from exp_results_all group by experiment_id), active_experiments as materialized (select te.* from target_experiments te left join result_totals rt on rt.experiment_id = te.id where ${time_where}), latest_result_records as materialized (select experiment_id, record_id, received_order, r.id as result_id from (select id as experiment_id, record_id, received_order, unnest(results) as r from eval_records where id in (select id from active_experiments)) raw_results qualify row_number() over(partition by r.id order by received_order desc) = 1), ordered_result_grades as (select g_rows.experiment_id, win.received_order, g_rows.ord as grade_ord, g_rows.g.result_id, coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name, g_rows.g.passed, g_rows.g.score from (select id as experiment_id, record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord from eval_records where id in (select id from active_experiments)) g_rows join latest_result_records win on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id), primary_result_grader as (select experiment_id, arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name from ordered_result_grades group by experiment_id), result_primary_grades as (select g.experiment_id, g.result_id, g.passed, g.score from ordered_result_grades g join primary_result_grader prg on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name qualify row_number() over(partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1), matched_cases as materialized (select c.*, ae.name as run_name, ae.model, ae.agent, ae.observed_timestamp from exp_cases c join active_experiments ae on ae.id = c.experiment_id qualify row_number() over(partition by c.experiment_id order by c.case_ordinal asc nulls last, c.case_id::varchar asc) = 1), case_results as (select r.experiment_id, r.result_id, r.case_id, r.error_message, ${is_err} as is_error, ${eff_pass} as effective_passed, rpg.score as primary_score, r.duration, r.cost, r.cost_currency from exp_results_all r join matched_cases mc on mc.experiment_id = r.experiment_id and mc.case_id = r.case_id left join result_primary_grades rpg on rpg.experiment_id = r.experiment_id and rpg.result_id = r.result_id), tool_counts as (select s.experiment_id, s.case_id, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::ubigint as tool_calls from eval_step_rows s join matched_cases mc on mc.experiment_id = s.experiment_id and mc.case_id = s.case_id group by s.experiment_id, s.case_id) select mc.experiment_id::varchar, coalesce(mc.run_name, ''), coalesce(mc.model, ''), coalesce(mc.agent, ''), count(cr.result_id)::ubigint as trial_count, count(*) filter (where cr.effective_passed is true and not cr.is_error)::ubigint as passed_trials, count(*) filter (where cr.effective_passed is false and not cr.is_error)::ubigint as failed_trials, count(*) filter (where cr.is_error)::ubigint as error_trials, count(*) filter (where cr.result_id is not null and cr.effective_passed is null and not cr.is_error)::ubigint as ungraded_trials, case when count(cr.result_id) > 0 and (count(*) filter (where cr.effective_passed is not null or cr.is_error)) > 0 then (count(*) filter (where cr.effective_passed is true and not cr.is_error) = count(cr.result_id) and count(*) filter (where cr.is_error) = 0) else null::boolean end as passed_all, case when count(cr.result_id) > 0 and (count(*) filter (where cr.effective_passed is not null or cr.is_error)) > 0 then (count(*) filter (where cr.effective_passed is true and not cr.is_error) >= 1) else null::boolean end as passed_any, avg(cr.primary_score) as mean_score, case when count(distinct cr.cost_currency) <= 1 then sum(cr.cost) else null::double end as total_cost, coalesce(case when count(distinct cr.cost_currency) = 1 then min(cr.cost_currency) else '' end, ''), sum(cr.duration)::ubigint, coalesce(max(tc.tool_calls), 0)::ubigint, coalesce(min(cr.error_message) filter (where cr.error_message is not null and trim(cr.error_message) <> ''), ''), coalesce(mc.source_case_id, ''), coalesce(mc.case_name, mc.canonical_case_key), ${pv_meta_sql("mc.input")}, ${pv_val_sql("mc.input")}, ${pv_meta_sql("mc.metadata")}, ${pv_val_sql("mc.metadata")}, mc.observed_timestamp from matched_cases mc left join case_results cr on cr.experiment_id = mc.experiment_id and cr.case_id = mc.case_id left join tool_counts tc on tc.experiment_id = mc.experiment_id and tc.case_id = mc.case_id group by mc.experiment_id, mc.run_name, mc.model, mc.agent, mc.source_case_id, mc.case_name, mc.canonical_case_key, mc.input, mc.metadata, mc.observed_timestamp order by passed_all asc nulls last, passed_trials asc, mean_score asc nulls last, mc.observed_timestamp desc, mc.experiment_id asc"
-    let rows = sql_query_all(sql, limit)?
+    let rows_res = sql_query_bounded(sql, limit)?
+    let rows = move rows_res.rows
     let outcomes: Vec<cli_views.EvalCaseOutcomeRowView> = Vec.with_capacity<cli_views.EvalCaseOutcomeRowView>(rows.len())
     let source_case_id: str = ""
     let case_name: str = case_key.clone()
@@ -4885,9 +5546,9 @@ priv fn load_eval_case_outcomes_view(
         if i == 0u64 {
             source_case_id = row_str(r, 17u64)
             case_name = row_str(r, 18u64)
-            let inp = row_variant(r, 19u64, 20u64)
+            let inp = row_variant(r, 19u64, 20u64)?
             input_preview = cli_views.otel_value_as_text(inp)
-            let md = row_variant(r, 21u64, 22u64)
+            let md = row_variant(r, 21u64, 22u64)?
             if !(md is .Empty) { metadata_opt = .Some(move md) }
         }
         outcomes.push(cli_views.EvalCaseOutcomeRowView {
@@ -4955,8 +5616,7 @@ priv fn run_evals_overview_cmd(args: [str]) -> (u8, str, str) needs {
                 case_opt = .Some(take_flag_str(args, mut i, "--case", iv)?)
             } else if k == "--limit" {
                 let raw = take_flag_str(args, mut i, "--limit", iv)?
-                limit = parse_u64_strict(raw, "--limit")?
-                if limit == 0u64 { fail cli_err("--limit must be greater than zero") }
+                limit = parse_cli_limit(raw)?
             } else {
                 fail cli_err("unknown argument for evals overview: ${args[i]}")
             }
@@ -5055,7 +5715,7 @@ priv fn load_eval_errors_view(
     query_opt: Option<str>
     win: cli_views.TimeWindow
     limit: u64
-) -> cli_views.EvalErrorFacetsView needs { ReadSql } fails { CliError } {
+) -> cli_views.EvalErrorFacetsView needs { ReadSql, std.sys.Random } fails { CliError } {
     let run_filter_sql = if run_uuids.len > 0u64 {
         let rb = std.bytes.Bytes.new()
         rb.push_str("e.id in (")
@@ -5081,12 +5741,17 @@ priv fn load_eval_errors_view(
     let step_err = eval_is_step_error_sql("s")
 
     let sql = "with rt as (select experiment_id, min(start_time) as min_start_time from eval_results group by experiment_id), target_exps as (select e.id from eval_experiments e left join rt on rt.experiment_id = e.id where ${run_filter_sql} and ${scope_where} and ${time_where}), case_keys as (select experiment_id, id as case_id, coalesce(nullif(trim(source_case_id), ''), id::varchar) as compare_key from eval_cases where experiment_id in (select id from target_exps)) select s.experiment_id::varchar, s.case_id::varchar, coalesce(ck.compare_key, s.case_id::varchar), s.result_id::varchar, s.id::varchar, s.step_order, coalesce(nullif(lower(trim(s.kind)), ''), 'unknown'), coalesce(nullif(trim(s.name), ''), nullif(lower(trim(s.kind)), ''), 'step'), coalesce(trim(s.status), ''), coalesce(trim(s.error_message), ''), case when s.trace_id is null then null else replace(s.trace_id::varchar, '-', '') end, case when s.span_id is null then null else lower(lpad(hex(s.span_id), 16, '0')) end from eval_step_rows s join target_exps te on te.id = s.experiment_id left join case_keys ck on ck.experiment_id = s.experiment_id and ck.case_id = s.case_id where ${step_err} order by s.experiment_id asc, s.step_order asc, s.id asc"
-    let rows = sql_query_all(sql, DEFAULT_PAGINATION_MAX_ROWS)?
+    let rows = sql_query_complete(sql)?
 
     let include_matches = run_uuids.len > 0u64
-    let all_affected_cases: Vec<str> = []
+    let sip_key = cli_sip_key()
+    let affected_case_seen = std.SecureMap.with_key<str, bool>(sip_key)
+    let affected_case_count: u64 = 0u64
+    let tool_idx = std.SecureMap.with_key<str, u64>(sip_key)
     let tools: Vec<ToolFacetAcc> = []
+    let pat_idx = std.SecureMap.with_key<str, u64>(sip_key)
     let patterns: Vec<PatternFacetAcc> = []
+    let match_idx = std.SecureMap.with_key<str, u64>(sip_key)
     let matches: Vec<cli_views.EvalErrorMatchView> = []
 
     for i in 0u64..rows.len() {
@@ -5106,19 +5771,16 @@ priv fn load_eval_errors_view(
         let has_trace = trace_id.is_some()
         let logical_case = if run_uuids.len == 1u64 { case_id.clone() } else { cmp_key.clone() }
 
-        push_unique_str(mut all_affected_cases, logical_case)
+        if !affected_case_seen.contains(logical_case) {
+            affected_case_seen.insert(logical_case.clone(), true)
+            affected_case_count += 1u64
+        }
 
         let norm = cli_views.normalize_eval_error_pattern(err_msg, status)
 
         // Accumulate tool facet
-        let t_idx: Option<u64> = .None
-        for ti in 0u64..tools.len() {
-            if tools[ti].kind == step_kind && tools[ti].name == step_name {
-                t_idx = .Some(ti)
-                break
-            }
-        }
-        match t_idx {
+        let t_key = "${step_kind}\x00${step_name}"
+        match tool_idx.get_cloned(t_key) {
             .Some(ti) => {
                 tools[ti].step_count += 1u64
                 push_unique_str(mut tools[ti].result_ids, res_id)
@@ -5133,6 +5795,7 @@ priv fn load_eval_errors_view(
                 }
             }
             .None => {
+                tool_idx.insert(move t_key, tools.len())
                 tools.push(ToolFacetAcc {
                     kind: step_kind.clone()
                     name: step_name.clone()
@@ -5148,15 +5811,8 @@ priv fn load_eval_errors_view(
         }
 
         // Accumulate error pattern facet
-        let p_idx: Option<u64> = .None
-        for pi in 0u64..patterns.len() {
-            if patterns[pi].pattern_key == norm.pattern_key {
-                p_idx = .Some(pi)
-                break
-            }
-        }
         let sample_line = if err_msg.is_empty() { norm.display_pattern.clone() } else { err_msg.clone() }
-        match p_idx {
+        match pat_idx.get_cloned(norm.pattern_key) {
             .Some(pi) => {
                 patterns[pi].step_count += 1u64
                 push_unique_str(mut patterns[pi].result_ids, res_id)
@@ -5165,6 +5821,7 @@ priv fn load_eval_errors_view(
                 if has_trace { patterns[pi].traced_count += 1u64 }
             }
             .None => {
+                pat_idx.insert(norm.pattern_key.clone(), patterns.len())
                 patterns.push(PatternFacetAcc {
                     pattern_key: norm.pattern_key.clone()
                     display_pattern: norm.display_pattern.clone()
@@ -5180,19 +5837,13 @@ priv fn load_eval_errors_view(
         }
 
         if include_matches {
-            let m_idx: Option<u64> = .None
-            for mi in 0u64..matches.len() {
-                let m = matches[mi]
-                if m.run_id == run_id && m.result_id == res_id && m.step_kind == step_kind && m.step_name == step_name && m.pattern_key == norm.pattern_key {
-                    m_idx = .Some(mi)
-                    break
-                }
-            }
-            match m_idx {
+            let m_key = "${run_id}\x00${res_id}\x00${step_kind}\x00${step_name}\x00${norm.pattern_key}"
+            match match_idx.get_cloned(m_key) {
                 .Some(mi) => {
                     matches[mi].hit_count += 1u64
                 }
                 .None => {
+                    match_idx.insert(move m_key, matches.len())
                     matches.push(cli_views.EvalErrorMatchView {
                         run_id: move run_id
                         case_id: move case_id
@@ -5251,7 +5902,7 @@ priv fn load_eval_errors_view(
 
     cli_views.EvalErrorFacetsView {
         total_failing_steps: rows.len()
-        total_affected_cases: all_affected_cases.len()
+        total_affected_cases: affected_case_count
         tool_facets: move out_tools
         error_patterns: move out_patterns
         matches: move matches

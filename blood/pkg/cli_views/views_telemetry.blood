@@ -1193,10 +1193,15 @@ pub fn format_attr_keys_human(v: AttrKeysView) -> str {
 /// Formats `relative_frequency * 100.0` with 2 decimal places (`XX.XX%`).
 pub fn format_percent_2dp(freq: f64) -> str {
     let pct = freq * 100.0
-    if std.f64.is_nan(pct) || std.f64.is_infinite(pct) || pct <= 0.0 {
+    if !std.f64.is_finite(pct) || pct <= 0.0 {
         return "0.00%"
     }
-    let scaled = (pct * 100.0 + 0.5).to_u64()
+    let scaled_f = pct * 100.0 + 0.5
+    let scaled: u64 = if !std.f64.is_finite(scaled_f) || scaled_f >= 9_007_199_254_740_991.0 {
+        9_007_199_254_740_991u64
+    } else {
+        scaled_f.to_u64()
+    }
     let whole = scaled / 100u64
     let frac = scaled % 100u64
     let b = std.bytes.Bytes.new()

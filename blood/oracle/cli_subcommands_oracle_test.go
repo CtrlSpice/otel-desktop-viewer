@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,8 +37,26 @@ func copyFileStrict(src, dst string) error {
 	return out.Close()
 }
 
-func runBloodCLI(ctx context.Context, bloodBin string, args ...string) ([]byte, error) {
+func runBloodCLIWithEnv(ctx context.Context, bloodBin string, extraEnv map[string]string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, bloodBin, args...)
+	env := make([]string, 0, len(os.Environ())+len(extraEnv))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "OTEL_DESKTOP_ENDPOINT=") {
+			continue
+		}
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			if _, override := extraEnv[k]; override {
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	for k, v := range extraEnv {
+		if v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -44,6 +64,10 @@ func runBloodCLI(ctx context.Context, bloodBin string, args ...string) ([]byte, 
 		return nil, fmt.Errorf("blood cli %v failed: %w\nstderr: %s\nstdout: %s", args, err, stderr.String(), stdout.String())
 	}
 	return stdout.Bytes(), nil
+}
+
+func runBloodCLI(ctx context.Context, bloodBin string, args ...string) ([]byte, error) {
+	return runBloodCLIWithEnv(ctx, bloodBin, nil, args...)
 }
 
 func decodeJSONMap(t *testing.T, label string, raw []byte) map[string]any {
@@ -143,6 +167,103 @@ func assertFloatClose(t *testing.T, label string, want, got, tol float64) {
 	}
 }
 
+func assertOptionalFloatClose(t *testing.T, label string, want, got any, tol float64) {
+	t.Helper()
+	if want == nil && got == nil {
+		return
+	}
+	if want == nil || got == nil {
+		t.Fatalf("%s: nil mismatch: want=%v got=%v", label, want, got)
+	}
+	assertFloatClose(t, label, asFloat(t, label+" want", want), asFloat(t, label+" got", got), tol)
+}
+
+func assertHistogramBucketParity(t *testing.T, label string, goB, blB map[string]any) {
+	t.Helper()
+	if asString(t, label+".timestamp want", goB["timestamp"]) != asString(t, label+".timestamp got", blB["timestamp"]) {
+		t.Fatalf("%s.timestamp mismatch: go=%v bl=%v", label, goB["timestamp"], blB["timestamp"])
+	}
+	if asInt64(t, label+".count want", goB["count"]) != asInt64(t, label+".count got", blB["count"]) {
+		t.Fatalf("%s.count mismatch: go=%v bl=%v", label, goB["count"], blB["count"])
+	}
+	assertOptionalFloatClose(t, label+".sum", goB["sum"], blB["sum"], 1e-6)
+	assertOptionalFloatClose(t, label+".min", goB["min"], blB["min"], 1e-6)
+	assertOptionalFloatClose(t, label+".max", goB["max"], blB["max"], 1e-6)
+	gq := asMap(t, label+".quantiles want", goB["quantiles"])
+	bq := asMap(t, label+".quantiles got", blB["quantiles"])
+	if len(gq) != len(bq) {
+		t.Fatalf("%s.quantiles len mismatch: go=%v bl=%v", label, gq, bq)
+	}
+	for k, gv := range gq {
+		bv, ok := bq[k]
+		if !ok {
+			t.Fatalf("%s.quantiles missing key %q in blood: go=%v bl=%v", label, k, gq, bq)
+		}
+		assertOptionalFloatClose(t, label+".quantiles["+k+"]", gv, bv, 1e-6)
+	}
+}
+
+func assertHistogramViewParity(t *testing.T, label string, goView, blView map[string]any) {
+	t.Helper()
+	goAgg := asSlice(t, label+".aggregate want", goView["aggregate"])
+	blAgg := asSlice(t, label+".aggregate got", blView["aggregate"])
+	if len(goAgg) == 0 || len(goAgg) != len(blAgg) {
+		t.Fatalf("%s.aggregate len mismatch: go=%d bl=%d\ngo=%v\nbl=%v", label, len(goAgg), len(blAgg), goAgg, blAgg)
+	}
+	for i := range goAgg {
+		assertHistogramBucketParity(t, fmt.Sprintf("%s.aggregate[%d]", label, i), asMap(t, "go agg", goAgg[i]), asMap(t, "bl agg", blAgg[i]))
+	}
+	goTS := asSlice(t, label+".timeseries want", goView["timeseries"])
+	blTS := asSlice(t, label+".timeseries got", blView["timeseries"])
+	if len(goTS) == 0 || len(goTS) != len(blTS) {
+		t.Fatalf("%s.timeseries len mismatch: go=%d bl=%d", label, len(goTS), len(blTS))
+	}
+	blBySeries := make(map[string]map[string]any, len(blTS))
+	for _, rawS := range blTS {
+		sm := asMap(t, label+" bl series", rawS)
+		blBySeries[asString(t, label+" bl seriesRef", sm["seriesRef"])] = sm
+	}
+	for _, rawS := range goTS {
+		gs := asMap(t, label+" go series", rawS)
+		sref := asString(t, label+" go seriesRef", gs["seriesRef"])
+		bs, ok := blBySeries[sref]
+		if !ok {
+			t.Fatalf("%s.timeseries missing seriesRef %s in blood", label, sref)
+		}
+		gDps := asSlice(t, label+" go dps", gs["datapoints"])
+		bDps := asSlice(t, label+" bl dps", bs["datapoints"])
+		if len(gDps) == 0 || len(gDps) != len(bDps) {
+			t.Fatalf("%s.timeseries[%s].datapoints len mismatch: go=%d bl=%d", label, sref, len(gDps), len(bDps))
+		}
+		bByTS := make(map[string]map[string]any, len(bDps))
+		for _, bd := range bDps {
+			bm := asMap(t, label+" bl dp", bd)
+			bByTS[asString(t, label+" bl dp ts", bm["timestamp"])] = bm
+		}
+		for _, gd := range gDps {
+			gm := asMap(t, label+" go dp", gd)
+			ts := asString(t, label+" go dp ts", gm["timestamp"])
+			bm, ok := bByTS[ts]
+			if !ok {
+				t.Fatalf("%s.timeseries[%s] missing bucket timestamp %s in blood: go=%v bl=%v", label, sref, ts, gDps, bDps)
+			}
+			assertHistogramBucketParity(t, fmt.Sprintf("%s.timeseries[%s][ts=%s]", label, sref, ts), gm, bm)
+		}
+	}
+}
+
+func findAttrValue(t *testing.T, label string, attrs []any, key string) map[string]any {
+	t.Helper()
+	for _, item := range attrs {
+		m := asMap(t, label+" attr", item)
+		if asString(t, label+" attr key", m["key"]) == key {
+			return asMap(t, label+" attr value", m["value"])
+		}
+	}
+	t.Fatalf("%s: attribute %q not found in %v", label, key, attrs)
+	return nil
+}
+
 func buildSubcommandOracleOTLPRequests() []otlpRequest {
 	const (
 		t0 = uint64(1_700_000_000_000_000_000)
@@ -172,7 +293,8 @@ func buildSubcommandOracleOTLPRequests() []otlpRequest {
 								{"key": "http.method", "value": {"stringValue": "POST"}},
 								{"key": "http.status_code", "value": {"intValue": "500"}},
 								{"key": "flag.ok", "value": {"boolValue": true}},
-								{"key": "latency.ratio", "value": {"doubleValue": 0.75}}
+								{"key": "latency.ratio", "value": {"doubleValue": 0.75}},
+								{"key": "raw.payload", "value": {"bytesValue": "aGVsbG8="}}
 							],
 							"events": [{
 								"timeUnixNano": "%d",
@@ -440,6 +562,121 @@ func buildSubcommandOracleOTLPRequests() []otlpRequest {
 										"max": 140.0,
 										"bucketCounts": ["6", "16", "12", "6"],
 										"explicitBounds": [10.0, 50.0, 100.0]
+									},
+									{
+										"attributes": [{"key": "route", "value": {"stringValue": "/refund"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"count": "5",
+										"sum": 100.0,
+										"min": 4.0,
+										"max": 60.0,
+										"bucketCounts": ["1", "3", "1", "0"],
+										"explicitBounds": [10.0, 50.0, 100.0]
+									},
+									{
+										"attributes": [{"key": "route", "value": {"stringValue": "/refund"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"count": "12",
+										"sum": 420.0,
+										"min": 4.0,
+										"max": 95.0,
+										"bucketCounts": ["2", "6", "3", "1"],
+										"explicitBounds": [10.0, 50.0, 100.0]
+									},
+									{
+										"attributes": [{"key": "route", "value": {"stringValue": "/refund"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"count": "20",
+										"sum": 780.0,
+										"min": 4.0,
+										"max": 110.0,
+										"bucketCounts": ["3", "9", "6", "2"],
+										"explicitBounds": [10.0, 50.0, 100.0]
+									}
+								]
+							}
+						},
+						{
+							"name": "rpc.server.duration",
+							"description": "RPC request duration",
+							"unit": "ms",
+							"exponentialHistogram": {
+								"aggregationTemporality": 2,
+								"dataPoints": [
+									{
+										"attributes": [{"key": "rpc", "value": {"stringValue": "/auth"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"scale": 1,
+										"count": "6",
+										"sum": 12.0,
+										"zeroCount": "1",
+										"zeroThreshold": 0.0,
+										"positive": {"offset": 0, "bucketCounts": ["2", "2"]},
+										"negative": {"offset": 0, "bucketCounts": ["1"]}
+									},
+									{
+										"attributes": [{"key": "rpc", "value": {"stringValue": "/auth"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"scale": 1,
+										"count": "14",
+										"sum": 38.0,
+										"zeroCount": "2",
+										"zeroThreshold": 0.0,
+										"positive": {"offset": 0, "bucketCounts": ["4", "6"]},
+										"negative": {"offset": 0, "bucketCounts": ["2"]}
+									},
+									{
+										"attributes": [{"key": "rpc", "value": {"stringValue": "/auth"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"scale": 1,
+										"count": "23",
+										"sum": 75.0,
+										"zeroCount": "3",
+										"zeroThreshold": 0.0,
+										"positive": {"offset": 0, "bucketCounts": ["7", "10"]},
+										"negative": {"offset": 0, "bucketCounts": ["3"]}
+									},
+									{
+										"attributes": [{"key": "rpc", "value": {"stringValue": "/pay"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"scale": 1,
+										"count": "4",
+										"sum": 9.0,
+										"zeroCount": "0",
+										"zeroThreshold": 0.0,
+										"positive": {"offset": 0, "bucketCounts": ["1", "3"]},
+										"negative": {"offset": 0, "bucketCounts": ["0"]}
+									},
+									{
+										"attributes": [{"key": "rpc", "value": {"stringValue": "/pay"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"scale": 1,
+										"count": "11",
+										"sum": 33.0,
+										"zeroCount": "1",
+										"zeroThreshold": 0.0,
+										"positive": {"offset": 0, "bucketCounts": ["3", "6"]},
+										"negative": {"offset": 0, "bucketCounts": ["1"]}
+									},
+									{
+										"attributes": [{"key": "rpc", "value": {"stringValue": "/pay"}}],
+										"startTimeUnixNano": "%d",
+										"timeUnixNano": "%d",
+										"scale": 1,
+										"count": "19",
+										"sum": 64.0,
+										"zeroCount": "2",
+										"zeroThreshold": 0.0,
+										"positive": {"offset": 0, "bucketCounts": ["5", "10"]},
+										"negative": {"offset": 0, "bucketCounts": ["2"]}
 									}
 								]
 							}
@@ -484,6 +721,15 @@ func buildSubcommandOracleOTLPRequests() []otlpRequest {
 		t0, t0+1*m,
 		t0, t0+2*m,
 		t0, t0+3*m,
+		t0, t0+1*m,
+		t0, t0+2*m,
+		t0, t0+3*m,
+		t0, t0+1*m,
+		t0, t0+2*m,
+		t0, t0+3*m,
+		t0, t0+1*m,
+		t0, t0+2*m,
+		t0, t0+3*m,
 	)
 
 	return []otlpRequest{
@@ -511,7 +757,7 @@ func writeHarborFixtureDir(t *testing.T, baseDir, jobID, model, agent, errMsg st
 		t.Fatal(err)
 	}
 
-	// Trial 1: passes cleanly
+	// Trial 1: passes cleanly with two non-alphabetical graders (`z_primary` grade_ord=1, `a_secondary` grade_ord=2)
 	res1 := fmt.Sprintf(`{
 		"id": "%s-t1",
 		"task_name": "case-pass",
@@ -519,12 +765,13 @@ func writeHarborFixtureDir(t *testing.T, baseDir, jobID, model, agent, errMsg st
 		"started_at": "2026-05-01T10:00:00Z",
 		"finished_at": "2026-05-01T10:00:04Z",
 		"agent_info": {"name": %q, "model_info": {"name": %q}},
+		"verifier_result": {"rewards": {"z_primary": {"score": 1.0, "passed": true}}},
 		"agent_result": {"n_input_tokens": 500, "n_output_tokens": 120, "cost_usd": 0.015, "output": "ok"}
 	}`, jobID, agent, model)
 	if err := os.WriteFile(filepath.Join(t1, "result.json"), []byte(res1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(t1, "verifier", "reward.txt"), []byte("1.0\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(t1, "verifier", "reward.json"), []byte(`{"a_secondary": {"score": 0.9, "passed": true}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	traj1 := fmt.Sprintf(`{
@@ -547,7 +794,7 @@ func writeHarborFixtureDir(t *testing.T, baseDir, jobID, model, agent, errMsg st
 		t.Fatal(err)
 	}
 
-	// Trial 2: fails with normalized error pattern on bash tool
+	// Trial 2: fails with normalized error pattern on bash tool (`z_primary` fails, `a_secondary` stays 0.9/true)
 	res2 := fmt.Sprintf(`{
 		"id": "%s-t2",
 		"task_name": "case-fail",
@@ -555,12 +802,13 @@ func writeHarborFixtureDir(t *testing.T, baseDir, jobID, model, agent, errMsg st
 		"started_at": "2026-05-01T10:01:00Z",
 		"finished_at": "2026-05-01T10:01:06Z",
 		"agent_info": {"name": %q, "model_info": {"name": %q}},
+		"verifier_result": {"rewards": {"z_primary": {"score": 0.0, "passed": false}}},
 		"agent_result": {"n_input_tokens": 800, "n_output_tokens": 200, "cost_usd": 0.025, "output": "failed"}
 	}`, jobID, agent, model)
 	if err := os.WriteFile(filepath.Join(t2, "result.json"), []byte(res2), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(t2, "verifier", "reward.txt"), []byte("0.0\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(t2, "verifier", "reward.json"), []byte(`{"a_secondary": {"score": 0.9, "passed": true}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	traj2 := fmt.Sprintf(`{
@@ -762,6 +1010,7 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 	sumMetricRef := qOne("select id::varchar from metrics where name = 'http.server.requests' limit 1")
 	sumSeriesRef := qOne("select series_id::varchar from metric_points where metric_id = '" + sumMetricRef + "'::uuid order by series_id asc limit 1")
 	histMetricRef := qOne("select id::varchar from metrics where name = 'http.server.duration' limit 1")
+	expHistMetricRef := qOne("select id::varchar from metrics where name = 'rpc.server.duration' limit 1")
 	run1ID := qOne("select id::varchar from eval_experiments where model = 'openai/gpt-5' limit 1")
 	run2ID := qOne("select id::varchar from eval_experiments where model = 'anthropic/claude-sonnet-4' limit 1")
 	failStepID := qOne("select id::varchar from eval_step_rows where experiment_id = '" + run1ID + "'::uuid and lower(coalesce(kind,'')) = 'tool' and (error_message is not null and trim(error_message) <> '') limit 1")
@@ -944,7 +1193,7 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			}
 		}
 
-		// 4b. --series raw datapoints
+		// 4b. --series raw datapoints (all-time and bounded time window)
 		goSerRaw, err := goSrv.runCLI(ctx, "metric", sumMetricRef, "--series", sumSeriesRef, "--endpoint", goSrv.endpoint, "--json")
 		if err != nil {
 			t.Fatalf("go metric --series: %v", err)
@@ -954,6 +1203,18 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		blSer := decodeJSONMap(t, "bl metric series", triSer.Endpoint)
 		if len(asSlice(t, "bl dps", blSer["datapoints"])) != len(asSlice(t, "go dps", goSer["datapoints"])) {
 			t.Fatalf("metric --series datapoints count mismatch: go=%d bl=%d", len(asSlice(t, "go dps", goSer["datapoints"])), len(asSlice(t, "bl dps", blSer["datapoints"])))
+		}
+		goSerWinRaw, err := goSrv.runCLI(ctx, "metric", sumMetricRef, "--series", sumSeriesRef, "--anchor", "latest", "--since", "90s", "--endpoint", goSrv.endpoint, "--json")
+		if err != nil {
+			t.Fatalf("go metric --series bounded: %v", err)
+		}
+		goSerWin := decodeJSONMap(t, "go metric series bounded", goSerWinRaw)
+		triSerWin := runBloodAllModes(t, "metric", sumMetricRef, "--series", sumSeriesRef, "--anchor", "latest", "--since", "90s", "--json")
+		for mode, raw := range map[string][]byte{"direct": triSerWin.Direct, "endpoint": triSerWin.Endpoint, "autolock": triSerWin.AutoLock} {
+			blSerWin := decodeJSONMap(t, "bl metric series bounded "+mode, raw)
+			if len(asSlice(t, "bl bounded dps", blSerWin["datapoints"])) != len(asSlice(t, "go bounded dps", goSerWin["datapoints"])) {
+				t.Fatalf("metric --series bounded datapoints mismatch (%s): go=%d bl=%d", mode, len(asSlice(t, "go bounded dps", goSerWin["datapoints"])), len(asSlice(t, "bl bounded dps", blSerWin["datapoints"])))
+			}
 		}
 
 		// 4c. Computed Sum view with bounded --step 1m + PEAKS (human & JSON), plus --all-time --step rejection parity
@@ -997,18 +1258,35 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			t.Fatalf("metric --by status group count mismatch: go=%v bl=%v", goBy, blBy)
 		}
 
-		// 4e. Histogram with --quantiles 0.5,0.95 --buckets 3
+		// 4e. Multi-series explicit Histogram with --quantiles 0.5,0.95 --buckets 3 (all-time & bounded window parity)
 		goHistRaw, err := goSrv.runCLI(ctx, "metric", histMetricRef, "--all-time", "--quantiles", "0.5,0.95", "--buckets", "3", "--endpoint", goSrv.endpoint, "--json")
 		if err != nil {
 			t.Fatalf("go histogram metric: %v", err)
 		}
 		goHist := decodeJSONMap(t, "go hist", goHistRaw)
 		triHist := runBloodAllModes(t, "metric", histMetricRef, "--all-time", "--quantiles", "0.5,0.95", "--buckets", "3", "--json")
-		blHist := decodeJSONMap(t, "bl hist", triHist.Endpoint)
-		goHBuckets := asSlice(t, "go hist agg", goHist["aggregate"])
-		blHBuckets := asSlice(t, "bl hist agg", blHist["aggregate"])
-		if len(blHBuckets) == 0 || len(goHBuckets) == 0 {
-			t.Fatalf("expected non-empty histogram aggregate buckets: go=%v bl=%v", goHBuckets, blHBuckets)
+		for mode, raw := range map[string][]byte{"direct": triHist.Direct, "endpoint": triHist.Endpoint, "autolock": triHist.AutoLock} {
+			assertHistogramViewParity(t, "explicit_hist "+mode, goHist, decodeJSONMap(t, "bl hist "+mode, raw))
+		}
+		goHistWinRaw, err := goSrv.runCLI(ctx, "metric", histMetricRef, "--anchor", "latest", "--since", "90s", "--quantiles", "0.5,0.95", "--buckets", "3", "--endpoint", goSrv.endpoint, "--json")
+		if err != nil {
+			t.Fatalf("go histogram metric bounded: %v", err)
+		}
+		goHistWin := decodeJSONMap(t, "go hist bounded", goHistWinRaw)
+		triHistWin := runBloodAllModes(t, "metric", histMetricRef, "--anchor", "latest", "--since", "90s", "--quantiles", "0.5,0.95", "--buckets", "3", "--json")
+		for mode, raw := range map[string][]byte{"direct": triHistWin.Direct, "endpoint": triHistWin.Endpoint, "autolock": triHistWin.AutoLock} {
+			assertHistogramViewParity(t, "explicit_hist_bounded "+mode, goHistWin, decodeJSONMap(t, "bl hist bounded "+mode, raw))
+		}
+
+		// 4f. Multi-series cumulative ExponentialHistogram with --quantiles 0.5,0.95 --buckets 3 (deep bucket value parity)
+		goExpRaw, err := goSrv.runCLI(ctx, "metric", expHistMetricRef, "--all-time", "--quantiles", "0.5,0.95", "--buckets", "3", "--endpoint", goSrv.endpoint, "--json")
+		if err != nil {
+			t.Fatalf("go exp histogram metric: %v", err)
+		}
+		goExp := decodeJSONMap(t, "go exp hist", goExpRaw)
+		triExp := runBloodAllModes(t, "metric", expHistMetricRef, "--all-time", "--quantiles", "0.5,0.95", "--buckets", "3", "--json")
+		for mode, raw := range map[string][]byte{"direct": triExp.Direct, "endpoint": triExp.Endpoint, "autolock": triExp.AutoLock} {
+			assertHistogramViewParity(t, "exp_hist "+mode, goExp, decodeJSONMap(t, "bl exp hist "+mode, raw))
 		}
 	})
 
@@ -1023,11 +1301,15 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		triRun := runBloodAllModes(t, "eval", run1ID, "--json")
 		for mode, raw := range map[string][]byte{"direct": triRun.Direct, "endpoint": triRun.Endpoint, "autolock": triRun.AutoLock} {
 			blRun := asMap(t, "bl eval.run "+mode, decodeJSONMap(t, "bl eval "+mode, raw)["run"])
-			for _, k := range []string{"id", "evaluation", "model", "caseCount", "resultCount", "passedCount", "failedCount"} {
+			for _, k := range []string{"id", "evaluation", "model", "caseCount", "resultCount", "passedCount", "failedCount", "primaryMetricName"} {
 				if fmt.Sprintf("%v", goRun[k]) != fmt.Sprintf("%v", blRun[k]) {
 					t.Fatalf("eval.run.%s mismatch (%s): go=%v bl=%v", k, mode, goRun[k], blRun[k])
 				}
 			}
+			if asString(t, "primaryMetricName "+mode, blRun["primaryMetricName"]) != "z_primary" {
+				t.Fatalf("expected non-alphabetical primaryMetricName z_primary (%s), got %v", mode, blRun["primaryMetricName"])
+			}
+			assertFloatClose(t, "eval.run.primaryMetricMean "+mode, asFloat(t, "go primaryMetricMean", goRun["primaryMetricMean"]), asFloat(t, "bl primaryMetricMean", blRun["primaryMetricMean"]), 1e-9)
 			assertFloatClose(t, "eval.run.passAt1 "+mode, asFloat(t, "go passAt1", goRun["passAt1"]), asFloat(t, "bl passAt1", blRun["passAt1"]), 1e-9)
 		}
 
@@ -1259,18 +1541,55 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 	t.Run("export_otlp_json", func(t *testing.T) {
 		const traceID = "0123456789abcdef0123456789abcdef"
 
-		// 9a. export trace
+		// 9a. export trace (deep ProtoJSON field parity: traceId, spanId, int64 strings, bytesValue base64)
+		findExportSpan := func(t *testing.T, label string, root map[string]any, targetSpanID string) map[string]any {
+			t.Helper()
+			for _, rsRaw := range asSlice(t, label+" resourceSpans", root["resourceSpans"]) {
+				for _, ssRaw := range asSlice(t, label+" scopeSpans", asMap(t, label+" rs", rsRaw)["scopeSpans"]) {
+					for _, spRaw := range asSlice(t, label+" spans", asMap(t, label+" ss", ssRaw)["spans"]) {
+						sp := asMap(t, label+" span", spRaw)
+						if asString(t, label+" spanId", sp["spanId"]) == targetSpanID {
+							return sp
+						}
+					}
+				}
+			}
+			t.Fatalf("%s: span %s not found", label, targetSpanID)
+			return nil
+		}
 		goTrRaw, err := goSrv.runCLI(ctx, "export", "trace", traceID, "--endpoint", goSrv.endpoint)
 		if err != nil {
 			t.Fatalf("go export trace: %v", err)
 		}
 		goTr := decodeJSONMap(t, "go export trace", goTrRaw)
+		goRootSpan := findExportSpan(t, "go export trace", goTr, "0000000000000001")
+		goRootAttrs := asSlice(t, "go root attrs", goRootSpan["attributes"])
 		triTr := runBloodAllModes(t, "export", "trace", traceID)
 		for mode, raw := range map[string][]byte{"direct": triTr.Direct, "endpoint": triTr.Endpoint, "autolock": triTr.AutoLock} {
 			blTr := decodeJSONMap(t, "bl export trace "+mode, raw)
 			if len(asSlice(t, "bl resourceSpans", blTr["resourceSpans"])) != len(asSlice(t, "go resourceSpans", goTr["resourceSpans"])) {
 				t.Fatalf("export trace resourceSpans mismatch (%s)", mode)
 			}
+			blRootSpan := findExportSpan(t, "bl export trace "+mode, blTr, "0000000000000001")
+			for _, k := range []string{"traceId", "spanId", "name", "startTimeUnixNano", "endTimeUnixNano"} {
+				if asString(t, "go "+k, goRootSpan[k]) != asString(t, "bl "+k+" "+mode, blRootSpan[k]) {
+					t.Fatalf("export trace span.%s mismatch (%s): go=%v bl=%v", k, mode, goRootSpan[k], blRootSpan[k])
+				}
+			}
+			blRootAttrs := asSlice(t, "bl root attrs "+mode, blRootSpan["attributes"])
+			if asString(t, "go intValue", findAttrValue(t, "go", goRootAttrs, "http.status_code")["intValue"]) !=
+				asString(t, "bl intValue "+mode, findAttrValue(t, "bl "+mode, blRootAttrs, "http.status_code")["intValue"]) {
+				t.Fatalf("export trace int64 string mismatch (%s)", mode)
+			}
+			if asString(t, "go bytesValue", findAttrValue(t, "go", goRootAttrs, "raw.payload")["bytesValue"]) !=
+				asString(t, "bl bytesValue "+mode, findAttrValue(t, "bl "+mode, blRootAttrs, "raw.payload")["bytesValue"]) {
+				t.Fatalf("export trace bytesValue base64 mismatch (%s)", mode)
+			}
+			assertFloatClose(t, "export trace doubleValue "+mode,
+				asFloat(t, "go doubleValue", findAttrValue(t, "go", goRootAttrs, "latency.ratio")["doubleValue"]),
+				asFloat(t, "bl doubleValue", findAttrValue(t, "bl "+mode, blRootAttrs, "latency.ratio")["doubleValue"]),
+				1e-9,
+			)
 		}
 
 		// 9b. export span
@@ -1302,7 +1621,7 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			}
 		}
 
-		// 9d. export metric
+		// 9d. export metric (Sum and ExponentialHistogram ProtoJSON field parity)
 		goMtRaw, err := goSrv.runCLI(ctx, "export", "metric", sumMetricRef, "--endpoint", goSrv.endpoint)
 		if err != nil {
 			t.Fatalf("go export metric: %v", err)
@@ -1313,6 +1632,63 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			blMt := decodeJSONMap(t, "bl export metric "+mode, raw)
 			if len(asSlice(t, "bl resourceMetrics", blMt["resourceMetrics"])) != len(asSlice(t, "go resourceMetrics", goMt["resourceMetrics"])) {
 				t.Fatalf("export metric resourceMetrics mismatch (%s)", mode)
+			}
+		}
+
+		extractExpHist := func(t *testing.T, label string, root map[string]any) map[string]any {
+			t.Helper()
+			rm := asMap(t, label+" rm[0]", asSlice(t, label+" resourceMetrics", root["resourceMetrics"])[0])
+			sm := asMap(t, label+" sm[0]", asSlice(t, label+" scopeMetrics", rm["scopeMetrics"])[0])
+			m := asMap(t, label+" m[0]", asSlice(t, label+" metrics", sm["metrics"])[0])
+			return asMap(t, label+" exponentialHistogram", m["exponentialHistogram"])
+		}
+		goExpMtRaw, err := goSrv.runCLI(ctx, "export", "metric", expHistMetricRef, "--endpoint", goSrv.endpoint)
+		if err != nil {
+			t.Fatalf("go export exp metric: %v", err)
+		}
+		goExpMt := extractExpHist(t, "go export exp metric", decodeJSONMap(t, "go export exp", goExpMtRaw))
+		goExpDPs := asSlice(t, "go exp dps", goExpMt["dataPoints"])
+		triExpMt := runBloodAllModes(t, "export", "metric", expHistMetricRef)
+		for mode, raw := range map[string][]byte{"direct": triExpMt.Direct, "endpoint": triExpMt.Endpoint, "autolock": triExpMt.AutoLock} {
+			blExpMt := extractExpHist(t, "bl export exp metric "+mode, decodeJSONMap(t, "bl export exp "+mode, raw))
+			if asInt64(t, "go temporality", goExpMt["aggregationTemporality"]) != asInt64(t, "bl temporality "+mode, blExpMt["aggregationTemporality"]) {
+				t.Fatalf("export exp metric temporality mismatch (%s): go=%v bl=%v", mode, goExpMt["aggregationTemporality"], blExpMt["aggregationTemporality"])
+			}
+			blExpDPs := asSlice(t, "bl exp dps "+mode, blExpMt["dataPoints"])
+			if len(blExpDPs) != len(goExpDPs) || len(blExpDPs) == 0 {
+				t.Fatalf("export exp metric dataPoints len mismatch (%s): go=%d bl=%d", mode, len(goExpDPs), len(blExpDPs))
+			}
+			// Index by (rpc attribute, timeUnixNano) to compare exact ProtoJSON fields independent of order.
+			dpKey := func(dp map[string]any) string {
+				rpc := asString(t, "rpc attr", findAttrValue(t, "exp dp", asSlice(t, "attrs", dp["attributes"]), "rpc")["stringValue"])
+				return rpc + "@" + asString(t, "timeUnixNano", dp["timeUnixNano"])
+			}
+			blByKey := make(map[string]map[string]any, len(blExpDPs))
+			for _, rawDP := range blExpDPs {
+				dm := asMap(t, "bl exp dp", rawDP)
+				blByKey[dpKey(dm)] = dm
+			}
+			for _, rawDP := range goExpDPs {
+				gm := asMap(t, "go exp dp", rawDP)
+				k := dpKey(gm)
+				bm, ok := blByKey[k]
+				if !ok {
+					t.Fatalf("export exp metric missing dp %s (%s)", k, mode)
+				}
+				if asInt64(t, "scale", gm["scale"]) != asInt64(t, "bl scale", bm["scale"]) ||
+					asString(t, "count", gm["count"]) != asString(t, "bl count", bm["count"]) ||
+					asString(t, "zeroCount", gm["zeroCount"]) != asString(t, "bl zeroCount", bm["zeroCount"]) {
+					t.Fatalf("export exp metric dp[%s] scalar mismatch (%s): go=%v bl=%v", k, mode, gm, bm)
+				}
+				assertFloatClose(t, "export exp dp sum "+k+" "+mode, asFloat(t, "go sum", gm["sum"]), asFloat(t, "bl sum", bm["sum"]), 1e-9)
+				for _, side := range []string{"positive", "negative"} {
+					gs := asMap(t, "go "+side, gm[side])
+					bs := asMap(t, "bl "+side, bm[side])
+					if fmt.Sprintf("%v", gs["offset"]) != fmt.Sprintf("%v", bs["offset"]) ||
+						fmt.Sprintf("%v", gs["bucketCounts"]) != fmt.Sprintf("%v", bs["bucketCounts"]) {
+						t.Fatalf("export exp metric dp[%s].%s mismatch (%s): go=%v bl=%v", k, side, mode, gs, bs)
+					}
+				}
 			}
 		}
 	})
@@ -1351,5 +1727,103 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		// `mcp` stdio proxied via explicit `--endpoint` AND via automatic locked-DB sidecar fallback!
 		runMcpStdioExchange(t, ctx, bloodBin, "mcp", "--endpoint", bloodEndpoint)
 		runMcpStdioExchange(t, ctx, bloodBin, "mcp", "--db", bloodLockedDB, "--ddl-dir", ddlDir)
+	})
+
+	// ---- 12. Adversarial `.viewer-endpoint` sidecar rejection & invalid DB flag errors ----
+	t.Run("adversarial_sidecar_and_flag_validation", func(t *testing.T) {
+		advDir := filepath.Join(tmpDir, "adv_locked")
+		if err := os.MkdirAll(advDir, 0o700); err != nil {
+			t.Fatalf("mkdir advDir: %v", err)
+		}
+		advDB := filepath.Join(advDir, "locked.duckdb")
+		if err := copyFileStrict(seedDB, advDB); err != nil {
+			t.Fatalf("copy seed db to advDB: %v", err)
+		}
+		// Hold a real DuckDB exclusive lock using Go viewer (which never writes `.viewer-endpoint`).
+		advSrv, err := startViewerServer(ctx, goBin, advDB)
+		if err != nil {
+			t.Fatalf("start Go lock-holder for advDB: %v", err)
+		}
+		defer advSrv.stop()
+
+		sidecarPath := filepath.Join(advDir, ".viewer-endpoint")
+		validPayload := fmt.Sprintf(`{"url":%q,"nonce":"test-nonce-1","pid":1234,"target":%q}`+"\n", bloodEndpoint, advDB)
+
+		// 12a. Symlinked `.viewer-endpoint` pointing to a valid 0600 file MUST be rejected.
+		symlinkTarget := filepath.Join(tmpDir, "real_sidecar_target")
+		if err := os.WriteFile(symlinkTarget, []byte(validPayload), 0o600); err != nil {
+			t.Fatalf("write symlinkTarget: %v", err)
+		}
+		if err := os.Symlink(symlinkTarget, sidecarPath); err != nil {
+			t.Fatalf("symlink sidecar: %v", err)
+		}
+		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+			t.Fatalf("expected symlinked .viewer-endpoint to be rejected, got stdout:\n%s", string(out))
+		}
+		_ = os.Remove(sidecarPath)
+
+		// 12b. World-readable (0644) `.viewer-endpoint` MUST be rejected.
+		if err := os.WriteFile(sidecarPath, []byte(validPayload), 0o644); err != nil {
+			t.Fatalf("write 0644 sidecar: %v", err)
+		}
+		if err := os.Chmod(sidecarPath, 0o644); err != nil {
+			t.Fatalf("chmod 0644 sidecar: %v", err)
+		}
+		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+			t.Fatalf("expected 0644 .viewer-endpoint to be rejected, got stdout:\n%s", string(out))
+		}
+		_ = os.Remove(sidecarPath)
+
+		// 12c. Non-loopback 0600 `.viewer-endpoint` MUST be rejected without connecting.
+		nonLoopbackPayload := `{"url":"http://192.0.2.1:4318","nonce":"n-remote","pid":1234,"target":"x"}` + "\n"
+		if err := os.WriteFile(sidecarPath, []byte(nonLoopbackPayload), 0o600); err != nil {
+			t.Fatalf("write non-loopback sidecar: %v", err)
+		}
+		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+			t.Fatalf("expected non-loopback .viewer-endpoint to be rejected, got stdout:\n%s", string(out))
+		}
+		_ = os.Remove(sidecarPath)
+
+		// 12d. Non-loopback OTEL_DESKTOP_ENDPOINT MUST be rejected for auto-discovery.
+		if out, err := runBloodCLIWithEnv(ctx, bloodBin, map[string]string{
+			"OTEL_DESKTOP_ENDPOINT": "http://192.0.2.1:4318",
+		}, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+			t.Fatalf("expected non-loopback OTEL_DESKTOP_ENDPOINT to be rejected, got stdout:\n%s", string(out))
+		}
+
+		// 12e. Fake local HTTP server returning 200 on /healthz and wrong serverInfo.name on /mcp MUST be rejected.
+		fakeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "ok")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"impostor-service","version":"0.0.1"}}}`)
+		}))
+		defer fakeSrv.Close()
+		fakePayload := fmt.Sprintf(`{"url":%q,"nonce":"n-fake","pid":1234,"target":%q}`+"\n", fakeSrv.URL, advDB)
+		if err := os.WriteFile(sidecarPath, []byte(fakePayload), 0o600); err != nil {
+			t.Fatalf("write fake-server sidecar: %v", err)
+		}
+		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+			t.Fatalf("expected impostor local server to fail viewer identity probe, got stdout:\n%s", string(out))
+		}
+		_ = os.Remove(sidecarPath)
+
+		// 12f. Invalid DB flags (--db + --sessions-dir, or --db :memory:) MUST fail immediately
+		// even when OTEL_DESKTOP_ENDPOINT and a valid sidecar point at a live Blood viewer!
+		envWithLiveViewer := map[string]string{"OTEL_DESKTOP_ENDPOINT": bloodEndpoint}
+		for _, badArgs := range [][]string{
+			{"status", "--db", bloodLockedDB, "--sessions-dir", tmpDir, "--ddl-dir", ddlDir},
+			{"status", "--db", ":memory:", "--ddl-dir", ddlDir},
+			{"mcp", "--db", bloodLockedDB, "--sessions-dir", tmpDir, "--ddl-dir", ddlDir},
+			{"mcp", "--db", ":memory:", "--ddl-dir", ddlDir},
+		} {
+			if out, err := runBloodCLIWithEnv(ctx, bloodBin, envWithLiveViewer, badArgs...); err == nil {
+				t.Fatalf("expected invalid DB flags %v to fail immediately without fallback, got stdout:\n%s", badArgs, string(out))
+			}
+		}
 	})
 }

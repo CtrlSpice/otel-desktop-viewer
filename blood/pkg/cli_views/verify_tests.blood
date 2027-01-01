@@ -64,6 +64,14 @@ impl verify.Model<ProxyModelState, ProxyAction> for ProxyFallbackModel {
 
     fn step(m: Self, s: ProxyModelState, a: ProxyAction) -> Option<ProxyModelState> {
         let next = s
+        let ep_exp = match try { ViewerEndpoint.parse("http://127.0.0.1:4318")? } {
+            .Ok(ep) => ep
+            .Err(_) => return .None
+        }
+        let ep_disc = match try { ViewerEndpoint.parse("http://127.0.0.1:4319")? } {
+            .Ok(ep) => ep
+            .Err(_) => return .None
+        }
         match a {
             .SetExplicitEndpoint => {
                 next.has_explicit = true
@@ -77,50 +85,86 @@ impl verify.Model<ProxyModelState, ProxyAction> for ProxyFallbackModel {
             .LocalOpenOk => {
                 next.last_db_locked = false
                 next.last_db_corrupt = false
-                if s.has_explicit {
-                    if m.mutant_ignore_explicit {
-                        next.resolved_direct = true
-                        next.resolved_proxy = false
-                        next.bug_ignored_explicit = true
-                    } else {
-                        next.resolved_proxy = true
-                        next.resolved_direct = false
-                    }
-                } else {
+                if s.has_explicit && m.mutant_ignore_explicit {
                     next.resolved_direct = true
                     next.resolved_proxy = false
+                    next.resolved_err = false
+                    next.bug_ignored_explicit = true
+                } else {
+                    let exp_opt: Option<ViewerEndpoint> = if s.has_explicit { .Some(ep_exp.clone()) } else { .None }
+                    let disc_opt: Option<ViewerEndpoint> = if s.has_discovered { .Some(ep_disc.clone()) } else { .None }
+                    match try { resolve_proxy_mode(exp_opt, .None, disc_opt)? } {
+                        .Ok(.ProxyEndpoint { .. }) => {
+                            next.resolved_proxy = true
+                            next.resolved_direct = false
+                            next.resolved_err = false
+                        }
+                        .Ok(.DirectLocal) => {
+                            next.resolved_direct = true
+                            next.resolved_proxy = false
+                            next.resolved_err = false
+                            if s.has_explicit { next.bug_ignored_explicit = true }
+                        }
+                        .Err(_) => {
+                            next.resolved_proxy = false
+                            next.resolved_direct = false
+                            next.resolved_err = true
+                        }
+                    }
                 }
-                next.resolved_err = false
             }
             .LocalOpenLocked => {
                 next.last_db_locked = true
                 next.last_db_corrupt = false
-                if s.has_explicit || s.has_discovered {
-                    next.resolved_proxy = true
-                    next.resolved_direct = false
-                    next.resolved_err = false
-                } else {
-                    next.resolved_proxy = false
-                    next.resolved_direct = false
-                    next.resolved_err = true
+                let exp_opt: Option<ViewerEndpoint> = if s.has_explicit { .Some(ep_exp.clone()) } else { .None }
+                let disc_opt: Option<ViewerEndpoint> = if s.has_discovered { .Some(ep_disc.clone()) } else { .None }
+                match try { resolve_proxy_mode(exp_opt, .Some("IO Error: Could not set lock on file \"/tmp/test.duckdb\""), disc_opt)? } {
+                    .Ok(.ProxyEndpoint { .. }) => {
+                        next.resolved_proxy = true
+                        next.resolved_direct = false
+                        next.resolved_err = false
+                    }
+                    .Ok(.DirectLocal) => {
+                        next.resolved_direct = true
+                        next.resolved_proxy = false
+                        next.resolved_err = false
+                    }
+                    .Err(_) => {
+                        next.resolved_proxy = false
+                        next.resolved_direct = false
+                        next.resolved_err = true
+                    }
                 }
             }
             .LocalOpenCorrupt => {
                 next.last_db_locked = false
                 next.last_db_corrupt = true
-                if s.has_explicit {
-                    next.resolved_proxy = true
-                    next.resolved_direct = false
-                    next.resolved_err = false
-                } else if m.mutant_proxy_on_corrupt && s.has_discovered {
+                if !s.has_explicit && m.mutant_proxy_on_corrupt && s.has_discovered {
                     next.resolved_proxy = true
                     next.resolved_direct = false
                     next.resolved_err = false
                     next.bug_silent_proxy_on_corrupt = true
                 } else {
-                    next.resolved_proxy = false
-                    next.resolved_direct = false
-                    next.resolved_err = true
+                    let exp_opt: Option<ViewerEndpoint> = if s.has_explicit { .Some(ep_exp.clone()) } else { .None }
+                    let disc_opt: Option<ViewerEndpoint> = if s.has_discovered { .Some(ep_disc.clone()) } else { .None }
+                    match try { resolve_proxy_mode(exp_opt, .Some("corrupt catalog"), disc_opt)? } {
+                        .Ok(.ProxyEndpoint { .. }) => {
+                            next.resolved_proxy = true
+                            next.resolved_direct = false
+                            next.resolved_err = false
+                            if !s.has_explicit { next.bug_silent_proxy_on_corrupt = true }
+                        }
+                        .Ok(.DirectLocal) => {
+                            next.resolved_direct = true
+                            next.resolved_proxy = false
+                            next.resolved_err = false
+                        }
+                        .Err(_) => {
+                            next.resolved_proxy = false
+                            next.resolved_direct = false
+                            next.resolved_err = true
+                        }
+                    }
                 }
             }
         }

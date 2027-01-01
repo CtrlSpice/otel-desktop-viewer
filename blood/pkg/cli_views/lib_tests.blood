@@ -94,11 +94,95 @@ test "trace, span, detail ref, service identity, and endpoint parsers normalize 
 
     let ep = ViewerEndpoint.parse("http://127.0.0.1:4318///")?
     assert ep.base_url() == "http://127.0.0.1:4318"
+    assert ep.host() == "127.0.0.1"
+    assert ep.port() == 4318u16
     assert ep.mcp_url() == "http://127.0.0.1:4318/mcp"
     assert ep.is_http()
+    assert ep.is_loopback()
+
+    let ep_v6 = ViewerEndpoint.parse("http://[::1]:4318")?
+    assert ep_v6.is_loopback()
+    let ep_lh = ViewerEndpoint.parse("http://LOCALHOST:8080")?
+    assert ep_lh.is_loopback()
+    let ep_remote = ViewerEndpoint.parse("https://viewer.example.com:8443")?
+    assert !ep_remote.is_loopback()
+    assert !ep_remote.is_http()
+    let ep_zero = ViewerEndpoint.parse("http://0.0.0.0:4318")?
+    assert !ep_zero.is_loopback()
+
     assert (try { ViewerEndpoint.parse("ftp://127.0.0.1:4318")? }).is_err()
     assert (try { ViewerEndpoint.parse("http://user:pass@127.0.0.1:4318")? }).is_err()
     assert (try { ViewerEndpoint.parse("http://127.0.0.1:4318?x=1")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://:8080")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://127.0.0.1")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://127.0.0.1:0")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://127.0.0.1:70000")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://127.0.0.1:4318/prefix")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://127.0.0.1:4318\\evil")? }).is_err()
+    assert (try { ViewerEndpoint.parse("http://evil.com\\@127.0.0.1:4318")? }).is_err()
+}
+
+test "parse_duration_ns overflow, parse_f64_strict non-finite, format_percent_2dp saturation, and compact JSON" {
+    // 18446744073.999999999s overflows u64 when adding frac_ns to int_part * 1e9.
+    assert (try { parse_duration_ns("18446744073.999999999s")? }).is_err()
+    assert parse_duration_ns("1.5ms")? == 1_500_000u64
+    assert sat_add_one_u64(std.u64.MAX) == std.u64.MAX
+    assert sat_add_one_u64(41u64) == 42u64
+
+    assert (try { parse_f64_strict("NaN")? }).is_err()
+    assert (try { parse_f64_strict("Inf")? }).is_err()
+    assert (try { parse_f64_strict("-Infinity")? }).is_err()
+    assert parse_f64_strict("0.5")? == 0.5
+
+    assert format_percent_2dp(std.f64.from_bits(0x7ff8_0000_0000_0000u64)) == "0.00%"
+    assert format_percent_2dp(std.f64.from_bits(0x7ff0_0000_0000_0000u64)) == "0.00%"
+    assert format_percent_2dp(1e30) == "90071992547409.91%"
+    assert format_percent_2dp(0.12345) == "12.35%"
+
+    let pretty = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": { \"msg\": \"line1\\nline2\" }\r\n}"
+    let compact = compact_json_single_line(pretty)?
+    assert !compact.contains("\n") && !compact.contains("\r")
+    assert compact == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"msg\":\"line1\\nline2\"}}"
+}
+
+test "decode_parquet_variant rejects deep exponential shared-offset DAG and out-of-bounds offsets within budget" {
+    // Minimal valid v1 metadata with 0 dictionary entries: header=0x01, dict_size=0, offset[0]=0.
+    let meta: Vec<u8> = [0x01u8, 0x00u8, 0x00u8]
+
+    // Build a 30-level binary shared-offset DAG: each level is a 2-element array
+    // pointing both elements [0, 0] to the single child array (2^30 > 1e9 expanded nodes
+    // from only ~210 encoded bytes!). Must reject in O(VAR_MAX_NODES) time without hanging.
+    let cur: Vec<u8> = [0x04u8] // primitive true (header = (1 << 2) | 0)
+    for _ in 0u64..30u64 {
+        let clen = cur.len()
+        // Array header: basic=3, offset_size=2 (bits 2..3 = 1 -> 2-byte LE offsets), is_large=0.
+        // header = (1 << 2) | 3 = 0x07
+        let next: Vec<u8> = [
+            0x07u8
+            2u8                                    // num_elems = 2
+            0u8, 0u8                               // elem_off[0] = 0
+            0u8, 0u8                               // elem_off[1] = 0 (shared child!)
+            (clen & 0xffu64).to_u8()               // payload_size lo
+            ((clen >> 8u64) & 0xffu64).to_u8()     // payload_size hi
+        ]
+        for j in 0u64..clen {
+            next.push(cur[j])
+        }
+        cur = move next
+    }
+    let res = decode_parquet_variant(meta.view_of(), cur.view_of())
+    assert res is .Err(e) && e.message.contains("budget")
+
+    // Out-of-bounds element offset (`elem_off == payload_size`) must also fail cleanly.
+    let bad_oob: Vec<u8> = [
+        0x03u8 // array, 1-byte offsets, small
+        1u8    // num_elems = 1
+        1u8    // elem_off[0] = 1 (== payload_size!)
+        1u8    // payload_size = 1
+        0x04u8 // 1-byte payload
+        0x04u8 // trailing byte outside payload_size
+    ]
+    assert decode_parquet_variant(meta.view_of(), bad_oob.view_of()).is_err()
 }
 
 test "RFC3339 roundtrip, duration parsing, anchors, and window resolution match Go semantics" {
