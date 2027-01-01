@@ -1,0 +1,422 @@
+namespace cli_views
+
+// Pure caps:[] human & JSON formatters for `eval [run-id...]`, `eval --case`, and `eval --step`.
+
+pub fn format_eval_views_human(views: [EvalRunViewData]) -> str {
+    if views.len == 0u64 {
+        return ""
+    }
+    if views.len == 1u64 {
+        let v = views[0u64]
+        let r = v.run
+        let b = std.bytes.Bytes.with_capacity(1024u64)
+        b.push_str("RUN\n")
+        b.push_str(format_detail_table(
+            ["id", "evaluation", "name", "model", "agent", "source", "caseCount", "resultCount", "passedCount", "failedCount", "errorCount", "passRate", "passAt1", "passPowK", "passAtK", "repeatScope", "primaryMetricName", "primaryMetricMean", "totalTokens", "totalCost", "costCurrency", "duration", "taggedCaseCount", "localTags", "localNote"]
+            [[
+                r.id.clone(), r.evaluation.clone(), r.name.clone(), r.model.clone(), r.agent.clone(), r.source.clone(),
+                "${r.case_count}", "${r.result_count}", "${r.passed_count}", "${r.failed_count}", "${r.error_count}",
+                opt_f64_str(r.pass_rate), opt_f64_str(r.pass_at_1), opt_f64_str(r.pass_pow_k), opt_f64_str(r.pass_at_k),
+                r.repeat_scope.clone(), r.primary_metric_name.clone(), opt_f64_str(r.primary_metric_mean),
+                opt_u64_str(r.total_tokens), opt_f64_str(r.total_cost), r.cost_currency.clone(), opt_u64_str(r.duration_ns),
+                "${r.tagged_case_count}", format_str_list_cell(r.local_tags.view_of()), r.local_note.clone()
+            ]]
+        ))
+        let sg_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(r.summary_grades.len())
+        for i in 0u64..r.summary_grades.len() {
+            let g = r.summary_grades[i]
+            sg_rows.push([g.name.clone(), g.grader.clone(), opt_bool_str(g.passed), opt_f64_str(g.score)])
+        }
+        b.push_str("\nSUMMARY GRADES (${r.summary_grades.len()})\n")
+        b.push_str(format_detail_table(["name", "grader", "passed", "score"], sg_rows.view_of()))
+
+        let comp_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.comparable_run_ids.len())
+        for i in 0u64..v.comparable_run_ids.len() {
+            comp_rows.push([v.comparable_run_ids[i].clone()])
+        }
+        b.push_str("\nCOMPARABLE RUNS (${comp_rows.len()})\n")
+        b.push_str(format_detail_table(["runID"], comp_rows.view_of()))
+
+        let c_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.cases.len())
+        for i in 0u64..v.cases.len() {
+            let c = v.cases[i]
+            c_rows.push([
+                c.id.clone(), c.source_case_id.clone(), c.compare_key.clone(), "${c.ordinal}", c.name.clone(),
+                if c.has_error { "true" } else { "false" }, "${c.tool_call_count}", if c.has_tool_error { "true" } else { "false" },
+                format_str_list_cell(c.local_tags.view_of()), c.local_note.clone(), c.input_preview.clone()
+            ])
+        }
+        b.push_str("\nCASES (${v.cases.len()})\n")
+        b.push_str(format_detail_table(["id", "sourceCaseID", "compareKey", "ordinal", "name", "hasError", "toolCallCount", "hasToolError", "localTags", "localNote", "inputPreview"], c_rows.view_of()))
+
+        let res_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.results.len())
+        for i in 0u64..v.results.len() {
+            let rr = v.results[i]
+            res_rows.push([
+                rr.id.clone(), rr.case_id.clone(), "${rr.repeat_index}", rr.status.clone(),
+                if rr.has_error { "true" } else { "false" }, rr.error_message.clone(),
+                opt_u64_str(rr.duration_ns), opt_u64_str(rr.total_tokens), opt_f64_str(rr.cost), rr.cost_currency.clone(), "${rr.step_count}"
+            ])
+        }
+        b.push_str("\nRESULTS (${v.results.len()})\n")
+        b.push_str(format_detail_table(["id", "caseID", "repeatIndex", "status", "hasError", "errorMessage", "duration", "totalTokens", "cost", "costCurrency", "stepCount"], res_rows.view_of()))
+
+        let g_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.grades.len())
+        for i in 0u64..v.grades.len() {
+            let g = v.grades[i]
+            g_rows.push([opt_str_or(g.result_id, "NULL"), opt_str_or(g.case_id, "NULL"), g.name.clone(), opt_bool_str(g.passed), opt_f64_str(g.score)])
+        }
+        b.push_str("\nGRADES (${v.grades.len()})\n")
+        b.push_str(format_detail_table(["resultID", "caseID", "name", "passed", "score"], g_rows.view_of()))
+
+        if !v.steps.is_empty() {
+            let st_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.steps.len())
+            for i in 0u64..v.steps.len() {
+                let st = v.steps[i]
+                st_rows.push([
+                    st.id.clone(), st.result_id.clone(), "${st.ordinal}", opt_str_or(st.parent_step_id, "NULL"),
+                    st.kind.clone(), st.name.clone(), st.status.clone(), if st.has_error { "true" } else { "false" },
+                    opt_u64_str(st.duration_ns), opt_u64_str(st.total_tokens), opt_f64_str(st.cost)
+                ])
+            }
+            b.push_str("\nSTEPS (${v.steps.len()})\n")
+            b.push_str(format_detail_table(["id", "resultID", "ordinal", "parentStepID", "kind", "name", "status", "hasError", "duration", "totalTokens", "cost"], st_rows.view_of()))
+        }
+        return b.into_str_lossy()
+    }
+
+    // Side-by-side comparison across 2+ runs.
+    let run_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(views.len)
+    let cols: Vec<str> = ["caseID", "sourceCaseID", "name"]
+    for i in 0u64..views.len {
+        let r = views[i].run
+        run_rows.push([
+            r.id.clone(), r.evaluation.clone(), r.name.clone(), r.model.clone(),
+            "${r.case_count}", "${r.passed_count}", "${r.failed_count}", "${r.error_count}",
+            opt_f64_str(r.pass_rate), opt_f64_str(r.pass_at_1), opt_f64_str(r.pass_pow_k), opt_f64_str(r.pass_at_k),
+            r.repeat_scope.clone(), opt_f64_str(r.primary_metric_mean), opt_u64_str(r.total_tokens), opt_f64_str(r.total_cost), opt_u64_str(r.duration_ns)
+        ])
+        let col_name = if !r.name.trim().is_empty() { r.name.clone() } else { "run[${i}]" }
+        cols.push(move col_name)
+    }
+
+    // Build O(1) lookup maps per run: compare_key -> formatted status string.
+    let per_run_status: Vec<Map<str, str>> = Vec.with_capacity<Map<str, str>>(views.len)
+    let seen_keys = Map.new<str, bool>()
+    let case_keys: Vec<str> = []
+    let case_meta: Vec<(str, str, str)> = []
+    for vi in 0u64..views.len {
+        let v = views[vi]
+        let cid_to_status_idx = Map.new<str, u64>()
+        let status_groups: Vec<Vec<str>> = []
+        for ri in 0u64..v.results.len() {
+            let rr = v.results[ri]
+            let st: str = if rr.has_error {
+                "error"
+            } else if !rr.status.is_empty() {
+                rr.status.clone()
+            } else {
+                "ok"
+            }
+            match cid_to_status_idx.lookup(rr.case_id) {
+                .Some(gi) => status_groups[gi].push(move st)
+                .None => {
+                    cid_to_status_idx.insert(rr.case_id.clone(), status_groups.len())
+                    status_groups.push([move st])
+                }
+            }
+        }
+        let key_map = Map.new<str, str>()
+        for ci in 0u64..v.cases.len() {
+            let c = v.cases[ci]
+            let key = if !c.compare_key.is_empty() { c.compare_key } else if !c.source_case_id.is_empty() { c.source_case_id } else { c.id }
+            if !seen_keys.contains(key) {
+                seen_keys.insert(key.clone(), true)
+                case_keys.push(key.clone())
+                case_meta.push((c.id.clone(), c.source_case_id.clone(), c.name.clone()))
+            }
+            if !key_map.contains(key) {
+                let summary_str: str = match cid_to_status_idx.lookup(c.id) {
+                    .None => "no results"
+                    .Some(gi) => {
+                        let ss = status_groups[gi].view_of()
+                        if ss.len == 0u64 {
+                            "no results"
+                        } else if ss.len == 1u64 {
+                            ss[0u64].clone()
+                        } else {
+                            let sb = std.bytes.Bytes.new()
+                            sb.push_u64(ss.len)
+                            sb.push_str(" results (")
+                            for si in 0u64..ss.len {
+                                if si > 0u64 { sb.push_byte(',') }
+                                sb.push_str(ss[si])
+                            }
+                            sb.push_byte(')')
+                            sb.into_str_lossy()
+                        }
+                    }
+                }
+                key_map.insert(key.clone(), move summary_str)
+            }
+        }
+        per_run_status.push(move key_map)
+    }
+
+    let cmp_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(case_keys.len())
+    for ki in 0u64..case_keys.len() {
+        let key = case_keys[ki]
+        let (cid, scid, cname) = case_meta[ki]
+        let row: Vec<str> = Vec.with_capacity<str>(3u64 + views.len)
+        row.push(cid.clone())
+        row.push(scid.clone())
+        row.push(cname.clone())
+        for vi in 0u64..views.len {
+            let cell = per_run_status[vi].lookup(key) ?? "missing"
+            row.push(move cell)
+        }
+        cmp_rows.push(move row)
+    }
+
+    let b = std.bytes.Bytes.with_capacity(views.len * 256u64 + cmp_rows.len() * 128u64 + 512u64)
+    b.push_str("COMPARED RUNS (")
+    b.push_u64(views.len)
+    b.push_str(")\n")
+    push_detail_table_into(mut b, ["id", "evaluation", "name", "model", "caseCount", "passedCount", "failedCount", "errorCount", "passRate", "passAt1", "passPowK", "passAtK", "repeatScope", "primaryMetricMean", "totalTokens", "totalCost", "duration"], run_rows.view_of())
+    b.push_str("\nCASES COMPARISON (")
+    b.push_u64(cmp_rows.len())
+    b.push_str(")\n")
+    push_detail_table_into(mut b, cols.view_of(), cmp_rows.view_of())
+    b.into_str_lossy()
+}
+
+pub fn format_eval_case_json(v: EvalCaseViewData) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let c = v.case_row
+    b.push_str("{\"case\":{\"id\":")
+    std.json.push_str(mut b, c.id)
+    b.push_str(",\"sourceCaseID\":")
+    std.json.push_str(mut b, c.source_case_id)
+    b.push_str(",\"compareKey\":")
+    std.json.push_str(mut b, c.compare_key)
+    b.push_str(",\"ordinal\":")
+    b.push_u64(c.ordinal)
+    b.push_str(",\"name\":")
+    std.json.push_str(mut b, c.name)
+    b.push_str(",\"localTags\":")
+    push_str_array_json(mut b, c.local_tags.view_of())
+    b.push_str(",\"localNote\":")
+    std.json.push_str(mut b, c.local_note)
+    b.push_str(",\"input\":")
+    push_tagged_value_json(mut b, c.input)
+    b.push_str(",\"target\":")
+    push_tagged_value_json(mut b, c.target)
+    b.push_str(",\"metadata\":")
+    push_tagged_value_json(mut b, c.metadata)
+    b.push_str("},\"runs\":[")
+    for i in 0u64..v.runs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let rm = v.runs[i]
+        b.push_str("{\"runID\":")
+        std.json.push_str(mut b, rm.run_id)
+        b.push_str(",\"evaluation\":")
+        std.json.push_str(mut b, rm.evaluation)
+        b.push_str(",\"name\":")
+        std.json.push_str(mut b, rm.name)
+        b.push_str(",\"model\":")
+        std.json.push_str(mut b, rm.model)
+        b.push_str(",\"caseFound\":")
+        b.push_str(if rm.case_found { "true" } else { "false" })
+        b.push_str(",\"hasError\":")
+        b.push_str(if rm.has_error { "true" } else { "false" })
+        b.push_str(",\"toolCallCount\":")
+        b.push_u64(rm.tool_call_count)
+        b.push_str(",\"hasToolError\":")
+        b.push_str(if rm.has_tool_error { "true" } else { "false" })
+        b.push_str(",\"duration\":")
+        push_json_opt_u64_str(mut b, rm.duration_ns)
+        b.push_byte('}')
+    }
+    b.push_str("],\"results\":[")
+    for i in 0u64..v.results.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_eval_result_json(mut b, v.results[i])
+    }
+    b.push_str("],\"grades\":[")
+    for i in 0u64..v.grades.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_eval_grade_json(mut b, v.grades[i])
+    }
+    b.push_str("],\"steps\":[")
+    for i in 0u64..v.steps.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_eval_step_json(mut b, v.steps[i])
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_eval_case_human(v: EvalCaseViewData) -> str {
+    let c = v.case_row
+    let r_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.runs.len())
+    for i in 0u64..v.runs.len() {
+        let rm = v.runs[i]
+        r_rows.push([
+            rm.run_id.clone(), rm.evaluation.clone(), rm.name.clone(), rm.model.clone(),
+            if rm.case_found { "true" } else { "false" }, if rm.has_error { "true" } else { "false" },
+            "${rm.tool_call_count}", if rm.has_tool_error { "true" } else { "false" }, opt_u64_str(rm.duration_ns)
+        ])
+    }
+    let res_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.results.len())
+    for i in 0u64..v.results.len() {
+        let rr = v.results[i]
+        res_rows.push([
+            rr.run_id.clone(), rr.id.clone(), "${rr.repeat_index}", rr.status.clone(),
+            if rr.has_error { "true" } else { "false" }, rr.error_message.clone(),
+            opt_u64_str(rr.duration_ns), opt_u64_str(rr.input_tokens), opt_u64_str(rr.output_tokens),
+            opt_u64_str(rr.total_tokens), opt_f64_str(rr.cost), rr.cost_currency.clone(),
+            opt_str_or(rr.trace_id, "NULL"), opt_str_or(rr.span_id, "NULL"), format_tagged_display_value(rr.output)
+        ])
+    }
+    let g_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.grades.len())
+    for i in 0u64..v.grades.len() {
+        let g = v.grades[i]
+        g_rows.push([g.run_id.clone(), opt_str_or(g.result_id, "NULL"), g.name.clone(), g.grader.clone(), opt_bool_str(g.passed), opt_f64_str(g.score), g.explanation.clone()])
+    }
+    let st_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.steps.len())
+    for i in 0u64..v.steps.len() {
+        let st = v.steps[i]
+        st_rows.push([
+            st.run_id.clone(), st.result_id.clone(), st.id.clone(), "${st.ordinal}", opt_str_or(st.parent_step_id, "NULL"),
+            st.kind.clone(), st.name.clone(), st.status.clone(), if st.has_error { "true" } else { "false" },
+            opt_u64_str(st.duration_ns), opt_u64_str(st.total_tokens), opt_f64_str(st.cost)
+        ])
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("CASE\n")
+    b.push_str(format_detail_table(["id", "sourceCaseID", "compareKey", "ordinal", "name", "localTags", "localNote"], [[c.id.clone(), c.source_case_id.clone(), c.compare_key.clone(), "${c.ordinal}", c.name.clone(), format_str_list_cell(c.local_tags.view_of()), c.local_note.clone()]]))
+    b.push_str("\nINPUT\n")
+    b.push_str(format_detail_table(["kind", "value"], [[c.input.kind_label(), format_tagged_display_value(c.input)]]))
+    b.push_str("\nTARGET\n")
+    b.push_str(format_detail_table(["kind", "value"], [[c.target.kind_label(), format_tagged_display_value(c.target)]]))
+    b.push_str("\nMETADATA\n")
+    b.push_str(format_detail_table(["kind", "value"], [[c.metadata.kind_label(), format_tagged_display_value(c.metadata)]]))
+    b.push_str("\nRUNS (${v.runs.len()})\n")
+    b.push_str(format_detail_table(["runID", "evaluation", "name", "model", "caseFound", "hasError", "toolCallCount", "hasToolError", "duration"], r_rows.view_of()))
+    b.push_str("\nRESULTS (${v.results.len()})\n")
+    b.push_str(format_detail_table(["runID", "id", "repeatIndex", "status", "hasError", "errorMessage", "duration", "inputTokens", "outputTokens", "totalTokens", "cost", "costCurrency", "traceId", "spanId", "output"], res_rows.view_of()))
+    b.push_str("\nGRADES (${v.grades.len()})\n")
+    b.push_str(format_detail_table(["runID", "resultID", "name", "grader", "passed", "score", "explanation"], g_rows.view_of()))
+    b.push_str("\nSTEPS (${v.steps.len()})\n")
+    b.push_str(format_detail_table(["runID", "resultID", "id", "ordinal", "parentStepID", "kind", "name", "status", "hasError", "duration", "totalTokens", "cost"], st_rows.view_of()))
+    b.into_str_lossy()
+}
+
+pub fn format_eval_step_json(v: EvalStepView) -> str {
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    match v {
+        .NotFound { step_id, run_id } => {
+            b.push_str("{\"status\":\"notFound\",\"stepID\":")
+            std.json.push_str(mut b, step_id)
+            b.push_str(",\"runID\":")
+            push_json_opt_str(mut b, run_id)
+            b.push_byte('}')
+        }
+        .Ambiguous { step_id, match_count, summaries, truncated } => {
+            b.push_str("{\"status\":\"ambiguous\",\"stepID\":")
+            std.json.push_str(mut b, step_id)
+            b.push_str(",\"matchCount\":")
+            b.push_u64(match_count)
+            b.push_str(",\"summaries\":[")
+            for i in 0u64..summaries.len() {
+                if i > 0u64 { b.push_byte(',') }
+                let s = summaries[i]
+                b.push_str("{\"runID\":")
+                std.json.push_str(mut b, s.run_id)
+                b.push_str(",\"runName\":")
+                std.json.push_str(mut b, s.run_name)
+                b.push_str(",\"model\":")
+                std.json.push_str(mut b, s.model)
+                b.push_str(",\"caseID\":")
+                std.json.push_str(mut b, s.case_id)
+                b.push_str(",\"resultID\":")
+                std.json.push_str(mut b, s.result_id)
+                b.push_str(",\"stepID\":")
+                std.json.push_str(mut b, s.step_id)
+                b.push_str(",\"ordinal\":")
+                b.push_u64(s.ordinal)
+                b.push_str(",\"kind\":")
+                std.json.push_str(mut b, s.kind)
+                b.push_str(",\"name\":")
+                std.json.push_str(mut b, s.name)
+                b.push_str(",\"status\":")
+                std.json.push_str(mut b, s.status)
+                b.push_str(",\"duration\":")
+                push_json_opt_u64_str(mut b, s.duration_ns)
+                b.push_byte('}')
+            }
+            b.push_str("],\"truncated\":")
+            b.push_str(if truncated { "true" } else { "false" })
+            b.push_byte('}')
+        }
+        .Found { step } => {
+            b.push_str("{\"status\":\"found\",\"stepID\":")
+            std.json.push_str(mut b, step.id)
+            b.push_str(",\"runID\":")
+            std.json.push_str(mut b, step.run_id)
+            b.push_str(",\"step\":")
+            push_eval_step_json(mut b, step)
+            b.push_byte('}')
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_eval_step_human(v: EvalStepView) -> str {
+    match v {
+        .NotFound { step_id, run_id } => match run_id {
+            .None => "Step ${step_id} was not found.\n"
+            .Some(rid) => "Step ${step_id} was not found in run ${rid}.\n"
+        }
+        .Ambiguous { step_id: _, match_count, summaries, truncated } => {
+            let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(summaries.len())
+            for i in 0u64..summaries.len() {
+                let s = summaries[i]
+                rows.push([
+                    s.run_id.clone(), s.run_name.clone(), s.model.clone(), s.case_id.clone(), s.result_id.clone(),
+                    s.step_id.clone(), "${s.ordinal}", s.kind.clone(), s.name.clone(), s.status.clone(), opt_u64_str(s.duration_ns)
+                ])
+            }
+            let tbl = format_table(["runID", "runName", "model", "caseID", "resultID", "stepID", "ordinal", "kind", "name", "status", "duration"], rows.view_of(), TableOptions { truncated: truncated })
+            "STEP SUMMARIES (${match_count} matches)\n${tbl}"
+        }
+        .Found { step } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("STEP\n")
+            b.push_str(format_detail_table(
+                ["id", "runID", "caseID", "resultID", "sourceStepID", "ordinal", "parentStepID", "kind", "name", "status", "hasError", "errorMessage", "traceId", "spanId"]
+                [[
+                    step.id.clone(), step.run_id.clone(), step.case_id.clone(), step.result_id.clone(), step.source_step_id.clone(),
+                    "${step.ordinal}", opt_str_or(step.parent_step_id, "NULL"), step.kind.clone(), step.name.clone(), step.status.clone(),
+                    if step.has_error { "true" } else { "false" }, step.error_message.clone(), opt_str_or(step.trace_id, "NULL"), opt_str_or(step.span_id, "NULL")
+                ]]
+            ))
+            b.push_str("\nTIMING AND TOKENS\n")
+            b.push_str(format_detail_table(
+                ["observedTimestamp", "startTime", "endTime", "duration", "inputTokens", "outputTokens", "cacheTokens", "reasoningTokens", "totalTokens", "cost", "costCurrency"]
+                [[
+                    opt_u64_str(step.observed_timestamp_ns), opt_u64_str(step.start_time_ns), opt_u64_str(step.end_time_ns), opt_u64_str(step.duration_ns),
+                    opt_u64_str(step.input_tokens), opt_u64_str(step.output_tokens), opt_u64_str(step.cache_tokens), opt_u64_str(step.reasoning_tokens),
+                    opt_u64_str(step.total_tokens), opt_f64_str(step.cost), step.cost_currency.clone()
+                ]]
+            ))
+            b.push_str("\nINPUT\n")
+            b.push_str(format_detail_table(["kind", "value"], [[step.input.kind_label(), format_tagged_display_value(step.input)]]))
+            b.push_str("\nOUTPUT\n")
+            b.push_str(format_detail_table(["kind", "value"], [[step.output.kind_label(), format_tagged_display_value(step.output)]]))
+            b.push_str("\nEXTRAS\n")
+            b.push_str(format_detail_table(["kind", "value"], [[step.extras.kind_label(), format_tagged_display_value(step.extras)]]))
+            b.into_str_lossy()
+        }
+    }
+}

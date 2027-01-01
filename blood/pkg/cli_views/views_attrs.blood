@@ -1,0 +1,152 @@
+namespace cli_views
+
+// Pure caps:[] view models and JSON/human formatters for `attributes keys` and `attributes values`.
+
+@derive(Eq, Ord, Show)
+pub struct AttrLocation {
+    pub signal: str
+    pub owner_type: str
+}
+
+@derive(Eq, Show)
+pub struct AttrKeyEntry {
+    pub key: str
+    pub kind: str
+    pub found_on: Vec<AttrLocation>
+}
+
+@derive(Eq, Show)
+pub struct AttrKeysView {
+    pub keys: Vec<AttrKeyEntry>
+    pub truncated: bool
+}
+
+@derive(Eq, Show)
+pub struct AttrValueEntry {
+    pub value: OtelValue
+    pub found_on: Vec<AttrLocation>
+    pub count: u64
+    pub denominator: u64
+    pub relative_frequency: f64
+}
+
+@derive(Eq, Show)
+pub struct AttrValuesView {
+    pub key: str
+    pub values: Vec<AttrValueEntry>
+    pub truncated: bool
+}
+
+priv fn push_locations_json(mut b: std.bytes.Bytes, locs: [AttrLocation]) {
+    b.push_byte('[')
+    for i in 0u64..locs.len {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"signal\":")
+        std.json.push_str(mut b, locs[i].signal)
+        b.push_str(",\"ownerType\":")
+        std.json.push_str(mut b, locs[i].owner_type)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+priv fn format_locations_str(locs: [AttrLocation]) -> str {
+    let b = std.bytes.Bytes.new()
+    push_locations_json(mut b, locs)
+    b.into_str_lossy()
+}
+
+pub fn format_attr_keys_json(v: AttrKeysView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.keys.len() * 96u64 + 32u64)
+    b.push_str("{\"keys\":[")
+    for i in 0u64..v.keys.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let k = v.keys[i]
+        b.push_str("{\"key\":")
+        std.json.push_str(mut b, k.key)
+        b.push_str(",\"kind\":")
+        std.json.push_str(mut b, k.kind)
+        b.push_str(",\"foundOn\":")
+        push_locations_json(mut b, k.found_on.view_of())
+        b.push_byte('}')
+    }
+    b.push_str("],\"truncated\":")
+    b.push_str(if v.truncated { "true" } else { "false" })
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+pub fn format_attr_keys_human(v: AttrKeysView) -> str {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.keys.len())
+    for i in 0u64..v.keys.len() {
+        let k = v.keys[i]
+        rows.push([k.key.clone(), k.kind.clone(), format_locations_str(k.found_on.view_of())])
+    }
+    format_table(["key", "kind", "foundOn"], rows.view_of(), TableOptions { truncated: v.truncated })
+}
+
+/// Formats `relative_frequency * 100.0` with 2 decimal places (`XX.XX%`).
+pub fn format_percent_2dp(freq: f64) -> str {
+    let pct = freq * 100.0
+    if !std.f64.is_finite(pct) || pct <= 0.0 {
+        return "0.00%"
+    }
+    let scaled_f = pct * 100.0 + 0.5
+    let scaled: u64 = if !std.f64.is_finite(scaled_f) || scaled_f >= 9_007_199_254_740_991.0 {
+        9_007_199_254_740_991u64
+    } else {
+        scaled_f.to_u64()
+    }
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_u64(whole)
+    b.push_byte('.')
+    if frac < 10u64 {
+        b.push_byte('0')
+    }
+    b.push_u64(frac)
+    b.push_byte('%')
+    b.into_str_lossy()
+}
+
+pub fn format_attr_values_json(v: AttrValuesView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.values.len() * 128u64 + 64u64)
+    b.push_str("{\"key\":")
+    std.json.push_str(mut b, v.key)
+    b.push_str(",\"values\":[")
+    for i in 0u64..v.values.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let e = v.values[i]
+        b.push_str("{\"value\":")
+        push_tagged_value_json(mut b, e.value)
+        b.push_str(",\"foundOn\":")
+        push_locations_json(mut b, e.found_on.view_of())
+        b.push_str(",\"count\":")
+        b.push_u64(e.count)
+        b.push_str(",\"denominator\":")
+        b.push_u64(e.denominator)
+        b.push_str(",\"relativeFrequency\":")
+        push_clean_f64(mut b, e.relative_frequency)
+        b.push_byte('}')
+    }
+    b.push_str("],\"truncated\":")
+    b.push_str(if v.truncated { "true" } else { "false" })
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+pub fn format_attr_values_human(v: AttrValuesView) -> str {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.values.len())
+    for i in 0u64..v.values.len() {
+        let e = v.values[i]
+        rows.push([
+            format_tagged_display_value(e.value)
+            e.value.kind_label()
+            "${e.count}"
+            format_percent_2dp(e.relative_frequency)
+            format_locations_str(e.found_on.view_of())
+        ])
+    }
+    format_table(["value", "kind", "count", "percentage", "foundOn"], rows.view_of(), TableOptions { truncated: v.truncated })
+}

@@ -1233,8 +1233,6 @@ pub fn DeltaExpBuckets.from_raw_delta(raw: RawExpBuckets) -> DeltaExpBuckets fai
     }
 }
 
-pub fn DeltaExpBuckets.timestamp(d: DeltaExpBuckets) -> ids.TimestampNs { d.timestamp }
-pub fn DeltaExpBuckets.start_time(d: DeltaExpBuckets) -> ids.TimestampNs { d.start_time }
 pub fn DeltaExpBuckets.scale(d: DeltaExpBuckets) -> i32 { d.scale }
 pub fn DeltaExpBuckets.count(d: DeltaExpBuckets) -> Count128 { d.count }
 pub fn DeltaExpBuckets.sum(d: DeltaExpBuckets) -> Option<f64> { d.sum }

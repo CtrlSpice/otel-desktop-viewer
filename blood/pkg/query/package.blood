@@ -4,6 +4,7 @@ Package {
         Dep { name: "ids" }
         Dep { name: "signals" }
         Dep { name: "metrics_math" }
+        Dep { name: "cli_views" }
         Dep { name: "ingest" }
         Dep { name: "duckdb_sys", allow_ffi: true }
         Dep { name: "store", allow_ffi: true }

@@ -1,0 +1,329 @@
+namespace otel_blood_ingest
+
+// HTTP viewer identity probing, loopback endpoint discovery, and Streamable HTTP `/mcp` proxy client.
+
+priv const PROXY_CONNECT_TIMEOUT_MS: u64 = 2_000u64
+priv const PROXY_HEADERS_TIMEOUT_MS: u64 = 30_000u64
+priv const PROXY_TOTAL_TIMEOUT_MS: u64 = 60_000u64
+priv const PROXY_IDLE_TIMEOUT_MS: u64 = 30_000u64
+priv const PROXY_HEALTHZ_TIMEOUT_MS: u64 = 1_500u64
+priv const PROXY_MAX_RESPONSE_BYTES: u64 = 33_554_432u64
+priv const PROXY_IDENTITY_MAX_BYTES: u64 = 16_384u64
+priv const PROXY_CLOSE_MAX_BYTES: u64 = 4_096u64
+
+priv fn probe_viewer_identity(
+    ep: cli_views.ViewerEndpoint
+) -> bool needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} {
+    let cfg = http.ClientFetchConfig { allow_http: ep.is_http(), allow_private_ips: true }
+    let timeout = http.ClientTimeout {
+        connect_ms: PROXY_HEALTHZ_TIMEOUT_MS, headers_ms: PROXY_HEALTHZ_TIMEOUT_MS
+        total_ms: PROXY_HEALTHZ_TIMEOUT_MS, idle_ms: PROXY_HEALTHZ_TIMEOUT_MS
+    }
+    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        let hreq = http.ClientRequest.get(ep.healthz_url())
+            .with_timeout(timeout)
+            .with_max_response_bytes(PROXY_CLOSE_MAX_BYTES)
+        let hok = match try { http.Client.execute(hreq)? } {
+            .Ok(resp) => resp.status == 200u16
+            .Err(_) => false
+        }
+        if !hok { return false }
+        let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"otel-blood-cli-probe\",\"version\":\"0.1.0\"}}}"
+        let mreq_res = try {
+            http.ClientRequest.post(ep.mcp_url())
+                .with_header("Content-Type", "application/json")?
+                .with_json_body(init_body)
+                .with_timeout(timeout)
+                .with_max_response_bytes(PROXY_IDENTITY_MAX_BYTES)
+        }
+        let .Ok(mreq) = mreq_res else { return false }
+        let mresp = match try { http.Client.execute(mreq)? } {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        let sid_hdr = mresp.header("Mcp-Session-Id")
+        let is_viewer = if mresp.status == 200u16 {
+            match try { mresp.text()? } {
+                .Ok(body) => match try { std.json.Doc.parse(body)? } {
+                    .Ok(doc) => match doc.root().get("result") {
+                        .Some(res) => match res.get("serverInfo") {
+                            .Some(info) => match info.get("name") {
+                                .Some(nm) => nm.as_str() == .Some("otel-desktop-viewer")
+                                .None => false
+                            }
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    .Err(_) => false
+                }
+                .Err(_) => false
+            }
+        } else {
+            false
+        }
+        if sid_hdr is .Some(sid) && !sid.is_empty() {
+            let dreq_res = try {
+                http.ClientRequest.delete(ep.mcp_url())
+                    .with_header("Mcp-Session-Id", sid)?
+                    .with_timeout(timeout)
+                    .with_max_response_bytes(PROXY_CLOSE_MAX_BYTES)
+            }
+            if dreq_res is .Ok(dreq) {
+                let _closed: bool = try {
+                    let _resp = http.Client.execute(dreq)?
+                    true
+                } catch {
+                    http.ClientError.Request { .. } | http.ClientError.Response { .. } => false
+                }
+            }
+        }
+        is_viewer
+    }
+}
+
+priv fn discover_viewer_endpoint(
+    db_path: str
+    sessions_dir: str
+) -> Option<cli_views.ViewerEndpoint> needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} {
+    let env_res = try { std.os.env("OTEL_DESKTOP_ENDPOINT")? }
+    if env_res is .Ok(raw_env) && !raw_env.trim().is_empty() {
+        if try { cli_views.ViewerEndpoint.parse(raw_env)? } is .Ok(ep) && ep.is_loopback() {
+            if probe_viewer_identity(ep) { return .Some(move ep) }
+        }
+    }
+    let candidates = sidecar_paths_for(db_path, sessions_dir, "")
+    for i in 0u64..candidates.len() {
+        if read_sidecar_endpoint_file(candidates[i]) is .Some((raw_url, _nonce)) {
+            if try { cli_views.ViewerEndpoint.parse(raw_url)? } is .Ok(ep) && ep.is_loopback() {
+                if probe_viewer_identity(ep) { return .Some(move ep) }
+            }
+        }
+    }
+    .None
+}
+
+priv struct McpProxySession {
+    endpoint: cli_views.ViewerEndpoint
+    session_id: Option<str>
+    next_id: u64
+}
+
+priv fn proxy_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: PROXY_CONNECT_TIMEOUT_MS, headers_ms: PROXY_HEADERS_TIMEOUT_MS
+        total_ms: PROXY_TOTAL_TIMEOUT_MS, idle_ms: PROXY_IDLE_TIMEOUT_MS
+    }
+}
+
+pub fn McpProxySession.post_raw(
+    s: McpProxySession
+    body_json: str
+    send_session_id: bool
+) -> (u16, Option<str>, Option<str>, str) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} fails { CliError } {
+    let cfg = http.ClientFetchConfig { allow_http: s.endpoint.is_http(), allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        let req0 = http.ClientRequest.post(s.endpoint.mcp_url())
+            .with_header("Content-Type", "application/json") catch {
+                e => fail cli_err("proxy request header failed: ${e}")
+            }
+        let req1 = if send_session_id {
+            if s.session_id is .Some(sid) && !sid.is_empty() {
+                req0.with_header("Mcp-Session-Id", sid) catch { e => fail cli_err("proxy session header failed: ${e}") }
+            } else {
+                move req0
+            }
+        } else {
+            move req0
+        }
+        let req = req1
+            .with_json_body(body_json)
+            .with_timeout(proxy_timeout())
+            .with_max_response_bytes(PROXY_MAX_RESPONSE_BYTES)
+        let resp = http.Client.execute(req) catch {
+            e => fail cli_err("failed to contact viewer at ${s.endpoint.base_url()}: ${e}")
+        }
+        let sid_hdr = resp.header("Mcp-Session-Id")
+        let ct_hdr = resp.header("Content-Type")
+        let text = resp.text() catch { e => fail cli_err("failed to decode viewer response: ${e}") }
+        (resp.status, move sid_hdr, move ct_hdr, move text)
+    }
+}
+
+pub fn McpProxySession.connect(
+    endpoint: cli_views.ViewerEndpoint
+) -> McpProxySession needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} fails { CliError } {
+    let sess = McpProxySession { endpoint: endpoint.clone(), session_id: .None, next_id: 2u64 }
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"otel-blood-cli\",\"version\":\"0.1.0\"}}}"
+    let (status, sid_hdr, _ct_hdr, body) = sess.post_raw(init_req, false)?
+    if status < 200u16 || status >= 300u16 {
+        fail cli_err("viewer MCP initialize failed with HTTP ${status}: ${body}")
+    }
+    let .Some(sid) = sid_hdr else {
+        fail cli_err("viewer MCP initialize did not return Mcp-Session-Id header")
+    }
+    sess.session_id = .Some(move sid)
+    let _ = sess.post_raw("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", true)?
+    sess
+}
+
+pub fn McpProxySession.close(
+    mut s: McpProxySession
+) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} {
+    let .Some(sid) = s.session_id else { return }
+    if sid.is_empty() { return }
+    let cfg = http.ClientFetchConfig { allow_http: s.endpoint.is_http(), allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        let req_res = try {
+            http.ClientRequest.delete(s.endpoint.mcp_url())
+                .with_header("Mcp-Session-Id", sid)?
+                .with_timeout(http.ClientTimeout {
+                    connect_ms: PROXY_HEALTHZ_TIMEOUT_MS, headers_ms: PROXY_HEALTHZ_TIMEOUT_MS
+                    total_ms: PROXY_HEALTHZ_TIMEOUT_MS, idle_ms: PROXY_HEALTHZ_TIMEOUT_MS
+                })
+                .with_max_response_bytes(PROXY_CLOSE_MAX_BYTES)
+        }
+        if req_res is .Ok(req) {
+            match try { http.Client.execute(req)? } {
+                .Ok(_) => {}
+                .Err(http.ClientError.Request { .. } | http.ClientError.Response { .. }) => {}
+            }
+        }
+    }
+    s.session_id = .None
+}
+
+priv fn strip_leading_switch_notice(text: str) -> str {
+    if text.starts_with("Note: active database switched to ") {
+        let b: [u8] = text
+        for i in 0u64..b.len {
+            if b[i] == '\n' {
+                let out = std.bytes.Bytes.new()
+                out.push_bytes(b[(i + 1u64)..b.len])
+                return out.into_str_lossy()
+            }
+        }
+    }
+    text.clone()
+}
+
+pub fn McpProxySession.call_tool_once(
+    mut s: McpProxySession
+    tool_name: str
+    args_json: str
+) -> (str, Option<str>, bool) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} fails { CliError } {
+    let req_id = s.next_id
+    s.next_id += 1u64
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_u64(req_id)
+    b.push_str(",\"method\":\"tools/call\",\"params\":{\"name\":")
+    std.json.push_str(mut b, tool_name)
+    b.push_str(",\"arguments\":")
+    b.push_str(args_json)
+    b.push_str("}}")
+    let (status, _sid, _ct, body) = s.post_raw(b.into_str_lossy(), true)?
+    if status < 200u16 || status >= 300u16 {
+        fail cli_err("viewer MCP tool '${tool_name}' returned HTTP ${status}: ${body}")
+    }
+    let doc = std.json.Doc.parse(body) catch { e => fail cli_err("viewer MCP response was not valid JSON: ${e}") }
+    let root = doc.root()
+    if root.get("error") is .Some(err_obj) {
+        let msg = match err_obj.get("message") { .Some(mn) => mn.as_str() ?? "JSON-RPC error", .None => "JSON-RPC error" }
+        fail cli_err(msg)
+    }
+    let .Some(res_obj) = root.get("result") else { fail cli_err("viewer MCP response missing result") }
+    let is_err = match res_obj.get("isError") { .Some(en) => en.as_bool() ?? false, .None => false }
+    let text_val: str = match res_obj.get("content") {
+        .Some(arr) if arr.is_array() => {
+            let it = arr.elems()
+            match it.next(arr) {
+                .Some(first) => match first.get("text") { .Some(tn) => tn.as_str() ?? "", .None => "" }
+                .None => ""
+            }
+        }
+        _ => ""
+    }
+    if is_err { fail cli_err(strip_leading_switch_notice(text_val)) }
+    if res_obj.get("structuredContent") is .Some(sc) {
+        let raw_sc = std.bytes.to_str(sc.raw_bytes()) catch { std.Malformed { .. } => fail cli_err("viewer structuredContent was not valid UTF-8") }
+        return (move raw_sc, .None, false)
+    }
+    let cached_handle: Option<str> = match res_obj.get("_meta") {
+        .Some(meta) => match meta.get("cachedFrameHandle") { .Some(hn) => hn.as_str(), .None => .None }
+        .None => .None
+    }
+    (strip_leading_switch_notice(text_val), move cached_handle, true)
+}
+
+pub fn McpProxySession.call_tool(
+    mut s: McpProxySession
+    tool_name: str
+    args_json: str
+) -> str needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} fails { CliError } {
+    let (payload, handle_opt, was_text_only) = s.call_tool_once(tool_name, args_json)?
+    if was_text_only {
+        if handle_opt is .Some(handle) {
+            let hb = std.bytes.Bytes.new()
+            hb.push_str("{\"handle\":")
+            std.json.push_str(mut hb, handle)
+            hb.push_byte('}')
+            let (full_payload, _, _) = s.call_tool_once("fetch_cached_frame", hb.into_str_lossy())?
+            return move full_payload
+        }
+    }
+    move payload
+}
+
+/// Calls a single read-only `otel_viewer/cli` JSON-RPC request on the running viewer's `/mcp` endpoint.
+pub fn McpProxySession.call_cli_rpc(
+    mut s: McpProxySession
+    subcmd: str
+    args: [str]
+) -> (u8, str, str) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} fails { CliError } {
+    let req_id = s.next_id
+    s.next_id += 1u64
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_u64(req_id)
+    b.push_str(",\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":")
+    std.json.push_str(mut b, subcmd)
+    b.push_str(",\"args\":[")
+    for i in 0u64..args.len {
+        if i > 0u64 { b.push_byte(',') }
+        std.json.push_str(mut b, args[i])
+    }
+    b.push_str("]}}")
+    let (status, _sid, _ct, body) = s.post_raw(b.into_str_lossy(), true)?
+    if status < 200u16 || status >= 300u16 {
+        fail cli_err("viewer CLI RPC '${subcmd}' returned HTTP ${status}: ${body}")
+    }
+    let doc = std.json.Doc.parse(body) catch { e => fail cli_err("viewer CLI RPC response was not valid JSON: ${e}") }
+    let root = doc.root()
+    if root.get("error") is .Some(err_obj) {
+        let msg = match err_obj.get("message") { .Some(mn) => mn.as_str() ?? "JSON-RPC error", .None => "JSON-RPC error" }
+        fail cli_err(msg)
+    }
+    let .Some(res_obj) = root.get("result") else { fail cli_err("viewer CLI RPC response missing result") }
+    let code_u64 = match res_obj.get("code") { .Some(cn) => cn.as_u64() ?? 1u64, .None => 1u64 }
+    let stdout_s = match res_obj.get("stdout") { .Some(sn) => sn.as_str() ?? "", .None => "" }
+    let stderr_s = match res_obj.get("stderr") { .Some(en) => en.as_str() ?? "", .None => "" }
+    (code_u64.to_u8(), move stdout_s, move stderr_s)
+}

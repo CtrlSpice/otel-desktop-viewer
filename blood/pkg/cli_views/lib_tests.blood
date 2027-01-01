@@ -10,6 +10,11 @@ priv fn zero_alloc_display_width(s: view str) -> u64 {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn zero_alloc_escaped_display_width(s: view str) -> u64 {
+    escaped_display_width(s)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn zero_alloc_compute_step_buckets(span_ns: u64, step_ns: u64) -> u64 {
     compute_step_buckets(span_ns, step_ns)
 }
@@ -51,6 +56,7 @@ priv fn zero_alloc_parse_rfc3339_ok(s: str) -> u64 fails { CliViewError } {
 test "zero-alloc hot leaves satisfy @budget(max_heap_allocs: 0)" {
     assert zero_alloc_display_width("hello") == 5u64
     assert zero_alloc_display_width("a…b") == 3u64
+    assert zero_alloc_escaped_display_width("a\nb\x1bc") == 11u64
     assert zero_alloc_compute_step_buckets(3_600_000_000_000u64, 300_000_000_000u64) == 12u64
     assert zero_alloc_compute_step_buckets(0u64, 1000u64) == 1u64
     assert zero_alloc_compute_step_buckets(10_000_000u64, 1u64) == 1000u64

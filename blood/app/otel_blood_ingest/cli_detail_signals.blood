@@ -1,0 +1,361 @@
+namespace otel_blood_ingest
+
+// Thin `query.Engine` CLI handlers for `export`, `metric`, `eval`, `evals overview`, and `evals errors`.
+
+priv fn run_export_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine } {
+    let common = CommonTargetFlags {}
+    let span_id_opt: Option<str> = .None
+    let series_opt: Option<str> = .None
+    let dp_opt: Option<str> = .None
+    let include_datapoints: bool = true
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if k == "--span-id" { span_id_opt = .Some(take_flag_str(args, mut i, "--span-id", iv)?) }
+            else if k == "--series" { series_opt = .Some(take_flag_str(args, mut i, "--series", iv)?) }
+            else if k == "--datapoint" { dp_opt = .Some(take_flag_str(args, mut i, "--datapoint", iv)?) }
+            else if k == "--include-datapoints" { include_datapoints = take_flag_bool(iv, "--include-datapoints")? }
+            else if k.starts_with("-") { fail cli_err("unknown flag for export: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        return (0u8, "Usage:\n  otel-blood-ingest export trace <trace-id> [--span-id <span-id>] (--db <path> | --endpoint <url>)\n  otel-blood-ingest export span (<span-id> | <trace-id> <span-id>) (--db <path> | --endpoint <url>)\n  otel-blood-ingest export log <log-ref> (--db <path> | --endpoint <url>)\n  otel-blood-ingest export metric <metric-ref> [--series <ref>] [--datapoint <ref>] [--include-datapoints=false] (--db <path> | --endpoint <url>)", "")
+    }
+    if pos.is_empty() { return (1u8, "", "error: export requires a signal subcommand: trace, span, log, or metric") }
+    let kind = pos[0u64]
+    if kind == "trace" {
+        if pos.len() != 2u64 { return (1u8, "", "error: export trace requires <trace-id>") }
+        let tid = cli_views.NormalizedTraceId.parse(pos[1u64]) catch { e => return (1u8, "", "error: ${e.message}") }
+        let sid: Option<cli_views.NormalizedSpanId> = match span_id_opt {
+            .Some(raw) => .Some(cli_views.NormalizedSpanId.parse(raw) catch { e => return (1u8, "", "error: ${e.message}") })
+            .None => .None
+        }
+        let spans = query.Engine.cli_export_spans(.Some(tid), sid) catch { e => return (1u8, "", "error: ${e.message}") }
+        return (0u8, cli_views.format_export_trace_otlp_json(spans.view_of()), "")
+    }
+    if kind == "span" {
+        if pos.len() != 2u64 && pos.len() != 3u64 { return (1u8, "", "error: export span requires <span-id> or <trace-id> <span-id>") }
+        let tid_opt: Option<cli_views.NormalizedTraceId> = if pos.len() == 3u64 {
+            .Some(cli_views.NormalizedTraceId.parse(pos[1u64]) catch { e => return (1u8, "", "error: ${e.message}") })
+        } else {
+            .None
+        }
+        let sid = cli_views.NormalizedSpanId.parse(if pos.len() == 3u64 { pos[2u64] } else { pos[1u64] }) catch { e => return (1u8, "", "error: ${e.message}") }
+        let spans = query.Engine.cli_export_spans(tid_opt, .Some(sid)) catch { e => return (1u8, "", "error: ${e.message}") }
+        return (0u8, cli_views.format_export_trace_otlp_json(spans.view_of()), "")
+    }
+    if kind == "log" {
+        if pos.len() != 2u64 { return (1u8, "", "error: export log requires <log-ref>") }
+        let lref = cli_views.DetailRef.parse(pos[1u64], "log") catch { e => return (1u8, "", "error: ${e.message}") }
+        let rec = query.Engine.cli_export_log(lref) catch { e => return (1u8, "", "error: ${e.message}") }
+        return (0u8, cli_views.format_export_log_otlp_json(rec), "")
+    }
+    if kind == "metric" {
+        if pos.len() != 2u64 { return (1u8, "", "error: export metric requires <metric-ref>") }
+        let mref = cli_views.DetailRef.parse(pos[1u64], "metric") catch { e => return (1u8, "", "error: ${e.message}") }
+        let sref_opt: Option<cli_views.DetailRef> = match series_opt {
+            .Some(raw) => .Some(cli_views.DetailRef.parse(raw, "series") catch { e => return (1u8, "", "error: ${e.message}") })
+            .None => .None
+        }
+        let dref_opt: Option<cli_views.DetailRef> = match dp_opt {
+            .Some(raw) => .Some(cli_views.DetailRef.parse(raw, "datapoint") catch { e => return (1u8, "", "error: ${e.message}") })
+            .None => .None
+        }
+        let recs = query.Engine.cli_export_metrics(query.CliExportMetricRequest {
+            metric_ref: mref, series_ref: sref_opt, datapoint_ref: dref_opt, include_datapoints: include_datapoints
+        }) catch { e => return (1u8, "", "error: ${e.message}") }
+        let out = cli_views.format_export_metric_otlp_json(recs.view_of()) catch { e => return (1u8, "", "error: ${e.message}") }
+        return (0u8, move out, "")
+    }
+    (1u8, "", "error: unknown export target '${kind}' (expected trace, span, log, or metric)")
+}
+
+priv fn run_metric_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine, std.sys.Clock } {
+    let common = CommonTargetFlags {}
+    let win = cli_views.WindowInput { default_unbounded: true }
+    let service_opt: Option<str> = .None
+    let series_opt: Option<str> = .None
+    let where_raws: Vec<str> = []
+    let by_raw: Option<str> = .None
+    let metadata_flag = false
+    let view_flag = false
+    let aggregate_flag = false
+    let quantiles_raw: Option<str> = .None
+    let buckets_opt: Option<u64> = .None
+    let step_raw: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if parse_window_flag(mut win, args, mut i, k, iv)? {}
+            else if k == "--service" { service_opt = .Some(take_flag_str(args, mut i, "--service", iv)?) }
+            else if k == "--series" { series_opt = .Some(take_flag_str(args, mut i, "--series", iv)?) }
+            else if k == "--where" { where_raws.push(take_flag_str(args, mut i, "--where", iv)?) }
+            else if k == "--by" { by_raw = .Some(take_flag_str(args, mut i, "--by", iv)?) }
+            else if k == "--metadata" { metadata_flag = take_flag_bool(iv, "--metadata")? }
+            else if k == "--view" { view_flag = take_flag_bool(iv, "--view")? }
+            else if k == "--aggregate" { aggregate_flag = take_flag_bool(iv, "--aggregate")? }
+            else if k == "--quantiles" { quantiles_raw = .Some(take_flag_str(args, mut i, "--quantiles", iv)?) }
+            else if k == "--buckets" {
+                let b = parse_u64_strict(take_flag_str(args, mut i, "--buckets", iv)?, "--buckets")?
+                if b == 0u64 { fail cli_err("--buckets must be greater than zero") }
+                buckets_opt = .Some(b)
+            } else if k == "--step" { step_raw = .Some(take_flag_str(args, mut i, "--step", iv)?) }
+            else if k.starts_with("-") { fail cli_err("unknown flag for metric: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        return (0u8, "Usage: otel-blood-ingest metric <metric-ref-or-name> (--db <path> | --endpoint <url>) [--service <name>] [--series <ref>] [--where key=value] [--by k1,k2] [--metadata] [--view] [--aggregate] [--quantiles 0.5,0.95] [--buckets <n>] [--step <dur>] [--since <dur>] [--anchor <spec>] [--start <ts>] [--end <ts>] [--all-time] [--json]", "")
+    }
+    if pos.len() != 1u64 { return (1u8, "", "error: metric requires exactly 1 argument: <metric-ref-or-name>") }
+    if step_raw.is_some() && buckets_opt.is_some() { return (1u8, "", "error: --step and --buckets cannot be used together") }
+    let where_specs: Vec<cli_views.MetricWhereSpec> = []
+    for wi in 0u64..where_raws.len() {
+        where_specs.push(cli_views.parse_metric_where_spec(where_raws[wi]) catch { e => return (1u8, "", "error: ${e.message}") })
+    }
+    let group_by_keys: Vec<str> = match by_raw {
+        .Some(raw) => cli_views.parse_metric_group_by(raw) catch { e => return (1u8, "", "error: ${e.message}") }
+        .None => []
+    }
+    let qlist = match quantiles_raw {
+        .Some(raw) => cli_views.QuantileList.parse(raw) catch { e => return (1u8, "", "error: ${e.message}") }
+        .None => cli_views.QuantileList.defaults()
+    }
+    let step_spec: Option<cli_views.StepSpec> = match step_raw {
+        .Some(raw) => .Some(cli_views.StepSpec.parse(raw) catch { e => return (1u8, "", "error: ${e.message}") })
+        .None => .None
+    }
+    let series_ref_opt: Option<cli_views.DetailRef> = match series_opt {
+        .Some(raw) => .Some(cli_views.DetailRef.parse(raw, "series") catch { e => return (1u8, "", "error: ${e.message}") })
+        .None => .None
+    }
+    let _ = view_flag
+    let all_time = win.all_time
+    let resolved_win = resolve_cli_window(win, .Metrics) catch { e => return (1u8, "", "error: ${e.message}") }
+    let res = query.Engine.cli_metric(query.CliMetricRequest {
+        target: pos[0u64].clone(), service: move service_opt, series_ref: series_ref_opt
+        where_specs: move where_specs, group_by: move group_by_keys, metadata: metadata_flag
+        quantiles: qlist.deduped(), buckets: buckets_opt, step: step_spec
+        window: resolved_win, all_time: all_time
+    }) catch { e => return (1u8, "", "error: ${e.message}") }
+
+    let out = match move res {
+        .Metadata(mview) => match common.format { .Json => cli_views.format_metric_metadata_json(mview), .Human => cli_views.format_metric_metadata_human(mview) }
+        .SeriesDetail(sview) => match common.format { .Json => cli_views.format_metric_series_detail_json(sview), .Human => cli_views.format_metric_series_detail_human(sview) }
+        .Grouped(gpayload) => match common.format { .Json => cli_views.format_grouped_metric_json(gpayload), .Human => cli_views.format_grouped_metric_human(gpayload) }
+        .View(payload) => if aggregate_flag {
+            match common.format { .Json => cli_views.format_metric_aggregate_only_json(payload), .Human => cli_views.format_metric_aggregate_only_human(payload) }
+        } else {
+            match common.format { .Json => cli_views.format_metric_view_json(payload), .Human => cli_views.format_metric_view_human(payload) }
+        }
+    }
+    (0u8, move out, "")
+}
+
+priv fn args_contain_delete_flag(args: [str]) -> bool {
+    for i in 0u64..args.len {
+        let (k, _) = split_flag_eq(args[i])
+        if k == "--delete" { return true }
+    }
+    false
+}
+
+priv fn run_eval_delete_local(args: [str]) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } {
+    let (common, stripped) = extract_target_flags(args) catch { e => return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        return (0u8, "Usage: otel-blood-ingest eval [run-id...] (--db <path> | --endpoint <url>) [--case <id-or-key>] [--step <step-id>] [--limit <n>] [--delete [--all]] [--json]", "")
+    }
+    let delete_flag = false
+    let all_flag = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < stripped.len() {
+            let (k, iv) = split_flag_eq(stripped[i])
+            if parse_format_help_flag(mut common, stripped.view_of(), mut i, k, iv)? {}
+            else if k == "--delete" { delete_flag = take_flag_bool(iv, "--delete")? }
+            else if k == "--all" { all_flag = take_flag_bool(iv, "--all")? }
+            else if k.starts_with("-") { fail cli_err("unknown flag for eval: ${k}") }
+            else { pos.push(stripped[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if !delete_flag { return (1u8, "", "error: --delete was not enabled") }
+    if common.endpoint_opt.is_some() { return (1u8, "", "error: eval --delete requires direct --db or --sessions-dir access") }
+    if all_flag {
+        if !pos.is_empty() { return (1u8, "", "error: --all cannot be combined with explicit run IDs") }
+        let target = resolve_db_target(common.db_path, common.sessions_dir) catch { e => return (1u8, "", "error: ${e.message}") }
+        let ddl_dir = resolve_ddl_dir(common.ddl_dir) catch { e => return (1u8, "", "error: ${e.message}") }
+        let coord = open_target_coordinator(target, ddl_dir) catch { e => return (1u8, "", "error: ${e.message}") }
+        let res = try { coord.clear_evals()? }
+        session.Coordinator.close(move coord)
+        return match res {
+            .Ok(_) => (0u8, "{\"deleted\":\"all\"}", "")
+            .Err(e) => (1u8, "", "error: eval --delete --all failed: ${e}")
+        }
+    }
+    (1u8, "", "error: selective eval --delete <run-id> is not yet supported in read-only CLI; use --delete --all")
+}
+
+priv fn run_eval_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine } {
+    let common = CommonTargetFlags {}
+    let case_opt: Option<str> = .None
+    let step_opt: Option<str> = .None
+    let limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+    let all_flag = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if k == "--case" { case_opt = .Some(take_flag_str(args, mut i, "--case", iv)?) }
+            else if k == "--step" { step_opt = .Some(take_flag_str(args, mut i, "--step", iv)?) }
+            else if k == "--limit" { limit = parse_cli_limit(take_flag_str(args, mut i, "--limit", iv)?)? }
+            else if k == "--all" { all_flag = take_flag_bool(iv, "--all")? }
+            else if k.starts_with("-") { fail cli_err("unknown flag for eval: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help { return (0u8, "Usage: otel-blood-ingest eval [run-id...] (--db <path> | --endpoint <url>) [--case <id-or-key>] [--step <step-id>] [--limit <n>] [--delete [--all]] [--json]", "") }
+    if all_flag { return (1u8, "", "error: --all requires --delete") }
+    if case_opt.is_some() && step_opt.is_some() { return (1u8, "", "error: --case and --step cannot be used together") }
+
+    if step_opt is .Some(raw_step) {
+        if pos.len() > 1u64 { return (1u8, "", "error: eval --step accepts at most 1 run ID") }
+        let sref = cli_views.DetailRef.parse(raw_step, "step") catch { e => return (1u8, "", "error: ${e.message}") }
+        let rref_opt: Option<cli_views.DetailRef> = if pos.len() == 1u64 {
+            .Some(cli_views.DetailRef.parse(pos[0u64], "run") catch { e => return (1u8, "", "error: ${e.message}") })
+        } else {
+            .None
+        }
+        let view = query.Engine.cli_eval_step(sref, rref_opt, limit) catch { e => return (1u8, "", "error: ${e.message}") }
+        let out = match common.format { .Json => cli_views.format_eval_step_json(view), .Human => cli_views.format_eval_step_human(view) }
+        return (0u8, move out, "")
+    }
+
+    if pos.is_empty() { return (1u8, "", "error: eval requires at least one <run-id> (or --step <step-id>)") }
+    let run_refs: Vec<cli_views.DetailRef> = Vec.with_capacity<cli_views.DetailRef>(pos.len())
+    for pi in 0u64..pos.len() {
+        run_refs.push(cli_views.DetailRef.parse(pos[pi], "run") catch { e => return (1u8, "", "error: ${e.message}") })
+    }
+
+    if case_opt is .Some(case_arg) {
+        let view = query.Engine.cli_eval_case(run_refs, case_arg) catch { e => return (1u8, "", "error: ${e.message}") }
+        let out = match common.format { .Json => cli_views.format_eval_case_json(view), .Human => cli_views.format_eval_case_human(view) }
+        return (0u8, move out, "")
+    }
+
+    let views = query.Engine.cli_eval_runs(run_refs) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format { .Json => cli_views.format_eval_views_json(views.view_of()), .Human => cli_views.format_eval_views_human(views.view_of()) }
+    (0u8, move out, "")
+}
+
+priv fn run_evals_overview_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine, std.sys.Clock } {
+    let common = CommonTargetFlags {}
+    let win = cli_views.WindowInput { default_unbounded: true }
+    let datasets: Vec<str> = []
+    let query_opt: Option<str> = .None
+    let min_runs: u64 = 1u64
+    let sort_opt: Option<str> = .None
+    let case_opt: Option<str> = .None
+    let limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if parse_window_flag(mut win, args, mut i, k, iv)? {}
+            else if k == "--dataset" { datasets.push(take_flag_str(args, mut i, "--dataset", iv)?) }
+            else if k == "--query" { query_opt = .Some(take_flag_str(args, mut i, "--query", iv)?) }
+            else if k == "--min-runs" {
+                min_runs = parse_u64_strict(take_flag_str(args, mut i, "--min-runs", iv)?, "--min-runs")?
+                if min_runs == 0u64 { fail cli_err("--min-runs must be greater than zero") }
+            } else if k == "--sort" { sort_opt = .Some(take_flag_str(args, mut i, "--sort", iv)?) }
+            else if k == "--case" { case_opt = .Some(take_flag_str(args, mut i, "--case", iv)?) }
+            else if k == "--limit" { limit = parse_cli_limit(take_flag_str(args, mut i, "--limit", iv)?)? }
+            else { fail cli_err("unknown argument for evals overview: ${args[i]}") }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        return (0u8, "Usage: otel-blood-ingest evals overview (--db <path> | --endpoint <url>) [--dataset <name>] [--query <text>] [--min-runs <n>] [--sort <field[:asc|desc]>] [--case <canonical-case-key>] [--limit <n>] [--since <dur>] [--anchor <spec>] [--start <ts>] [--end <ts>] [--all-time] [--json]", "")
+    }
+    let resolved_win = resolve_cli_window(win, .Evals) catch { e => return (1u8, "", "error: ${e.message}") }
+    if case_opt is .Some(ck) {
+        let view = query.Engine.cli_eval_case_outcomes(query.CliEvalCaseOutcomesRequest {
+            datasets: move datasets, query_text: move query_opt, window: resolved_win, case_key: move ck, limit: limit
+        }) catch { e => return (1u8, "", "error: ${e.message}") }
+        let out = match common.format { .Json => cli_views.format_eval_case_outcomes_json(view), .Human => cli_views.format_eval_case_outcomes_human(view) }
+        return (0u8, move out, "")
+    }
+    let view = query.Engine.cli_eval_overview(query.CliEvalOverviewRequest {
+        datasets: move datasets, query_text: move query_opt, window: resolved_win
+        min_runs: min_runs, sort: move sort_opt, limit: limit
+    }) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format { .Json => cli_views.format_eval_overview_json(view), .Human => cli_views.format_eval_overview_human(view) }
+    (0u8, move out, "")
+}
+
+priv fn run_evals_errors_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine, std.sys.Clock } {
+    let common = CommonTargetFlags {}
+    let win = cli_views.WindowInput { default_unbounded: true }
+    let datasets: Vec<str> = []
+    let query_opt: Option<str> = .None
+    let limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if parse_window_flag(mut win, args, mut i, k, iv)? {}
+            else if k == "--dataset" { datasets.push(take_flag_str(args, mut i, "--dataset", iv)?) }
+            else if k == "--query" { query_opt = .Some(take_flag_str(args, mut i, "--query", iv)?) }
+            else if k == "--limit" {
+                limit = parse_u64_strict(take_flag_str(args, mut i, "--limit", iv)?, "--limit")?
+                if limit == 0u64 || limit > cli_views.MAX_EVAL_ERRORS_LIMIT { fail cli_err("--limit must be between 1 and ${cli_views.MAX_EVAL_ERRORS_LIMIT}") }
+            } else if k.starts_with("-") { fail cli_err("unknown flag for evals errors: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        return (0u8, "Usage: otel-blood-ingest evals errors [run-id...] (--db <path> | --endpoint <url>) [--dataset <name>] [--query <text>] [--limit <n>] [--since <dur>] [--anchor <spec>] [--start <ts>] [--end <ts>] [--all-time] [--json]", "")
+    }
+    if pos.len() > cli_views.MAX_EVAL_ERRORS_RUN_IDS { return (1u8, "", "error: too many run IDs (max ${cli_views.MAX_EVAL_ERRORS_RUN_IDS})") }
+    if !pos.is_empty()
+        && (!datasets.is_empty() || query_opt.is_some() || win.all_time || win.since_raw.is_some()
+            || win.anchor_raw.is_some() || win.start_raw.is_some() || win.end_raw.is_some())
+    {
+        return (1u8, "", "error: cannot combine positional run IDs with --dataset, --query, or window flags")
+    }
+    let run_refs: Vec<cli_views.DetailRef> = []
+    for pi in 0u64..pos.len() {
+        let rr = cli_views.DetailRef.parse(pos[pi], "run") catch { e => return (1u8, "", "error: ${e.message}") }
+        let seen = for k in 0u64..run_refs.len() { if run_refs[k] == rr { break true } } else { false }
+        if !seen { run_refs.push(rr) }
+    }
+    let resolved_win = resolve_cli_window(win, .Evals) catch { e => return (1u8, "", "error: ${e.message}") }
+    let view = query.Engine.cli_eval_errors(query.CliEvalErrorsRequest {
+        run_ids: move run_refs, datasets: move datasets, query_text: move query_opt, window: resolved_win, limit: limit
+    }) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format { .Json => cli_views.format_eval_errors_json(view), .Human => cli_views.format_eval_errors_human(view) }
+    (0u8, move out, "")
+}

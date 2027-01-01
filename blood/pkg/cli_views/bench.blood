@@ -1,0 +1,362 @@
+namespace cli_views
+
+// Benchmarks for pure `cli_views` formatting and OTLP JSON export pipelines.
+
+priv fn bench_make_attrs(seed: u64) -> Vec<OtelKv> {
+    [
+        OtelKv { key: "http.method", value: .Str("POST") }
+        OtelKv { key: "http.route", value: .Str("/api/v2/orders/${seed}") }
+        OtelKv { key: "http.status_code", value: .Int64(200i64) }
+        OtelKv { key: "net.peer.port", value: .Int64(443i64) }
+        OtelKv { key: "retry.enabled", value: .Bool(seed % 2u64 == 0u64) }
+        OtelKv { key: "latency.ratio", value: .Double { bits: std.f64.to_bits(0.425) } }
+    ]
+}
+
+priv fn bench_build_trace_view() -> TraceOverviewView {
+    let base: u64 = 1_700_000_000_000_000_000u64
+    let spans: Vec<TraceOverviewSpan> = Vec.with_capacity<TraceOverviewSpan>(64u64)
+    for i in 0u64..64u64 {
+        let sid = "00000000000000"
+        std.text.push_hex_u64(mut sid, i + 1u64, 2u64)
+        let parent: Option<str> = if i == 0u64 {
+            .None
+        } else {
+            let pid = "00000000000000"
+            std.text.push_hex_u64(mut pid, (i / 2u64) + 1u64, 2u64)
+            .Some(move pid)
+        }
+        let st = base + i * 2_000_000u64
+        let dur = if i == 0u64 { 200_000_000u64 } else { 15_000_000u64 - (i % 5u64) * 1_000_000u64 }
+        spans.push(TraceOverviewSpan {
+            span_id: move sid
+            parent_span_id: move parent
+            service: if i % 3u64 == 0u64 { "gateway" } else if i % 3u64 == 1u64 { "orders" } else { "inventory" }
+            name: "op.step.${i}"
+            status_code: if i % 11u64 == 0u64 { "ERROR" } else { "OK" }
+            start_time_ns: st
+            end_time_ns: st + dur
+            start_offset_ns: (st - base).to_i64()
+            duration_ns: dur.to_i64()
+            self_duration_ns: .None
+        })
+    }
+    let logs: Vec<TraceOverviewLog> = Vec.with_capacity<TraceOverviewLog>(16u64)
+    for i in 0u64..16u64 {
+        let sid = "00000000000000"
+        std.text.push_hex_u64(mut sid, (i * 3u64) + 1u64, 2u64)
+        logs.push(TraceOverviewLog {
+            timestamp_ns: base + i * 5_000_000u64
+            span_id: .Some(move sid)
+            severity: if i % 4u64 == 0u64 { "ERROR" } else { "INFO" }
+            service: "orders"
+            event_name: "order.processed"
+            body: "completed batch item ${i} cleanly"
+        })
+    }
+    TraceOverviewView {
+        trace_id: "0123456789abcdef0123456789abcdef"
+        span_count: 64u64
+        log_count: 16u64
+        start_time_ns: base
+        duration_ns: 200_000_000i64
+        spans: move spans
+        logs: move logs
+    }
+}
+
+priv fn bench_build_otlp_spans() -> Vec<OtlpSpanRecord> {
+    let base: u64 = 1_700_000_000_000_000_000u64
+    let out: Vec<OtlpSpanRecord> = Vec.with_capacity<OtlpSpanRecord>(64u64)
+    for i in 0u64..64u64 {
+        let sid = "00000000000000"
+        std.text.push_hex_u64(mut sid, i + 1u64, 2u64)
+        let ridx = i % 4u64
+        let sidx = i % 2u64
+        let evs: Vec<OtlpEventRecord> = [
+            OtlpEventRecord {
+                timestamp_ns: base + i * 1_000_000u64 + 500u64
+                name: "cache.hit"
+                dropped_attributes_count: 0u32
+                attributes: [OtelKv { key: "cache.key", value: .Str("order:${i}") }]
+            }
+        ]
+        let lks: Vec<OtlpLinkRecord> = if i % 8u64 == 0u64 {
+            [
+                OtlpLinkRecord {
+                    trace_id_hex: .Some("fedcba9876543210fedcba9876543210")
+                    span_id_hex: .Some("00000000000000aa")
+                    trace_state: "vendor=1"
+                    dropped_attributes_count: 0u32
+                    flags: 1u32
+                    attributes: [OtelKv { key: "link.kind", value: .Str("producer") }]
+                }
+            ]
+        } else {
+            []
+        }
+        out.push(OtlpSpanRecord {
+            trace_id_hex: "0123456789abcdef0123456789abcdef"
+            span_id_hex: move sid
+            parent_span_id_hex: if i == 0u64 { .None } else { .Some("0000000000000001") }
+            trace_state: ""
+            name: "http.request.${i}"
+            kind: 2i32
+            start_time_ns: base + i * 1_000_000u64
+            end_time_ns: base + i * 1_000_000u64 + 4_500_000u64
+            dropped_attributes_count: 0u32
+            dropped_events_count: 0u32
+            dropped_links_count: 0u32
+            status_code: if i % 10u64 == 0u64 { 2i32 } else { 1i32 }
+            status_message: if i % 10u64 == 0u64 { "timeout" } else { "" }
+            flags: 1u32
+            attributes: bench_make_attrs(i)
+            events: move evs
+            links: move lks
+            resource: OtlpResourceRecord {
+                id: "res-${ridx}"
+                schema_url: "https://opentelemetry.io/schemas/1.26.0"
+                dropped_attributes_count: 0u32
+                attributes: [OtelKv { key: "service.name", value: .Str("svc-${ridx}") }]
+            }
+            scope: OtlpScopeRecord {
+                id: "scope-${sidx}"
+                name: "otel.tracer.${sidx}"
+                version: "1.0.0"
+                schema_url: ""
+                dropped_attributes_count: 0u32
+                attributes: []
+            }
+        })
+    }
+    out
+}
+
+priv fn bench_build_metric_payload() -> MetricViewPayload {
+    let base: i64 = 1_700_000_000_000_000_000i64
+    let ts: Vec<MetricTimeseriesView> = Vec.with_capacity<MetricTimeseriesView>(12u64)
+    let agg_buckets: Vec<ScalarBucketView> = Vec.with_capacity<ScalarBucketView>(10u64)
+    for bi in 0u64..10u64 {
+        agg_buckets.push(ScalarBucketView {
+            bucket_start_ns: base + (bi * 60_000_000_000u64).to_i64()
+            sample_count: 12u64
+            sum: .Some(120.0 + bi.to_f64() * 5.0)
+            avg: .Some(10.0 + bi.to_f64() * 0.5)
+            increase: .Some(15.0)
+            rate: .Some(0.25)
+            slope: .None
+            has_reset: false
+        })
+    }
+    for si in 0u64..12u64 {
+        ts.push(MetricTimeseriesView {
+            series_ref: "018f0000-0000-7000-8000-0000000000${si}"
+            service_name: "gateway"
+            datapoint_count: 10u64
+            stats: SeriesStatsView { count: 10u64, min: .Some(1.0), avg: .Some(12.5), max: .Some(42.0), sum: .Some(125.0) }
+            rate_stats: RateStatsView { min: .Some(0.1), avg: .Some(0.25), max: .Some(0.6) }
+            label_previews: ["http.method=POST", "status=200", "region=ca-central-${si}"]
+            views: agg_buckets.clone()
+            histogram_buckets: []
+        })
+    }
+    MetricViewPayload {
+        metric_ref: "018f0000-0000-7000-8000-000000000001"
+        name: "http.server.requests"
+        metric_type: "Sum"
+        unit: "requests"
+        datapoint_count: 120u64
+        last_seen_ns: .Some(1_700_000_600_000_000_000u64)
+        aggregate: []
+        scalar_aggregate_all: agg_buckets.clone()
+        scalar_aggregate_selected: move agg_buckets
+        timeseries: move ts
+        selected_only: false
+    }
+}
+
+priv fn bench_build_eval_runs() -> Vec<EvalRunViewData> {
+    let runs: Vec<EvalRunViewData> = Vec.with_capacity<EvalRunViewData>(2u64)
+    for ri in 0u64..2u64 {
+        let rid = "aaaa0000-0000-4000-8000-00000000000${ri + 1u64}"
+        let cases: Vec<EvalCaseRowView> = Vec.with_capacity<EvalCaseRowView>(16u64)
+        let results: Vec<EvalResultRowView> = Vec.with_capacity<EvalResultRowView>(16u64)
+        let grades: Vec<EvalGradeView> = Vec.with_capacity<EvalGradeView>(16u64)
+        for ci in 0u64..16u64 {
+            let cid = "cccc0000-0000-4000-8000-0000000000${ci}"
+            let resid = "dddd0000-0000-4000-8000-0000000000${ci}"
+            let passed = (ci + ri) % 3u64 != 0u64
+            cases.push(EvalCaseRowView {
+                id: cid.clone()
+                source_case_id: "case-${ci}"
+                compare_key: "case-${ci}"
+                ordinal: ci
+                name: "Eval Case ${ci}"
+                has_error: false
+                tool_call_count: 3u64
+                has_tool_error: !passed
+                local_tags: []
+                local_note: ""
+                input_preview: "Solve benchmark task ${ci}"
+                input: .Str("Solve benchmark task ${ci}")
+                target: .Str("ok")
+                metadata: .Empty
+            })
+            results.push(EvalResultRowView {
+                run_id: rid.clone()
+                id: resid.clone()
+                case_id: cid.clone()
+                repeat_index: 0u64
+                status: if passed { "passed" } else { "failed" }
+                has_error: false
+                error_message: ""
+                duration_ns: .Some(1_250_000_000u64)
+                input_tokens: .Some(400u64)
+                output_tokens: .Some(150u64)
+                total_tokens: .Some(550u64)
+                cost: .Some(0.012)
+                cost_currency: "USD"
+                trace_id: .Some("0123456789abcdef0123456789abcdef")
+                span_id: .Some("0000000000000001")
+                step_count: 3u64
+                output: .Str("solution ${ci}")
+            })
+            grades.push(EvalGradeView {
+                run_id: rid.clone()
+                result_id: .Some(move resid)
+                case_id: .Some(move cid)
+                name: "accuracy"
+                grader: "exact"
+                passed: .Some(passed)
+                score: .Some(if passed { 1.0 } else { 0.0 })
+                explanation: if passed { "exact match" } else { "diff on line 12" }
+            })
+        }
+        runs.push(EvalRunViewData {
+            run: EvalRunSummaryView {
+                id: move rid
+                evaluation: "swe-bench"
+                name: "run-${ri}"
+                model: if ri == 0u64 { "model-a" } else { "model-b" }
+                agent: "coder"
+                source: "pytest"
+                case_count: 16u64
+                result_count: 16u64
+                passed_count: 11u64
+                failed_count: 5u64
+                error_count: 0u64
+                pass_rate: .Some(0.6875)
+                pass_at_1: .Some(0.6875)
+                pass_pow_k: .Some(0.6875)
+                pass_at_k: .Some(0.6875)
+                repeat_scope: "single"
+                primary_metric_name: "accuracy"
+                primary_metric_mean: .Some(0.6875)
+                total_tokens: .Some(8_800u64)
+                total_cost: .Some(0.192)
+                cost_currency: "USD"
+                duration_ns: .Some(20_000_000_000u64)
+                tagged_case_count: 0u64
+                local_tags: []
+                local_note: ""
+                summary_grades: []
+            }
+            comparable_run_ids: []
+            cases: move cases
+            results: move results
+            grades: move grades
+            steps: []
+        })
+    }
+    runs
+}
+
+pub fn bench_cli_trace_detail(mut b: std.perf.Bencher) -> u64 {
+    let base = bench_build_trace_view()
+    let acc: u64 = 0u64
+    while b.step() {
+        let v = base.clone()
+        compute_trace_self_durations(mut v.spans)
+        let h = format_trace_overview_human(v)
+        let j = format_trace_overview_json(v)
+        acc = acc.wrapping_add(h.len()).wrapping_add(j.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_cli_otlp_export_spans(mut b: std.perf.Bencher) -> u64 {
+    let spans = bench_build_otlp_spans()
+    let acc: u64 = 0u64
+    while b.step() {
+        let j = format_export_trace_otlp_json(spans.view_of())
+        acc = acc.wrapping_add(j.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_cli_metric_detail(mut b: std.perf.Bencher) -> u64 {
+    let payload = bench_build_metric_payload()
+    let acc: u64 = 0u64
+    while b.step() {
+        let h = format_metric_view_human(payload)
+        let j = format_metric_view_json(payload)
+        acc = acc.wrapping_add(h.len()).wrapping_add(j.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_cli_eval_detail(mut b: std.perf.Bencher) -> u64 {
+    let runs = bench_build_eval_runs()
+    let acc: u64 = 0u64
+    while b.step() {
+        let h = format_eval_views_human(runs.view_of())
+        let j = format_eval_views_json(runs.view_of())
+        acc = acc.wrapping_add(h.len()).wrapping_add(j.len())
+    }
+    acc.black_box()
+}
+
+pub fn profile_cli_trace_detail() -> u8 {
+    let base = bench_build_trace_view()
+    let acc: u64 = 0u64
+    for _i in 0u64..100u64 {
+        let v = base.clone()
+        compute_trace_self_durations(mut v.spans)
+        let h = format_trace_overview_human(v)
+        let j = format_trace_overview_json(v)
+        acc = acc.wrapping_add(h.len()).wrapping_add(j.len())
+    }
+    if acc.black_box() == 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn profile_cli_otlp_export_spans() -> u8 {
+    let spans = bench_build_otlp_spans()
+    let acc: u64 = 0u64
+    for _i in 0u64..100u64 {
+        let j = format_export_trace_otlp_json(spans.view_of())
+        acc = acc.wrapping_add(j.len())
+    }
+    if acc.black_box() == 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn profile_cli_metric_detail() -> u8 {
+    let payload = bench_build_metric_payload()
+    let acc: u64 = 0u64
+    for _i in 0u64..100u64 {
+        let h = format_metric_view_human(payload)
+        let j = format_metric_view_json(payload)
+        acc = acc.wrapping_add(h.len()).wrapping_add(j.len())
+    }
+    if acc.black_box() == 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn profile_cli_eval_detail() -> u8 {
+    let runs = bench_build_eval_runs()
+    let acc: u64 = 0u64
+    for _i in 0u64..100u64 {
+        let h = format_eval_views_human(runs.view_of())
+        let j = format_eval_views_json(runs.view_of())
+        acc = acc.wrapping_add(h.len()).wrapping_add(j.len())
+    }
+    if acc.black_box() == 0u64 { 1u8 } else { 0u8 }
+}

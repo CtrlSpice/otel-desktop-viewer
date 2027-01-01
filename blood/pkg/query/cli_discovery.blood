@@ -1,0 +1,456 @@
+namespace query
+
+// Live columnar CLI read projections for `services`, `services connections`, and `attributes keys|values`.
+
+priv fn build_cli_services_qb(
+    start_ns: Option<u64>
+    end_ns: Option<u64>
+    service_refs_filter: Option<[str]>
+    limit_plus_one: Option<u64>
+) -> SqlBuilder {
+    let sp_time = time_cond_sql("s.time_ns", start_ns, end_ns)
+    let lg_time = log_time_cond_sql("s", start_ns, end_ns)
+    let mt_time = time_cond_sql("d.timestamp", start_ns, end_ns)
+    let qb = SqlBuilder.new()
+    qb.push(
+        "with resource_counts as materialized (select s.resource_id, list(distinct trace_id) as trace_ids, count(*)::ubigint as span_count, count(*) filter (where status_code = 2)::ubigint as error_span_count, max(time_ns) as last_seen from (select resource.id as resource_id, trace_id, start_time as time_ns, status_code from spans) s where ${sp_time} group by all union all by name select s.resource_id, count(*)::ubigint as log_count, count(*) filter (where severity_number between 17 and 24)::ubigint as error_log_count, count(*) filter (where severity_number between 1 and 4)::ubigint as trace_log_count, count(*) filter (where severity_number between 5 and 8)::ubigint as debug_log_count, count(*) filter (where severity_number between 9 and 12)::ubigint as info_log_count, count(*) filter (where severity_number between 13 and 16)::ubigint as warn_log_count, count(*) filter (where severity_number between 17 and 20)::ubigint as error_severity_log_count, count(*) filter (where severity_number between 21 and 24)::ubigint as fatal_log_count, count(*) filter (where severity_number is null or severity_number not between 1 and 24)::ubigint as other_log_count, max(time_ns) as last_seen from (select resource.id as resource_id, timestamp, observed_timestamp, coalesce(nullif(timestamp, 0), observed_timestamp) as time_ns, severity_number from logs) s where ${lg_time} group by all union all by name select d.resource_id, list(distinct d.metric_id) as metric_ids, count(*)::ubigint as data_point_count, coalesce(sum(d.exemplar_count), 0)::ubigint as exemplar_count, max(d.timestamp) as last_seen from metric_points d where ${mt_time} group by d.resource_id), service_counts as (select c.* exclude(resource_id), s.ref as service_identity, s.name as service_name, s.namespace as service_namespace, s.name_kind, s.namespace_kind from resource_counts c join search_service_resources r using(resource_id) join search_services s on s.ref = r.service_ref where "
+    )
+    match service_refs_filter {
+        .None => qb.push("true")
+        .Some(refs) => {
+            if refs.len == 0u64 {
+                qb.push("false")
+            } else {
+                qb.push("s.ref in (")
+                for i in 0u64..refs.len {
+                    if i > 0u64 { qb.push(", ") }
+                    qb.bind_str(refs[i])
+                }
+                qb.push(")")
+            }
+        }
+    }
+    qb.push(
+        ") select c.service_identity, c.service_namespace, c.service_name, c.name_kind, c.namespace_kind, len(list_distinct(flatten(list(coalesce(c.trace_ids, []::uuid[])))))::ubigint, coalesce(sum(c.span_count), 0)::ubigint, coalesce(sum(c.error_span_count), 0)::ubigint, coalesce(sum(c.log_count), 0)::ubigint, coalesce(sum(c.error_log_count), 0)::ubigint, coalesce(sum(c.trace_log_count), 0)::ubigint, coalesce(sum(c.debug_log_count), 0)::ubigint, coalesce(sum(c.info_log_count), 0)::ubigint, coalesce(sum(c.warn_log_count), 0)::ubigint, coalesce(sum(c.error_severity_log_count), 0)::ubigint, coalesce(sum(c.fatal_log_count), 0)::ubigint, coalesce(sum(c.other_log_count), 0)::ubigint, len(list_distinct(flatten(list(coalesce(c.metric_ids, []::uuid[])))))::ubigint, coalesce(sum(c.data_point_count), 0)::ubigint, coalesce(sum(c.exemplar_count), 0)::ubigint, coalesce(max(c.last_seen), 0)::ubigint from service_counts c group by c.service_identity, c.service_namespace, c.service_name, c.name_kind, c.namespace_kind order by c.service_namespace asc, c.service_name asc, c.service_identity asc"
+    )
+    if limit_plus_one is .Some(lim) {
+        qb.push(" limit ")
+        qb.push_u64_lit(lim)
+    }
+    qb
+}
+
+priv fn parse_cli_service_summary_row(
+    rs: duckdb_sys.ResultSet
+    r: u64
+) -> cli_views.ServiceSummaryView needs { duckdb_sys.DuckDb } {
+    cli_views.ServiceSummaryView {
+        service_identity: rs_str_or_empty(rs, 0u64, r)
+        service_namespace: rs_str_or_empty(rs, 1u64, r)
+        service_name: rs_str_or_empty(rs, 2u64, r)
+        service_name_kind: rs_str_or_empty(rs, 3u64, r)
+        service_namespace_kind: rs_str_or_empty(rs, 4u64, r)
+        trace_count: rs.get_u64(5u64, r)
+        span_count: rs.get_u64(6u64, r)
+        error_span_count: rs.get_u64(7u64, r)
+        log_count: rs.get_u64(8u64, r)
+        error_log_count: rs.get_u64(9u64, r)
+        log_severity_counts: cli_views.LogSeverityCountsView {
+            trace: rs.get_u64(10u64, r)
+            debug: rs.get_u64(11u64, r)
+            info: rs.get_u64(12u64, r)
+            warn: rs.get_u64(13u64, r)
+            error: rs.get_u64(14u64, r)
+            fatal: rs.get_u64(15u64, r)
+            other: rs.get_u64(16u64, r)
+        }
+        metric_count: rs.get_u64(17u64, r)
+        datapoint_count: rs.get_u64(18u64, r)
+        exemplar_count: rs.get_u64(19u64, r)
+        last_seen_ns: rs.get_u64(20u64, r)
+    }
+}
+
+priv fn live_cli_services(
+    conn: session.LeasedReadHandle
+    req: CliServicesRequest
+) -> cli_views.ServicesView needs { duckdb_sys.DuckDb } fails { Error } {
+    let fetch_lim = cli_views.sat_add_one_u64(req.limit)
+    let qb = build_cli_services_qb(req.window.start_ns(), req.window.end_ns(), .None, .Some(fetch_lim))
+    let rs = qb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let truncated = rs.row_count() > req.limit
+    let take = if truncated { req.limit } else { rs.row_count() }
+    let services: Vec<cli_views.ServiceSummaryView> = Vec.with_capacity<cli_views.ServiceSummaryView>(take)
+    for r in 0u64..take {
+        services.push(parse_cli_service_summary_row(rs, r))
+    }
+    cli_views.ServicesView {
+        start_time_ns: req.window.start_ns()
+        end_time_ns: req.window.end_ns()
+        services: move services
+        truncated: truncated
+    }
+}
+
+priv struct RawConnEdge {
+    source: str
+    target: str
+    span_count: u64
+    trace_count: u64
+    error_span_count: u64
+}
+
+priv fn live_cli_service_connections(
+    conn: session.LeasedReadHandle
+    req: CliServiceConnectionsRequest
+) -> cli_views.ServiceConnectionsView needs { duckdb_sys.DuckDb } fails { Error } {
+    let sp_time = time_cond_sql("s.start_time", req.window.start_ns(), req.window.end_ns())
+    let fetch_lim = cli_views.sat_add_one_u64(req.limit)
+    let svc_id = req.service_ref.as_str().to_owned()
+
+    let eqb = SqlBuilder.new()
+    eqb.push(
+        "with selected_spans as (select s.trace_id, s.span_id, s.parent_span_id, s.status_code, sr.service_ref as identity from spans s join search_service_resources sr on sr.resource_id = s.resource.id where ${sp_time}), connections as (select p.identity as source, c.identity as target, c.trace_id, c.status_code from selected_spans c join selected_spans p on p.trace_id = c.trace_id and p.span_id = c.parent_span_id where p.identity <> c.identity) select source, target, count(*)::ubigint as span_count, count(distinct trace_id)::ubigint as trace_count, count(*) filter (where status_code = 2)::ubigint as error_count from connections where source = "
+    )
+    eqb.bind_str(svc_id)
+    eqb.push(" or target = ")
+    eqb.bind_str(svc_id)
+    eqb.push(" group by source, target order by source asc, target asc limit ")
+    eqb.push_u64_lit(fetch_lim)
+    eqb.push(" offset ")
+    eqb.push_u64_lit(req.offset)
+
+    let ers = eqb.query(conn)?
+    let truncated = ers.row_count() > req.limit
+    let take = if truncated { req.limit } else { ers.row_count() }
+
+    let raw_edges: Vec<RawConnEdge> = Vec.with_capacity<RawConnEdge>(take)
+    let needed_seen = Map.new<str, bool>()
+    let needed_refs: Vec<str> = []
+    for r in 0u64..take {
+        let src = rs_str_or_empty(ers, 0u64, r)
+        let dst = rs_str_or_empty(ers, 1u64, r)
+        if !needed_seen.contains(src) {
+            needed_seen.insert(src.clone(), true)
+            needed_refs.push(src.clone())
+        }
+        if !needed_seen.contains(dst) {
+            needed_seen.insert(dst.clone(), true)
+            needed_refs.push(dst.clone())
+        }
+        raw_edges.push(RawConnEdge {
+            source: move src
+            target: move dst
+            span_count: ers.get_u64(2u64, r)
+            trace_count: ers.get_u64(3u64, r)
+            error_span_count: ers.get_u64(4u64, r)
+        })
+    }
+    duckdb_sys.ResultSet.destroy(move ers)
+
+    let summary_idx = Map.new<str, u64>()
+    let summaries: Vec<cli_views.ServiceSummaryView> = []
+    if !needed_refs.is_empty() {
+        let sqb = build_cli_services_qb(req.window.start_ns(), req.window.end_ns(), .Some(needed_refs.view_of()), .None)
+        let srs = sqb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move srs)
+        for r in 0u64..srs.row_count() {
+            let sv = parse_cli_service_summary_row(srs, r)
+            summary_idx.insert(sv.service_identity.clone(), summaries.len())
+            summaries.push(move sv)
+        }
+    }
+
+    let edges: Vec<cli_views.ServiceConnectionEdgeView> = Vec.with_capacity<cli_views.ServiceConnectionEdgeView>(take)
+    for i in 0u64..raw_edges.len() {
+        let re = raw_edges[i]
+        if summary_idx.lookup(re.source) is .Some(si) && summary_idx.lookup(re.target) is .Some(di) {
+            edges.push(cli_views.ServiceConnectionEdgeView {
+                source: summaries[si].clone()
+                target: summaries[di].clone()
+                span_count: re.span_count
+                trace_count: re.trace_count
+                error_span_count: re.error_span_count
+            })
+        }
+    }
+
+    cli_views.ServiceConnectionsView {
+        start_time_ns: req.window.start_ns()
+        end_time_ns: req.window.end_ns()
+        connections: move edges
+        truncated: truncated
+        offset: req.offset
+        all_time: req.all_time
+    }
+}
+
+priv fn attr_owner_locations(
+    sig_opt: Option<cli_views.SignalKind>
+    owner_opt: Option<cli_views.AttrOwnerKind>
+) -> Vec<cli_views.AttrLocation> {
+    let all: Vec<cli_views.AttrLocation> = [
+        cli_views.AttrLocation { signal: "traces", owner_type: "span" }
+        cli_views.AttrLocation { signal: "traces", owner_type: "event" }
+        cli_views.AttrLocation { signal: "traces", owner_type: "link" }
+        cli_views.AttrLocation { signal: "traces", owner_type: "resource" }
+        cli_views.AttrLocation { signal: "traces", owner_type: "scope" }
+        cli_views.AttrLocation { signal: "logs", owner_type: "log" }
+        cli_views.AttrLocation { signal: "logs", owner_type: "resource" }
+        cli_views.AttrLocation { signal: "logs", owner_type: "scope" }
+        cli_views.AttrLocation { signal: "metrics", owner_type: "datapoint" }
+        cli_views.AttrLocation { signal: "metrics", owner_type: "exemplar" }
+        cli_views.AttrLocation { signal: "metrics", owner_type: "metadata" }
+        cli_views.AttrLocation { signal: "metrics", owner_type: "resource" }
+        cli_views.AttrLocation { signal: "metrics", owner_type: "scope" }
+    ]
+    let out: Vec<cli_views.AttrLocation> = []
+    for i in 0u64..all.len() {
+        let loc = all[i]
+        if sig_opt is .Some(s) && s.label() != loc.signal { continue }
+        if owner_opt is .Some(o) && o.label() != loc.owner_type { continue }
+        out.push(loc.clone())
+    }
+    out
+}
+
+priv fn build_cli_attr_location_qb(
+    loc: cli_views.AttrLocation
+    win: cli_views.TimeWindow
+    service_opt: Option<str>
+    target_key_opt: Option<str>
+) -> SqlBuilder {
+    let st = win.start_ns()
+    let en = win.end_ns()
+    let qb = SqlBuilder.new()
+    let attr_expr = ""
+    let from_sql = ""
+    let time_sql = ""
+    let svc_alias = ""
+    let rec_id_expr = ""
+
+    if loc.signal == "traces" {
+        rec_id_expr = "'traces:' || s.trace_id::varchar || ':' || s.span_id::varchar"
+        svc_alias = "s"
+        if loc.owner_type == "event" {
+            let ev_time = time_cond_sql("e.timestamp", st, en)
+            from_sql = "spans s cross join unnest(list_filter(s.events, lambda e: ${ev_time})) as child(e)"
+            time_sql = "true"
+            attr_expr = "e.attributes"
+        } else if loc.owner_type == "link" {
+            from_sql = "spans s cross join unnest(s.links) as child(l)"
+            time_sql = time_cond_sql("s.start_time", st, en)
+            attr_expr = "l.attributes"
+        } else {
+            from_sql = "spans s"
+            time_sql = time_cond_sql("s.start_time", st, en)
+            attr_expr = if loc.owner_type == "resource" { "s.resource.attributes" } else if loc.owner_type == "scope" { "s.scope.attributes" } else { "s.attributes" }
+        }
+    } else if loc.signal == "logs" {
+        rec_id_expr = "'logs:' || l.id::varchar"
+        svc_alias = "l"
+        from_sql = "logs l"
+        time_sql = log_time_cond_sql("l", st, en)
+        attr_expr = if loc.owner_type == "resource" { "l.resource.attributes" } else if loc.owner_type == "scope" { "l.scope.attributes" } else { "l.attributes" }
+    } else {
+        rec_id_expr = "'metrics:' || d.id::varchar"
+        svc_alias = "r"
+        if loc.owner_type == "exemplar" {
+            from_sql = "exemplars e join metric_points d on d.id = e.metric_datapoint_id join metric_records r on r.record_id = d.record_id"
+            time_sql = time_cond_sql("e.timestamp", st, en)
+            attr_expr = "e.attributes"
+        } else {
+            from_sql = "metric_points d join metric_records r on r.record_id = d.record_id"
+            time_sql = time_cond_sql("d.timestamp", st, en)
+            attr_expr = if loc.owner_type == "resource" {
+                "r.resource.attributes"
+            } else if loc.owner_type == "scope" {
+                "r.scope.attributes"
+            } else if loc.owner_type == "metadata" {
+                "(select m.metadata from metrics m where m.id = d.metric_id)"
+            } else {
+                "d.attributes"
+            }
+        }
+    }
+
+    match target_key_opt {
+        .None => qb.push("select distinct ${pv_col_sql(attr_expr)} from ${from_sql} where ${time_sql}")
+        .Some(_) => qb.push("select ${rec_id_expr} as rec_id, ${pv_col_sql(attr_expr)} from ${from_sql} where ${time_sql}")
+    }
+    if service_opt is .Some(svc) && !svc.is_empty() {
+        qb.push(" and ${svc_alias}.service_name = ")
+        qb.bind_str(svc)
+    }
+    qb.push(" and (${attr_expr}) is not null")
+    if target_key_opt is .Some(tkey) {
+        qb.push(" and variant_type(${attr_expr}) = 'OBJECT' and list_contains(variant_keys(${attr_expr}), ")
+        qb.bind_str(tkey)
+        qb.push(")")
+    }
+    qb
+}
+
+priv fn cmp_attr_key_entry(a: cli_views.AttrKeyEntry, b: cli_views.AttrKeyEntry) -> std.Ordering {
+    let c = std.Ord.cmp(a.key, b.key)
+    if c != .Equal { return c }
+    std.Ord.cmp(a.kind, b.kind)
+}
+
+priv fn push_unique_location(mut locs: Vec<cli_views.AttrLocation>, loc: cli_views.AttrLocation) {
+    let seen = for i in 0u64..locs.len() {
+        if locs[i] == loc { break true }
+    } else {
+        false
+    }
+    if !seen {
+        locs.push(loc.clone())
+        if locs.len() > 1u64 {
+            locs.sort()
+        }
+    }
+}
+
+priv fn live_cli_attr_keys(
+    conn: session.LeasedReadHandle
+    req: CliAttrKeysRequest
+) -> cli_views.AttrKeysView needs { duckdb_sys.DuckDb } fails { Error } {
+    let locs = attr_owner_locations(req.signal, req.owner_type)
+    let entry_idx = Map.new<str, u64>()
+    let entries: Vec<cli_views.AttrKeyEntry> = []
+    for li in 0u64..locs.len() {
+        let loc = locs[li]
+        let qb = build_cli_attr_location_qb(loc, req.window, req.service, .None)
+        let rs = qb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let attrs = rs_otel_attrs(rs, 0u64, r)?
+            for ai in 0u64..attrs.len() {
+                let k = attrs[ai].key
+                let kind = attrs[ai].value.kind_label()
+                let map_key = "${kind}\x00${k}"
+                match entry_idx.lookup(map_key) {
+                    .Some(ei) => push_unique_location(mut entries[ei].found_on, loc)
+                    .None => {
+                        entry_idx.insert(move map_key, entries.len())
+                        entries.push(cli_views.AttrKeyEntry {
+                            key: k.clone()
+                            kind: move kind
+                            found_on: [loc.clone()]
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if entries.len() > 1u64 {
+        entries.sort_by(cmp_attr_key_entry)
+    }
+    let truncated = entries.len() > req.limit
+    let take = if truncated { req.limit } else { entries.len() }
+    let out: Vec<cli_views.AttrKeyEntry> = Vec.with_capacity<cli_views.AttrKeyEntry>(take)
+    for i in 0u64..take {
+        out.push(entries[i].clone())
+    }
+    cli_views.AttrKeysView {
+        keys: move out
+        truncated: truncated
+    }
+}
+
+priv struct AttrValAcc {
+    identity: str
+    kind: str
+    value: cli_views.OtelValue
+    found_on: Vec<cli_views.AttrLocation>
+    rec_seen: Map<str, bool>
+    rec_count: u64
+}
+
+priv fn cmp_attr_val_acc(a: AttrValAcc, b: AttrValAcc) -> std.Ordering {
+    if a.rec_count > b.rec_count { return .Less }
+    if a.rec_count < b.rec_count { return .Greater }
+    let kc = std.Ord.cmp(a.kind, b.kind)
+    if kc != .Equal { return kc }
+    std.Ord.cmp(a.identity, b.identity)
+}
+
+priv fn live_cli_attr_values(
+    conn: session.LeasedReadHandle
+    req: CliAttrValuesRequest
+) -> cli_views.AttrValuesView needs { duckdb_sys.DuckDb } fails { Error } {
+    let locs = attr_owner_locations(req.signal, req.owner_type)
+    let acc_idx = Map.new<str, u64>()
+    let accs: Vec<AttrValAcc> = []
+    let all_rec_seen = Map.new<str, bool>()
+    let denom: u64 = 0u64
+
+    for li in 0u64..locs.len() {
+        let loc = locs[li]
+        let qb = build_cli_attr_location_qb(loc, req.window, req.service, .Some(req.key.clone()))
+        let rs = qb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let rec_id = rs_str_or_empty(rs, 0u64, r)
+            let attrs = rs_otel_attrs(rs, 1u64, r)?
+            for ai in 0u64..attrs.len() {
+                if attrs[ai].key != req.key { continue }
+                let val = attrs[ai].value
+                let ident = cli_views.format_tagged_value_json(val)
+                let kind = val.kind_label()
+                if !all_rec_seen.contains(rec_id) {
+                    all_rec_seen.insert(rec_id.clone(), true)
+                    denom += 1u64
+                }
+                match acc_idx.lookup(ident) {
+                    .Some(ei) => {
+                        push_unique_location(mut accs[ei].found_on, loc)
+                        if !accs[ei].rec_seen.contains(rec_id) {
+                            accs[ei].rec_seen.insert(rec_id.clone(), true)
+                            accs[ei].rec_count += 1u64
+                        }
+                    }
+                    .None => {
+                        let rmap = Map.new<str, bool>()
+                        rmap.insert(rec_id.clone(), true)
+                        acc_idx.insert(ident.clone(), accs.len())
+                        accs.push(AttrValAcc {
+                            identity: move ident
+                            kind: move kind
+                            value: val.clone()
+                            found_on: [loc.clone()]
+                            rec_seen: move rmap
+                            rec_count: 1u64
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if accs.len() > 1u64 {
+        accs.sort_by(cmp_attr_val_acc)
+    }
+    let truncated = accs.len() > req.limit
+    let take = if truncated { req.limit } else { accs.len() }
+    let out: Vec<cli_views.AttrValueEntry> = Vec.with_capacity<cli_views.AttrValueEntry>(take)
+    for i in 0u64..take {
+        let a = accs[i]
+        let cnt = a.rec_count
+        let freq = if denom == 0u64 { 0.0 } else { cnt.to_f64() / denom.to_f64() }
+        out.push(cli_views.AttrValueEntry {
+            value: a.value.clone()
+            found_on: a.found_on.clone()
+            count: cnt
+            denominator: denom
+            relative_frequency: freq
+        })
+    }
+    cli_views.AttrValuesView {
+        key: req.key.clone()
+        values: move out
+        truncated: truncated
+    }
+}

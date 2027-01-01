@@ -1,0 +1,144 @@
+namespace otel_blood_ingest
+
+// Unit tests for thin CLI flag extraction, remote CLI RPC allowlist/flag guards, and `CliMcpEndpoint`.
+
+priv fn make_test_cli_http_req(headers_raw: str, body: str) -> http.Request fails { http.Rejected } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /mcp HTTP/1.1\r\nHost: localhost\r\n${headers_raw}Content-Length: ${body.len()}\r\n\r\n")
+    let head_end = raw.len()
+    raw.push_str(body)
+    let head = http.parse_head(raw.view_of(), head_end)?
+    let wire = http.WireRequest {
+        head: move head
+        body: std.bytes.Span { off: head_end.to_u32(), len: body.len().to_u32() }
+    }
+    http.Request.from_wire(wire, move raw)
+}
+
+test "remote CLI RPC allowlist and forbidden-flag guard reject mutation and target flags" {
+    assert is_allowed_remote_cli_subcommand("trace")
+    assert is_allowed_remote_cli_subcommand("span")
+    assert is_allowed_remote_cli_subcommand("log")
+    assert is_allowed_remote_cli_subcommand("metric")
+    assert is_allowed_remote_cli_subcommand("eval")
+    assert is_allowed_remote_cli_subcommand("evals")
+    assert is_allowed_remote_cli_subcommand("attributes")
+    assert is_allowed_remote_cli_subcommand("services")
+    assert is_allowed_remote_cli_subcommand("stats")
+    assert is_allowed_remote_cli_subcommand("export")
+
+    assert !is_allowed_remote_cli_subcommand("db")
+    assert !is_allowed_remote_cli_subcommand("clear")
+    assert !is_allowed_remote_cli_subcommand("retention")
+    assert !is_allowed_remote_cli_subcommand("serve")
+    assert !is_allowed_remote_cli_subcommand("skills")
+
+    assert args_have_forbidden_remote_flags(["--json", "--all-time", "--limit", "10"]).is_none()
+    assert args_have_forbidden_remote_flags(["--db", "/tmp/a.duckdb"]) == .Some("--db")
+    assert args_have_forbidden_remote_flags(["--db=/tmp/a.duckdb"]) == .Some("--db")
+    assert args_have_forbidden_remote_flags(["--sessions-dir", "/tmp"]) == .Some("--sessions-dir")
+    assert args_have_forbidden_remote_flags(["--ddl-dir=/tmp/ddl"]) == .Some("--ddl-dir")
+    assert args_have_forbidden_remote_flags(["--endpoint=http://127.0.0.1:4318"]) == .Some("--endpoint")
+    assert args_have_forbidden_remote_flags(["--delete", "--all"]) == .Some("--delete")
+    assert args_have_forbidden_remote_flags(["--all"]) == .Some("--all")
+    assert args_have_forbidden_remote_flags(["--self-telemetry-endpoint", "http://127.0.0.1:4318"]) == .Some("--self-telemetry-endpoint")
+}
+
+test "extract_target_flags strips local target flags while preserving positional and subcommand args" {
+    let (c, stripped) = extract_target_flags([
+        "values",
+        "--db",
+        "/tmp/demo.duckdb",
+        "--ddl-dir=/tmp/ddl",
+        "http.method",
+        "--signal=traces",
+        "--json",
+    ])?
+    assert c.db_path == "/tmp/demo.duckdb"
+    assert c.ddl_dir == .Some("/tmp/ddl")
+    assert !c.help
+    assert stripped.len() == 4u64
+    assert stripped[0u64] == "values"
+    assert stripped[1u64] == "http.method"
+    assert stripped[2u64] == "--signal=traces"
+    assert stripped[3u64] == "--json"
+
+    let (c2, _) = extract_target_flags(["--endpoint=http://127.0.0.1:4318", "--help"])?
+    assert c2.endpoint_opt.is_some()
+    assert c2.help
+}
+
+test "CliMcpEndpoint enforces session/allowlist/flag guards and passes standard MCP traffic through" {
+    provide {
+        std.sys.Host
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+        self_telemetry.SelfTelemetry.Disabled
+    } {
+        let ddl = e2e_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-cli-rpc-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("rpc.duckdb")?
+
+        let coord = session.Coordinator.open_pinned(db_path, ddl)?
+        let shared = std.sync.Shared.new_mutex(coord)
+        let query_ref = std.sync.Shared.share(shared)
+        let cli_ref = std.sync.Shared.share(shared)
+        defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.close(move c) }
+        defer std.sync.Shared.release_mutex_with(move query_ref) { move c => session.Coordinator.release(move c) }
+        defer std.sync.Shared.release_mutex_with(move cli_ref) { move c => session.Coordinator.release(move c) }
+
+        let mcp_state = std.sync.Shared.new_mutex(mcp_server.McpState.new(mcp_server.ServerConfig {}))
+        let mcp_ref = std.sync.Shared.share(mcp_state)
+        defer std.sync.Shared.release_mutex(move mcp_state)
+        defer std.sync.Shared.release_mutex(move mcp_ref)
+
+        provide {
+            query.Engine.Live(query_ref)
+            CliMcpEndpoint(mcp_ref, cli_ref)
+        } {
+            // 1. Standard MCP initialize passes straight through to `mcp_server.McpEndpointLive`.
+            let init_req = make_test_cli_http_req(
+                "Content-Type: application/json\r\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0.1\"}}}"
+            )?
+            let init_resp = receiver_otlp_http.McpEndpoint.handle(init_req)
+            assert init_resp.status == 200u16
+            let sid = init_resp.header("Mcp-Session-Id") ?? ""
+            assert !sid.is_empty()
+
+            // 2. Missing Mcp-Session-Id on `otel_viewer/cli` -> HTTP 400.
+            let no_sid_req = make_test_cli_http_req(
+                "Content-Type: application/json\r\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"stats\",\"args\":[\"--json\"]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(no_sid_req).status == 400u16
+
+            // 3. Disallowed subcmd (`clear`) -> HTTP 400.
+            let sid_hdrs = "Content-Type: application/json\r\nMcp-Session-Id: ${sid}\r\n"
+            let bad_cmd_req = make_test_cli_http_req(
+                sid_hdrs
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"clear\",\"args\":[]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(bad_cmd_req).status == 400u16
+
+            // 4. Forbidden flag (`--delete`) -> HTTP 400.
+            let bad_flag_req = make_test_cli_http_req(
+                sid_hdrs
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"eval\",\"args\":[\"--delete\",\"--all\"]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(bad_flag_req).status == 400u16
+
+            // 5. Valid read-only `stats --json` -> HTTP 200 with code=0 and JSON stats stdout.
+            let ok_req = make_test_cli_http_req(
+                sid_hdrs
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"stats\",\"args\":[\"--json\"]}}"
+            )?
+            let ok_resp = receiver_otlp_http.McpEndpoint.handle(ok_req)
+            assert ok_resp.status == 200u16
+            let ok_body = std.bytes.to_str(ok_resp.body.as_bytes())?
+            assert ok_body.contains("\"code\":0")
+            assert ok_body.contains("\\\"traces\\\"")
+        }
+    }
+}

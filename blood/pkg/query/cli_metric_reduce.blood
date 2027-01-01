@@ -1,0 +1,304 @@
+namespace query
+
+// Metric payload reduction (`metrics_math` -> `cli_views.MetricViewPayload`).
+
+priv fn convert_cli_scalar_bucket(b: metrics_math.ScalarViewBucket) -> cli_views.ScalarBucketView {
+    cli_views.ScalarBucketView {
+        bucket_start_ns: b.bucket_start_ns
+        sample_count: b.sample_count
+        sum: b.sum
+        avg: b.avg
+        increase: b.increase
+        rate: b.rate
+        slope: b.slope
+        has_reset: b.has_reset
+    }
+}
+
+priv fn compute_cli_series_scalar_stats(pts: [metrics_math.ScalarPoint]) -> cli_views.SeriesStatsView {
+    let cnt: u64 = 0u64
+    let sum: f64 = 0.0
+    let mn: f64 = 0.0
+    let mx: f64 = 0.0
+    for i in 0u64..pts.len {
+        let v_opt: Option<f64> = match pts[i].value {
+            .Int(n) => .Some(n.to_f64())
+            .Double(d) => if std.f64.is_nan(d) || std.f64.is_infinite(d) { .None } else { .Some(d) }
+            .Empty => .None
+        }
+        if v_opt is .Some(v) {
+            if cnt == 0u64 {
+                mn = v
+                mx = v
+            } else {
+                if v < mn { mn = v }
+                if v > mx { mx = v }
+            }
+            sum += v
+            cnt += 1u64
+        }
+    }
+    if cnt == 0u64 {
+        cli_views.SeriesStatsView { count: 0u64, min: .None, avg: .None, max: .None, sum: .None }
+    } else {
+        cli_views.SeriesStatsView {
+            count: cnt
+            min: .Some(mn)
+            avg: .Some(sum / cnt.to_f64())
+            max: .Some(mx)
+            sum: .Some(sum)
+        }
+    }
+}
+
+priv struct IndexedMetricPoints {
+    by_series_idx: Map<str, u64>
+    groups: Vec<Vec<RawMetricPointRow>>
+    total_dps: u64
+    last_seen: Option<u64>
+}
+
+priv fn index_metric_points(all_pts: [RawMetricPointRow]) -> IndexedMetricPoints {
+    let by_series_idx = Map.new<str, u64>()
+    let groups: Vec<Vec<RawMetricPointRow>> = []
+    let last_seen: Option<u64> = .None
+    for i in 0u64..all_pts.len {
+        let pt = all_pts[i]
+        let ts = pt.timestamp_ns
+        if last_seen is .None || (last_seen is .Some(prev) && ts > prev) {
+            last_seen = .Some(ts)
+        }
+        match by_series_idx.lookup(pt.series_ref) {
+            .Some(gi) => groups[gi].push(pt.clone())
+            .None => {
+                by_series_idx.insert(pt.series_ref.clone(), groups.len())
+                groups.push([pt.clone()])
+            }
+        }
+    }
+    IndexedMetricPoints {
+        by_series_idx: move by_series_idx
+        groups: move groups
+        total_dps: all_pts.len
+        last_seen: last_seen
+    }
+}
+
+priv fn build_cli_metric_view_payload(
+    descs: [LoadedMetricMeta]
+    all_series: [cli_views.MetricSeriesCatalogItem]
+    selected_series: [cli_views.MetricSeriesCatalogItem]
+    indexed_pts: IndexedMetricPoints
+    win: cli_views.TimeWindow
+    target_buckets: u64
+    quantiles: [f64]
+    selected_only: bool
+) -> cli_views.MetricViewPayload needs { metrics_math.TimeZone } fails { Error } {
+    if descs.len == 0u64 {
+        fail Error.invalid("no metric descriptors provided")
+    }
+    validate_metric_descriptors_uniform_type(descs[0u64].name, descs)?
+    let first = descs[0u64]
+    let desc_idx = Map.new<str, u64>()
+    for di in 0u64..descs.len {
+        desc_idx.insert(descs[di].metric_ref.clone(), di)
+    }
+    let sel_set = Map.new<str, bool>()
+    for k in 0u64..selected_series.len {
+        sel_set.insert(selected_series[k].series_ref.clone(), true)
+    }
+
+    let is_hist = cli_views.is_histogram_metric_type(first.metric_type)
+    let ext_min: Option<u64> = .None
+    let ext_max: Option<u64> = .None
+    if is_hist {
+        for si in 0u64..all_series.len {
+            let sref = all_series[si].series_ref
+            if selected_only && !sel_set.contains(sref) { continue }
+            if indexed_pts.by_series_idx.lookup(sref) is .Some(gi) {
+                let s_pts = indexed_pts.groups[gi].view_of()
+                for pi in 0u64..s_pts.len {
+                    let ts = s_pts[pi].timestamp_ns
+                    ext_min = match ext_min { .Some(m) => .Some(if ts < m { ts } else { m }), .None => .Some(ts) }
+                    ext_max = match ext_max { .Some(m) => .Some(if ts > m { ts } else { m }), .None => .Some(ts) }
+                }
+            }
+        }
+    }
+
+    let win_start: Option<ids.TimestampNs> = match win.start_ns() { .Some(t) => .Some(ids.TimestampNs.from_u64(t)), .None => .None }
+    let win_end: Option<ids.TimestampNs> = match win.end_ns() { .Some(t) => .Some(ids.TimestampNs.from_u64(t)), .None => .None }
+    let hist_grid: Option<(u64, ids.TimestampNs)> = if is_hist { compute_cli_histogram_grid(ext_min, ext_max, target_buckets, win_start, win_end) } else { .None }
+
+    let all_scalar_views: Vec<Vec<metrics_math.ScalarViewBucket>> = []
+    let sel_scalar_views: Vec<Vec<metrics_math.ScalarViewBucket>> = []
+    let ts_views: Vec<cli_views.MetricTimeseriesView> = []
+
+    let agg_exp_idx = Map.new<i64, u64>()
+    let agg_exp_buckets: Vec<FoldedExpBucketAcc> = []
+    let agg_explicit_idx = Map.new<i64, u64>()
+    let agg_explicit_buckets: Vec<ExplicitBucketAcc> = []
+    let refused_buckets = Map.new<i64, bool>()
+    let empty_pts: Vec<RawMetricPointRow> = []
+
+    for si in 0u64..all_series.len {
+        let s = all_series[si]
+        let is_selected = sel_set.contains(s.series_ref)
+        let s_pts_slice: [RawMetricPointRow] = match indexed_pts.by_series_idx.lookup(s.series_ref) {
+            .Some(gi) => indexed_pts.groups[gi].view_of()
+            .None => empty_pts.view_of()
+        }
+        let s_desc = if s_pts_slice.len > 0u64 {
+            match desc_idx.lookup(s_pts_slice[0u64].metric_ref) {
+                .Some(di) => descs[di]
+                .None => first
+            }
+        } else {
+            first
+        }
+        let label_previews: Vec<str> = Vec.with_capacity<str>(s.attributes.len())
+        for ai in 0u64..s.attributes.len() {
+            let kv = s.attributes[ai]
+            label_previews.push("${kv.key}=${cli_views.format_tagged_display_value(kv.value)}")
+        }
+
+        if !is_hist {
+            let mt_opt = parse_metric_type(s_desc.metric_type, s_desc.temporality_code, s_desc.is_monotonic)
+            let sp_vec: Vec<metrics_math.ScalarPoint> = Vec.with_capacity<metrics_math.ScalarPoint>(s_pts_slice.len)
+            for pi in 0u64..s_pts_slice.len {
+                sp_vec.push(metrics_math.ScalarPoint {
+                    timestamp: ids.TimestampNs.from_u64(s_pts_slice[pi].timestamp_ns)
+                    point_id: s_pts_slice[pi].point_id
+                    value: s_pts_slice[pi].scalar
+                })
+            }
+            let stats = compute_cli_series_scalar_stats(sp_vec.view_of())
+            let sv_res: Option<metrics_math.ScalarViewResult> = match mt_opt {
+                .Some(mt) => metrics_math.reduce_scalar_view_buckets(mt, sp_vec.view_of(), win_start, win_end, target_buckets.to_i64(), .None)
+                .None => .None
+            }
+            let views_out: Vec<cli_views.ScalarBucketView> = []
+            let rate_stats = cli_views.RateStatsView { min: .None, avg: .None, max: .None }
+            if sv_res is .Some(sv) {
+                all_scalar_views.push(sv.buckets.clone())
+                if is_selected { sel_scalar_views.push(sv.buckets.clone()) }
+                for bi in 0u64..sv.buckets.len() {
+                    views_out.push(convert_cli_scalar_bucket(sv.buckets[bi]))
+                }
+                if sv.rate_stats is .Some(rs) {
+                    rate_stats = cli_views.RateStatsView { min: .Some(rs.min), avg: .Some(rs.avg), max: .Some(rs.max) }
+                }
+            }
+            if is_selected {
+                ts_views.push(cli_views.MetricTimeseriesView {
+                    series_ref: s.series_ref.clone()
+                    service_name: s.service_name.clone()
+                    datapoint_count: s_pts_slice.len
+                    stats: move stats
+                    rate_stats: rate_stats
+                    label_previews: move label_previews
+                    views: move views_out
+                    histogram_buckets: []
+                })
+            }
+        } else if is_selected {
+            let hb: Vec<cli_views.HistogramBucketView> = []
+            if hist_grid is .Some((width_ns, wmin)) {
+                if s_desc.metric_type == "Histogram" {
+                    let per_series = reduce_series_explicit_histogram(
+                        s_desc.temporality_code
+                        s_pts_slice
+                        width_ns
+                        target_buckets
+                        wmin
+                        mut refused_buckets
+                    )
+                    for bi in 0u64..per_series.len() {
+                        let (bstart, mh) = per_series[bi]
+                        hb.push(aligned_hist_to_bucket_view(bstart, mh, quantiles))
+                        match agg_explicit_idx.lookup(bstart) {
+                            .Some(ai) => agg_explicit_buckets[ai].items.push(mh.clone())
+                            .None => {
+                                agg_explicit_idx.insert(bstart, agg_explicit_buckets.len())
+                                agg_explicit_buckets.push(ExplicitBucketAcc { bucket_start_ns: bstart, items: [mh.clone()] })
+                            }
+                        }
+                    }
+                } else {
+                    let per_series = reduce_series_exp_histogram(
+                        s_desc.temporality_code
+                        s_pts_slice
+                        width_ns
+                        target_buckets
+                        wmin
+                    )
+                    for bi in 0u64..per_series.len() {
+                        let (bstart, folded) = per_series[bi]
+                        hb.push(folded_exp_to_bucket_view(bstart, folded, quantiles))
+                        match agg_exp_idx.lookup(bstart) {
+                            .Some(ai) => agg_exp_buckets[ai].items.push(folded.clone())
+                            .None => {
+                                agg_exp_idx.insert(bstart, agg_exp_buckets.len())
+                                agg_exp_buckets.push(FoldedExpBucketAcc { bucket_start_ns: bstart, items: [folded.clone()] })
+                            }
+                        }
+                    }
+                }
+            }
+            ts_views.push(cli_views.MetricTimeseriesView {
+                series_ref: s.series_ref.clone()
+                service_name: s.service_name.clone()
+                datapoint_count: s_pts_slice.len
+                stats: cli_views.SeriesStatsView { count: s_pts_slice.len, min: .None, avg: .None, max: .None, sum: .None }
+                rate_stats: cli_views.RateStatsView { min: .None, avg: .None, max: .None }
+                label_previews: move label_previews
+                views: []
+                histogram_buckets: move hb
+            })
+        }
+    }
+
+    let scalar_all: Vec<cli_views.ScalarBucketView> = []
+    let merged_all = metrics_math.merge_scalar_pool_buckets(all_scalar_views.view_of())
+    for i in 0u64..merged_all.len() { scalar_all.push(convert_cli_scalar_bucket(merged_all[i])) }
+
+    let scalar_sel: Vec<cli_views.ScalarBucketView> = []
+    let merged_sel = metrics_math.merge_scalar_pool_buckets(sel_scalar_views.view_of())
+    for i in 0u64..merged_sel.len() { scalar_sel.push(convert_cli_scalar_bucket(merged_sel[i])) }
+
+    let hist_agg: Vec<cli_views.HistogramBucketView> = []
+    if is_hist {
+        if first.metric_type == "Histogram" {
+            if agg_explicit_buckets.len() > 1u64 { agg_explicit_buckets.sort_by(cmp_explicit_bucket_acc) }
+            for bi in 0u64..agg_explicit_buckets.len() {
+                let acc = agg_explicit_buckets[bi]
+                if refused_buckets.contains(acc.bucket_start_ns) { continue }
+                if try { metrics_math.AlignedHistogram.merge_all(acc.items.view_of())? } is .Ok(m) {
+                    hist_agg.push(aligned_hist_to_bucket_view(acc.bucket_start_ns, m, quantiles))
+                }
+            }
+        } else {
+            if agg_exp_buckets.len() > 1u64 { agg_exp_buckets.sort_by(cmp_folded_exp_bucket_acc) }
+            for bi in 0u64..agg_exp_buckets.len() {
+                let acc = agg_exp_buckets[bi]
+                if try { metrics_math.ZeroFoldedExpBuckets.merge_series(acc.items.view_of())? } is .Ok(m) {
+                    hist_agg.push(folded_exp_to_bucket_view(acc.bucket_start_ns, m, quantiles))
+                }
+            }
+        }
+    }
+
+    cli_views.MetricViewPayload {
+        metric_ref: first.metric_ref.clone()
+        name: first.name.clone()
+        metric_type: first.metric_type.clone()
+        unit: first.unit.clone()
+        datapoint_count: indexed_pts.total_dps
+        last_seen_ns: indexed_pts.last_seen
+        aggregate: move hist_agg
+        scalar_aggregate_all: move scalar_all
+        scalar_aggregate_selected: move scalar_sel
+        timeseries: move ts_views
+        selected_only: selected_only
+    }
+}

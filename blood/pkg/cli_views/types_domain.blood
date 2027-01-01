@@ -1,0 +1,351 @@
+namespace cli_views
+
+/// Validated non-empty list of histogram quantiles strictly within `[0.0, 1.0]`.
+@derive(Eq, Show)
+pub struct QuantileList {
+    priv values: Vec<f64>
+}
+
+pub fn QuantileList.defaults() -> QuantileList {
+    QuantileList { values: [0.5, 0.95, 0.99] }
+}
+
+pub fn QuantileList.parse(raw: str) -> QuantileList fails { CliViewError } {
+    let parts = split_char(raw, ',')
+    let out: Vec<f64> = Vec.with_capacity<f64>(parts.len())
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() {
+            fail CliViewError.invalid("invalid_quantiles", "--quantiles values must be comma-separated numbers between 0 and 1. Try: --quantiles 0.5,0.95")
+        }
+        let q = parse_f64_strict(part) catch {
+            _ => fail CliViewError.invalid("invalid_quantiles", "invalid quantile \"${part}\": must be between 0 and 1. Try: --quantiles 0.5,0.95")
+        }
+        if std.f64.is_nan(q) || std.f64.is_infinite(q) || q < 0.0 || q > 1.0 {
+            fail CliViewError.invalid("invalid_quantiles", "invalid quantile \"${part}\": must be between 0 and 1. Try: --quantiles 0.5,0.95")
+        }
+        out.push(q)
+    }
+    if out.is_empty() {
+        fail CliViewError.invalid("invalid_quantiles", "--quantiles values must be comma-separated numbers between 0 and 1. Try: --quantiles 0.5,0.95")
+    }
+    QuantileList { values: move out }
+}
+
+pub fn QuantileList.values(q: QuantileList) -> [f64] { q.values.view_of() }
+
+pub fn QuantileList.deduped(q: QuantileList) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(q.values.len())
+    for i in 0u64..q.values.len() {
+        let v = q.values[i]
+        let seen = for j in 0u64..out.len() {
+            if out[j] == v {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Validated strictly positive time-series step duration (`--step`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StepSpec {
+    priv step_ns: u64
+}
+
+pub fn StepSpec.parse(raw: str) -> StepSpec fails { CliViewError } {
+    let ns = parse_duration_ns(raw) catch {
+        _ => fail CliViewError.invalid("invalid_step", "--step must be a positive duration (e.g. --step 1m)")
+    }
+    if ns == 0u64 {
+        fail CliViewError.invalid("invalid_step", "--step must be a positive duration (e.g. --step 1m)")
+    }
+    StepSpec { step_ns: ns }
+}
+
+pub fn StepSpec.ns(s: StepSpec) -> u64 { s.step_ns }
+
+/// Computes bucket count covering `span_ns` at `step_ns`, clamped to `[1, 1000]`
+/// (matches Go `viewerquery.ComputeStepBuckets`).
+pub fn compute_step_buckets(span_ns: u64, step_ns: u64) -> u64 {
+    if step_ns == 0u64 || span_ns == 0u64 {
+        return 1u64
+    }
+    let q = span_ns / step_ns
+    let rem = span_ns % step_ns
+    let computed = if rem == 0u64 { q } else if q == std.u64.MAX { std.u64.MAX } else { q + 1u64 }
+    if computed < 1u64 {
+        1u64
+    } else if computed > MAX_STEP_BUCKETS {
+        MAX_STEP_BUCKETS
+    } else {
+        computed
+    }
+}
+
+// ============================================================================
+// Closed Domain Sum Types (OutputFormat, MetricWhereScope, SignalKind, ProxyResolution)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutputFormat {
+    Human
+    Json
+}
+
+/// Valid attribute scopes for `metric --where` (illegal `span`/`log` scopes are unrepresentable).
+@derive(Copy, Eq, Hash, Show)
+pub enum MetricWhereScope {
+    Any
+    Datapoint
+    Resource
+    Scope
+}
+
+pub fn MetricWhereScope.label(s: MetricWhereScope) -> str {
+    match s {
+        .Any => ""
+        .Datapoint => "datapoint"
+        .Resource => "resource"
+        .Scope => "scope"
+    }
+}
+
+@derive(Eq, Show)
+pub struct MetricWhereSpec {
+    pub scope: MetricWhereScope
+    pub key: str
+    pub value: str
+}
+
+/// Parses `[scope.]key=value` for `--where` on `metric` (allowed scopes: `datapoint`, `resource`, `scope`).
+pub fn parse_metric_where_spec(raw: str) -> MetricWhereSpec fails { CliViewError } {
+    let b: [u8] = raw
+    let eq_pos: Option<u64> = .None
+    for i in 0u64..b.len {
+        if b[i] == '=' {
+            eq_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = eq_pos else {
+        fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": use key=value, for example --where status=500")
+    }
+    let lhs = raw[0u64..pos].trim()
+    let val = raw[(pos + 1u64)..b.len].clone()
+    if lhs.is_empty() {
+        fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": use key=value, for example --where status=500")
+    }
+    if lhs.starts_with("datapoint.") {
+        let k = slice_from(lhs, 10u64)
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
+        }
+        return MetricWhereSpec { scope: .Datapoint, key: move k, value: move val }
+    }
+    if lhs.starts_with("resource.") {
+        let k = slice_from(lhs, 9u64)
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
+        }
+        return MetricWhereSpec { scope: .Resource, key: move k, value: move val }
+    }
+    if lhs.starts_with("scope.") {
+        let k = slice_from(lhs, 6u64)
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": attribute key cannot be empty")
+        }
+        return MetricWhereSpec { scope: .Scope, key: move k, value: move val }
+    }
+    if lhs.starts_with("span.") || lhs.starts_with("log.") {
+        fail CliViewError.invalid("invalid_where", "invalid --where \"${raw}\": valid scopes for metric are datapoint, resource, scope")
+    }
+    MetricWhereSpec { scope: .Any, key: lhs.clone(), value: move val }
+}
+
+/// Normalizes `--by` comma-separated metric grouping keys (matching Go `viewerquery.NormalizeMetricGroupByKeys`).
+pub fn parse_metric_group_by(raw: str) -> Vec<str> fails { CliViewError } {
+    if raw.trim().is_empty() {
+        fail CliViewError.invalid("invalid_group_by", "--by requires comma-separated attribute keys, for example --by route,status")
+    }
+    let parts = split_char(raw, ',')
+    let out: Vec<str> = Vec.with_capacity<str>(parts.len())
+    for i in 0u64..parts.len() {
+        let k = normalize_group_by_key(parts[i])
+        if k.is_empty() {
+            fail CliViewError.invalid("invalid_group_by", "invalid --by \"${raw}\": groupBy keys cannot be empty. Try: --by route,status")
+        }
+        let seen = for j in 0u64..out.len() {
+            if out[j] == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(move k)
+        }
+    }
+    out
+}
+
+pub fn normalize_group_by_key(raw: str) -> str {
+    let k = raw.trim()
+    if k == "service.name" || k == "service_name" || k == "serviceName" || k == "resource.service.name" || k == "resource.service_name" {
+        "service"
+    } else {
+        k.clone()
+    }
+}
+
+pub fn has_service_group_by_key(keys: [str]) -> bool {
+    for i in 0u64..keys.len {
+        let n = normalize_group_by_key(keys[i])
+        if n == "service" || n == "service.name" {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SignalKind {
+    Traces
+    Logs
+    Metrics
+}
+
+pub fn SignalKind.label(s: SignalKind) -> str {
+    match s {
+        .Traces => "traces"
+        .Logs => "logs"
+        .Metrics => "metrics"
+    }
+}
+
+pub fn parse_attr_signal(raw: str) -> SignalKind fails { CliViewError } {
+    let low = ascii_lower(raw.trim())
+    if low == "trace" || low == "traces" || low == "span" || low == "spans" {
+        return .Traces
+    }
+    if low == "log" || low == "logs" {
+        return .Logs
+    }
+    if low == "metric" || low == "metrics" {
+        return .Metrics
+    }
+    fail CliViewError.invalid("invalid_signal", "unsupported --signal \"${raw}\": use traces, logs or metrics")
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AttrOwnerKind {
+    Span
+    Event
+    Link
+    Log
+    Datapoint
+    Exemplar
+    Metadata
+    Resource
+    Scope
+}
+
+pub fn AttrOwnerKind.label(o: AttrOwnerKind) -> str {
+    match o {
+        .Span => "span"
+        .Event => "event"
+        .Link => "link"
+        .Log => "log"
+        .Datapoint => "datapoint"
+        .Exemplar => "exemplar"
+        .Metadata => "metadata"
+        .Resource => "resource"
+        .Scope => "scope"
+    }
+}
+
+pub fn parse_attr_owner(raw: str) -> AttrOwnerKind fails { CliViewError } {
+    let low = ascii_lower(raw.trim())
+    if low == "span" { return .Span }
+    if low == "event" { return .Event }
+    if low == "link" { return .Link }
+    if low == "log" { return .Log }
+    if low == "datapoint" { return .Datapoint }
+    if low == "exemplar" { return .Exemplar }
+    if low == "metadata" { return .Metadata }
+    if low == "resource" { return .Resource }
+    if low == "scope" { return .Scope }
+    fail CliViewError.invalid("invalid_owner_type", "unsupported --owner-type \"${raw}\"")
+}
+
+pub fn validate_signal_owner_combo(sig: Option<SignalKind>, owner: Option<AttrOwnerKind>) fails { CliViewError } {
+    let .Some(s) = sig else { return }
+    let .Some(o) = owner else { return }
+    let ok = match s {
+        .Traces => o is .Span | .Event | .Link | .Resource | .Scope
+        .Logs => o is .Log | .Resource | .Scope
+        .Metrics => o is .Datapoint | .Exemplar | .Metadata | .Resource | .Scope
+    }
+    if !ok {
+        let allowed = match s {
+            .Traces => "span, event, link, resource or scope"
+            .Logs => "log, resource or scope"
+            .Metrics => "datapoint, exemplar, metadata, resource or scope"
+        }
+        fail CliViewError.invalid("invalid_signal_owner", "--signal ${s.label()} supports --owner-type ${allowed}; got \"${o.label()}\"")
+    }
+}
+
+/// Explicit target selection for OTLP JSON `export <trace|span|log|metric>`.
+@derive(Copy, Eq, Show)
+pub enum ExportTarget {
+    Trace { trace_id: NormalizedTraceId, span_id: Option<NormalizedSpanId> }
+    Span { trace_id: Option<NormalizedTraceId>, span_id: NormalizedSpanId }
+    Log { log_ref: DetailRef }
+    Metric { metric_ref: DetailRef, series_ref: Option<DetailRef>, datapoint_ref: Option<DetailRef>, include_datapoints: bool }
+}
+
+/// Explicit access-mode resolution separating direct local DuckDB access from
+/// running-viewer HTTP `/mcp` proxy fallback.
+@derive(Eq, Show)
+pub enum ProxyResolution {
+    DirectLocal
+    ProxyEndpoint { endpoint: ViewerEndpoint }
+}
+
+/// Classifies whether a DuckDB open error indicates another process holds the `.duckdb` file lock.
+pub fn is_duckdb_lock_error(message: view str) -> bool {
+    message.contains("Could not set lock on file")
+        || message.contains("Conflicting lock is held")
+        || message.contains("file is already open")
+}
+
+/// Resolves access mode given an explicit `--endpoint` override, local open outcome,
+/// and an optional discovered local viewer endpoint (from env or sidecar).
+pub fn resolve_proxy_mode(
+    explicit_endpoint: Option<ViewerEndpoint>
+    local_open_err: Option<view str>
+    discovered_endpoint: Option<ViewerEndpoint>
+) -> ProxyResolution fails { CliViewError } {
+    if explicit_endpoint is .Some(ep) {
+        return .ProxyEndpoint { endpoint: ep.clone() }
+    }
+    let .Some(err_msg) = local_open_err else {
+        return .DirectLocal
+    }
+    if is_duckdb_lock_error(err_msg) {
+        if discovered_endpoint is .Some(ep) {
+            return .ProxyEndpoint { endpoint: ep.clone() }
+        }
+        fail CliViewError.invalid(
+            "db_locked"
+            "database is locked by a running viewer (${err_msg}); pass --endpoint <http://host:port> to proxy queries to it"
+        )
+    }
+    fail CliViewError.invalid("db_open_failed", err_msg.to_owned())
+}

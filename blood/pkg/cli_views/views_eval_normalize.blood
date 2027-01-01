@@ -1,0 +1,326 @@
+namespace cli_views
+
+// Pure caps:[] eval step error-pattern normalization matching Go `step_facets.go`.
+
+@derive(Eq, Show)
+pub struct NormalizedErrorPattern {
+    pub pattern_key: str
+    pub display_pattern: str
+    pub canonical_pattern: str
+}
+
+priv fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_ascii_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+priv fn is_ascii_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+priv fn is_word_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn extract_first_line_collapsed(msg: str) -> Option<str> {
+    let b: [u8] = msg
+    let start: u64 = 0u64
+    while start < b.len && is_ascii_ws(b[start]) {
+        start += 1u64
+    }
+    if start >= b.len {
+        return .None
+    }
+    let end = start
+    while end < b.len && b[end] != '\n' && b[end] != '\r' {
+        end += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let in_ws = false
+    for i in start..end {
+        let c = b[i]
+        if is_ascii_ws(c) {
+            if !in_ws && out.len() > 0u64 {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            out.push_byte(c)
+            in_ws = false
+        }
+    }
+    let s = out.into_str_lossy()
+    let trimmed = s.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+priv fn match_iso_timestamp_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos + 19u64 > b.len { return .None }
+    if !(is_ascii_digit(b[pos]) && is_ascii_digit(b[pos + 1u64]) && is_ascii_digit(b[pos + 2u64]) && is_ascii_digit(b[pos + 3u64])
+        && b[pos + 4u64] == '-'
+        && is_ascii_digit(b[pos + 5u64]) && is_ascii_digit(b[pos + 6u64])
+        && b[pos + 7u64] == '-'
+        && is_ascii_digit(b[pos + 8u64]) && is_ascii_digit(b[pos + 9u64])
+        && (b[pos + 10u64] == 'T' || b[pos + 10u64] == ' ')
+        && is_ascii_digit(b[pos + 11u64]) && is_ascii_digit(b[pos + 12u64])
+        && b[pos + 13u64] == ':'
+        && is_ascii_digit(b[pos + 14u64]) && is_ascii_digit(b[pos + 15u64])
+        && b[pos + 16u64] == ':'
+        && is_ascii_digit(b[pos + 17u64]) && is_ascii_digit(b[pos + 18u64]))
+    {
+        return .None
+    }
+    let p = pos + 19u64
+    if p < b.len && b[p] == '.' {
+        let q = p + 1u64
+        while q < b.len && is_ascii_digit(b[q]) { q += 1u64 }
+        if q > p + 1u64 { p = q }
+    }
+    if p < b.len && b[p] == 'Z' {
+        p += 1u64
+    } else if p + 5u64 <= b.len && (b[p] == '+' || b[p] == '-') && is_ascii_digit(b[p + 1u64]) && is_ascii_digit(b[p + 2u64]) {
+        if p + 6u64 <= b.len && b[p + 3u64] == ':' && is_ascii_digit(b[p + 4u64]) && is_ascii_digit(b[p + 5u64]) {
+            p += 6u64
+        } else if is_ascii_digit(b[p + 3u64]) && is_ascii_digit(b[p + 4u64]) {
+            p += 5u64
+        }
+    }
+    .Some(p)
+}
+
+priv fn match_uuid_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos + 36u64 > b.len { return .None }
+    if b[pos + 8u64] != '-' || b[pos + 13u64] != '-' || b[pos + 18u64] != '-' || b[pos + 23u64] != '-' {
+        return .None
+    }
+    for i in 0u64..36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 { continue }
+        if !is_ascii_hex(b[pos + i]) { return .None }
+    }
+    .Some(pos + 36u64)
+}
+
+priv fn match_ipv4_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos > 0u64 && is_word_char(b[pos - 1u64]) { return .None }
+    let p = pos
+    for oct in 0u64..4u64 {
+        let dstart = p
+        while p < b.len && is_ascii_digit(b[p]) && (p - dstart) < 3u64 {
+            p += 1u64
+        }
+        if p == dstart { return .None }
+        if oct < 3u64 {
+            if p >= b.len || b[p] != '.' { return .None }
+            p += 1u64
+        }
+    }
+    if p < b.len && b[p] == ':' {
+        let q = p + 1u64
+        while q < b.len && is_ascii_digit(b[q]) { q += 1u64 }
+        if q > p + 1u64 { p = q }
+    }
+    if p < b.len && is_word_char(b[p]) { return .None }
+    .Some(p)
+}
+
+priv fn match_time_hms_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos > 0u64 && is_word_char(b[pos - 1u64]) { return .None }
+    if pos + 8u64 > b.len { return .None }
+    if !(is_ascii_digit(b[pos]) && is_ascii_digit(b[pos + 1u64])
+        && b[pos + 2u64] == ':'
+        && is_ascii_digit(b[pos + 3u64]) && is_ascii_digit(b[pos + 4u64])
+        && b[pos + 5u64] == ':'
+        && is_ascii_digit(b[pos + 6u64]) && is_ascii_digit(b[pos + 7u64]))
+    {
+        return .None
+    }
+    let p = pos + 8u64
+    if p < b.len && b[p] == '.' {
+        let q = p + 1u64
+        while q < b.len && is_ascii_digit(b[q]) { q += 1u64 }
+        if q > p + 1u64 { p = q }
+    }
+    if p < b.len && is_word_char(b[p]) { return .None }
+    .Some(p)
+}
+
+priv fn match_duration_token_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos > 0u64 && is_word_char(b[pos - 1u64]) { return .None }
+    let p = pos
+    while p < b.len && is_ascii_digit(b[p]) { p += 1u64 }
+    if p == pos { return .None }
+    if p < b.len && b[p] == '.' {
+        let q = p + 1u64
+        while q < b.len && is_ascii_digit(b[q]) { q += 1u64 }
+        if q > p + 1u64 { p = q }
+    }
+    let uend: Option<u64> = if p + 2u64 <= b.len && ((b[p] == 'n' && b[p + 1u64] == 's') || (b[p] == 'u' && b[p + 1u64] == 's') || (b[p] == 'm' && b[p + 1u64] == 's')) {
+        .Some(p + 2u64)
+    } else if p + 3u64 <= b.len && b[p] == 0xc2u8 && b[p + 1u64] == 0xb5u8 && b[p + 2u64] == 's' {
+        .Some(p + 3u64)
+    } else if p < b.len && (b[p] == 's' || b[p] == 'm' || b[p] == 'h') {
+        .Some(p + 1u64)
+    } else {
+        .None
+    }
+    let .Some(e) = uend else { return .None }
+    if e < b.len && is_word_char(b[e]) { return .None }
+    .Some(e)
+}
+
+priv fn match_long_digits_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos > 0u64 && is_word_char(b[pos - 1u64]) { return .None }
+    let p = pos
+    while p < b.len && is_ascii_digit(b[p]) { p += 1u64 }
+    if p - pos >= 4u64 && (p >= b.len || !is_word_char(b[p])) {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+priv fn match_long_hex_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos > 0u64 && is_word_char(b[pos - 1u64]) { return .None }
+    let p = pos
+    if p + 2u64 <= b.len && b[p] == '0' && (b[p + 1u64] == 'x' || b[p + 1u64] == 'X') {
+        p += 2u64
+    }
+    let hstart = p
+    while p < b.len && is_ascii_hex(b[p]) { p += 1u64 }
+    if p - hstart >= 12u64 && (p >= b.len || !is_word_char(b[p])) {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+priv fn is_host_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+priv fn match_host_port_at(b: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos > 0u64 && is_host_char(b[pos - 1u64]) { return .None }
+    let p = pos
+    let colon_pos: Option<u64> = .None
+    if p + 10u64 <= b.len
+        && b[p] == 'l' && b[p + 1u64] == 'o' && b[p + 2u64] == 'c' && b[p + 3u64] == 'a'
+        && b[p + 4u64] == 'l' && b[p + 5u64] == 'h' && b[p + 6u64] == 'o' && b[p + 7u64] == 's'
+        && b[p + 8u64] == 't' && b[p + 9u64] == ':'
+    {
+        colon_pos = .Some(p + 9u64)
+    } else {
+        let dot_count: u64 = 0u64
+        let seg_len: u64 = 0u64
+        while p < b.len {
+            if is_host_char(b[p]) {
+                seg_len += 1u64
+                p += 1u64
+            } else if b[p] == '.' && seg_len > 0u64 {
+                dot_count += 1u64
+                seg_len = 0u64
+                p += 1u64
+            } else {
+                break
+            }
+        }
+        if dot_count >= 1u64 && seg_len > 0u64 && p < b.len && b[p] == ':' {
+            colon_pos = .Some(p)
+        }
+    }
+    let .Some(cpos) = colon_pos else { return .None }
+    let dstart = cpos + 1u64
+    let dp = dstart
+    while dp < b.len && is_ascii_digit(b[dp]) {
+        dp += 1u64
+    }
+    let dlen = dp - dstart
+    if dlen < 2u64 || dlen > 5u64 { return .None }
+    if dp < b.len && is_word_char(b[dp]) { return .None }
+    .Some((cpos, dp))
+}
+
+priv fn normalize_error_first_line(line: str) -> str {
+    let b: [u8] = line
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let pos: u64 = 0u64
+    while pos < b.len {
+        if match_iso_timestamp_at(b, pos) is .Some(next) {
+            out.push_str("<ts>")
+            pos = next
+        } else if match_time_hms_at(b, pos) is .Some(next) {
+            out.push_str("<ts>")
+            pos = next
+        } else if match_uuid_at(b, pos) is .Some(next) {
+            out.push_str("<uuid>")
+            pos = next
+        } else if match_ipv4_at(b, pos) is .Some(next) {
+            out.push_str("<addr>")
+            pos = next
+        } else if match_host_port_at(b, pos) is .Some((cpos, next)) {
+            out.push_bytes(b[pos..cpos])
+            out.push_str(":<port>")
+            pos = next
+        } else if match_duration_token_at(b, pos) is .Some(next) {
+            out.push_str("<dur>")
+            pos = next
+        } else if match_long_digits_at(b, pos) is .Some(next) {
+            out.push_str("<n>")
+            pos = next
+        } else if match_long_hex_at(b, pos) is .Some(next) {
+            out.push_str("<hex>")
+            pos = next
+        } else {
+            out.push_byte(b[pos])
+            pos += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Normalizes an eval step `(error_message, status)` into `(patternKey, displayPattern, canonicalPattern)`
+/// matching Go's `step_facets.go` (SHA-256 first 16 hex chars, 88-char ellipsis, `__status:<status>` fallback).
+pub fn normalize_eval_error_pattern(error_message: str, status: str) -> NormalizedErrorPattern {
+    let fallback_status = {
+        let low = ascii_lower(status.trim())
+        if low.is_empty() { "error" } else { move low }
+    }
+    let .Some(first_line) = extract_first_line_collapsed(error_message) else {
+        return NormalizedErrorPattern {
+            pattern_key: "__status:${fallback_status}"
+            display_pattern: "Status: ${fallback_status}"
+            canonical_pattern: "Status: ${fallback_status}"
+        }
+    }
+    let norm = normalize_error_first_line(first_line)
+    let nb: [u8] = norm
+    let chars: u64 = 0u64
+    let off87: Option<u64> = .None
+    let over88 = false
+    let off160: Option<u64> = .None
+    for i in 0u64..nb.len {
+        if (nb[i] & 0xC0u8) != 0x80u8 {
+            if chars == 87u64 { off87 = .Some(i) }
+            else if chars == 88u64 { over88 = true }
+            else if chars == 160u64 { off160 = .Some(i); break }
+            chars += 1u64
+        }
+    }
+    let canon = match off160 {
+        .Some(cut) => norm[0u64..cut].clone()
+        .None => norm.clone()
+    }
+    let hash = std.crypto.Sha256.new()
+    let cb: [u8] = canon
+    hash.update(cb)
+    let digest = hash.finish()
+    let full_hex = std.enc.hex_32(digest)
+    let pattern_key = full_hex[0u64..16u64].clone()
+
+    let display_pattern = if over88 {
+        let cut = off87 ?? nb.len
+        "${norm[0u64..cut]}…"
+    } else {
+        move norm
+    }
+    NormalizedErrorPattern {
+        pattern_key: move pattern_key
+        display_pattern: move display_pattern
+        canonical_pattern: move canon
+    }
+}

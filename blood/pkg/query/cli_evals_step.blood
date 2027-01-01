@@ -1,0 +1,194 @@
+namespace query
+
+// Live columnar CLI eval case & step detail projections (`eval --case`, `eval --step`).
+
+priv fn live_cli_eval_runs(
+    conn: session.LeasedReadHandle
+    run_ids: [cli_views.DetailRef]
+) -> Vec<cli_views.EvalRunViewData> needs { duckdb_sys.DuckDb } fails { Error } {
+    let out: Vec<cli_views.EvalRunViewData> = Vec.with_capacity<cli_views.EvalRunViewData>(run_ids.len)
+    for i in 0u64..run_ids.len {
+        out.push(load_cli_eval_run_view(conn, run_ids[i].uuid())?)
+    }
+    out
+}
+
+priv fn live_cli_eval_case(
+    conn: session.LeasedReadHandle
+    run_ids: [cli_views.DetailRef]
+    case_arg: str
+) -> cli_views.EvalCaseViewData needs { duckdb_sys.DuckDb } fails { Error } {
+    let run_views = live_cli_eval_runs(conn, run_ids)?
+    let matched_case: Option<cli_views.EvalCaseRowView> = .None
+    let run_matches: Vec<cli_views.EvalCaseRunMatchView> = []
+    let out_results: Vec<cli_views.EvalResultRowView> = []
+    let out_grades: Vec<cli_views.EvalGradeView> = []
+    let out_steps: Vec<cli_views.EvalStepRowView> = []
+
+    for vi in 0u64..run_views.len() {
+        let rv = run_views[vi]
+        let found_c: Option<cli_views.EvalCaseRowView> = .None
+        for ci in 0u64..rv.cases.len() {
+            let c = rv.cases[ci]
+            if c.id == case_arg || c.source_case_id == case_arg || c.compare_key == case_arg || c.name == case_arg {
+                found_c = .Some(c.clone())
+                break
+            }
+        }
+        match move found_c {
+            .Some(c) => {
+                if matched_case.is_none() { matched_case = .Some(c.clone()) }
+                let dur_sum: u64 = 0u64
+                let any_dur = false
+                for ri in 0u64..rv.results.len() {
+                    if rv.results[ri].case_id == c.id {
+                        if rv.results[ri].duration_ns is .Some(d) { dur_sum += d; any_dur = true }
+                        out_results.push(rv.results[ri].clone())
+                    }
+                }
+                for gi in 0u64..rv.grades.len() {
+                    if rv.grades[gi].case_id is .Some(gcid) && gcid == c.id {
+                        out_grades.push(rv.grades[gi].clone())
+                    }
+                }
+                for si in 0u64..rv.steps.len() {
+                    if rv.steps[si].case_id == c.id { out_steps.push(rv.steps[si].clone()) }
+                }
+                run_matches.push(cli_views.EvalCaseRunMatchView {
+                    run_id: rv.run.id.clone(), evaluation: rv.run.evaluation.clone()
+                    name: rv.run.name.clone(), model: rv.run.model.clone()
+                    case_found: true, has_error: c.has_error, tool_call_count: c.tool_call_count
+                    has_tool_error: c.has_tool_error
+                    duration_ns: if any_dur { .Some(dur_sum) } else { .None }
+                })
+            }
+            .None => {
+                run_matches.push(cli_views.EvalCaseRunMatchView {
+                    run_id: rv.run.id.clone(), evaluation: rv.run.evaluation.clone()
+                    name: rv.run.name.clone(), model: rv.run.model.clone()
+                    case_found: false, has_error: false, tool_call_count: 0u64
+                    has_tool_error: false, duration_ns: .None
+                })
+            }
+        }
+    }
+    let .Some(case_row) = matched_case else {
+        fail Error.not_found("case '${case_arg}' was not found in the requested run(s)")
+    }
+    cli_views.EvalCaseViewData {
+        case_row: move case_row, runs: move run_matches
+        results: move out_results, grades: move out_grades, steps: move out_steps
+    }
+}
+
+priv fn live_cli_eval_step(
+    conn: session.LeasedReadHandle
+    step_ref: cli_views.DetailRef
+    run_opt: Option<cli_views.DetailRef>
+    limit: u64
+) -> cli_views.EvalStepView needs { duckdb_sys.DuckDb } fails { Error } {
+    let suuid = step_ref.uuid()
+    let cqb = SqlBuilder.new()
+    cqb.push("select count(*)::ubigint from eval_step_rows s where s.id = ")
+    cqb.bind_uuid_str(suuid)
+    if run_opt is .Some(rr) {
+        cqb.push(" and s.experiment_id = ")
+        cqb.bind_uuid_str(rr.uuid())
+    }
+    let crs = cqb.query(conn)?
+    let cnt = if crs.row_count() == 0u64 { 0u64 } else { crs.get_u64(0u64, 0u64) }
+    duckdb_sys.ResultSet.destroy(move crs)
+
+    let run_str_opt: Option<str> = match run_opt { .Some(rr) => .Some(rr.uuid()), .None => .None }
+    if cnt == 0u64 {
+        return .NotFound { step_id: suuid, run_id: run_str_opt }
+    }
+    if cnt == 1u64 {
+        let qb = SqlBuilder.new()
+        qb.push(
+            "select s.id, s.experiment_id, s.case_id, s.result_id, coalesce(s.source_step_id, ''), coalesce(s.ordinal, s.step_order)::ubigint, s.parent_step_id, coalesce(s.kind, ''), coalesce(s.name, ''), coalesce(s.status, ''), ${eval_is_step_error_sql("s")}, coalesce(s.error_message, ''), s.trace_id, s.span_id, s.observed_timestamp::ubigint, s.start_time::ubigint, s.end_time::ubigint, s.duration::ubigint, s.input_tokens::ubigint, s.output_tokens::ubigint, s.cache_tokens::ubigint, s.reasoning_tokens::ubigint, s.total_tokens::ubigint, s.cost::double, coalesce(s.cost_currency, ''), ${pv_col_sql("s.input")}, ${pv_col_sql("s.output")}, ${pv_col_sql("s.extras")} from eval_steps s where s.id = "
+        )
+        qb.bind_uuid_str(suuid)
+        if run_opt is .Some(rr) {
+            qb.push(" and s.experiment_id = ")
+            qb.bind_uuid_str(rr.uuid())
+        }
+        qb.push(" limit 1")
+        let rs = qb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        if rs.row_count() == 0u64 {
+            return .NotFound { step_id: suuid, run_id: run_str_opt }
+        }
+        return .Found {
+            step: cli_views.EvalStepRowView {
+                id: rs_uuid_str_or_empty(rs, 0u64, 0u64)
+                run_id: rs_uuid_str_or_empty(rs, 1u64, 0u64)
+                case_id: rs_uuid_str_or_empty(rs, 2u64, 0u64)
+                result_id: rs_uuid_str_or_empty(rs, 3u64, 0u64)
+                source_step_id: rs_str_or_empty(rs, 4u64, 0u64)
+                ordinal: rs.get_u64(5u64, 0u64)
+                parent_step_id: rs_opt_str(rs, 6u64, 0u64)
+                kind: rs_str_or_empty(rs, 7u64, 0u64)
+                name: rs_str_or_empty(rs, 8u64, 0u64)
+                status: rs_str_or_empty(rs, 9u64, 0u64)
+                has_error: rs_bool_or_false(rs, 10u64, 0u64)
+                error_message: rs_str_or_empty(rs, 11u64, 0u64)
+                trace_id: rs_trace_hex_opt(rs, 12u64, 0u64)
+                span_id: rs_span_hex_opt(rs, 13u64, 0u64)
+                observed_timestamp_ns: rs_opt_u64(rs, 14u64, 0u64)
+                start_time_ns: rs_opt_u64(rs, 15u64, 0u64)
+                end_time_ns: rs_opt_u64(rs, 16u64, 0u64)
+                duration_ns: rs_opt_u64(rs, 17u64, 0u64)
+                input_tokens: rs_opt_u64(rs, 18u64, 0u64)
+                output_tokens: rs_opt_u64(rs, 19u64, 0u64)
+                cache_tokens: rs_opt_u64(rs, 20u64, 0u64)
+                reasoning_tokens: rs_opt_u64(rs, 21u64, 0u64)
+                total_tokens: rs_opt_u64(rs, 22u64, 0u64)
+                cost: rs_opt_f64(rs, 23u64, 0u64)
+                cost_currency: rs_str_or_empty(rs, 24u64, 0u64)
+                input: rs_otel_value(rs, 25u64, 0u64)?
+                output: rs_otel_value(rs, 26u64, 0u64)?
+                extras: rs_otel_value(rs, 27u64, 0u64)?
+            }
+        }
+    }
+
+    let sqb = SqlBuilder.new()
+    sqb.push(
+        "select s.experiment_id, coalesce(e.name, ''), coalesce(e.model, ''), s.case_id, s.result_id, s.id, coalesce(s.ordinal, s.step_order)::ubigint, coalesce(s.kind, ''), coalesce(s.name, ''), coalesce(s.status, ''), s.duration::ubigint from eval_step_rows s left join eval_experiments e on e.id = s.experiment_id where s.id = "
+    )
+    sqb.bind_uuid_str(suuid)
+    if run_opt is .Some(rr) {
+        sqb.push(" and s.experiment_id = ")
+        sqb.bind_uuid_str(rr.uuid())
+    }
+    sqb.push(" order by s.experiment_id asc, s.step_order asc limit ")
+    sqb.push_u64_lit(cli_views.sat_add_one_u64(limit))
+
+    let srs = sqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move srs)
+    let truncated = srs.row_count() > limit
+    let take = if truncated { limit } else { srs.row_count() }
+    let sums: Vec<cli_views.EvalStepSummaryView> = Vec.with_capacity<cli_views.EvalStepSummaryView>(take)
+    for r in 0u64..take {
+        sums.push(cli_views.EvalStepSummaryView {
+            run_id: rs_uuid_str_or_empty(srs, 0u64, r)
+            run_name: rs_str_or_empty(srs, 1u64, r)
+            model: rs_str_or_empty(srs, 2u64, r)
+            case_id: rs_uuid_str_or_empty(srs, 3u64, r)
+            result_id: rs_uuid_str_or_empty(srs, 4u64, r)
+            step_id: rs_uuid_str_or_empty(srs, 5u64, r)
+            ordinal: srs.get_u64(6u64, r)
+            kind: rs_str_or_empty(srs, 7u64, r)
+            name: rs_str_or_empty(srs, 8u64, r)
+            status: rs_str_or_empty(srs, 9u64, r)
+            duration_ns: rs_opt_u64(srs, 10u64, r)
+        })
+    }
+    .Ambiguous {
+        step_id: suuid
+        match_count: cnt
+        summaries: move sums
+        truncated: truncated
+    }
+}

@@ -1,0 +1,300 @@
+namespace cli_views
+
+// Pure caps:[] span/log label helpers and `trace <trace-id>` overview view + formatters.
+
+pub fn format_span_kind_label(code: i32) -> str {
+    match code {
+        0i32 => "Unspecified"
+        1i32 => "Internal"
+        2i32 => "Server"
+        3i32 => "Client"
+        4i32 => "Producer"
+        5i32 => "Consumer"
+        other => "Unknown (${other})"
+    }
+}
+
+pub fn format_span_status_label(code: i32) -> str {
+    signals.format_status_code_label(code)
+}
+
+pub fn format_log_severity_label(severity_text: str, severity_number: i32) -> str {
+    if !severity_text.is_empty() {
+        return severity_text.clone()
+    }
+    if severity_number == 0i32 {
+        return "UNSPECIFIED"
+    }
+    if severity_number >= 1i32 && severity_number <= 4i32 {
+        return "TRACE"
+    }
+    if severity_number >= 5i32 && severity_number <= 8i32 {
+        return "DEBUG"
+    }
+    if severity_number >= 9i32 && severity_number <= 12i32 {
+        return "INFO"
+    }
+    if severity_number >= 13i32 && severity_number <= 16i32 {
+        return "WARN"
+    }
+    if severity_number >= 17i32 && severity_number <= 20i32 {
+        return "ERROR"
+    }
+    if severity_number >= 21i32 && severity_number <= 24i32 {
+        return "FATAL"
+    }
+    "Unknown (${severity_number})"
+}
+
+@derive(Eq, Show)
+pub struct TraceOverviewSpan {
+    pub span_id: str
+    pub parent_span_id: Option<str>
+    pub service: str
+    pub name: str
+    pub status_code: str
+    pub start_time_ns: u64
+    pub end_time_ns: u64
+    pub start_offset_ns: i64
+    pub duration_ns: i64
+    pub self_duration_ns: Option<i64>
+}
+
+@derive(Eq, Show)
+pub struct TraceOverviewLog {
+    pub timestamp_ns: u64
+    pub span_id: Option<str>
+    pub severity: str
+    pub service: str
+    pub event_name: str
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub struct TraceOverviewView {
+    pub trace_id: str
+    pub span_count: u64
+    pub log_count: u64
+    pub start_time_ns: u64
+    pub duration_ns: i64
+    pub spans: Vec<TraceOverviewSpan>
+    pub logs: Vec<TraceOverviewLog>
+}
+
+@derive(Copy, Eq)
+priv struct NsInterval {
+    start: i64
+    end: i64
+}
+
+priv fn cmp_ns_interval(a: NsInterval, b: NsInterval) -> std.Ordering {
+    if a.start < b.start { return .Less }
+    if a.start > b.start { return .Greater }
+    if a.end < b.end { return .Less }
+    if a.end > b.end { return .Greater }
+    .Equal
+}
+
+/// Computes `self_duration_ns` for every span in-place as `duration_ns` minus the union of
+/// overlapping direct-child intervals clamped to `[span.start, span.end]`, leaving `None`
+/// when `duration_ns < 0`. Uses O(N) parent-index grouping and a single reused interval scratch buffer.
+pub fn compute_trace_self_durations(mut spans: Vec<TraceOverviewSpan>) {
+    let n = spans.len()
+    let parent_idx = Map.new<str, u64>()
+    let child_head: Vec<u64> = []
+    let child_next = Vec.filled<u64>(n, n)
+    for j in 0u64..n {
+        let ch = spans[j]
+        if ch.duration_ns <= 0i64 || ch.start_offset_ns > std.i64.MAX - ch.duration_ns {
+            continue
+        }
+        if ch.parent_span_id is .Some(pid) && pid != ch.span_id {
+            match parent_idx.lookup(pid) {
+                .Some(bi) => {
+                    child_next[j] = child_head[bi]
+                    child_head[bi] = j
+                }
+                .None => {
+                    let bi = child_head.len()
+                    parent_idx.insert(pid.clone(), bi)
+                    child_head.push(j)
+                }
+            }
+        }
+    }
+
+    let clamped: Vec<NsInterval> = []
+    for i in 0u64..n {
+        let sp = spans[i]
+        if sp.duration_ns < 0i64 || sp.start_offset_ns > std.i64.MAX - sp.duration_ns {
+            spans[i].self_duration_ns = .None
+            continue
+        }
+        let dur = sp.duration_ns
+        if dur == 0i64 {
+            spans[i].self_duration_ns = .Some(0i64)
+            continue
+        }
+        let .Some(bi) = parent_idx.lookup(sp.span_id) else {
+            spans[i].self_duration_ns = .Some(dur)
+            continue
+        }
+        let p_start = sp.start_offset_ns
+        let p_end = p_start + dur
+        clamped.clear()
+        let cur = child_head[bi]
+        while cur < n {
+            let ch = spans[cur]
+            let c_start = ch.start_offset_ns
+            let c_end = c_start + ch.duration_ns
+            let lo = if c_start > p_start { c_start } else { p_start }
+            let hi = if c_end < p_end { c_end } else { p_end }
+            if lo < hi {
+                clamped.push(NsInterval { start: lo, end: hi })
+            }
+            cur = child_next[cur]
+        }
+        if clamped.is_empty() {
+            spans[i].self_duration_ns = .Some(dur)
+            continue
+        }
+        if clamped.len() > 1u64 {
+            clamped.sort_by(cmp_ns_interval)
+        }
+        let covered: i64 = 0i64
+        let cur_start = clamped[0u64].start
+        let cur_end = clamped[0u64].end
+        for k in 1u64..clamped.len() {
+            let iv = clamped[k]
+            if iv.start <= cur_end {
+                if iv.end > cur_end {
+                    cur_end = iv.end
+                }
+            } else {
+                covered += cur_end - cur_start
+                cur_start = iv.start
+                cur_end = iv.end
+            }
+        }
+        covered += cur_end - cur_start
+        spans[i].self_duration_ns = .Some(dur - covered)
+    }
+}
+
+/// Computes `end - start` as a signed `i64` (preserving negative skew when `end < start`).
+pub fn signed_ns_diff(end_ns: u64, start_ns: u64) -> i64 {
+    if end_ns >= start_ns {
+        let d = end_ns - start_ns
+        if d > std.i64.MAX.to_u64() { std.i64.MAX } else { d.to_i64() }
+    } else {
+        let d = start_ns - end_ns
+        if d >= 9_223_372_036_854_775_808u64 { std.i64.MIN } else { 0i64 - d.to_i64() }
+    }
+}
+
+pub fn format_trace_overview_json(v: TraceOverviewView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.spans.len() * 320u64 + v.logs.len() * 224u64 + 256u64)
+    b.push_str("{\"trace\":{\"traceId\":")
+    std.json.push_str(mut b, v.trace_id)
+    b.push_str(",\"spanCount\":")
+    b.push_u64(v.span_count)
+    b.push_str(",\"logCount\":")
+    b.push_u64(v.log_count)
+    b.push_str(",\"startTime\":\"")
+    b.push_u64(v.start_time_ns)
+    b.push_str("\",\"durationNs\":\"")
+    b.push_i64(v.duration_ns)
+    b.push_str("\"},\"spans\":[")
+    for i in 0u64..v.spans.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let sp = v.spans[i]
+        b.push_str("{\"spanId\":")
+        std.json.push_str(mut b, sp.span_id)
+        b.push_str(",\"parentSpanId\":")
+        push_json_opt_str(mut b, sp.parent_span_id)
+        b.push_str(",\"service\":")
+        std.json.push_str(mut b, sp.service)
+        b.push_str(",\"name\":")
+        std.json.push_str(mut b, sp.name)
+        b.push_str(",\"statusCode\":")
+        std.json.push_str(mut b, sp.status_code)
+        b.push_str(",\"startOffsetNs\":\"")
+        b.push_i64(sp.start_offset_ns)
+        b.push_str("\",\"durationNs\":\"")
+        b.push_i64(sp.duration_ns)
+        b.push_str("\",\"selfDurationNs\":")
+        match sp.self_duration_ns {
+            .Some(sd) => {
+                b.push_byte('"')
+                b.push_i64(sd)
+                b.push_byte('"')
+            }
+            .None => b.push_str("null")
+        }
+        b.push_byte('}')
+    }
+    b.push_str("],\"logs\":[")
+    for i in 0u64..v.logs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let lg = v.logs[i]
+        b.push_str("{\"timestamp\":\"")
+        b.push_u64(lg.timestamp_ns)
+        b.push_str("\",\"spanId\":")
+        push_json_opt_str(mut b, lg.span_id)
+        b.push_str(",\"severity\":")
+        std.json.push_str(mut b, lg.severity)
+        b.push_str(",\"service\":")
+        std.json.push_str(mut b, lg.service)
+        b.push_str(",\"eventName\":")
+        std.json.push_str(mut b, lg.event_name)
+        b.push_str(",\"body\":")
+        std.json.push_str(mut b, lg.body)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_trace_overview_human(v: TraceOverviewView) -> str {
+    let trace_rows: Vec<Vec<str>> = [[
+        v.trace_id.clone()
+        "${v.span_count}"
+        "${v.log_count}"
+        "${v.start_time_ns}"
+        "${v.duration_ns}"
+    ]]
+    let span_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.spans.len())
+    for i in 0u64..v.spans.len() {
+        let sp = v.spans[i]
+        span_rows.push([
+            sp.span_id.clone()
+            opt_str_or(sp.parent_span_id, "NULL")
+            sp.service.clone()
+            sp.name.clone()
+            sp.status_code.clone()
+            "${sp.start_offset_ns}"
+            "${sp.duration_ns}"
+            match sp.self_duration_ns { .Some(sd) => "${sd}", .None => "NULL" }
+        ])
+    }
+    let log_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.logs.len())
+    for i in 0u64..v.logs.len() {
+        let lg = v.logs[i]
+        log_rows.push([
+            "${lg.timestamp_ns}"
+            opt_str_or(lg.span_id, "NULL")
+            lg.severity.clone()
+            lg.service.clone()
+            lg.event_name.clone()
+            lg.body.clone()
+        ])
+    }
+    let out = std.bytes.Bytes.with_capacity(v.spans.len() * 128u64 + v.logs.len() * 112u64 + 512u64)
+    out.push_str("TRACE\n")
+    push_detail_table_into(mut out, ["traceId", "spanCount", "logCount", "startTime", "durationNs"], trace_rows.view_of())
+    out.push_str("\nSPANS\n")
+    push_detail_table_into(mut out, ["spanId", "parentSpanId", "service", "name", "statusCode", "startOffsetNs", "durationNs", "selfDurationNs"], span_rows.view_of())
+    out.push_str("\nTRACE LOGS\n")
+    push_detail_table_into(mut out, ["timestamp", "spanId", "severity", "service", "eventName", "body"], log_rows.view_of())
+    out.into_str_lossy()
+}
