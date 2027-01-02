@@ -1,0 +1,504 @@
+namespace store
+
+// Direct `duckdb_appender_create_query` writers for `eval_records`, `eval_step_rows`,
+// and `eval_step_payloads` using nullable list columns with zero TEMP staging tables.
+
+priv fn app_opt_str(app: duckdb_sys.Appender, v: Option<str>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(s) => app.append_str(s) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_uuid(app: duckdb_sys.Appender, v: Option<ids.EntityUuid>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(u) => app.append_str(u.to_uuid()) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_u64(app: duckdb_sys.Appender, v: Option<u64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(n) => app.append_u64(n) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_f64(app: duckdb_sys.Appender, v: Option<f64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(f) => app.append_f64(f) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_blob(app: duckdb_sys.Appender, v: Option<[u8]>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(b) => app.append_blob(b) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn app_opt_vec_blob(app: duckdb_sys.Appender, v: Option<Vec<u8>>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(b) => app.append_blob(b.view_of()) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn opt_uuid_str(v: Option<ids.EntityUuid>) -> Option<str> {
+    match v {
+        .Some(u) => .Some(u.to_uuid())
+        .None => .None
+    }
+}
+
+priv fn open_eval_record_query_appender(
+    conn: duckdb_sys.Connection
+    has_sgrades: bool
+    has_cases: bool
+    has_results: bool
+    has_grades: bool
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    let sg_sql = if has_sgrades {
+        "list_transform(list_zip(sg_id, sg_src, sg_name, sg_grader, sg_passed, sg_score, sg_expl, sg_tid, sg_sid, sg_obs, sg_extras), lambda x: struct_pack(id := x[1]::uuid, source_grade_id := x[2], name := x[3], grader := x[4], passed := x[5], score := x[6], explanation := x[7], trace_id := x[8]::uuid, span_id := x[9], observed_timestamp := x[10], extras := variant_bytes_to_variant(x[11])))::struct(id uuid, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id uuid, span_id ubigint, observed_timestamp ubigint, extras variant)[]"
+    } else {
+        "[]::struct(id uuid, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id uuid, span_id ubigint, observed_timestamp ubigint, extras variant)[]"
+    }
+    let c_sql = if has_cases {
+        "list_transform(list_zip(c_id, c_src, c_ord, c_name, c_in, c_tgt, c_meta), lambda x: struct_pack(id := x[1]::uuid, source_case_id := x[2], ordinal := x[3], name := x[4], input := variant_bytes_to_variant(x[5]), target := variant_bytes_to_variant(x[6]), metadata := variant_bytes_to_variant(x[7])))::struct(id uuid, source_case_id varchar, ordinal ubigint, name varchar, input variant, target variant, metadata variant)[]"
+    } else {
+        "[]::struct(id uuid, source_case_id varchar, ordinal ubigint, name varchar, input variant, target variant, metadata variant)[]"
+    }
+    let r_sql = if has_results {
+        "list_transform(list_zip(r_id, r_cid, r_src, r_rep, r_ord, r_stat, r_err, r_out, r_obs, r_st, r_et, r_dur, r_in, r_outt, r_tot, r_cost, r_cur, r_tid, r_sid, r_ex), lambda x: struct_pack(id := x[1]::uuid, case_id := x[2]::uuid, source_result_id := x[3], repeat_index := x[4], ordinal := x[5], status := x[6], error_message := x[7], output := variant_bytes_to_variant(x[8]), observed_timestamp := x[9], start_time := x[10], end_time := x[11], duration := x[12], input_tokens := x[13], output_tokens := x[14], total_tokens := x[15], cost := x[16], cost_currency := x[17], trace_id := x[18]::uuid, span_id := x[19], extras := variant_bytes_to_variant(x[20])))::struct(id uuid, case_id uuid, source_result_id varchar, repeat_index ubigint, ordinal ubigint, status varchar, error_message varchar, output variant, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id uuid, span_id ubigint, extras variant)[]"
+    } else {
+        "[]::struct(id uuid, case_id uuid, source_result_id varchar, repeat_index ubigint, ordinal ubigint, status varchar, error_message varchar, output variant, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id uuid, span_id ubigint, extras variant)[]"
+    }
+    let g_sql = if has_grades {
+        "list_transform(list_zip(g_id, g_rid, g_cid, g_src, g_name, g_grader, g_passed, g_score, g_expl, g_tid, g_sid, g_obs, g_extras), lambda x: struct_pack(id := x[1]::uuid, result_id := x[2]::uuid, case_id := x[3]::uuid, source_grade_id := x[4], name := x[5], grader := x[6], passed := x[7], score := x[8], explanation := x[9], trace_id := x[10]::uuid, span_id := x[11], observed_timestamp := x[12], extras := variant_bytes_to_variant(x[13])))::struct(id uuid, result_id uuid, case_id uuid, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id uuid, span_id ubigint, observed_timestamp ubigint, extras variant)[]"
+    } else {
+        "[]::struct(id uuid, result_id uuid, case_id uuid, source_grade_id varchar, name varchar, grader varchar, passed boolean, score double, explanation varchar, trace_id uuid, span_id ubigint, observed_timestamp ubigint, extras variant)[]"
+    }
+    let sql = "insert into eval_records(id, record_id, evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant, config, metadata, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id, span_id, summary_grades, cases, results, grades) select id::uuid, record_id::uuid, evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant, variant_bytes_to_variant(config), variant_bytes_to_variant(metadata), observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id::uuid, span_id, ${sg_sql}, ${c_sql}, ${r_sql}, ${g_sql} from appended_data"
+
+    let col_types: Vec<duckdb_sys.ColType> = [
+        .Varchar, .Varchar, .Varchar, .Varchar, .Varchar,
+        .Varchar, .Varchar, .Varchar, .Varchar, .Varchar,
+        .Blob, .Blob, .UInt64, .UInt64, .UInt64, .UInt64,
+        .UInt64, .UInt64, .UInt64, .Double, .Varchar, .Varchar, .UInt64,
+    ]
+    let col_names: Vec<str> = [
+        "id", "record_id", "evaluation", "name", "source",
+        "source_eval_id", "source_path", "model", "agent", "prompt_variant",
+        "config", "metadata", "observed_timestamp", "start_time", "end_time", "duration",
+        "input_tokens", "output_tokens", "total_tokens", "cost", "cost_currency", "trace_id", "span_id",
+    ]
+    if has_sgrades {
+        let ts: [duckdb_sys.ColType; 11] = [.ListVarchar, .ListVarchar, .ListVarchar, .ListVarchar, .ListBool, .ListDouble, .ListVarchar, .ListVarchar, .ListUBigInt, .ListUBigInt, .ListBlob]
+        let ns: [str; 11] = ["sg_id", "sg_src", "sg_name", "sg_grader", "sg_passed", "sg_score", "sg_expl", "sg_tid", "sg_sid", "sg_obs", "sg_extras"]
+        for i in 0u64..11u64 { col_types.push(ts[i]); col_names.push(ns[i].clone()) }
+    }
+    if has_cases {
+        let ts: [duckdb_sys.ColType; 7] = [.ListVarchar, .ListVarchar, .ListUBigInt, .ListVarchar, .ListBlob, .ListBlob, .ListBlob]
+        let ns: [str; 7] = ["c_id", "c_src", "c_ord", "c_name", "c_in", "c_tgt", "c_meta"]
+        for i in 0u64..7u64 { col_types.push(ts[i]); col_names.push(ns[i].clone()) }
+    }
+    if has_results {
+        let ts: [duckdb_sys.ColType; 20] = [
+            .ListVarchar, .ListVarchar, .ListVarchar, .ListUBigInt, .ListUBigInt,
+            .ListVarchar, .ListVarchar, .ListBlob, .ListUBigInt, .ListUBigInt,
+            .ListUBigInt, .ListUBigInt, .ListUBigInt, .ListUBigInt, .ListUBigInt,
+            .ListDouble, .ListVarchar, .ListVarchar, .ListUBigInt, .ListBlob,
+        ]
+        let ns: [str; 20] = [
+            "r_id", "r_cid", "r_src", "r_rep", "r_ord",
+            "r_stat", "r_err", "r_out", "r_obs", "r_st",
+            "r_et", "r_dur", "r_in", "r_outt", "r_tot",
+            "r_cost", "r_cur", "r_tid", "r_sid", "r_ex",
+        ]
+        for i in 0u64..20u64 { col_types.push(ts[i]); col_names.push(ns[i].clone()) }
+    }
+    if has_grades {
+        let ts: [duckdb_sys.ColType; 13] = [
+            .ListVarchar, .ListVarchar, .ListVarchar, .ListVarchar, .ListVarchar, .ListVarchar,
+            .ListBool, .ListDouble, .ListVarchar, .ListVarchar, .ListUBigInt, .ListUBigInt, .ListBlob,
+        ]
+        let ns: [str; 13] = [
+            "g_id", "g_rid", "g_cid", "g_src", "g_name", "g_grader",
+            "g_passed", "g_score", "g_expl", "g_tid", "g_sid", "g_obs", "g_extras",
+        ]
+        for i in 0u64..13u64 { col_types.push(ts[i]); col_names.push(ns[i].clone()) }
+    }
+    conn_appender_create_query(conn, sql, col_types.view_of(), "appended_data", col_names.view_of())?
+}
+
+priv fn append_sgrades_lists(
+    app: duckdb_sys.Appender
+    sgrades: [EffectiveGrade]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let n = sgrades.len
+    let ids_v: Vec<str> = Vec.with_capacity<str>(n)
+    let src_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let name_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let grader_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let passed_v: Vec<Option<bool>> = Vec.with_capacity<Option<bool>>(n)
+    let score_v: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let expl_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let tid_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let sid_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let obs_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let ex_v: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    for i in 0u64..n {
+        let g = sgrades[i]
+        ids_v.push(g.id.to_uuid())
+        src_v.push(g.source_grade_id.clone())
+        name_v.push(g.name.clone())
+        grader_v.push(g.grader.clone())
+        passed_v.push(g.passed)
+        score_v.push(g.score)
+        expl_v.push(g.explanation.clone())
+        tid_v.push(opt_uuid_str(g.trace_id))
+        sid_v.push(g.span_id)
+        obs_v.push(g.observed_timestamp)
+        ex_v.push(g.extras_bytes.clone())
+    }
+    app.append_str_list(ids_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(src_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(name_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(grader_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_bool_list(passed_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_f64_list(score_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(expl_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(tid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(sid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(obs_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_blob_list(ex_v.view_of()) catch { e => fail map_db_err(e) }
+}
+
+priv fn append_cases_lists(
+    app: duckdb_sys.Appender
+    cases: [EffectiveCase]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let n = cases.len
+    let ids_v: Vec<str> = Vec.with_capacity<str>(n)
+    let src_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let ord_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let name_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let in_v: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    let tgt_v: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    let meta_v: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    for i in 0u64..n {
+        let c = cases[i]
+        ids_v.push(c.id.to_uuid())
+        src_v.push(c.source_case_id.clone())
+        ord_v.push(c.ordinal)
+        name_v.push(c.name.clone())
+        in_v.push(c.input_bytes.clone())
+        tgt_v.push(c.target_bytes.clone())
+        meta_v.push(c.metadata_bytes.clone())
+    }
+    app.append_str_list(ids_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(src_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(ord_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(name_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_blob_list(in_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_blob_list(tgt_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_blob_list(meta_v.view_of()) catch { e => fail map_db_err(e) }
+}
+
+priv fn append_results_lists(
+    app: duckdb_sys.Appender
+    results: [EffectiveResult]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let n = results.len
+    let id_v: Vec<str> = Vec.with_capacity<str>(n)
+    let cid_v: Vec<str> = Vec.with_capacity<str>(n)
+    let src_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let rep_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let ord_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let stat_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let err_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let out_v: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    let obs_v: Vec<u64> = Vec.with_capacity<u64>(n)
+    let st_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let et_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let dur_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let in_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let outt_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let tot_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let cost_v: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(n)
+    let cur_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let tid_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let sid_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let ex_v: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    for i in 0u64..n {
+        let r = results[i]
+        id_v.push(r.id.to_uuid())
+        cid_v.push(r.case_id.to_uuid())
+        src_v.push(r.source_result_id.clone())
+        rep_v.push(r.repeat_index)
+        ord_v.push(r.ordinal)
+        stat_v.push(r.status.clone())
+        err_v.push(r.error_message.clone())
+        out_v.push(r.output_bytes.clone())
+        obs_v.push(r.observed_timestamp)
+        st_v.push(r.start_time)
+        et_v.push(r.end_time)
+        dur_v.push(r.duration)
+        in_v.push(r.input_tokens)
+        outt_v.push(r.output_tokens)
+        tot_v.push(r.total_tokens)
+        cost_v.push(r.cost)
+        cur_v.push(r.cost_currency.clone())
+        tid_v.push(opt_uuid_str(r.trace_id))
+        sid_v.push(r.span_id)
+        ex_v.push(r.extras_bytes.clone())
+    }
+    app.append_str_list(id_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_str_list(cid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(src_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(rep_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(ord_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(stat_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(err_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_blob_list(out_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_u64_list(obs_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(st_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(et_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(dur_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(in_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(outt_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(tot_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_f64_list(cost_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(cur_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(tid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(sid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_blob_list(ex_v.view_of()) catch { e => fail map_db_err(e) }
+}
+
+priv fn append_result_grades_lists(
+    app: duckdb_sys.Appender
+    results: [EffectiveResult]
+    total_grades: u64
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let id_v: Vec<str> = Vec.with_capacity<str>(total_grades)
+    let rid_v: Vec<str> = Vec.with_capacity<str>(total_grades)
+    let cid_v: Vec<str> = Vec.with_capacity<str>(total_grades)
+    let src_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(total_grades)
+    let name_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(total_grades)
+    let grader_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(total_grades)
+    let passed_v: Vec<Option<bool>> = Vec.with_capacity<Option<bool>>(total_grades)
+    let score_v: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(total_grades)
+    let expl_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(total_grades)
+    let tid_v: Vec<Option<str>> = Vec.with_capacity<Option<str>>(total_grades)
+    let sid_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(total_grades)
+    let obs_v: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(total_grades)
+    let ex_v: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(total_grades)
+    for i in 0u64..results.len {
+        let r = results[i]
+        let rid_s = r.id.to_uuid()
+        let cid_s = r.case_id.to_uuid()
+        for gi in 0u64..r.grades.len() {
+            let g: view eval_import.PreparedGrade = r.grades.items.get(gi)
+            id_v.push(g.id().to_uuid())
+            rid_v.push(rid_s.clone())
+            cid_v.push(cid_s.clone())
+            src_v.push(g.source_grade_id())
+            name_v.push(g.name())
+            grader_v.push(g.grader())
+            passed_v.push(g.passed())
+            score_v.push(g.score())
+            expl_v.push(g.explanation())
+            tid_v.push(opt_uuid_str(g.trace_id()))
+            sid_v.push(g.span_id())
+            obs_v.push(g.observed_timestamp())
+            ex_v.push(opt_slice_to_vec(g.extras_bytes()))
+        }
+    }
+    app.append_str_list(id_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_str_list(rid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_str_list(cid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(src_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(name_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(grader_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_bool_list(passed_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_f64_list(score_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(expl_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_str_list(tid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(sid_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_u64_list(obs_v.view_of()) catch { e => fail map_db_err(e) }
+    app.append_opt_blob_list(ex_v.view_of()) catch { e => fail map_db_err(e) }
+}
+
+priv fn insert_eval_record(
+    conn: duckdb_sys.Connection
+    exp: EffectiveExperiment
+    record_id: ids.EntityUuid
+    cases: [EffectiveCase]
+    results: [EffectiveResult]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let total_grades: u64 = 0u64
+    for i in 0u64..results.len {
+        total_grades += results[i].grades.len()
+    }
+    let has_sgrades = !exp.summary_grades.is_empty()
+    let has_cases = cases.len > 0u64
+    let has_results = results.len > 0u64
+    let has_grades = total_grades > 0u64
+
+    let app = open_eval_record_query_appender(conn, has_sgrades, has_cases, has_results, has_grades)?
+    let fill = try {
+        app.begin_row() catch { e => fail map_db_err(e) }
+        app.append_str(exp.id.to_uuid()) catch { e => fail map_db_err(e) }
+        app.append_str(record_id.to_uuid()) catch { e => fail map_db_err(e) }
+        app.append_str(exp.evaluation) catch { e => fail map_db_err(e) }
+        app.append_str(exp.name) catch { e => fail map_db_err(e) }
+        app.append_str(exp.source) catch { e => fail map_db_err(e) }
+        app_opt_str(app, exp.source_eval_id)?
+        app_opt_str(app, exp.source_path)?
+        app_opt_str(app, exp.model)?
+        app_opt_str(app, exp.agent)?
+        app_opt_str(app, exp.prompt_variant)?
+        app_opt_vec_blob(app, exp.config_bytes)?
+        app_opt_vec_blob(app, exp.metadata_bytes)?
+        app.append_u64(exp.observed_timestamp) catch { e => fail map_db_err(e) }
+        app_opt_u64(app, exp.start_time)?
+        app_opt_u64(app, exp.end_time)?
+        app_opt_u64(app, exp.duration)?
+        app_opt_u64(app, exp.input_tokens)?
+        app_opt_u64(app, exp.output_tokens)?
+        app_opt_u64(app, exp.total_tokens)?
+        app_opt_f64(app, exp.cost)?
+        app_opt_str(app, exp.cost_currency)?
+        app_opt_uuid(app, exp.trace_id)?
+        app_opt_u64(app, exp.span_id)?
+        if has_sgrades { append_sgrades_lists(app, exp.summary_grades.view_of())? }
+        if has_cases { append_cases_lists(app, cases)? }
+        if has_results { append_results_lists(app, results)? }
+        if has_grades { append_result_grades_lists(app, results, total_grades)? }
+        app.end_row() catch { e => fail map_db_err(e) }
+    }
+    match fill {
+        .Err(e) => { app_close_quiet(move app); fail e }
+        .Ok(_) => app_close(move app)?
+    }
+}
+
+priv fn insert_eval_steps(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    results: [EffectiveResult]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let any_steps = false
+    let any_payloads = false
+    for i in 0u64..results.len {
+        let steps = results[i].steps.view_of()
+        if steps.len > 0u64 {
+            any_steps = true
+            for si in 0u64..steps.len {
+                let s = steps[si]
+                if (s.input_bytes() is .Some(_)) || (s.output_bytes() is .Some(_)) || (s.extras_bytes() is .Some(_)) {
+                    any_payloads = true
+                }
+            }
+        }
+    }
+    if !any_steps { return }
+
+    let exp_str = exp_id.to_uuid()
+    let sapp = conn_appender_create_query(
+        conn
+        "insert into eval_step_rows(id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id, ordinal, step_order, kind, name, status, error_message, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency, trace_id, span_id) select id::uuid, experiment_id::uuid, result_id::uuid, case_id::uuid, source_step_id, parent_step_id, turn_step_id, ordinal, step_order, kind, name, status, error_message, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency, trace_id::uuid, span_id from appended_data"
+        [
+            .Varchar, .Varchar, .Varchar, .Varchar, .Varchar, .Varchar, .Varchar,
+            .UInt64, .UInt32, .Varchar, .Varchar, .Varchar, .Varchar,
+            .UInt64, .UInt64, .UInt64, .UInt64, .UInt64, .UInt64, .UInt64, .UInt64, .UInt64,
+            .Double, .Varchar, .Varchar, .UInt64,
+        ]
+        "appended_data"
+        [
+            "id", "experiment_id", "result_id", "case_id", "source_step_id", "parent_step_id", "turn_step_id",
+            "ordinal", "step_order", "kind", "name", "status", "error_message",
+            "observed_timestamp", "start_time", "end_time", "duration", "input_tokens", "output_tokens",
+            "cache_tokens", "reasoning_tokens", "total_tokens", "cost", "cost_currency", "trace_id", "span_id",
+        ]
+    )?
+    let sfill = try {
+        for i in 0u64..results.len {
+            let r = results[i]
+            let steps = r.steps.view_of()
+            if steps.len == 0u64 { continue }
+            let res_str = r.id.to_uuid()
+            let case_str = r.case_id.to_uuid()
+            for si in 0u64..steps.len {
+                let s = steps[si]
+                sapp.begin_row() catch { e => fail map_db_err(e) }
+                sapp.append_str(s.id().to_uuid()) catch { e => fail map_db_err(e) }
+                sapp.append_str(exp_str) catch { e => fail map_db_err(e) }
+                sapp.append_str(res_str) catch { e => fail map_db_err(e) }
+                sapp.append_str(case_str) catch { e => fail map_db_err(e) }
+                app_opt_str(sapp, s.source_step_id())?
+                app_opt_str(sapp, s.parent_step_id())?
+                app_opt_str(sapp, s.turn_step_id())?
+                app_opt_u64(sapp, s.ordinal())?
+                sapp.append_u32(si.to_u32()) catch { e => fail map_db_err(e) }
+                app_opt_str(sapp, s.kind())?
+                app_opt_str(sapp, s.name())?
+                app_opt_str(sapp, s.status())?
+                app_opt_str(sapp, s.error_message())?
+                app_opt_u64(sapp, s.observed_timestamp())?
+                app_opt_u64(sapp, s.start_time())?
+                app_opt_u64(sapp, s.end_time())?
+                app_opt_u64(sapp, s.duration())?
+                app_opt_u64(sapp, s.input_tokens())?
+                app_opt_u64(sapp, s.output_tokens())?
+                app_opt_u64(sapp, s.cache_tokens())?
+                app_opt_u64(sapp, s.reasoning_tokens())?
+                app_opt_u64(sapp, s.total_tokens())?
+                app_opt_f64(sapp, s.cost())?
+                app_opt_str(sapp, s.cost_currency())?
+                app_opt_uuid(sapp, s.trace_id())?
+                app_opt_u64(sapp, s.span_id())?
+                sapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+    }
+    match sfill {
+        .Err(e) => { app_close_quiet(move sapp); fail e }
+        .Ok(_) => app_close(move sapp)?
+    }
+
+    if any_payloads {
+        let papp = conn_appender_create_query(
+            conn
+            "insert into eval_step_payloads(experiment_id, step_id, input, output, extras) select experiment_id::uuid, step_id::uuid, variant_bytes_to_variant(input), variant_bytes_to_variant(output), variant_bytes_to_variant(extras) from appended_data"
+            [.Varchar, .Varchar, .Blob, .Blob, .Blob]
+            "appended_data"
+            ["experiment_id", "step_id", "input", "output", "extras"]
+        )?
+        let pfill = try {
+            for i in 0u64..results.len {
+                let steps = results[i].steps.view_of()
+                for si in 0u64..steps.len {
+                    let s = steps[si]
+                    let in_b = s.input_bytes()
+                    let out_b = s.output_bytes()
+                    let ex_b = s.extras_bytes()
+                    if (in_b is .Some(_)) || (out_b is .Some(_)) || (ex_b is .Some(_)) {
+                        papp.begin_row() catch { e => fail map_db_err(e) }
+                        papp.append_str(exp_str) catch { e => fail map_db_err(e) }
+                        papp.append_str(s.id().to_uuid()) catch { e => fail map_db_err(e) }
+                        app_opt_blob(papp, in_b)?
+                        app_opt_blob(papp, out_b)?
+                        app_opt_blob(papp, ex_b)?
+                        papp.end_row() catch { e => fail map_db_err(e) }
+                    }
+                }
+            }
+        }
+        match pfill {
+            .Err(e) => { app_close_quiet(move papp); fail e }
+            .Ok(_) => app_close(move papp)?
+        }
+    }
+}

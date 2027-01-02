@@ -1,0 +1,260 @@
+namespace store
+
+// Existing eval catalogue loading, stored experiment state hydration, and fingerprint checks.
+
+priv struct ExistingEvalCatalogue {
+    fingerprints: std.SecureMap<str, str>
+    child_counts: std.SecureMap<str, u64>
+    owner_ids: std.SecureMap<str, i64>
+    had_prior: bool
+}
+
+priv fn eval_refs_for_experiment_sql() -> str {
+    "with target_exp as materialized (select ?::uuid as id), refs as (\n    select 'experiment:experiment:' || id::varchar as ref\n    from eval_records where id = (select id from target_exp)\n    group by id\n    union\n    select 'experiment:grade:' || sg.id::varchar as ref\n    from (select unnest(summary_grades) as sg from eval_records where id = (select id from target_exp))\n    where sg.id is not null\n    union\n    select 'experiment:case:' || id::varchar || ':' || c.id::varchar as ref\n    from (select id, unnest(cases) as c from eval_records where id = (select id from target_exp))\n    where c.id is not null\n    union\n    select 'experiment:result:' || r.id::varchar as ref\n    from (select unnest(results) as r from eval_records where id = (select id from target_exp))\n    where r.id is not null\n    union\n    select 'experiment:grade:' || g.id::varchar as ref\n    from (select unnest(grades) as g from eval_records where id = (select id from target_exp))\n    where g.id is not null\n    union\n    select 'experiment:step:' || s.step_id::varchar as ref\n    from (select step_id from (select experiment_id as id, id as step_id from eval_step_rows) where id = (select id from target_exp)) s\n    where s.step_id is not null\n)"
+}
+
+priv fn query_exists_str1(
+    conn: duckdb_sys.Connection
+    sql: str
+    arg1: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Statement.destroy(move stmt)
+    stmt.bind_str(1u64, arg1) catch { e => fail map_db_err(e) }
+    let rs = stmt.query() catch { e => fail map_db_err(e) }
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    rs.row_count() > 0u64
+}
+
+priv fn load_existing_eval_catalogue(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    sip_key: std.crypto.SipKey
+) -> ExistingEvalCatalogue needs { duckdb_sys.DuckDb } fails { Error } {
+    let fps: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    let counts: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let oids: std.SecureMap<str, i64> = std.SecureMap.with_key<str, i64>(sip_key)
+    let exp_uuid = exp_id.to_uuid()
+
+    let had_prior = query_exists_str1(conn, "select 1 from eval_records where id = ?::uuid limit 1", exp_uuid)?
+    if !had_prior {
+        had_prior = query_exists_str1(conn, "select 1 from search_owners where ref = ? limit 1", "experiment:experiment:${exp_uuid}")?
+    }
+    if !had_prior {
+        return ExistingEvalCatalogue {
+            fingerprints: move fps
+            child_counts: move counts
+            owner_ids: move oids
+            had_prior: false
+        }
+    }
+
+    let q = "${eval_refs_for_experiment_sql()} select o.id, o.ref, o.owner, coalesce(o.parent_ref, ''), o.fingerprint from refs r join search_owners o using(ref)"
+    let stmt = conn.prepare(q) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Statement.destroy(move stmt)
+    stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+    let rs = stmt.query() catch { e => fail map_db_err(e) }
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    for r in 0u64..rs.row_count() {
+        let oid = rs.get_i64(0u64, r)
+        let ref_s = rs.get_str(1u64, r) catch { e => fail map_db_err(e) }
+        let owner_s = rs.get_str(2u64, r) catch { e => fail map_db_err(e) }
+        let parent_s = rs.get_str(3u64, r) catch { e => fail map_db_err(e) }
+        let fp_s = rs.get_str(4u64, r) catch { e => fail map_db_err(e) }
+        oids.insert(ref_s.clone(), oid)
+        fps.insert(ref_s, move fp_s)
+        if (owner_s == "grade" || owner_s == "step") && !parent_s.is_empty() {
+            let cur = counts.get_cloned_str(parent_s) ?? 0u64
+            counts.insert(move parent_s, cur + 1u64)
+        }
+    }
+
+    ExistingEvalCatalogue {
+        fingerprints: move fps
+        child_counts: move counts
+        owner_ids: move oids
+        had_prior: true
+    }
+}
+
+priv fn variant_bytes_sql_expr(col: str) -> str {
+    let parts = "variant_to_parquet_variant(variant_normalize(${col}))::struct(metadata blob, value blob)"
+    "case when ${col} is null then null::blob else (${parts}).metadata || (${parts}).value end"
+}
+
+priv fn scan_opt_db_str(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<str> needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(col, row) { return .None }
+    let s = rs.get_str(col, row) catch { e => fail map_db_err(e) }
+    .Some(move s)
+}
+
+priv fn scan_opt_blob(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<Vec<u8>> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { return .None }
+    let b = rs.get_blob(col, row)
+    if b.is_empty() { .None } else { .Some(move b) }
+}
+
+priv fn scan_opt_u64_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<u64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_u64(col, row)) }
+}
+
+priv fn scan_opt_f64_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<f64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_f64(col, row)) }
+}
+
+priv fn scan_opt_bool_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<bool> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_bool(col, row)) }
+}
+
+priv fn scan_opt_uuid_col(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<ids.EntityUuid> needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(col, row) { return .None }
+    let s = rs.get_str(col, row) catch { e => fail map_db_err(e) }
+    if s.is_empty() { return .None }
+    let u = ids.EntityUuid.from_uuid(s) catch {
+        e => fail Error { message: "invalid stored UUID '${s}': ${e}" }
+    }
+    .Some(u)
+}
+
+priv fn load_stored_experiment_state(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    sip_key: std.crypto.SipKey
+) -> Option<(StoredExperimentRow, std.SecureMap<ids.EntityUuid, StoredCaseRow>)> needs { duckdb_sys.DuckDb } fails { Error } {
+    let exp_uuid = exp_id.to_uuid()
+    let exp_ref = "experiment:experiment:${exp_uuid}"
+    let q_exp = "select source_path, ${variant_bytes_sql_expr("config")}, ${variant_bytes_sql_expr("metadata")}, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id::varchar, span_id from eval_experiments where id = ?::uuid"
+    let state_opt: Option<StoredExperimentRow> = {
+        let stmt = conn.prepare(q_exp) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move stmt)
+        stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        if rs.row_count() == 0u64 {
+            .None
+        } else {
+            .Some(StoredExperimentRow {
+                source_path: scan_opt_db_str(rs, 0u64, 0u64)?
+                config_bytes: scan_opt_blob(rs, 1u64, 0u64)
+                metadata_bytes: scan_opt_blob(rs, 2u64, 0u64)
+                observed_timestamp: rs.get_u64(3u64, 0u64)
+                start_time: scan_opt_u64_col(rs, 4u64, 0u64)
+                end_time: scan_opt_u64_col(rs, 5u64, 0u64)
+                duration: scan_opt_u64_col(rs, 6u64, 0u64)
+                input_tokens: scan_opt_u64_col(rs, 7u64, 0u64)
+                output_tokens: scan_opt_u64_col(rs, 8u64, 0u64)
+                total_tokens: scan_opt_u64_col(rs, 9u64, 0u64)
+                cost: scan_opt_f64_col(rs, 10u64, 0u64)
+                cost_currency: scan_opt_db_str(rs, 11u64, 0u64)?
+                trace_id: scan_opt_uuid_col(rs, 12u64, 0u64)?
+                span_id: scan_opt_u64_col(rs, 13u64, 0u64)
+                summary_grades: []
+            })
+        }
+    }
+    let .Some(state) = state_opt else {
+        return .None
+    }
+
+    let q_sg = "select g.id::varchar, g.source_grade_id, g.name, g.grader, g.passed, g.score, g.explanation, g.trace_id::varchar, g.span_id, g.observed_timestamp, ${variant_bytes_sql_expr("g.extras")} from (select unnest(summary_grades) as g from eval_experiments where id = ?::uuid) summary"
+    {
+        let sg_stmt = conn.prepare(q_sg) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move sg_stmt)
+        sg_stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = sg_stmt.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let gid_s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            let gid = ids.EntityUuid.from_uuid(gid_s) catch {
+                e => fail Error { message: "invalid stored summary grade UUID: ${e}" }
+            }
+            let dummy_obj = searchindex.EvalSearchObject.new("", "grade", exp_id, "", exp_ref)
+            let eg = EffectiveGrade {
+                id: gid
+                source_grade_id: scan_opt_db_str(rs, 1u64, r)?
+                name: scan_opt_db_str(rs, 2u64, r)?
+                grader: scan_opt_db_str(rs, 3u64, r)?
+                passed: scan_opt_bool_col(rs, 4u64, r)
+                score: scan_opt_f64_col(rs, 5u64, r)
+                explanation: scan_opt_db_str(rs, 6u64, r)?
+                trace_id: scan_opt_uuid_col(rs, 7u64, r)?
+                span_id: scan_opt_u64_col(rs, 8u64, r)
+                observed_timestamp: scan_opt_u64_col(rs, 9u64, r)
+                extras_bytes: scan_opt_blob(rs, 10u64, r)
+                search_obj: move dummy_obj
+            }
+            eg.search_obj = build_effective_grade_search_obj(exp_id, exp_ref, eg)?
+            state.summary_grades.push(move eg)
+        }
+    }
+
+    let cases_map: std.SecureMap<ids.EntityUuid, StoredCaseRow> = std.SecureMap.with_key<ids.EntityUuid, StoredCaseRow>(sip_key)
+    let q_cases = "select id::varchar, source_case_id, ordinal, name, ${variant_bytes_sql_expr("metadata")} from eval_cases where experiment_id = ?::uuid"
+    {
+        let c_stmt = conn.prepare(q_cases) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move c_stmt)
+        c_stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = c_stmt.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let cid_s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+            let cid = ids.EntityUuid.from_uuid(cid_s) catch {
+                e => fail Error { message: "invalid stored case UUID: ${e}" }
+            }
+            cases_map.insert(cid, StoredCaseRow {
+                source_case_id: scan_opt_db_str(rs, 1u64, r)?
+                ordinal: scan_opt_u64_col(rs, 2u64, r)
+                name: scan_opt_db_str(rs, 3u64, r)?
+                metadata_bytes: scan_opt_blob(rs, 4u64, r)
+            })
+        }
+    }
+
+    .Some((move state, move cases_map))
+}
+
+priv fn fp_matches(existing: ExistingEvalCatalogue, obj: searchindex.EvalSearchObject) -> bool {
+    match existing.fingerprints.get_view_str(obj.ref_key) {
+        .Some(prev) => prev == obj.fingerprint()
+        .None => false
+    }
+}
+
+priv fn is_eval_header_changed(
+    exp: EffectiveExperiment
+    existing: ExistingEvalCatalogue
+) -> bool {
+    if !existing.had_prior { return true }
+    if !fp_matches(existing, exp.search_obj) { return true }
+    let prev_children = existing.child_counts.get_cloned_str(exp.search_obj.ref_key) ?? 0u64
+    if prev_children != exp.summary_grades.len() { return true }
+    for i in 0u64..exp.summary_grades.len() {
+        if !fp_matches(existing, exp.summary_grades.items.get(i).search_obj) { return true }
+    }
+    false
+}
+
+priv fn is_eval_case_changed(
+    c: EffectiveCase
+    existing: ExistingEvalCatalogue
+) -> bool {
+    if !existing.had_prior { return true }
+    !fp_matches(existing, c.search_obj)
+}
+
+priv fn is_eval_result_changed(
+    r: EffectiveResult
+    existing: ExistingEvalCatalogue
+) -> bool {
+    if !existing.had_prior { return true }
+    if !fp_matches(existing, r.search_obj) { return true }
+    let prev_children = existing.child_counts.get_cloned_str(r.search_obj.ref_key) ?? 0u64
+    if prev_children != r.grades.len() + r.steps.len() { return true }
+    for i in 0u64..r.grades.len() {
+        if !fp_matches(existing, r.grades.items.get(i).search_obj()) { return true }
+    }
+    for i in 0u64..r.steps.len() {
+        if !fp_matches(existing, r.steps.items.get(i).search_obj()) { return true }
+    }
+    false
+}

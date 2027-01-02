@@ -158,6 +158,7 @@ priv fn run_worker_job(ch: std.sync.Channel<WorkerJob>) -> Result<CommitOutcome,
             .Traces(traces) => client.submit_traces(move traces)?
             .Logs(logs) => client.submit_logs(move logs)?
             .Metrics(metrics) => client.submit_metrics(move metrics)?
+            .Evals(evals) => client.submit_evals(move evals)?
         }
     }
 }

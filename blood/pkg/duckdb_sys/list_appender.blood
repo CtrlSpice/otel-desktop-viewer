@@ -132,3 +132,69 @@ priv fn raw_append_blob_list(app: RawAppender, vals: [Vec<u8>]) needs { RawDuckD
         }
     }?
 }
+
+priv fn raw_append_opt_bool_list(app: RawAppender, vals: [Option<bool>]) needs { RawDuckDb } fails { DbError } {
+    append_raw_list_with(
+        app, vals, DUCKDB_TYPE_BOOLEAN, "BOOLEAN",
+        "opt bool list element count exceeds maximum allowed", "duckdb_create_bool/null returned NULL"
+    ) { opt => match opt {
+        .Some(v) => RawDuckDb.create_bool(v)
+        .None => RawDuckDb.create_null_value()
+    } }?
+}
+
+priv fn raw_append_opt_u64_list(app: RawAppender, vals: [Option<u64>]) needs { RawDuckDb } fails { DbError } {
+    append_raw_list_with(
+        app, vals, DUCKDB_TYPE_UBIGINT, "UBIGINT",
+        "opt u64 list element count exceeds maximum allowed", "duckdb_create_uint64/null returned NULL"
+    ) { opt => match opt {
+        .Some(v) => RawDuckDb.create_uint64(v)
+        .None => RawDuckDb.create_null_value()
+    } }?
+}
+
+priv fn raw_append_opt_f64_list(app: RawAppender, vals: [Option<f64>]) needs { RawDuckDb } fails { DbError } {
+    append_raw_list_with(
+        app, vals, DUCKDB_TYPE_DOUBLE, "DOUBLE",
+        "opt f64 list element count exceeds maximum allowed", "duckdb_create_double/null returned NULL"
+    ) { opt => match opt {
+        .Some(v) => RawDuckDb.create_double(v)
+        .None => RawDuckDb.create_null_value()
+    } }?
+}
+
+priv fn raw_append_opt_str_list(app: RawAppender, vals: [Option<str>]) needs { RawDuckDb } fails { DbError } {
+    let dummy: [u8; 1] = [0u8]
+    append_raw_list_with(
+        app, vals, DUCKDB_TYPE_VARCHAR, "VARCHAR",
+        "opt str list element count exceeds maximum allowed", "duckdb_create_varchar/null returned NULL"
+    ) { opt => match opt {
+        .Some(s) => {
+            let bs: [u8] = s
+            if bs.len == 0u64 {
+                RawDuckDb.create_varchar_length(dummy, 0u64)
+            } else {
+                RawDuckDb.create_varchar_length(bs, bs.len)
+            }
+        }
+        .None => RawDuckDb.create_null_value()
+    } }?
+}
+
+priv fn raw_append_opt_blob_list(app: RawAppender, vals: [Option<Vec<u8>>]) needs { RawDuckDb } fails { DbError } {
+    let dummy: [u8; 1] = [0u8]
+    append_raw_list_with(
+        app, vals, DUCKDB_TYPE_BLOB, "BLOB",
+        "opt blob list element count exceeds maximum allowed", "duckdb_create_blob/null returned NULL"
+    ) { opt => match opt {
+        .Some(v) => {
+            let bs: [u8] = v.view_of()
+            if bs.len == 0u64 {
+                RawDuckDb.create_blob(dummy, 0u64)
+            } else {
+                RawDuckDb.create_blob(bs, bs.len)
+            }
+        }
+        .None => RawDuckDb.create_null_value()
+    } }?
+}

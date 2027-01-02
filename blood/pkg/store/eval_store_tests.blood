@@ -196,3 +196,41 @@ test "evals store: ingest, idempotent re-ingest, partial update inheritance, ann
         }
     }
 }
+
+test "evals 5-signal ingest_evals and WriterSession zero-TEMP query appender" {
+    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+        let policy = redaction.Policy.default()?
+        let mb = redaction.RawMapBuilder.new()
+        mb.put_str("owner", "Bearer top-secret-token")
+        mb.put_int("retries", 2i64)
+        let r1 = redaction.RawEvalRecordBuilder.new("qa-suite", "run-alpha")
+        r1.set_origin("otlp", "claude-4")
+        r1.set_timing(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64), 4200u64)
+        r1.with_attributes(mb.into_raw())
+        r1.set_payload(redaction.RawValue.str_val("summary Bearer another-secret"))
+        let r_bad = redaction.RawEvalRecordBuilder.new("", "missing-eval")
+        let eb = redaction.EvalBatchBuilder.new()
+        eb.push_record(r1.build())
+        eb.push_record(r_bad.build())
+        let redacted = policy.redact_evals(eb.build())
+
+        let s = Store.open_memory(test_ddl_dir_eval())?
+        defer Store.close(move s)
+        let rep = s.ingest_evals(redacted.clone())?
+        assert rep.accepted == 1u64
+        assert rep.rejected == 1u64
+        assert store_query_u64(s, "select count(*) from eval_records where evaluation = 'qa-suite'")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from search_owners where signal = 'experiment'")? == .Some(1u64)
+        let cfg_txt = store_query_str(s, "select config::varchar from eval_experiments where evaluation = 'qa-suite'")? ?? ""
+        assert !cfg_txt.contains("another-secret")
+        assert cfg_txt.contains("****")
+
+        let sess = Store.open_writer(s)?
+        let (sess2, res) = WriterSession.write_mixed_staged(move sess, [SignalBatch.Evals(move redacted)])
+        WriterSession.close(move sess2)
+        let mrep = res?
+        assert mrep.accepted == 1u64
+        assert mrep.rejected == 1u64
+        assert store_query_u64(s, "select count(*) from eval_records where evaluation = 'qa-suite'")? == .Some(2u64)
+    }
+}

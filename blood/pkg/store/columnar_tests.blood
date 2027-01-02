@@ -95,6 +95,7 @@ test "PreStagedMetricRef preserves exact source point indices for search indexin
             metric_records: move staged.metric_records
             metric_points: [move patched_pt]
             exemplars: []
+            evals: []
             outcomes: move staged.outcomes
             variant_encode_ns: staged.variant_encode_ns
             search_plan_ns: staged.search_plan_ns

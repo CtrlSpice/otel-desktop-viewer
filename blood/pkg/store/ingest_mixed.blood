@@ -12,6 +12,7 @@ priv fn write_mixed_batch_inner(
     let has_traces: bool = false
     let has_logs: bool = false
     let has_metrics: bool = false
+    let has_evals: bool = false
     let has_events: bool = false
     let has_links: bool = false
     let candidate_keys: Vec<SpanKey> = []
@@ -31,6 +32,10 @@ priv fn write_mixed_batch_inner(
             .Metrics(_) => {
                 only_logs = false
                 has_metrics = true
+            }
+            .Evals(_) => {
+                only_logs = false
+                has_evals = true
             }
         }
     }
@@ -150,6 +155,36 @@ priv fn write_mixed_batch_inner(
                 if c1 is .Err(e) { app_close_quiet(move papp); app_close_quiet(move eapp); fail e }
                 let c2 = try app_close(move papp)
                 if c2 is .Err(e) { app_close_quiet(move eapp); fail e }
+                app_close(move eapp)?
+                signal_write_ns += std.perf.now_ns() - t_c
+            }
+        }
+    }
+
+    if has_evals {
+        let t_o = std.perf.now_ns()
+        let eapp = open_eval_record_query_appender(conn, false, false, false, false)?
+        signal_write_ns += std.perf.now_ns() - t_o
+        let ev_res = try {
+            for bi in 0..batches.len {
+                if batches[bi] is .Evals(evals) {
+                    let (acc, rej) = stream_evals_to_appender(
+                        evals, eapp, mut enc, mut vbuf, mut ugen, mut plan_builder,
+                        mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                    )?
+                    outcomes.items.set(bi, CallerOutcome { accepted: acc, rejected: rej })
+                    total_accepted += acc
+                    total_rejected += rej
+                }
+            }
+        }
+        match ev_res {
+            .Err(e) => {
+                app_close_quiet(move eapp)
+                fail e
+            }
+            .Ok(_) => {
+                let t_c = std.perf.now_ns()
                 app_close(move eapp)?
                 signal_write_ns += std.perf.now_ns() - t_c
             }

@@ -259,3 +259,22 @@ pub fn RedactedMetrics.approx_bytes(m: RedactedMetrics) -> u64 {
     total
 }
 
+priv fn eval_record_approx_bytes(r: RedactedEvalRecord) -> u64 {
+    let total: u64 = 64u64
+    total = saturating_add_u64(total, r.evaluation.len())
+    total = saturating_add_u64(total, r.name.len())
+    total = saturating_add_u64(total, r.source.len())
+    total = saturating_add_u64(total, r.model.len())
+    total = saturating_add_u64(total, RedactedMap.approx_bytes(r.attributes))
+    saturating_add_u64(total, RedactedValue.approx_bytes(r.payload))
+}
+
+pub fn RedactedEvals.approx_bytes(e: RedactedEvals) -> u64 {
+    let total: u64 = 64u64
+    for i in 0..e.records.len() {
+        let r: view RedactedEvalRecord = e.records.items.get(i)
+        total = saturating_add_u64(total, eval_record_approx_bytes(r))
+    }
+    total
+}
+

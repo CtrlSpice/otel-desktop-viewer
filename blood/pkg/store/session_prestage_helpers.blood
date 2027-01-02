@@ -74,6 +74,7 @@ priv struct PreparedMixedBatch {
     metric_records: Vec<StagedMetricRecord>
     metric_points: Vec<StagedMetricPoint>
     exemplars: Vec<StagedExemplar>
+    evals: Vec<StagedEvalSignalRow>
     outcomes: Vec<CallerOutcome>
     variant_encode_ns: u64
     search_plan_ns: u64
@@ -326,5 +327,6 @@ priv struct PreStageState {
     metric_records: Vec<StagedMetricRecord>
     metric_points: Vec<StagedMetricPoint>
     exemplars: Vec<StagedExemplar>
+    evals: Vec<StagedEvalSignalRow>
     outcomes: Vec<CallerOutcome>
 }

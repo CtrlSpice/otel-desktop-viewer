@@ -216,6 +216,26 @@ pub fn Appender.append_blob_list(app: Appender, vals: [Vec<u8>]) needs { DuckDb 
     DuckDb.append_blob_list(app, vals)?
 }
 
+pub fn Appender.append_opt_bool_list(app: Appender, vals: [Option<bool>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_bool_list(app, vals)?
+}
+
+pub fn Appender.append_opt_u64_list(app: Appender, vals: [Option<u64>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_u64_list(app, vals)?
+}
+
+pub fn Appender.append_opt_f64_list(app: Appender, vals: [Option<f64>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_f64_list(app, vals)?
+}
+
+pub fn Appender.append_opt_str_list(app: Appender, vals: [Option<str>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_str_list(app, vals)?
+}
+
+pub fn Appender.append_opt_blob_list(app: Appender, vals: [Option<Vec<u8>>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_blob_list(app, vals)?
+}
+
 pub fn Appender.flush(app: Appender) needs { DuckDb } fails { DbError } {
     DuckDb.appender_flush(app)?
 }

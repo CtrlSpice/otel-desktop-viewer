@@ -53,6 +53,7 @@ pub enum SignalBatch {
     Traces(redaction.RedactedTraces)
     Logs(redaction.RedactedLogs)
     Metrics(redaction.RedactedMetrics)
+    Evals(redaction.RedactedEvals)
 }
 
 @derive(Eq, Show)
@@ -113,6 +114,7 @@ pub service IngestStore {
     fn ingest_traces(traces: redaction.RedactedTraces) -> IngestReport fails { Error }
     fn ingest_logs(logs: redaction.RedactedLogs) -> IngestReport fails { Error }
     fn ingest_metrics(metrics: redaction.RedactedMetrics) -> IngestReport fails { Error }
+    fn ingest_evals(evals: redaction.RedactedEvals) -> IngestReport fails { Error }
 }
 
 pub layer ReadStore.Live(s: Store): ReadStore needs { duckdb_sys.DuckDb } {
@@ -144,6 +146,10 @@ pub layer IngestStore.Live(s: Store): IngestStore needs { duckdb_sys.DuckDb, std
 
     fn ingest_metrics(metrics: redaction.RedactedMetrics) -> IngestReport fails { Error } {
         s.ingest_metrics(metrics)?
+    }
+
+    fn ingest_evals(evals: redaction.RedactedEvals) -> IngestReport fails { Error } {
+        s.ingest_evals(evals)?
     }
 }
 

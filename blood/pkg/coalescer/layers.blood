@@ -54,8 +54,16 @@ pub layer TelemetrySinkCoord(
     }
 
     fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let _redacted = policy.redact_evals(move batch)
-        fail .Storage { message: "evals ingestion is not yet enabled on this store" }
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_evals(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_evals(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {
@@ -123,6 +131,15 @@ pub layer IngestStoreCoalesced(client: Client): store.IngestStore {
 
     fn ingest_metrics(metrics: redaction.RedactedMetrics) -> store.IngestReport fails { store.Error } {
         let out = client.submit_metrics(metrics.clone())?
+        store.IngestReport {
+            accepted: out.accepted
+            rejected: out.rejected
+            timings: out.timings
+        }
+    }
+
+    fn ingest_evals(evals: redaction.RedactedEvals) -> store.IngestReport fails { store.Error } {
+        let out = client.submit_evals(evals.clone())?
         store.IngestReport {
             accepted: out.accepted
             rejected: out.rejected
@@ -220,8 +237,16 @@ pub layer TelemetrySinkLive(policy: redaction.Policy, client: std.sync.Shared<st
     }
 
     fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let _redacted = policy.redact_evals(move batch)
-        fail .Storage { message: "evals ingestion is not yet enabled on this store" }
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_evals(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_evals(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {

@@ -250,6 +250,11 @@ priv fn write_prepared_mixed_inner(
         add_accepted(mut outcomes, mr.caller_idx, mr.accepted_points)
     }
 
+    for i in 0..staged.evals.len() {
+        let ev: view StagedEvalSignalRow = staged.evals.items.get(i)
+        add_accepted(mut outcomes, ev.caller_idx, 1u64)
+    }
+
     add_used_contexts(
         batches
         staged.res_refs.view_of()
@@ -365,6 +370,10 @@ priv fn write_prepared_mixed_inner(
             }
         }
     }
+    for i in 0..staged.evals.len() {
+        let ev: view StagedEvalSignalRow = staged.evals.items.get(i)
+        plan_builder.add_eval_object(ev.search_obj)
+    }
     search_plan_ns += std.perf.now_ns() - tp_items
 
     let t_write_start = std.perf.now_ns()
@@ -393,6 +402,9 @@ priv fn write_prepared_mixed_inner(
             staged.metric_points
             staged.exemplars
         )?
+    }
+    if staged.evals.len() > 0 {
+        flush_pre_staged_evals(conn, staged.evals.view_of())?
     }
     let signal_write_ns = std.perf.now_ns() - t_write_start
 

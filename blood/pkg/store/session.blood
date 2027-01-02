@@ -119,6 +119,7 @@ priv fn prestage_mixed_batch(
         metric_records: []
         metric_points: []
         exemplars: []
+        evals: []
         outcomes: move outcomes
     }
 
@@ -135,6 +136,10 @@ priv fn prestage_mixed_batch(
             .Metrics(metrics_batch) => {
                 only_logs = false
                 prestage_metrics_batch(bi, metrics_batch, mut st, mut ring)?
+            }
+            .Evals(evals_batch) => {
+                only_logs = false
+                prestage_evals_batch(bi, evals_batch, mut st, mut ring)?
             }
         }
     }
@@ -155,6 +160,7 @@ priv fn prestage_mixed_batch(
         metric_records: move st.metric_records
         metric_points: move st.metric_points
         exemplars: move st.exemplars
+        evals: move st.evals
         outcomes: move st.outcomes
         variant_encode_ns: st.variant_encode_ns
         search_plan_ns: st.search_plan_ns
@@ -285,7 +291,7 @@ pub fn WriterSession.write_mixed_staged_with_ring(
         .Ok(st) => st
         .Err(e) => return (move sess, .Err(move e))
     }
-    if staged.spans.is_empty() && staged.logs.is_empty() && staged.metric_records.is_empty() {
+    if staged.spans.is_empty() && staged.logs.is_empty() && staged.metric_records.is_empty() && staged.evals.is_empty() {
         let total_rejected: u64 = 0
         for i in 0..staged.outcomes.len() {
             total_rejected += staged.outcomes.items.get(i).rejected

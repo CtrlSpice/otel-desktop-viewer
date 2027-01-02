@@ -56,3 +56,39 @@ test "appender_create_query constructs nested struct lists with variant blobs an
         assert conn.query_u64("select count(*) from span_like where id = '6ba7b810-9dad-11d1-80b4-00c04fd430c9'::uuid and events is not null")? == .Some(1u64)
     }
 }
+
+test "appender_create_query preserves SQL NULL vs empty string/zero in nullable lists" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table eval_like (items struct(name varchar, passed boolean, score double, ord ubigint, payload variant)[])")?
+        let app = conn.appender_create_query(
+            "insert into eval_like select list_transform(list_zip(ns, ps, ss, os, bs), lambda x: {'name': x[1], 'passed': x[2], 'score': x[3], 'ord': x[4], 'payload': variant_bytes_to_variant(x[5])})::struct(name varchar, passed boolean, score double, ord ubigint, payload variant)[] from appended_data"
+            [.ListVarchar, .ListBool, .ListDouble, .ListUBigInt, .ListBlob]
+            "appended_data"
+            ["ns", "ps", "ss", "os", "bs"]
+        )?
+        let empty_var: Vec<u8> = [1u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        let fill = try {
+            app.begin_row()?
+            app.append_opt_str_list([.Some(""), .None])?
+            app.append_opt_bool_list([.Some(false), .None])?
+            app.append_opt_f64_list([.Some(0.0), .None])?
+            app.append_opt_u64_list([.Some(0u64), .None])?
+            app.append_opt_blob_list([.Some(move empty_var), .None])?
+            app.end_row()?
+        }
+        match fill {
+            .Err(e) => { Appender.close_quiet(move app); fail e }
+            .Ok(_) => Appender.close(move app)?
+        }
+        assert conn.query_u64("select count(*) from eval_like where items[1].name = '' and items[2].name is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].passed = false and items[2].passed is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].score = 0.0 and items[2].score is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].ord = 0 and items[2].ord is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].payload is not null and items[2].payload is null")? == .Some(1u64)
+    }
+}

@@ -398,3 +398,42 @@ test "heterogeneous waiters wake independently with zero stolen-wakeup starvatio
         assert pool.queued_bytes() == 0
     }
 }
+
+test "TelemetrySinkLive submit_evals redacts and persists via zero-TEMP coalescer" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.default()
+        let s = store.Store.open_memory(ddl)?
+
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            let eb = redaction.EvalBatchBuilder.new()
+            let r = redaction.RawEvalRecordBuilder.new("eval-bench", "run-coalesced")
+            r.set_origin("otlp", "gemini-3")
+            r.set_timing(ids.TimestampNs.from_u64(1_700_000_000_000_000_000u64), 1500u64)
+            r.set_payload(redaction.RawValue.str_val("secret Bearer sk-live-999"))
+            eb.push_record(r.build())
+
+            let shared_client = std.sync.Shared.new_mutex(Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => Client.release(move c) }
+
+            provide { TelemetrySinkLive(policy, sink_ref) } {
+                let rep = ingest.TelemetrySink.submit_evals(eb.build())?
+                assert rep.accepted == 1u64
+                assert rep.rejected == 0u64
+            }
+        }?
+        defer store.Store.close(move s2)
+        let rh = s2.open_read_handle()?
+        defer store.ReadHandle.close(move rh)
+        assert rh.query_u64("select count(*) from eval_experiments where evaluation = 'eval-bench'")? == .Some(1u64)
+        let rs = rh.query("select config::varchar from eval_experiments where evaluation = 'eval-bench'")?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        assert rs.row_count() == 1u64
+        let cfg_s = rs.get_str(0u64, 0u64)?
+        assert !cfg_s.contains("sk-live-999")
+        assert cfg_s.contains("****")
+    }
+}

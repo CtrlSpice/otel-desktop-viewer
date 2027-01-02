@@ -171,6 +171,7 @@ priv fn batch_approx_bytes(batch: store.SignalBatch) -> u64 {
         .Traces(traces) => traces.approx_bytes()
         .Logs(logs) => logs.approx_bytes()
         .Metrics(metrics) => metrics.approx_bytes()
+        .Evals(evals) => evals.approx_bytes()
     }
     if n == 0u64 { 1u64 } else { n }
 }
@@ -218,6 +219,7 @@ priv fn count_signal_items(batch: store.SignalBatch) -> u64 {
             }
             total
         }
+        .Evals(evals) => evals.records_len()
     }
     if n == 0 { 1 } else { n }
 }
@@ -290,6 +292,13 @@ pub fn Client.submit_metrics(
     move metrics: redaction.RedactedMetrics
 ) -> CommitOutcome fails { store.Error } {
     submit_batch(c, store.SignalBatch.Metrics(move metrics))?
+}
+
+pub fn Client.submit_evals(
+    c: Client
+    move evals: redaction.RedactedEvals
+) -> CommitOutcome fails { store.Error } {
+    submit_batch(c, store.SignalBatch.Evals(move evals))?
 }
 
 priv fn submit_read<T: std.Portable>(

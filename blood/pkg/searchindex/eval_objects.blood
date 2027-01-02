@@ -312,8 +312,7 @@ pub fn EvalSearchObject.fingerprint(o: EvalSearchObject) -> str {
         pair_buf.clear()
         pair_buf.push_str(pkey)
         pair_buf.push_str(e.identity)
-        identities.push(pair_buf.into_str_lossy())
-        pair_buf = std.bytes.Bytes.with_capacity(128u64)
+        identities.push(std.text.from_utf8_lossy(pair_buf.view_of()))
     }
     identities.sort_by(cmp_str_bytes)
     let total_bytes: u64 = 0u64

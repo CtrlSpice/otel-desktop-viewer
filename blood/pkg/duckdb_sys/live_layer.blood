@@ -477,6 +477,11 @@ pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
     fn append_f64_list(app: Appender, vals: [f64]) fails { DbError } { raw_append_f64_list(app.raw, vals)? }
     fn append_str_list(app: Appender, vals: [str]) fails { DbError } { raw_append_str_list(app.raw, vals)? }
     fn append_blob_list(app: Appender, vals: [Vec<u8>]) fails { DbError } { raw_append_blob_list(app.raw, vals)? }
+    fn append_opt_bool_list(app: Appender, vals: [Option<bool>]) fails { DbError } { raw_append_opt_bool_list(app.raw, vals)? }
+    fn append_opt_u64_list(app: Appender, vals: [Option<u64>]) fails { DbError } { raw_append_opt_u64_list(app.raw, vals)? }
+    fn append_opt_f64_list(app: Appender, vals: [Option<f64>]) fails { DbError } { raw_append_opt_f64_list(app.raw, vals)? }
+    fn append_opt_str_list(app: Appender, vals: [Option<str>]) fails { DbError } { raw_append_opt_str_list(app.raw, vals)? }
+    fn append_opt_blob_list(app: Appender, vals: [Option<Vec<u8>>]) fails { DbError } { raw_append_opt_blob_list(app.raw, vals)? }
 
     fn appender_flush(app: Appender) fails { DbError } {
         if RawDuckDb.appender_flush(app.raw) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_appender_flush failed") }
