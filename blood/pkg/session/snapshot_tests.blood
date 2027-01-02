@@ -1,0 +1,190 @@
+namespace session
+
+test "Catalog security: managed_delete_database and managed_list_databases reject symlinked sessions_dir" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-symlink-dir")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let real_dir = tmp.join("real-sessions")?
+        let link_dir = tmp.join("symlink-sessions")?
+
+        let coord = Coordinator.open_managed(real_dir, ddl)?
+        defer Coordinator.close(move coord)
+
+        let _ = coord.managed_create_database(real_dir, "victim")?
+        let _ = coord.managed_open_database(real_dir, "current.duckdb")?
+        std.sys.Fs.symlink(real_dir, link_dir)?
+
+        assert try { coord.managed_list_databases(link_dir)? } is .Err(.UnsafePath { .. })
+        assert try { coord.managed_delete_database(link_dir, "victim.duckdb")? } is .Err(.UnsafePath { .. })
+        assert std.sys.Fs.exists(std.path.join(real_dir, "victim.duckdb"))?
+    }
+}
+
+test "SnapshotLease.finish surfaces reopen errors and stays race-free against concurrent Coordinator.close" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-snap-lease")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        {
+            let db_path = tmp.join("race.duckdb")?
+            let coord = Coordinator.open_pinned(db_path, ddl)?
+            defer Coordinator.release(move coord)
+            let lease = coord.acquire_snapshot_lease()?
+            assert coord.phase() is .Switching
+
+            let close_ch = std.sync.Channel.new<Coordinator>(1u64)
+            defer std.sync.Channel.close_drain(move close_ch) { move c_left => Coordinator.release(move c_left) }
+            match close_ch.try_send(Coordinator.share(coord)) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Coordinator.release(move item)
+                .Err(.Closed { item }) => Coordinator.release(move item)
+            }
+            let ready_ch = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release(move ready_ch)
+            let finish_res: Result<(), Error> = scope {
+                let closer = fork {
+                    if try { close_ch.recv()? } is .Ok(c_close) {
+                        let _ = ready_ch.try_send(())
+                        Coordinator.close(move c_close)
+                    }
+                }
+                let _ = try { ready_ch.recv()? }
+                let r = try { SnapshotLease.finish(move lease)? }
+                std.tasks.Task.join_ok(move closer)
+                r
+            }
+            assert finish_res is .Ok(_)
+            assert coord.phase() is .Closed
+        }
+
+        {
+            let db_path = tmp.join("corrupt.duckdb")?
+            let coord = Coordinator.open_pinned(db_path, ddl)?
+            defer Coordinator.release(move coord)
+            let lease = coord.acquire_snapshot_lease()?
+            let corrupt_res: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.remove(db_path)?
+                std.sys.Fs.create_dir(db_path)?
+            }
+            let res = try { SnapshotLease.finish(move lease)? }
+            corrupt_res?
+            assert res is .Err(.Storage { .. })
+            assert coord.phase() is .Closed
+        }
+    }
+}
+
+test "WriteLease.commit_unredacted_* streams traces, logs, and metrics in 1 pass and bumps CommitGen" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let coord = Coordinator.open_pinned(":memory:", ddl)?
+        defer Coordinator.close(move coord)
+        let policy = make_policy()?
+
+        let tid = ids.TraceId.from_parts(0x11u64, 0x22u64)?
+        let sid = ids.SpanId.from_u64(0x33u64)?
+        let sp = redaction.RawSpanBuilder.new("stream-op")
+        sp.set_trace_id(.Some(tid))
+        sp.set_span_id(.Some(sid))
+        sp.set_times(ids.TimestampNs.from_u64(1_791_360_000_000_000_000u64), ids.TimestampNs.from_u64(1_791_360_000_050_000_000u64))
+        let ss = redaction.RawScopeSpansBuilder.new(redaction.RawScope.empty(), "")
+        ss.push_span(sp.build())
+        let rs = redaction.RawResourceSpansBuilder.new(redaction.RawResource.empty(), "")
+        rs.push_scope_spans(ss.build())
+        let tb = redaction.TraceBatchBuilder.new()
+        tb.push_resource_spans(rs.build())
+
+        let wl1 = coord.acquire_write_lease()?
+        let (r1, g1) = wl1.commit_unredacted_traces(policy, tb.build())?
+        assert r1.accepted == 1u64
+        assert g1.value() == 1u64
+
+        let lr = redaction.RawLogRecordBuilder.new()
+        lr.set_time(ids.TimestampNs.from_u64(1_791_360_000_100_000_000u64))
+        lr.set_body(redaction.RawValue.str_val("stream-log"))
+        let sl = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty(), "")
+        sl.push_log_record(lr.build())
+        let rl = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty(), "")
+        rl.push_scope_logs(sl.build())
+        let lb = redaction.LogBatchBuilder.new()
+        lb.push_resource_logs(rl.build())
+
+        let wl2 = coord.acquire_write_lease()?
+        let (r2, g2) = wl2.commit_unredacted_logs(policy, lb.build())?
+        assert r2.accepted == 1u64
+        assert g2.value() == 2u64
+
+        let dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1_791_360_000_200_000_000u64), .Double(3.5))
+        let m = redaction.RawMetricBuilder.new("stream.gauge", "", "1").build_gauge([dp.build()])
+        let sm = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.empty(), "")
+        sm.push_metric(move m)
+        let rm = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.empty(), "")
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+
+        let wl3 = coord.acquire_write_lease()?
+        let (r3, g3) = wl3.commit_unredacted_metrics(policy, mb.build())?
+        assert r3.accepted == 1u64
+        assert g3.value() == 3u64
+
+        let rl_read = coord.acquire_read_lease()?
+        defer ReadLease.release(move rl_read)
+        let counts = rl_read.table_counts()?
+        assert counts.spans == 1u64 && counts.logs == 1u64 && counts.metric_points == 1u64
+    }
+}
+
+test "switch_managed_locked rejects same-DB open and create with SwitchingEpoch while SnapshotLease holds Switching" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-switch-lease-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("sessions")?
+
+        let coord = Coordinator.open_managed(sessions_dir, ddl)?
+        let peer = Coordinator.share(coord)
+        defer Coordinator.release(move peer)
+
+        {
+            defer Coordinator.close(move coord)
+            let sel_path = std.path.join(std.path.join(sessions_dir, "settings"), "active-database")
+            assert std.sys.Fs.exists(sel_path)?
+            std.sys.Fs.remove(sel_path)?
+            assert !(std.sys.Fs.exists(sel_path)?)
+
+            let lease = coord.acquire_snapshot_lease()?
+            let want_epoch = lease.epoch_id()
+            let phase_ok = coord.phase() is .Switching
+            let open_res = try coord.managed_open_database(sessions_dir, "current.duckdb")
+            let sel_after_open = try std.sys.Fs.exists(sel_path)
+            let create_res = try coord.managed_create_database(sessions_dir, "second")
+            SnapshotLease.finish(move lease)?
+
+            assert phase_ok
+            // Same-DB fast path must NOT write active-database while SnapshotLease holds Switching.
+            assert match open_res {
+                .Err(.SwitchingEpoch { epoch_id }) => epoch_id == want_epoch
+                _ => false
+            }
+            assert sel_after_open is .Ok(false)
+            // Managed create is also fenced with SwitchingEpoch.
+            assert match create_res {
+                .Err(.SwitchingEpoch { epoch_id }) => epoch_id == want_epoch
+                _ => false
+            }
+            assert coord.phase() is .Running
+
+            // After lease finishes, same-DB open succeeds and persists active-database.
+            let list = coord.managed_open_database(sessions_dir, "current.duckdb")?
+            assert list.active == "current.duckdb"
+            assert std.sys.Fs.exists(sel_path)?
+        }
+
+        // After coordinator closes, managed open/create fail with Closed.
+        assert (try peer.managed_open_database(sessions_dir, "current.duckdb")) is .Err(.Closed)
+        assert (try peer.managed_create_database(sessions_dir, "third")) is .Err(.Closed)
+    }
+}

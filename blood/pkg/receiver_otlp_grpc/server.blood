@@ -127,11 +127,7 @@ priv fn next_gen(cur: u32) -> u32 {
 }
 
 priv fn signal_name(kind: ingest.SignalKind) -> str {
-    match kind {
-        .Traces => "traces"
-        .Logs => "logs"
-        .Metrics => "metrics"
-    }
+    kind.as_str().to_owned()
 }
 
 priv fn build_h2_config(config: ServerConfig) -> http.H2Config {
@@ -281,6 +277,9 @@ priv fn decode_otlp_proto(
             }
             let (batch, rej) = receiver_otlp_http.DecodedMetrics.into_parts(move decoded_metrics)
             (.Metrics(move batch), rej)
+        }
+        .Profiles | .Evals => {
+            fail GrpcError.unimplemented("signal export method not enabled")
         }
     }
     let decode_ns = std.perf.now_ns() - t_dec
@@ -523,17 +522,17 @@ priv struct ConnProto {
     priv state: ConnState = .Open
 }
 
-priv struct ConnEntry {
-    priv fd: i32
+priv linear struct ConnEntry {
+    priv fd: std.os.Fd
     priv interest: std.sys.Interest
     priv rx: std.bytes.Bytes
     priv rx_at: u64 = 0
     priv proto: ConnProto
 }
 
-priv struct Reactor {
+priv linear struct Reactor {
     priv poll: std.sys.Poller
-    priv slots: Vec<Option<ConnEntry>> = []
+    priv slots: Vec<Option<ConnEntry>> = Vec.new_linear<Option<ConnEntry>>()
     priv gens: Vec<u32> = []
     priv free_slots: Vec<u64> = []
     priv open_conns: u64 = 0
@@ -797,10 +796,8 @@ priv enum IoStep {
     Failed
 }
 
-priv fn fd_recv_nonblocking(raw_fd: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw_fd)
-    defer { let _ = std.os.into_raw(move f) }
-    let res = try { std.sys.Net.recv_upto(f, mut dst, max_bytes)? }
+priv fn fd_recv_nonblocking(fd: std.os.Fd, mut dst: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
+    let res = try { std.sys.Net.recv_upto(fd, mut dst, max_bytes)? }
     match res {
         .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
         .Err(e) => {
@@ -813,10 +810,8 @@ priv fn fd_recv_nonblocking(raw_fd: i32, mut dst: std.bytes.Bytes, max_bytes: u6
     }
 }
 
-priv fn fd_send_nonblocking(raw_fd: i32, src: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw_fd)
-    defer { let _ = std.os.into_raw(move f) }
-    let res = try { std.sys.Net.send_from(f, src, from)? }
+priv fn fd_send_nonblocking(fd: std.os.Fd, src: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let res = try { std.sys.Net.send_from(fd, src, from)? }
     match res {
         .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
         .Err(e) => {
@@ -886,14 +881,6 @@ priv fn desired_interest(c: ConnEntry, r: Reactor) -> std.sys.Interest {
     }
 }
 
-priv fn poll_deregister_quiet(mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
-    let ok = try {
-        std.sys.Poll.deregister(mut poll, fd)?
-        true
-    }
-    ok is .Ok(true)
-}
-
 priv fn poll_deregister_fd_quiet(mut poll: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
     let ok = try {
         std.sys.Poll.deregister_fd(mut poll, fd)?
@@ -926,15 +913,15 @@ priv fn sync_conn_interest(
         return
     }
     if want == std.sys.Interest.empty() {
-        let _dereg = poll_deregister_quiet(mut r.poll, c.fd)
+        let _dereg = poll_deregister_fd_quiet(mut r.poll, c.fd.borrow())
         c.interest = want
         return
     }
     let tok = slot_token(slot, gen)
     let res = if c.interest == std.sys.Interest.empty() {
-        try { std.sys.Poll.register(mut r.poll, c.fd, tok, want)? }
+        try { std.sys.Poll.register_fd(mut r.poll, c.fd.borrow(), tok, want)? }
     } else {
-        try { std.sys.Poll.modify(mut r.poll, c.fd, tok, want)? }
+        try { std.sys.Poll.modify_fd(mut r.poll, c.fd.borrow(), tok, want)? }
     }
     if res is .Ok(_) {
         c.interest = want
@@ -1359,10 +1346,10 @@ priv fn process_conn_rx(
 
 priv fn alloc_slot(mut r: Reactor) -> u64 {
     if !r.free_slots.is_empty() {
-        r.free_slots.pop() catch { std.NotFound { .. } => r.slots.len() }
+        r.free_slots.pop() catch { std.NotFound { .. } => r.slots.len_linear() }
     } else {
-        let s = r.slots.len()
-        r.slots.push(.None)
+        let s = r.slots.len_linear()
+        r.slots.push_linear(.None)
         r.gens.push(1)
         s
     }
@@ -1372,17 +1359,41 @@ priv fn take_slot(mut r: Reactor, slot: u64) -> Option<ConnEntry> {
     std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .None)
 }
 
+priv fn put_slot(mut r: Reactor, slot: u64, move c: ConnEntry) needs { std.sys.Net, std.sys.Poll } {
+    let prev = std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .Some(move c))
+    if move prev is .Some(old) {
+        close_entry(mut r, slot, move old)
+    }
+}
+
+priv fn close_reactor(move r: Reactor) needs { std.sys.Net, std.sys.Poll } {
+    let Reactor { poll, slots, .. } = move r
+    slots.drain_with { move entry_opt =>
+        if move entry_opt is .Some(c) {
+            let ConnEntry { fd, interest, rx, rx_at: _, proto } = move c
+            if interest != std.sys.Interest.empty() {
+                let _dereg = poll_deregister_fd_quiet(mut poll, fd.borrow())
+            }
+            rx.zeroize()
+            proto.tx.zeroize()
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    let _closed = poll_close_quiet(mut poll)
+}
+
 priv fn close_entry(
     mut r: Reactor,
     slot: u64,
     move c: ConnEntry,
 ) needs { std.sys.Net, std.sys.Poll } {
     clear_conn_rx_buffers(mut c, mut r.global_rx_bytes)
-    if c.interest != std.sys.Interest.empty() {
-        let _dereg = poll_deregister_quiet(mut r.poll, c.fd)
+    let ConnEntry { fd, interest, rx: _, rx_at: _, proto } = move c
+    if interest != std.sys.Interest.empty() {
+        let _dereg = poll_deregister_fd_quiet(mut r.poll, fd.borrow())
     }
-    c.proto.tx.zeroize()
-    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    proto.tx.zeroize()
+    std.sys.Net.close_quiet(move fd)
     r.gens[slot] = next_gen(r.gens[slot])
     r.free_slots.push(slot)
     if r.open_conns > 0 {
@@ -1427,7 +1438,7 @@ priv fn finish_slot(
     if force_close || should_close_conn(c, draining) {
         close_entry(mut r, slot, move c)
     } else {
-        r.slots[slot] = .Some(move c)
+        put_slot(mut r, slot, move c)
     }
 }
 
@@ -1439,7 +1450,7 @@ priv fn resume_backpressured_conns(
         return
     }
     r.rx_backpressured = false
-    for slot in 0..r.slots.len() {
+    for slot in 0..r.slots.len_linear() {
         let .Some(c) = take_slot(mut r, slot) else {
             continue
         }
@@ -1454,11 +1465,10 @@ priv fn prepare_accepted_conn(
     gen: u32,
     now_ns: u64,
 ) -> ConnEntry needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let raw_fd = std.os.into_raw(move fd)
     let tx = std.bytes.Bytes.new()
     let h2 = http.H2Conn.open_with_key(http.H2Role.Server, r.h2_cfg, r.sip_key, mut tx)
     let entry = ConnEntry {
-        fd: raw_fd
+        fd: move fd
         interest: std.sys.Interest.empty()
         rx: std.bytes.Bytes.new()
         proto: ConnProto {
@@ -1469,9 +1479,10 @@ priv fn prepare_accepted_conn(
         }
     }
     errdefer {
-        entry.rx.zeroize()
-        entry.proto.tx.zeroize()
-        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+        let ConnEntry { fd: err_fd, rx, proto, .. } = move entry
+        rx.zeroize()
+        proto.tx.zeroize()
+        std.sys.Net.close_quiet(move err_fd)
     }
     flush_conn_tx(mut entry, now_ns)
     if entry.proto.state is .Dead {
@@ -1479,7 +1490,7 @@ priv fn prepare_accepted_conn(
     }
     let init_interest = desired_interest(entry, r)
     if init_interest != std.sys.Interest.empty() {
-        std.sys.Poll.register(mut r.poll, raw_fd, slot_token(slot, gen), init_interest)?
+        std.sys.Poll.register_fd(mut r.poll, entry.fd.borrow(), slot_token(slot, gen), init_interest)?
     } else if entry.proto.state is .Open
         && entry.proto.total_rx_bytes() < r.conn_buf_cap
         && r.global_rx_bytes >= r.total_rx_cap {
@@ -1507,7 +1518,7 @@ priv fn accept_connections(
                 let prep = try { prepare_accepted_conn(mut r, move fd, slot, gen, now_ns)? }
                 match move prep {
                     .Ok(entry) => {
-                        r.slots[slot] = .Some(move entry)
+                        put_slot(mut r, slot, move entry)
                         r.open_conns += 1
                     }
                     .Err(_) => {
@@ -1549,7 +1560,7 @@ priv fn drain_completions(
             .Err(_) => break
         }
         let slot = comp.conn_slot
-        if slot >= r.slots.len() || r.gens[slot] != comp.conn_gen {
+        if slot >= r.slots.len_linear() || r.gens[slot] != comp.conn_gen {
             continue
         }
         let .Some(c) = take_slot(mut r, slot) else {
@@ -1584,8 +1595,8 @@ priv fn drain_unparsed_rx_all(
     now_ns: u64,
 ) -> bool needs { ingest.TelemetrySink, std.sys.Net, std.sys.Poll } {
     let any_remaining = false
-    for slot in 0..r.slots.len() {
-        let needs_parse = match r.slots[slot] {
+    for slot in 0..r.slots.len_linear() {
+        let needs_parse = match r.slots.view_linear()[slot] {
             .None => false
             .Some(c) => c.has_unparsed_rx()
         }
@@ -1659,7 +1670,7 @@ priv fn sweep_deadlines(
     let read_ns = ms_to_ns(r.config.read_progress_ms)
     let read_body_ns = ms_to_ns(r.config.read_body_ms)
     let write_ns = ms_to_ns(r.config.write_ms)
-    for slot in 0..r.slots.len() {
+    for slot in 0..r.slots.len_linear() {
         let .Some(c) = take_slot(mut r, slot) else {
             continue
         }
@@ -1691,7 +1702,7 @@ priv fn begin_drain_all(
     mut r: Reactor,
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
-    for slot in 0..r.slots.len() {
+    for slot in 0..r.slots.len_linear() {
         let .Some(c) = take_slot(mut r, slot) else {
             continue
         }
@@ -1711,7 +1722,7 @@ priv fn handle_conn_event(
 ) needs { ingest.TelemetrySink, std.sys.Net, std.sys.Poll } {
     let slot = slot_of_token(ev.token.raw)
     let gen = gen_of_token(ev.token.raw)
-    if slot >= r.slots.len() || r.gens[slot] != gen {
+    if slot >= r.slots.len_linear() || r.gens[slot] != gen {
         return
     }
     let .Some(c) = take_slot(mut r, slot) else {
@@ -1858,7 +1869,7 @@ pub fn serve(
         sip_key: sip_key
         config: config.clone()
     }
-    defer { let _closed = poll_close_quiet(mut r.poll) }
+    defer close_reactor(move r)
 
     let waker = r.poll.waker(std.sys.WAKE_TOKEN)?
     defer std.sys.Waker.release(move waker)
@@ -1960,10 +1971,8 @@ pub fn serve(
         if listener_registered {
             let _dereg = poll_deregister_fd_quiet(mut r.poll, listener.borrow())
         }
-        for slot in 0..r.slots.len() {
-            if r.slots[slot] is .Some { .. } {
-                close_slot(mut r, slot)
-            }
+        for slot in 0..r.slots.len_linear() {
+            close_slot(mut r, slot)
         }
 
         // Close both channels so workers exit cleanly and never block on late completion sends.

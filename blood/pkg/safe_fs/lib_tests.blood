@@ -1,0 +1,400 @@
+namespace safe_fs
+
+test "SafeFs.Memory enforces 0700/0600, atomic replace, bounded read, symlink and special refusal" {
+    let mem = std.sync.Shared.new_mutex(MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+
+    provide { std.os.Libc, SafeFs.Memory(mem) } {
+        write_atomic_private("/vault/sub/config.yaml", std.bytes.of_str("mode: strict").view_of())?
+        let got = read_regular_bounded("/vault/sub/config.yaml", 64u64)?
+        assert got == std.bytes.of_str("mode: strict")
+
+        // Atomic overwrite replaces previous contents cleanly.
+        write_atomic_private("/vault/sub/config.yaml", std.bytes.of_str("mode: updated").view_of())?
+        let got2 = read_regular_bounded("/vault/sub/config.yaml", 64u64)?
+        assert got2 == std.bytes.of_str("mode: updated")
+
+        // Oversized read fails TooLarge.
+        assert match try read_regular_bounded("/vault/sub/config.yaml", 4u64) {
+            .Err(.TooLarge { limit: 4u64, .. }) => true
+            _ => false
+        }
+
+        // Verify 0700 dir and 0600 file modes recorded.
+        let dir_mode = std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/vault/sub") }
+        let file_mode = std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/vault/sub/config.yaml") }
+        assert dir_mode == .Some(DIR_MODE_PRIVATE)
+        assert file_mode == .Some(FILE_MODE_PRIVATE)
+
+        // Symlink and FIFO/device special entries are refused.
+        std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_symlink("/vault/sub/link.yaml", "/etc/passwd")
+            let _ = try fs.plant_special("/vault/sub/pipe.fifo", "fifo")
+        }
+        assert match try read_regular_bounded("/vault/sub/link.yaml", 1024u64) {
+            .Err(.SymlinkRefused { .. }) => true
+            _ => false
+        }
+        assert match try read_regular_bounded("/vault/sub/pipe.fifo", 1024u64) {
+            .Err(.NotRegularFile { .. }) => true
+            _ => false
+        }
+
+        // Path traversal leaf names are rejected.
+        let d = SafeFs.open_dir("/vault/sub")?
+        defer SafeFs.close_dir(move d)
+        assert match try SafeFs.read_file_bounded(d, "../secret", 64u64) {
+            .Err(.InvalidPath { .. }) => true
+            _ => false
+        }
+        SafeFs.remove_file(d, "config.yaml")?
+        assert match try SafeFs.read_file_bounded(d, "config.yaml", 64u64) {
+            .Err(.NotFound { .. }) => true
+            _ => false
+        }
+
+        // open_dir preserves pre-existing permissive mode; ensure_dir tightens it to 0700.
+        std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_dir("/vault/perm", 493u32)
+        }
+        let pd = SafeFs.open_dir("/vault/perm")?
+        SafeFs.close_dir(move pd)
+        let after_open = std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/vault/perm") }
+        assert after_open == .Some(493u32)
+        let ed = SafeFs.ensure_dir("/vault/perm/")?
+        SafeFs.close_dir(move ed)
+        let after_ensure = std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/vault/perm") }
+        assert after_ensure == .Some(DIR_MODE_PRIVATE)
+    }
+}
+
+test "SafeFs.Live enforces 0700 dir, 0600 atomic write, O_NOFOLLOW symlink and device refusal" {
+    provide { std.sys.Host, std.os.Libc, SafeFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-safe-fs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root_path = tmp.join("nested/private")?
+        let file_path = "${root_path}/policy.yaml"
+        write_atomic_private(file_path, std.bytes.of_str("rules: []").view_of())?
+
+        // Verify directory has exact 0700 and file has exact 0600 permissions.
+        let dir_st = std.sys.Fs.lstat(root_path)?
+        assert (dir_st.mode & 0x0fffu16) == 448u16
+        let file_st = std.sys.Fs.lstat(file_path)?
+        assert (file_st.mode & 0x0fffu16) == 384u16
+
+        let body = read_regular_bounded(file_path, 64u64)?
+        assert body == std.bytes.of_str("rules: []")
+
+        // Bounded read rejects oversized files.
+        assert match try read_regular_bounded(file_path, 4u64) {
+            .Err(.TooLarge { limit: 4u64, .. }) => true
+            _ => false
+        }
+
+        // Symlink inside directory is refused by O_NOFOLLOW.
+        let dir = SafeFs.open_dir(root_path)?
+        defer SafeFs.close_dir(move dir)
+        let sym_path = "${root_path}/evil_link"
+        std.os.symlink(file_path, sym_path)?
+        assert match try SafeFs.read_file_bounded(dir, "evil_link", 64u64) {
+            .Err(.SymlinkRefused { .. }) => true
+            _ => false
+        }
+
+        // Symlink to a directory is refused by open_subdir / open_dir.
+        let dir_link = "${root_path}/dir_link"
+        std.os.symlink(root_path, dir_link)?
+        let dir_link_refused = match try SafeFs.open_subdir(dir, "dir_link") {
+            .Ok(sub) => {
+                SafeFs.close_dir(move sub)
+                false
+            }
+            .Err(.SymlinkRefused { .. }) => true
+            .Err(_) => false
+        }
+        assert dir_link_refused
+
+        // Reading a character device (/dev/null) is refused as NotRegularFile.
+        assert match try read_regular_bounded("/dev/null", 64u64) {
+            .Err(.NotRegularFile { .. }) => true
+            _ => false
+        }
+
+        // Atomic write over a symlink replaces the symlink without following it.
+        SafeFs.write_file_atomic(dir, "evil_link", std.bytes.of_str("safe").view_of())?
+        let replaced = SafeFs.read_file_bounded(dir, "evil_link", 64u64)?
+        assert replaced == std.bytes.of_str("safe")
+        // Original target remains intact.
+        let orig = SafeFs.read_file_bounded(dir, "policy.yaml", 64u64)?
+        assert orig == std.bytes.of_str("rules: []")
+    }
+}
+
+test "SafeFs.Live rejects trailing-slash symlinks, FIFOs, enforces 0700 on existing dirs, and never leaks fds across layers" {
+    provide { std.sys.Host, std.os.Libc, SafeFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-safe-fs-r2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root_path = tmp.join("private_root")?
+        let root_dir = SafeFs.ensure_dir(root_path)?
+        defer SafeFs.close_dir(move root_dir)
+        SafeFs.write_file_atomic(root_dir, "secret.txt", std.bytes.of_str("ok").view_of())?
+
+        // Trailing slashes on a real directory still succeed.
+        let slash_open = SafeFs.open_dir("${root_path}/")?
+        SafeFs.close_dir(move slash_open)
+        let slash_ensure = SafeFs.ensure_dir("${root_path}///")?
+        SafeFs.close_dir(move slash_ensure)
+
+        // Trailing-slash directory symlinks must be refused by open_dir, ensure_dir, and ancestor walk.
+        let dir_link = "${root_path}/dir_link"
+        std.os.symlink(root_path, dir_link)?
+        let open_slash_refused = match try SafeFs.open_dir("${dir_link}/") {
+            .Ok(d) => {
+                SafeFs.close_dir(move d)
+                false
+            }
+            .Err(.SymlinkRefused { .. }) => true
+            .Err(_) => false
+        }
+        assert open_slash_refused
+
+        let open_multi_slash_refused = match try SafeFs.open_dir("${dir_link}///") {
+            .Ok(d) => {
+                SafeFs.close_dir(move d)
+                false
+            }
+            .Err(.SymlinkRefused { .. }) => true
+            .Err(_) => false
+        }
+        assert open_multi_slash_refused
+
+        let ensure_slash_refused = match try SafeFs.ensure_dir("${dir_link}/") {
+            .Ok(d) => {
+                SafeFs.close_dir(move d)
+                false
+            }
+            .Err(.SymlinkRefused { .. }) => true
+            .Err(_) => false
+        }
+        assert ensure_slash_refused
+
+        let ancestor_symlink_refused = match try SafeFs.ensure_dir("${dir_link}//missing_child/") {
+            .Ok(d) => {
+                SafeFs.close_dir(move d)
+                false
+            }
+            .Err(.SymlinkRefused { .. }) => true
+            .Err(_) => false
+        }
+        assert ancestor_symlink_refused
+
+        assert match try read_regular_bounded("${dir_link}//secret.txt", 64u64) {
+            .Err(.SymlinkRefused { .. }) => true
+            _ => false
+        }
+
+        // Trailing-slash symlink to a regular file is also refused as SymlinkRefused (not NotDirectory).
+        let file_link = "${root_path}/file_link"
+        std.os.symlink("${root_path}/secret.txt", file_link)?
+        let file_link_slash_refused = match try SafeFs.open_dir("${file_link}/") {
+            .Ok(d) => {
+                SafeFs.close_dir(move d)
+                false
+            }
+            .Err(.SymlinkRefused { .. }) => true
+            .Err(_) => false
+        }
+        assert file_link_slash_refused
+
+        // Named FIFO is rejected immediately without blocking as NotRegularFile.
+        let fifo_path = "${root_path}/pipe.fifo"
+        let mkfifo_cmd = std.sys.command("mkfifo")
+        mkfifo_cmd.args.push(fifo_path.clone())
+        let _ = std.sys.Process.run(mkfifo_cmd)?
+        assert match try SafeFs.read_file_bounded(root_dir, "pipe.fifo", 64u64) {
+            .Err(.NotRegularFile { .. }) => true
+            _ => false
+        }
+        assert match try read_regular_bounded(fifo_path, 64u64) {
+            .Err(.NotRegularFile { .. }) => true
+            _ => false
+        }
+
+        // Existing 0755 directory: open_dir preserves 0755, ensure_dir tightens it to 0700 (matching ensure_subdir).
+        let existing_dir = tmp.join("existing_0755")?
+        std.sys.Fs.create_dir(existing_dir)?
+        {
+            let raw_open = std.os.DirFd.open_dir_nofollow(existing_dir)?
+            defer std.os.DirFd.close_quiet(move raw_open)
+            std.os.fchmod(raw_open.raw_fd(), 493u32)?
+        }
+        assert (std.sys.Fs.lstat(existing_dir)?.mode & 0x0fffu16) == 493u16
+
+        let opened = SafeFs.open_dir(existing_dir)?
+        SafeFs.close_dir(move opened)
+        assert (std.sys.Fs.lstat(existing_dir)?.mode & 0x0fffu16) == 493u16
+
+        let ensured = SafeFs.ensure_dir("${existing_dir}/")?
+        SafeFs.close_dir(move ensured)
+        assert (std.sys.Fs.lstat(existing_dir)?.mode & 0x0fffu16) == 448u16
+
+        // Existing 0755 subdirectory: open_subdir preserves 0755, ensure_subdir tightens it to 0700.
+        let existing_sub = "${root_path}/sub_0755"
+        std.sys.Fs.create_dir(existing_sub)?
+        {
+            let raw_sub = std.os.DirFd.open_dir_nofollow(existing_sub)?
+            defer std.os.DirFd.close_quiet(move raw_sub)
+            std.os.fchmod(raw_sub.raw_fd(), 493u32)?
+        }
+        assert (std.sys.Fs.lstat(existing_sub)?.mode & 0x0fffu16) == 493u16
+
+        let sub_opened = SafeFs.open_subdir(root_dir, "sub_0755")?
+        SafeFs.close_dir(move sub_opened)
+        assert (std.sys.Fs.lstat(existing_sub)?.mode & 0x0fffu16) == 493u16
+
+        let sub_ensured = SafeFs.ensure_subdir(root_dir, "sub_0755")?
+        SafeFs.close_dir(move sub_ensured)
+        assert (std.sys.Fs.lstat(existing_sub)?.mode & 0x0fffu16) == 448u16
+
+        // Cross-layer SafeFs.Memory.close_dir actually closes an OS DirFd instead of leaking it.
+        let live_dir = SafeFs.open_dir(root_path)?
+        let live_raw_fd: i32 = match live_dir.repr {
+            .Os(d) => d.raw_fd()
+            .Mem(_) => -1i32
+        }
+        assert live_raw_fd >= 0i32
+        let mem = std.sync.Shared.new_mutex(MemSafeFs.new())
+        defer std.sync.Shared.release_mutex(move mem)
+        provide { std.os.Libc, SafeFs.Memory(mem) } {
+            SafeFs.close_dir(move live_dir)
+        }
+        assert match try std.os.fchmod(live_raw_fd, DIR_MODE_PRIVATE) {
+            .Err(e) => e.code == std.os.EBADF
+            .Ok(_) => false
+        }
+    }
+}
+
+test "SafeFs stat_dir, stat_entry, copy_file_atomic, create_private_dir_or_open, and root/cwd safety" {
+    // 1. In-memory stat_dir, stat_entry, copy_file_atomic, UID preservation, and root/cwd safety.
+    let mem = std.sync.Shared.new_mutex(MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+    provide { std.os.Libc, SafeFs.Memory(mem) } {
+        std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_dir(".", 0o755u32)
+            let _ = try fs.plant_dir("/", 0o755u32)
+            let _ = try fs.plant_dir_owned("/src", 0o700u32, .Some(501u32))
+            let _ = try fs.plant_dir_owned("/foreign", 0o755u32, .Some(999u32))
+            let _ = try fs.plant_dir("/dst", 0o755u32)
+            let _ = try fs.plant_symlink("/src/link.db", "/etc/passwd")
+        }
+
+        // ensure_dir leaves "." / "./." / "/" / "/." untouched.
+        for p in [".", "./.", "/", "/."] {
+            let md = SafeFs.ensure_dir(p)?
+            SafeFs.close_dir(move md)
+        }
+        assert std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode(".") } == .Some(0o755u32)
+        assert std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/") } == .Some(0o755u32)
+
+        // create_private_dir_or_open preserves existing 0755 & UID untouched; creates missing dirs at 0700.
+        {
+            let fd_keep = SafeFs.create_private_dir_or_open("/foreign")?
+            defer SafeFs.close_dir(move fd_keep)
+            let keep_meta = SafeFs.stat_dir(fd_keep)?
+            assert keep_meta.mode == 0o755u32 && keep_meta.uid == .Some(999u32)
+        }
+        {
+            let fd_new = SafeFs.create_private_dir_or_open("/fresh/nested")?
+            defer SafeFs.close_dir(move fd_new)
+            let new_meta = SafeFs.stat_dir(fd_new)?
+            assert new_meta.mode == DIR_MODE_PRIVATE
+        }
+        // ensure_dir tightens mode to 0700 while preserving planted foreign UID.
+        {
+            let fd_tight = SafeFs.ensure_dir("/foreign")?
+            defer SafeFs.close_dir(move fd_tight)
+            let tight_meta = SafeFs.stat_dir(fd_tight)?
+            assert tight_meta.mode == DIR_MODE_PRIVATE && tight_meta.uid == .Some(999u32)
+        }
+
+        let sd = SafeFs.open_dir("/src")?
+        defer SafeFs.close_dir(move sd)
+        let dd = SafeFs.open_dir("/dst")?
+        defer SafeFs.close_dir(move dd)
+
+        let sm = SafeFs.stat_dir(sd)?
+        assert sm.mode == 0o700u32 && sm.uid == .Some(501u32)
+        let dm = SafeFs.stat_dir(dd)?
+        assert dm.mode == 0o755u32
+
+        SafeFs.write_file_atomic(sd, "active.duckdb", std.bytes.of_str("payload-bytes").view_of())?
+        let em = SafeFs.stat_entry(sd, "active.duckdb")?
+        assert em is .Some(EntryMeta { kind: .File, size: 13u64, .. })
+        assert (SafeFs.stat_entry(sd, "missing.duckdb")?) is .None
+        assert (SafeFs.stat_entry(sd, "link.db")?) is .Some(EntryMeta { kind: .Symlink, .. })
+
+        // Symlink source refused; regular copy succeeds and preserves dst dir mode 0755.
+        assert (try SafeFs.copy_file_atomic(sd, "link.db", dd, "out.duckdb", false)) is .Err(.SymlinkRefused { .. })
+        let copied = SafeFs.copy_file_atomic(sd, "active.duckdb", dd, "out.duckdb", false)?
+        assert copied == 13u64
+        assert (SafeFs.stat_dir(dd)?).mode == 0o755u32
+        assert (try SafeFs.copy_file_atomic(sd, "active.duckdb", dd, "out.duckdb", false)) is .Err(.AlreadyExists { .. })
+        let copied2 = SafeFs.copy_file_atomic(sd, "active.duckdb", dd, "out.duckdb", true)?
+        assert copied2 == 13u64
+        assert SafeFs.read_file_bounded(dd, "out.duckdb", 64u64)? == std.bytes.of_str("payload-bytes")
+    }
+
+    // 2. Live stat_dir, stat_entry, copy_file_atomic, create_private_dir_or_open, and normalized root/cwd safety.
+    provide { std.sys.Host, std.os.Libc, SafeFs.Live } {
+        let dot_mode_before = std.sys.Fs.lstat(".")?.mode & 0x0fffu16
+        for p in [".", "./", "./.", "./sub/.."] {
+            let d = SafeFs.ensure_dir(p)?
+            SafeFs.close_dir(move d)
+        }
+        assert (std.sys.Fs.lstat(".")?.mode & 0x0fffu16) == dot_mode_before
+
+        for p in ["/", "/.", "/.."] {
+            let r = SafeFs.ensure_dir(p)?
+            SafeFs.close_dir(move r)
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("blood-safe-fs-copy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out_dir_path = tmp.join("export_0755")?
+        std.sys.Fs.create_dir_mode(out_dir_path, 0o755u32)?
+
+        // create_private_dir_or_open leaves existing 0755 dir untouched and creates missing nested dirs at 0700.
+        {
+            let keep_dir = SafeFs.create_private_dir_or_open(out_dir_path)?
+            defer SafeFs.close_dir(move keep_dir)
+            assert (SafeFs.stat_dir(keep_dir)?).mode == 0o755u32
+        }
+        assert (std.sys.Fs.lstat(out_dir_path)?.mode & 0o777u16) == 0o755u16
+
+        let fresh_nested = tmp.join("priv_a/priv_b")?
+        {
+            let created_dir = SafeFs.create_private_dir_or_open(fresh_nested)?
+            defer SafeFs.close_dir(move created_dir)
+            assert (SafeFs.stat_dir(created_dir)?).mode == DIR_MODE_PRIVATE
+        }
+        assert (std.sys.Fs.lstat(tmp.join("priv_a")?)?.mode & 0o777u16) == 0o700u16
+        assert (std.sys.Fs.lstat(fresh_nested)?.mode & 0o777u16) == 0o700u16
+
+        let src_dir = SafeFs.open_dir(tmp.path())?
+        defer SafeFs.close_dir(move src_dir)
+        let dst_dir = SafeFs.open_dir(out_dir_path)?
+        defer SafeFs.close_dir(move dst_dir)
+
+        SafeFs.write_file_atomic(src_dir, "src.duckdb", std.bytes.of_str("duckdb-snapshot").view_of())?
+        let n = SafeFs.copy_file_atomic(src_dir, "src.duckdb", dst_dir, "snap.duckdb", false)?
+        assert n == 15u64
+        assert (SafeFs.stat_dir(dst_dir)?).mode == 0o755u32
+        assert (SafeFs.stat_entry(dst_dir, "snap.duckdb")?) is .Some(EntryMeta { kind: .File, mode: 0o600u32, size: 15u64, .. })
+        assert (try SafeFs.copy_file_atomic(src_dir, "src.duckdb", dst_dir, "snap.duckdb", false)) is .Err(.AlreadyExists { .. })
+        let n2 = SafeFs.copy_file_atomic(src_dir, "src.duckdb", dst_dir, "snap.duckdb", true)?
+        assert n2 == 15u64
+    }
+}

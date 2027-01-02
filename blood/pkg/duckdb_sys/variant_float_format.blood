@@ -1,0 +1,408 @@
+namespace duckdb_sys
+
+// ============================================================================
+// Float formatting helpers matching Go strconv / encoding/json / pcommon
+// ============================================================================
+
+priv fn is_nan_bits(bits: u64) -> bool {
+    (bits & ABS_BITS_MASK) > POS_INF_BITS
+}
+
+priv fn parse_positive_decimal_float(s: str) -> (str, i64) {
+    let b: [u8] = s
+    let i: u64 = 0
+    let digits: str = ""
+    let dot_seen: bool = false
+    let frac_digits: i64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == 'e' || c == 'E' {
+            i += 1
+            break
+        }
+        if c == '.' {
+            dot_seen = true
+        } else if c >= '0' && c <= '9' {
+            digits.push_byte(c)
+            if dot_seen {
+                frac_digits += 1
+            }
+        }
+        i += 1
+    }
+    let raw_exp: i64 = 0
+    if i < b.len {
+        let exp_neg: bool = false
+        if b[i] == '-' {
+            exp_neg = true
+            i += 1
+        } else if b[i] == '+' {
+            i += 1
+        }
+        while i < b.len {
+            let c: u8 = b[i]
+            if c >= '0' && c <= '9' {
+                raw_exp = raw_exp * 10 + (c - '0').to_i64()
+            }
+            i += 1
+        }
+        if exp_neg {
+            raw_exp = 0 - raw_exp
+        }
+    }
+    let db: [u8] = digits
+    let first: u64 = 0
+    while first < db.len && db[first] == '0' {
+        first += 1
+    }
+    if first == db.len {
+        return ("0", 0)
+    }
+    let last: u64 = db.len
+    while last > first && db[last - 1] == '0' {
+        last -= 1
+    }
+    let sig: str = ""
+    sig.push(digits[first..last])
+    let trailing_zeros: i64 = (db.len - last).to_i64()
+    let exp10: i64 = raw_exp - frac_digits + trailing_zeros + (sig.len() - 1).to_i64()
+    (move sig, exp10)
+}
+
+priv fn push_scientific_digits(mut out: str, sig: str, exp10: i64, pad_two_digits: bool) {
+    let sb: [u8] = sig
+    out.push(sig[0..1])
+    if sb.len > 1 {
+        out.push(".")
+        out.push(sig[1..sb.len])
+    }
+    out.push("e")
+    let abs_exp: i64 = if exp10 < 0 {
+        out.push("-")
+        0 - exp10
+    } else {
+        out.push("+")
+        exp10
+    }
+    if pad_two_digits && abs_exp < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, abs_exp)
+}
+
+priv fn push_fixed_digits(mut out: str, sig: str, exp10: i64) {
+    let sb: [u8] = sig
+    if exp10 < 0 {
+        out.push("0.")
+        let zeros: i64 = 0 - exp10 - 1
+        for _ in 0..zeros {
+            out.push("0")
+        }
+        out.push(sig)
+    } else {
+        let int_digits: u64 = exp10.to_u64() + 1
+        if int_digits >= sb.len {
+            out.push(sig)
+            let zeros: u64 = int_digits - sb.len
+            for _ in 0..zeros {
+                out.push("0")
+            }
+        } else {
+            out.push(sig[0..int_digits])
+            out.push(".")
+            out.push(sig[int_digits..sb.len])
+        }
+    }
+}
+
+// Matches Go strconv.FormatFloat(x, 'g', -1, 64) (used by otel_go_float_text and otel_token_mask).
+pub fn format_go_float_g(x: f64) -> str {
+    let out: str = ""
+    push_go_float_g(mut out, x)
+    out
+}
+
+priv fn push_go_float_g(mut out: str, x: f64) {
+    let bits: u64 = std.f64.to_bits(x)
+    if is_nan_bits(bits) {
+        out.push("NaN")
+        return
+    }
+    if bits == POS_INF_BITS {
+        out.push("+Inf")
+        return
+    }
+    if bits == NEG_INF_BITS {
+        out.push("-Inf")
+        return
+    }
+    if bits == NEG_ZERO_BITS {
+        out.push("-0")
+        return
+    }
+    if bits == 0u64 {
+        out.push("0")
+        return
+    }
+    let abs_x: f64 = if (bits & NEG_ZERO_BITS) != 0u64 {
+        out.push("-")
+        std.f64.from_bits(bits & ABS_BITS_MASK)
+    } else {
+        x
+    }
+    let raw: str = ""
+    std.text.push_f64_shortest(mut raw, abs_x)
+    let (sig, exp10): (str, i64) = parse_positive_decimal_float(raw)
+    if exp10 < -4 || exp10 >= 6 {
+        push_scientific_digits(mut out, sig, exp10, true)
+    } else {
+        push_fixed_digits(mut out, sig, exp10)
+    }
+}
+
+// Matches Go encoding/json.Marshal(float64) for finite values (pads positive single-digit exp, strips negative).
+priv fn push_go_json_finite_float(mut out: str, x: f64) {
+    let bits: u64 = std.f64.to_bits(x)
+    if bits == NEG_ZERO_BITS {
+        out.push("-0")
+        return
+    }
+    if bits == 0u64 {
+        out.push("0")
+        return
+    }
+    let abs_x: f64 = if (bits & NEG_ZERO_BITS) != 0u64 {
+        out.push("-")
+        std.f64.from_bits(bits & ABS_BITS_MASK)
+    } else {
+        x
+    }
+    let raw: str = ""
+    std.text.push_f64_shortest(mut raw, abs_x)
+    let (sig, exp10): (str, i64) = parse_positive_decimal_float(raw)
+    if abs_x < 1e-6 || abs_x >= 1e21 {
+        let pad_two: bool = exp10 >= 0 || exp10 <= -10
+        push_scientific_digits(mut out, sig, exp10, pad_two)
+    } else {
+        push_fixed_digits(mut out, sig, exp10)
+    }
+}
+
+// Matches Go pcommon.Value.AsString() float64AsString.
+priv fn push_go_as_string_float(mut out: str, x: f64) {
+    let bits: u64 = std.f64.to_bits(x)
+    if is_nan_bits(bits) {
+        out.push("NaN")
+        return
+    }
+    if bits == POS_INF_BITS {
+        out.push("Infinity")
+        return
+    }
+    if bits == NEG_INF_BITS {
+        out.push("-Infinity")
+        return
+    }
+    push_go_json_finite_float(mut out, x)
+}
+
+// Matches Go sqlfunctions/variant_home_text.go and metricLabelNumber (no leading zero on e-0x or e+0x).
+priv fn push_es6_float(mut out: str, x: f64, quote_nonfinite: bool) {
+    let bits: u64 = std.f64.to_bits(x)
+    if is_nan_bits(bits) {
+        if quote_nonfinite { out.push("\"NaN\"") } else { out.push("NaN") }
+        return
+    }
+    if bits == POS_INF_BITS {
+        if quote_nonfinite { out.push("\"Infinity\"") } else { out.push("Infinity") }
+        return
+    }
+    if bits == NEG_INF_BITS {
+        if quote_nonfinite { out.push("\"-Infinity\"") } else { out.push("-Infinity") }
+        return
+    }
+    if bits == NEG_ZERO_BITS {
+        out.push("-0")
+        return
+    }
+    if bits == 0u64 {
+        out.push("0")
+        return
+    }
+    let abs_x: f64 = if (bits & NEG_ZERO_BITS) != 0u64 {
+        out.push("-")
+        std.f64.from_bits(bits & ABS_BITS_MASK)
+    } else {
+        x
+    }
+    let raw: str = ""
+    std.text.push_f64_shortest(mut raw, abs_x)
+    let (sig, exp10): (str, i64) = parse_positive_decimal_float(raw)
+    if abs_x < 1e-6 || abs_x >= 1e21 {
+        push_scientific_digits(mut out, sig, exp10, false)
+    } else {
+        push_fixed_digits(mut out, sig, exp10)
+    }
+}
+
+// ============================================================================
+// String quoting & byte comparison helpers
+// ============================================================================
+
+priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..min_len {
+        if ab[i] < bb[i] {
+            return std.Ordering.Less
+        }
+        if ab[i] > bb[i] {
+            return std.Ordering.Greater
+        }
+    }
+    if ab.len < bb.len {
+        std.Ordering.Less
+    } else if ab.len > bb.len {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 {
+        return true
+    }
+    if needle.len > haystack.len {
+        return false
+    }
+    let limit: u64 = haystack.len - needle.len
+    let first: u8 = needle[0]
+    let i: u64 = 0u64
+    while i <= limit {
+        if haystack[i] == first {
+            let matched: bool = for j in 1..needle.len {
+                if haystack[i + j] != needle[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Matches Go json.Encoder (SetEscapeHTML(false)): escapes controls, quotes, \, \u2028, \u2029.
+priv fn push_go_json_str_no_html(mut out: str, s: str) {
+    out.push("\"")
+    let b: [u8] = s
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == '"' || c == '\\' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if c == '"' {
+                out.push("\\\"")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == 8u8 {
+                out.push("\\b")
+            } else if c == 12u8 {
+                out.push("\\f")
+            } else if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, c.to_u64(), 4)
+            }
+            i += 1
+            start = i
+            continue
+        }
+        if c == 0xe2u8 && i + 2 < b.len && b[i + 1] == 0x80u8 && (b[i + 2] == 0xa8u8 || b[i + 2] == 0xa9u8) {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b[i + 2] == 0xa8u8 {
+                out.push("\\u2028")
+            } else {
+                out.push("\\u2029")
+            }
+            i += 3
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start < b.len {
+        out.push(s[start..b.len])
+    }
+    out.push("\"")
+}
+
+// Matches HomeCopyQuote & quoteMetricLabel: escapes ", \, \b, \f, \n, \r, \t, and <0x20 lowercase \u00xx.
+priv fn push_js_copy_quote(mut out: str, s: str) {
+    out.push("\"")
+    let b: [u8] = s
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == '"' || c == '\\' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if c == '"' {
+                out.push("\\\"")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == 8u8 {
+                out.push("\\b")
+            } else if c == 12u8 {
+                out.push("\\f")
+            } else if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, c.to_u64(), 4)
+            }
+            i += 1
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start < b.len {
+        out.push(s[start..b.len])
+    }
+    out.push("\"")
+}

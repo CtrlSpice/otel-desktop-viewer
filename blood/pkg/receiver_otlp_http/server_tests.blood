@@ -255,6 +255,22 @@ priv layer FakeSink(h: FakeSinkHandle): ingest.TelemetrySink {
         })?
     }
 
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with<FakeSinkState, redaction.Policy>(h.inner, |st: FakeSinkState| -> redaction.Policy {
+            st.policy.clone()
+        })
+        let red = policy.redact_profiles(move batch)
+        make_fake_report(red.records_len(), 0u64)
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with<FakeSinkState, redaction.Policy>(h.inner, |st: FakeSinkState| -> redaction.Policy {
+            st.policy.clone()
+        })
+        let red = policy.redact_evals(move batch)
+        make_fake_report(red.records_len(), 0u64)
+    }
+
     fn record_rejection(sample: ingest.RejectionSample) {
         std.sync.Shared.with<FakeSinkState, ()>(h.inner, |st: FakeSinkState| {
             st.rejections.with(|mut ring: ingest.RejectionRing| {
@@ -466,12 +482,21 @@ test "POST small JSON fixtures plain and gzip deliver exact batch counts to Tele
             let traces_gz = std.compress.gzip.compress(traces_raw.view_of())
             let logs_gz = std.compress.gzip.compress(logs_raw.view_of())
             let metrics_gz = std.compress.gzip.compress(metrics_raw.view_of())
+            let traces_def = std.compress.deflate.deflate_zlib(traces_raw.view_of())
+            let logs_zs = std.compress.zstd.compress(logs_raw.view_of())
 
             assert http.call_req(
                 http.TestReq.post("/v1/traces")
                     .header("Content-Type", "application/json")
                     .header("Content-Encoding", " GZIP ")
                     .body_bytes(traces_gz.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
+                http.TestReq.post("/v1/traces")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "deflate")
+                    .body_bytes(traces_def.view_of()),
                 http_cfg,
             ).status == 200u16
             assert http.call_req(
@@ -482,6 +507,13 @@ test "POST small JSON fixtures plain and gzip deliver exact batch counts to Tele
                 http_cfg,
             ).status == 200u16
             assert http.call_req(
+                http.TestReq.post("/v1/logs")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "zstd")
+                    .body_bytes(logs_zs.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
                 http.TestReq.post("/v1/metrics")
                     .header("Content-Type", "application/json")
                     .header("Content-Encoding", "gzip")
@@ -489,11 +521,11 @@ test "POST small JSON fixtures plain and gzip deliver exact batch counts to Tele
                 http_cfg,
             ).status == 200u16
         }
-        assert sink.traces_calls() == 2u64
-        assert sink.logs_calls() == 2u64
+        assert sink.traces_calls() == 3u64
+        assert sink.logs_calls() == 3u64
         assert sink.metrics_calls() == 2u64
-        assert sink.spans_seen() == 96u64
-        assert sink.logs_seen() == 80u64
+        assert sink.spans_seen() == 144u64
+        assert sink.logs_seen() == 120u64
         assert sink.points_seen() == 192u64
     }
 }

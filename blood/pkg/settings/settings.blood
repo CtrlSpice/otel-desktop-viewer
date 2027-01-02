@@ -1,0 +1,200 @@
+namespace settings
+
+/// Typed failure covering both validation errors (`InvalidSettings`) and
+/// on-disk persistence/security errors (`SettingsFile`), matching Go's
+/// `ErrInvalidSettings` and `ErrSettingsFile` distinction.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidSettings { message: str }
+    SettingsFile { message: str }
+    OversizedSettingsFile { max_bytes: u64 }
+}
+
+pub fn Error.is_invalid_settings(e: Error) -> bool {
+    match e {
+        .InvalidSettings { .. } | .OversizedSettingsFile { .. } => true
+        .SettingsFile { .. } => false
+    }
+}
+
+pub fn Error.is_settings_file(e: Error) -> bool {
+    match e {
+        .SettingsFile { .. } | .OversizedSettingsFile { .. } => true
+        .InvalidSettings { .. } => false
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidSettings { message } => "invalid settings: ${message}"
+        .SettingsFile { message } => "settings file error: ${message}"
+        .OversizedSettingsFile { max_bytes } => "settings file error: invalid settings: settings file exceeds ${max_bytes} bytes"
+    }
+}
+
+/// Identifies where an active setting value originated.
+@derive(Copy, Eq, Hash, Show)
+pub enum Source {
+    Default
+    File
+    Flag
+}
+
+pub fn Source.as_str(s: Source) -> str {
+    match s {
+        .Default => "default"
+        .File => "file"
+        .Flag => "flag"
+    }
+}
+
+pub fn Source.parse(raw: str) -> Option<Source> {
+    if raw == "default" {
+        .Some(.Default)
+    } else if raw == "file" {
+        .Some(.File)
+    } else if raw == "flag" {
+        .Some(.Flag)
+    } else {
+        .None
+    }
+}
+
+/// Pure host-memory capability seam so default `dbMaxMemory` sizing stays
+/// deterministic in tests and live on macOS/Linux at the host edge.
+pub shareable service HostMemory {
+    fn total_ram_bytes() -> Option<u64>
+}
+
+pub layer HostMemory.Fixed(total_bytes: Option<u64>): HostMemory {
+    fn total_ram_bytes() -> Option<u64> {
+        total_bytes
+    }
+}
+
+/// Resolved concrete startup and redaction settings used by the viewer.
+@derive(Eq, Show)
+pub struct Values {
+    pub host: str
+    pub http_port: i32
+    pub grpc_port: i32
+    pub db_max_size: str
+    pub db_max_memory: str
+    pub self_telemetry_endpoint: str
+    pub blocked_key_patterns: Vec<str>
+    pub blocked_values: Vec<str>
+}
+
+/// Optional saved overrides stored in `settings.json`.
+/// `.None` fields inherit the built-in default or active CLI flag.
+@derive(Eq, Show)
+pub struct FileValues {
+    pub host: Option<str> = .None
+    pub http_port: Option<i32> = .None
+    pub grpc_port: Option<i32> = .None
+    pub db_max_size: Option<str> = .None
+    pub db_max_memory: Option<str> = .None
+    pub self_telemetry_endpoint: Option<str> = .None
+    pub blocked_key_patterns: Option<Vec<str>> = .None
+    pub blocked_values: Option<Vec<str>> = .None
+}
+
+pub fn FileValues.empty() -> FileValues {
+    FileValues {}
+}
+
+/// Optional CLI flag overrides supplied on process launch.
+@derive(Eq, Show)
+pub struct Overrides {
+    pub host: Option<str> = .None
+    pub http_port: Option<i32> = .None
+    pub grpc_port: Option<i32> = .None
+    pub db_max_size: Option<str> = .None
+    pub db_max_memory: Option<str> = .None
+    pub self_telemetry_endpoint: Option<str> = .None
+    pub blocked_key_patterns: Option<Vec<str>> = .None
+    pub blocked_values: Option<Vec<str>> = .None
+}
+
+pub fn Overrides.empty() -> Overrides {
+    Overrides {}
+}
+
+/// Active source (`default`, `file`, or `flag`) recorded for each setting.
+@derive(Copy, Eq, Show)
+pub struct Sources {
+    pub host: Source
+    pub http_port: Source
+    pub grpc_port: Source
+    pub db_max_size: Source
+    pub db_max_memory: Source
+    pub self_telemetry_endpoint: Source
+    pub blocked_key_patterns: Source
+    pub blocked_values: Source
+}
+
+/// Sealed validated resolution result pairing effective startup settings with
+/// normalized saved overrides, defaults, and sources.
+/// Private fields prevent external callers from forging unvalidated settings.
+@derive(Eq, Show)
+pub struct Resolved {
+    priv effective: Values
+    priv saved: FileValues
+    priv defaults: Values
+    priv sources: Sources
+}
+
+pub fn Resolved.effective(r: Resolved) -> Values { r.effective.clone() }
+pub fn Resolved.saved(r: Resolved) -> FileValues { r.saved.clone() }
+pub fn Resolved.defaults(r: Resolved) -> Values { r.defaults.clone() }
+pub fn Resolved.sources(r: Resolved) -> Sources { r.sources }
+
+/// API and CLI snapshot representation matching Go `settings.Snapshot`.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub effective: Values
+    pub saved: FileValues
+    pub defaults: Values
+    pub sources: Sources
+    pub restart_required: bool
+    pub restart_required_fields: Vec<str>
+}
+
+pub fn default_sources() -> Sources {
+    Sources {
+        host: .Default
+        http_port: .Default
+        grpc_port: .Default
+        db_max_size: .Default
+        db_max_memory: .Default
+        self_telemetry_endpoint: .Default
+        blocked_key_patterns: .Default
+        blocked_values: .Default
+    }
+}
+
+/// Returns built-in startup defaults sized for `total_ram_bytes` (`0` = unknown -> `2GB`).
+pub fn defaults_for_ram(total_ram_bytes: u64) -> Values {
+    Values {
+        host: "localhost"
+        http_port: 4318i32
+        grpc_port: 4317i32
+        db_max_size: DEFAULT_DB_MAX_SIZE
+        db_max_memory: default_db_max_memory_for_ram(total_ram_bytes)
+        self_telemetry_endpoint: ""
+        blocked_key_patterns: []
+        blocked_values: []
+    }
+}
+
+pub fn default_db_max_memory_bytes() -> i64 needs { HostMemory } {
+    default_db_max_memory_bytes_for_ram(HostMemory.total_ram_bytes() ?? 0u64)
+}
+
+pub fn default_db_max_memory() -> str needs { HostMemory } {
+    default_db_max_memory_for_ram(HostMemory.total_ram_bytes() ?? 0u64)
+}
+
+pub fn defaults() -> Values needs { HostMemory } {
+    defaults_for_ram(HostMemory.total_ram_bytes() ?? 0u64)
+}

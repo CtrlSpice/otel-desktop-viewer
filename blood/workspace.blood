@@ -1,16 +1,21 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
         "pkg/duckdb_sys"
         "pkg/ids"
+        "pkg/decompress"
+        "pkg/safe_fs"
         "pkg/hostguard"
         "pkg/signals"
         "pkg/self_telemetry"
         "pkg/metrics_math"
         "pkg/redaction"
+        "pkg/settings"
+        "pkg/settings_fs"
         "pkg/variant"
         "pkg/searchindex"
         "pkg/ingest"
+        "pkg/sample_telemetry"
         "pkg/store"
         "pkg/session"
         "pkg/query"
@@ -18,14 +23,16 @@ Workspace {
         "pkg/coalescer"
         "pkg/receiver_otlp_http"
         "pkg/receiver_otlp_grpc"
+        "pkg/otlp_file_io"
         "pkg/read_state"
         "pkg/query_ast"
         "pkg/shell_state"
         "app/otel_blood_ingest"
+        "app/otel_blood_oracle_harness"
+        "app/store_bench"
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

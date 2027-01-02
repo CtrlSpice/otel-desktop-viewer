@@ -1,0 +1,354 @@
+namespace session
+
+// ============================================================================
+// Coalescer Queued-Write Accounting & Virtual Switch Hooks (for conformance)
+// ============================================================================
+
+/// Registers one queued writer commit for the current `session.Epoch`.
+/// Fails with `SwitchingEpoch` once a switch begins draining so new writes never enter the departing epoch.
+pub fn Coordinator.enqueue_write(c: Coordinator) -> Epoch fails { Error } {
+    let res: Result<Epoch, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => {
+                if !st.store_attached {
+                    Result.Err(Error.Closed)
+                } else {
+                    st.queued_writes += 1u64
+                    Result.Ok(st.epoch.clone())
+                }
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(e) => e
+        .Err(err) => fail err
+    }
+}
+
+/// Completes one previously enqueued writer commit, bumping `CommitGen` if `committed` is true
+/// and waking any switch waiting on queued writes to drain.
+pub fn Coordinator.complete_queued_write(c: Coordinator, committed: bool) -> CommitGen {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.queued_writes > 0u64 {
+            st.queued_writes -= 1u64
+        }
+        if committed {
+            st.commit_gen = commit_gen_next(st.commit_gen)
+            let eid = st.epoch.id()
+            let g = st.commit_gen
+            notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+        }
+        if coord_is_drained(st) {
+            wake_all_drain_waiters(mut st)
+        }
+        st.commit_gen
+    }
+}
+
+priv fn coord_begin_switch_drain(c: Coordinator) fails { Error } {
+    let res: Result<(), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.mode is .Pinned {
+            Result.Err(Error.PinnedMode { operation: "open_database" })
+        } else {
+            match st.phase {
+                .Running => {
+                    st.phase = CoordPhase.DrainingSwitch
+                    let eid = st.epoch.id()
+                    notify_subscribers(mut st, Event.DrainStarted { epoch_id: eid })
+                    Result.Ok(())
+                }
+                .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+                .Closed => Result.Err(Error.Closed)
+            }
+        }
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn coord_complete_conformance_switch(
+    c: Coordinator
+    target_name: str
+    target_valid: bool
+) -> Epoch fails { Error } {
+    let res: Result<Epoch, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .DrainingSwitch => {
+                if !coord_is_drained(st) {
+                    Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+                } else if !target_valid {
+                    st.phase = CoordPhase.Running
+                    wake_all_drain_waiters(mut st)
+                    Result.Ok(st.epoch.clone())
+                } else {
+                    let prev_id = st.epoch.id()
+                    let next_epoch = epoch_advance(st.epoch, target_name)
+                    let next_ingest = st.ingest_epoch.next()
+                    let next_gen = commit_gen_next(st.commit_gen)
+                    st.active_path = target_name.clone()
+                    st.epoch = next_epoch.clone()
+                    st.ingest_epoch = next_ingest
+                    st.commit_gen = next_gen
+                    st.rejection_ring.reset_for_epoch(next_ingest)
+                    st.phase = CoordPhase.Running
+                    notify_subscribers(
+                        mut st
+                        Event.EpochSwitched {
+                            prev_epoch_id: prev_id
+                            next_epoch: next_epoch.clone()
+                            commit_gen: next_gen
+                        }
+                    )
+                    wake_all_drain_waiters(mut st)
+                    Result.Ok(next_epoch)
+                }
+            }
+            .Closed => Result.Err(Error.Closed)
+            _ => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+        }
+    }
+    match res {
+        .Ok(ep) => ep
+        .Err(e) => fail e
+    }
+}
+
+/// Shared delete phase/mode/active-DB guard used by both production `delete_managed_locked`
+/// and formal conformance checks. Returns `(active_name, active_path)` when deletion is allowed.
+priv fn coord_check_managed_delete_guard(
+    c: Coordinator
+    target_name: str
+) -> (str, str) fails { Error } {
+    let res: Result<(str, str), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.mode is .Pinned {
+            Result.Err(Error.PinnedMode { operation: "delete_database" })
+        } else if st.phase is .Closed {
+            Result.Err(Error.Closed)
+        } else if !(st.phase is .Running) {
+            Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+        } else if st.epoch.db_name() == target_name || eq_ignore_ascii_case(st.epoch.db_name(), target_name) {
+            Result.Err(Error.ActiveDatabaseDelete { name: target_name.clone() })
+        } else {
+            Result.Ok((st.epoch.db_name(), st.active_path.clone()))
+        }
+    }
+    match res {
+        .Ok(pair) => pair
+        .Err(e) => fail e
+    }
+}
+
+priv fn coord_check_can_delete(
+    c: Coordinator
+    target_name: str
+) fails { Error } {
+    let _ = coord_check_managed_delete_guard(c, target_name)?
+}
+
+priv fn coord_close_conformance(c: Coordinator) fails { Error } {
+    let res: Result<(), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => {
+                if !coord_is_drained(st) {
+                    Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+                } else {
+                    st.phase = CoordPhase.Closed
+                    st.store_attached = false
+                    let final_id = st.epoch.id()
+                    notify_subscribers(mut st, Event.Closed { final_epoch_id: final_id })
+                    wake_all_drain_waiters(mut st)
+                    Result.Ok(())
+                }
+            }
+            .Closed => Result.Err(Error.Closed)
+            _ => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+        }
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}
+
+// ============================================================================
+// Retention Enforcement and Explicit Signal Clears (advancing CommitGen)
+// ============================================================================
+
+/// Runs bounded 3-round `quantile_disc` retention on the active store, pinned to the starting
+/// `session.Epoch`, advancing `CommitGen` after each mutating round and allowing readers to
+/// interleave between rounds.
+pub fn Coordinator.enforce_retention(
+    c: Coordinator
+    max_bytes: u64
+) -> store.RetentionReport needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let (before, start_epoch_id) = {
+        let lease = c.acquire_read_lease()?
+        let ep_id = lease.epoch().id()
+        let sz = try { lease.size_bytes()? }
+        ReadLease.release(move lease)
+        match sz {
+            .Ok(v) => (v, ep_id)
+            .Err(e) => fail e
+        }
+    }
+    if max_bytes == 0u64 {
+        return store.RetentionReport {
+            rounds_run: 0u64
+            pruned_spans: false
+            pruned_logs: false
+            pruned_datapoints: false
+            did_mutate: false
+            size_before_bytes: before
+            size_after_bytes: before
+        }
+    }
+
+    let rounds_run: u64 = 0u64
+    let pruned_spans = false
+    let pruned_logs = false
+    let pruned_datapoints = false
+    let did_mutate = false
+
+    for _ in 0u64..store.MAX_PRUNE_ROUNDS {
+        let round_res: Result<store.RetentionRoundReport, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+            match st.phase {
+                .Running => {
+                    if st.epoch.id() != start_epoch_id {
+                        Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+                    } else {
+                        match st.active_store {
+                            .Some(s) => match try { s.enforce_retention_round(max_bytes)? } {
+                                .Ok(rep) => {
+                                    if rep.did_mutate {
+                                        st.commit_gen = commit_gen_next(st.commit_gen)
+                                        let eid = st.epoch.id()
+                                        let g = st.commit_gen
+                                        notify_subscribers(
+                                            mut st
+                                            Event.RetentionPruned { epoch_id: eid, commit_gen: g, rounds_run: 1u64 }
+                                        )
+                                    }
+                                    Result.Ok(rep)
+                                }
+                                .Err(e) => Result.Err(Error.Storage { message: e.message })
+                            }
+                            .None => Result.Err(Error.Closed)
+                        }
+                    }
+                }
+                .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+                .Closed => Result.Err(Error.Closed)
+            }
+        }
+        let rep = match round_res {
+            .Ok(r) => r
+            .Err(e) => fail e
+        }
+        if rep.did_mutate {
+            rounds_run += 1u64
+            did_mutate = true
+            pruned_spans = pruned_spans || rep.pruned_spans
+            pruned_logs = pruned_logs || rep.pruned_logs
+            pruned_datapoints = pruned_datapoints || rep.pruned_datapoints
+        }
+        if rep.fits {
+            break
+        }
+    }
+
+    let after = {
+        let lease = c.acquire_read_lease()?
+        let end_epoch_id = lease.epoch().id()
+        if end_epoch_id != start_epoch_id {
+            ReadLease.release(move lease)
+            fail Error.SwitchingEpoch { epoch_id: end_epoch_id }
+        }
+        let sz = try { lease.size_bytes()? }
+        ReadLease.release(move lease)
+        match sz {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    store.RetentionReport {
+        rounds_run: rounds_run
+        pruned_spans: pruned_spans
+        pruned_logs: pruned_logs
+        pruned_datapoints: pruned_datapoints
+        did_mutate: did_mutate
+        size_before_bytes: before
+        size_after_bytes: after
+    }
+}
+
+priv fn run_signal_clear(
+    c: Coordinator
+    signal_label: str
+    kind: u8
+) -> (store.ClearReport, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<(store.ClearReport, CommitGen), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => {
+                match st.active_store {
+                    .Some(s) => {
+                        let cleared = match kind {
+                            0u8 => try { s.clear_traces()? }
+                            1u8 => try { s.clear_logs()? }
+                            2u8 => try { s.clear_metrics()? }
+                            3u8 => try { s.clear_evals()? }
+                            _ => try { s.clear_all()? }
+                        }
+                        match cleared {
+                            .Ok(rep) => {
+                                st.commit_gen = commit_gen_next(st.commit_gen)
+                                let eid = st.epoch.id()
+                                let g = st.commit_gen
+                                notify_subscribers(
+                                    mut st
+                                    Event.SignalCleared {
+                                        epoch_id: eid
+                                        commit_gen: g
+                                        signal: signal_label.clone()
+                                    }
+                                )
+                                Result.Ok((rep, g))
+                            }
+                            .Err(e) => Result.Err(Error.Storage { message: e.message })
+                        }
+                    }
+                    .None => Result.Err(Error.Closed)
+                }
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn Coordinator.clear_traces(c: Coordinator) -> (store.ClearReport, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    run_signal_clear(c, "traces", 0u8)?
+}
+
+pub fn Coordinator.clear_logs(c: Coordinator) -> (store.ClearReport, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    run_signal_clear(c, "logs", 1u8)?
+}
+
+pub fn Coordinator.clear_metrics(c: Coordinator) -> (store.ClearReport, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    run_signal_clear(c, "metrics", 2u8)?
+}
+
+pub fn Coordinator.clear_evals(c: Coordinator) -> (store.ClearReport, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    run_signal_clear(c, "evals", 3u8)?
+}
+
+pub fn Coordinator.clear_all(c: Coordinator) -> (store.ClearReport, CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    run_signal_clear(c, "all", 4u8)?
+}

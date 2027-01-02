@@ -1,0 +1,189 @@
+namespace settings_fs
+
+priv fn settings_file_err(msg: str) -> settings.Error {
+    settings.Error.SettingsFile { message: msg.clone() }
+}
+
+priv fn map_safe_fs_err(action: str, path: str, e: safe_fs.Error) -> settings.Error {
+    settings_file_err("${action} ${path}: ${e}")
+}
+
+/// Verifies a pinned `SafeDir` has strict owner-only permissions (`mode & 0o077 == 0`)
+/// and matches `expected_uid` when supplied.
+priv fn verify_private_dir_meta(
+    dir: safe_fs.SafeDir
+    dir_path: str
+    expected_uid: Option<u32>
+) needs { safe_fs.SafeFs } fails { settings.Error } {
+    let meta = safe_fs.SafeFs.stat_dir(dir) catch {
+        e => fail map_safe_fs_err("inspect settings directory", dir_path, e)
+    }
+    if (meta.mode & 0o077u32) != 0u32 {
+        fail settings_file_err("expected a private app data directory at ${dir_path}")
+    }
+    if expected_uid is .Some(euid) {
+        if meta.uid is .Some(owner) && owner != euid {
+            fail settings_file_err("expected app data directory ${dir_path} to be owned by current user")
+        }
+    }
+}
+
+/// Opens an existing private directory without altering permissions, returning `.None` if
+/// `allow_missing` is true and the directory does not exist yet.
+priv fn open_verified_private_dir(
+    dir_path: str
+    expected_uid: Option<u32>
+    allow_missing: bool
+) -> Option<safe_fs.SafeDir> needs { safe_fs.SafeFs } fails { settings.Error } {
+    let d = match try safe_fs.SafeFs.open_dir(dir_path) {
+        .Ok(h) => move h
+        .Err(safe_fs.Error.NotFound { .. }) => {
+            if allow_missing {
+                return .None
+            }
+            fail settings_file_err("expected a private app data directory at ${dir_path}")
+        }
+        .Err(e) => fail map_safe_fs_err("expected a private app data directory at", dir_path, e)
+    }
+    errdefer safe_fs.SafeFs.close_dir(move d)
+    verify_private_dir_meta(d, dir_path, expected_uid)?
+    .Some(move d)
+}
+
+/// Opens an existing private directory or atomically creates missing directories at `0700`
+/// without `fchmod`-clobbering any pre-existing or racing directory, then verifies owner-only
+/// mode and expected UID on the pinned handle.
+priv fn open_or_create_private_dir(
+    dir_path: str
+    expected_uid: Option<u32>
+) -> safe_fs.SafeDir needs { safe_fs.SafeFs } fails { settings.Error } {
+    let dir = safe_fs.SafeFs.create_private_dir_or_open(dir_path) catch {
+        e => fail map_safe_fs_err("create private directory", dir_path, e)
+    }
+    errdefer safe_fs.SafeFs.close_dir(move dir)
+    verify_private_dir_meta(dir, dir_path, expected_uid)?
+    move dir
+}
+
+priv fn read_private_file_via_safe_fs(
+    dir_path: str
+    filename: str
+    max_bytes: u64
+    expected_uid: Option<u32>
+) -> Option<Vec<u8>> needs { safe_fs.SafeFs } fails { settings.Error } {
+    safe_fs.validate_leaf_name(filename) catch {
+        e => fail map_safe_fs_err("invalid settings filename", filename, e)
+    }
+    let .Some(dir) = open_verified_private_dir(dir_path, expected_uid, true)? else {
+        return .None
+    }
+    defer safe_fs.SafeFs.close_dir(move dir)
+
+    let bytes = safe_fs.SafeFs.read_file_bounded(dir, filename, max_bytes) catch {
+        safe_fs.Error.NotFound { .. } => return .None
+        e => fail map_safe_fs_err("read settings file", "${dir_path}/${filename}", e)
+    }
+    .Some(move bytes)
+}
+
+priv fn write_private_file_via_safe_fs(
+    dir_path: str
+    filename: str
+    bytes: [u8]
+    expected_uid: Option<u32>
+) needs { safe_fs.SafeFs } fails { settings.Error } {
+    safe_fs.validate_leaf_name(filename) catch {
+        e => fail map_safe_fs_err("invalid settings filename", filename, e)
+    }
+    let dir = open_or_create_private_dir(dir_path, expected_uid)?
+    defer safe_fs.SafeFs.close_dir(move dir)
+
+    // Refuse overwriting a symlink, directory, or special file at the destination.
+    let existing = safe_fs.SafeFs.stat_entry(dir, filename) catch {
+        e => fail map_safe_fs_err("stat settings destination", "${dir_path}/${filename}", e)
+    }
+    if existing is .Some(meta) && !(meta.kind is .File) {
+        fail settings_file_err("settings destination ${dir_path}/${filename} is not a regular file")
+    }
+
+    safe_fs.SafeFs.write_file_atomic(dir, filename, bytes) catch {
+        e => fail map_safe_fs_err("write settings file", "${dir_path}/${filename}", e)
+    }
+}
+
+/// `settings.PrivateDirStore` layered directly on `safe_fs.SafeFs` with an explicit
+/// expected owner UID (works with both `SafeFs.Live` and `SafeFs.Memory`).
+pub layer PrivateDirStoreWithExpectedUid(expected_uid: Option<u32>): settings.PrivateDirStore needs {
+    safe_fs.SafeFs
+} {
+    fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { settings.Error } {
+        read_private_file_via_safe_fs(dir, filename, max_bytes, expected_uid)?
+    }
+
+    fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { settings.Error } {
+        write_private_file_via_safe_fs(dir, filename, bytes, expected_uid)?
+    }
+
+    fn ensure_private_dir(dir: str) fails { settings.Error } {
+        let h = open_or_create_private_dir(dir, expected_uid)?
+        safe_fs.SafeFs.close_dir(move h)
+    }
+
+    fn check_private_dir(dir: str) fails { settings.Error } {
+        let .Some(h) = open_verified_private_dir(dir, expected_uid, false)? else {
+            fail settings_file_err("expected a private app data directory at ${dir}")
+        }
+        safe_fs.SafeFs.close_dir(move h)
+    }
+}
+
+/// Live `settings.PrivateDirStore` layered on `safe_fs.SafeFs` using the process's
+/// effective UID (`geteuid(2)` on Unix).
+pub layer PrivateDirStore.Live: settings.PrivateDirStore needs { safe_fs.SafeFs } {
+    fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { settings.Error } {
+        read_private_file_via_safe_fs(dir, filename, max_bytes, std.os.current_euid())?
+    }
+
+    fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { settings.Error } {
+        write_private_file_via_safe_fs(dir, filename, bytes, std.os.current_euid())?
+    }
+
+    fn ensure_private_dir(dir: str) fails { settings.Error } {
+        let h = open_or_create_private_dir(dir, std.os.current_euid())?
+        safe_fs.SafeFs.close_dir(move h)
+    }
+
+    fn check_private_dir(dir: str) fails { settings.Error } {
+        let .Some(h) = open_verified_private_dir(dir, std.os.current_euid(), false)? else {
+            fail settings_file_err("expected a private app data directory at ${dir}")
+        }
+        safe_fs.SafeFs.close_dir(move h)
+    }
+}
+
+/// Live host-RAM probe matching Go `host_memory_darwin.go` (`hw.memsize`) and
+/// `host_memory_linux.go` (`MemTotal` from `/proc/meminfo`).
+pub layer HostMemoryLive: settings.HostMemory needs { std.sys.Fs, std.sys.Process } {
+    fn total_ram_bytes() -> Option<u64> {
+        if std.os.macos() {
+            let cmd = std.sys.command("/usr/sbin/sysctl")
+            std.sys.arg(mut cmd, "-n")
+            std.sys.arg(mut cmd, "hw.memsize")
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+            }
+            let trimmed = out.stdout.trim()
+            let bytes = std.text.parse_u64(trimmed) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            if bytes == 0u64 { .None } else { .Some(bytes) }
+        } else if std.os.linux() {
+            let text = std.sys.Fs.read_text("/proc/meminfo") catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => return .None
+            }
+            settings.parse_proc_meminfo_bytes(text)
+        } else {
+            .None
+        }
+    }
+}

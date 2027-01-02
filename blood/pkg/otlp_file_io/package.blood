@@ -1,0 +1,18 @@
+Package {
+    name: "otlp_file_io"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "decompress" }
+        Dep { name: "safe_fs", allow_ffi: true }
+        Dep { name: "redaction" }
+        Dep { name: "ingest" }
+        Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "duckdb_sys", allow_ffi: true }
+        Dep { name: "session", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "store", allow_ffi: true }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

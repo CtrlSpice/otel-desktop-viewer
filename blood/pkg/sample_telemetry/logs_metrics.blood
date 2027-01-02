@@ -1,0 +1,333 @@
+namespace sample_telemetry
+
+// ============================================================================
+// Pure Synthetic Logs Generator (4 services, 8 logs, DEBUG..ERROR + trace links)
+// ============================================================================
+
+/// Generates realistic multi-service structured logs correlated with the sample traces.
+pub fn generate_logs(config: SampleConfig) -> redaction.UnredactedLogs {
+    let t0 = config.base_time_ns
+    let seed = config.seed
+
+    let tid_ok = sample_trace_id(seed, 1u64)
+    let tid_err = sample_trace_id(seed, 2u64)
+    let tid_cat = sample_trace_id(seed, 3u64)
+
+    let s_ok_gw = sample_span_id(seed, 1u64, 1u64)
+    let s_ok_co = sample_span_id(seed, 1u64, 2u64)
+    let s_err_gw = sample_span_id(seed, 2u64, 1u64)
+    let s_err_co = sample_span_id(seed, 2u64, 2u64)
+    let s_err_pay = sample_span_id(seed, 2u64, 4u64)
+    let s_cat_inv = sample_span_id(seed, 3u64, 2u64)
+
+    let batch = redaction.LogBatchBuilder.new()
+
+    // --- api-gateway logs ---
+    {
+        let sl = redaction.RawScopeLogsBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let l1 = redaction.RawLogRecordBuilder.new()
+        l1.set_time(ts_offset(t0, 145u64 * MS_NS))
+        l1.set_observed_time(ts_offset(t0, 146u64 * MS_NS))
+        l1.set_severity(9i32, "INFO")
+        l1.set_body(redaction.RawValue.str_val("POST /api/v2/orders completed with HTTP 200"))
+        l1.set_trace_context(tid_ok, s_ok_gw)
+        let a1 = redaction.RawMapBuilder.with_capacity(2u64)
+        a1.put_int("http.response.status_code", 200i64)
+        a1.put_str("request.id", "order-ok-001")
+        l1.with_attributes(a1.into_raw())
+        sl.push_log_record(l1.build())
+
+        let l2 = redaction.RawLogRecordBuilder.new()
+        l2.set_time(ts_offset(t0, 2u64 * SEC_NS + 260u64 * MS_NS))
+        l2.set_observed_time(ts_offset(t0, 2u64 * SEC_NS + 261u64 * MS_NS))
+        l2.set_severity(13i32, "WARN")
+        l2.set_body(redaction.RawValue.str_val("POST /api/v2/orders rejected with HTTP 402"))
+        l2.set_trace_context(tid_err, s_err_gw)
+        let a2 = redaction.RawMapBuilder.with_capacity(2u64)
+        a2.put_int("http.response.status_code", 402i64)
+        a2.put_str("request.id", "order-declined-002")
+        l2.with_attributes(a2.into_raw())
+        sl.push_log_record(l2.build())
+
+        let rl = redaction.RawResourceLogsBuilder.new(
+            make_service_resource("api-gateway", "1.4.0", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rl.push_scope_logs(sl.build())
+        batch.push_resource_logs(rl.build())
+    }
+
+    // --- checkout-service logs ---
+    {
+        let sl = redaction.RawScopeLogsBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let l1 = redaction.RawLogRecordBuilder.new()
+        l1.set_time(ts_offset(t0, 134u64 * MS_NS))
+        l1.set_observed_time(ts_offset(t0, 135u64 * MS_NS))
+        l1.set_severity(9i32, "INFO")
+        let body_map = redaction.RawMapBuilder.with_capacity(3u64)
+        body_map.put_str("event", "order.confirmed")
+        body_map.put_int("items", 3i64)
+        body_map.put_int("total_cents", 4890i64)
+        l1.set_body(redaction.RawValue.map(body_map.into_raw()))
+        l1.set_trace_context(tid_ok, s_ok_co)
+        l1.set_event_name("order.confirmed")
+        sl.push_log_record(l1.build())
+
+        let l2 = redaction.RawLogRecordBuilder.new()
+        l2.set_time(ts_offset(t0, 2u64 * SEC_NS + 246u64 * MS_NS))
+        l2.set_observed_time(ts_offset(t0, 2u64 * SEC_NS + 247u64 * MS_NS))
+        l2.set_severity(17i32, "ERROR")
+        l2.set_body(redaction.RawValue.str_val("checkout aborted after payment provider decline"))
+        l2.set_trace_context(tid_err, s_err_co)
+        let a2 = redaction.RawMapBuilder.with_capacity(1u64)
+        a2.put_str("error.category", "payment_declined")
+        l2.with_attributes(a2.into_raw())
+        sl.push_log_record(l2.build())
+
+        let rl = redaction.RawResourceLogsBuilder.new(
+            make_service_resource("checkout-service", "2.1.0", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rl.push_scope_logs(sl.build())
+        batch.push_resource_logs(rl.build())
+    }
+
+    // --- payment-service logs ---
+    {
+        let sl = redaction.RawScopeLogsBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let l1 = redaction.RawLogRecordBuilder.new()
+        l1.set_time(ts_offset(t0, 2u64 * SEC_NS + 236u64 * MS_NS))
+        l1.set_observed_time(ts_offset(t0, 2u64 * SEC_NS + 237u64 * MS_NS))
+        l1.set_severity(17i32, "ERROR")
+        l1.set_body(redaction.RawValue.str_val("issuer declined charge: insufficient_funds"))
+        l1.set_trace_context(tid_err, s_err_pay)
+        let a1 = redaction.RawMapBuilder.with_capacity(2u64)
+        a1.put_str("payment.decline_code", "insufficient_funds")
+        a1.put_int("payment.amount_cents", 19900i64)
+        l1.with_attributes(a1.into_raw())
+        sl.push_log_record(l1.build())
+
+        let l2 = redaction.RawLogRecordBuilder.new()
+        l2.set_time(ts_offset(t0, 3u64 * SEC_NS))
+        l2.set_observed_time(ts_offset(t0, 3u64 * SEC_NS + MS_NS))
+        l2.set_severity(5i32, "DEBUG")
+        l2.set_body(redaction.RawValue.str_val("provider connection pool healthy (idle=4, active=1)"))
+        sl.push_log_record(l2.build())
+
+        let rl = redaction.RawResourceLogsBuilder.new(
+            make_service_resource("payment-service", "3.0.1", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rl.push_scope_logs(sl.build())
+        batch.push_resource_logs(rl.build())
+    }
+
+    // --- inventory-service logs ---
+    {
+        let sl = redaction.RawScopeLogsBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let l1 = redaction.RawLogRecordBuilder.new()
+        l1.set_time(ts_offset(t0, 4u64 * SEC_NS + 72u64 * MS_NS))
+        l1.set_observed_time(ts_offset(t0, 4u64 * SEC_NS + 73u64 * MS_NS))
+        l1.set_severity(5i32, "DEBUG")
+        l1.set_body(redaction.RawValue.str_val("catalog query returned 42 rows in 65ms"))
+        l1.set_trace_context(tid_cat, s_cat_inv)
+        sl.push_log_record(l1.build())
+
+        let l2 = redaction.RawLogRecordBuilder.new()
+        l2.set_time(ts_offset(t0, 5u64 * SEC_NS))
+        l2.set_observed_time(ts_offset(t0, 5u64 * SEC_NS + MS_NS))
+        l2.set_severity(9i32, "INFO")
+        l2.set_body(redaction.RawValue.str_val("inventory snapshot reconciliation complete"))
+        sl.push_log_record(l2.build())
+
+        let rl = redaction.RawResourceLogsBuilder.new(
+            make_service_resource("inventory-service", "1.9.2", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rl.push_scope_logs(sl.build())
+        batch.push_resource_logs(rl.build())
+    }
+
+    batch.build()
+}
+
+// ============================================================================
+// Pure Synthetic Metrics Generator (Gauge, Sum, Histogram, ExpHistogram + Exemplars)
+// ============================================================================
+
+/// Generates realistic gauges, monotonic cumulative sums, explicit histograms,
+/// and exponential histograms with trace-linked exemplars.
+pub fn generate_metrics(config: SampleConfig) -> redaction.UnredactedMetrics {
+    let t0 = config.base_time_ns
+    let seed = config.seed
+
+    let tid_ok = sample_trace_id(seed, 1u64)
+    let tid_err = sample_trace_id(seed, 2u64)
+    let s_ok_gw = sample_span_id(seed, 1u64, 1u64)
+    let s_ok_co = sample_span_id(seed, 1u64, 2u64)
+    let s_err_pay = sample_span_id(seed, 2u64, 4u64)
+
+    let batch = redaction.MetricBatchBuilder.new()
+
+    // --- Resource 1: api-gateway (Gauge + Cumulative Monotonic Sum with Exemplar) ---
+    {
+        let sm = redaction.RawScopeMetricsBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let cpu_pts: Vec<redaction.RawNumberPoint> = []
+        let cpu_vals: [f64; 4] = [0.24, 0.31, 0.28, 0.35]
+        for idx in 0u64..4u64 {
+            let dp = redaction.RawNumberPointBuilder.new(
+                ts_offset(t0, idx * 15u64 * SEC_NS)
+                redaction.NumberValue.Double(cpu_vals[idx])
+            )
+            let da = redaction.RawMapBuilder.with_capacity(1u64)
+            da.put_str("cpu.mode", "user")
+            dp.with_attributes(da.into_raw())
+            cpu_pts.push(dp.build())
+        }
+        let m_cpu = redaction.RawMetricBuilder.new(
+            "system.cpu.utilization"
+            "Sample host CPU utilization ratio."
+            "1"
+        )
+        sm.push_metric(m_cpu.build_gauge(move cpu_pts))
+
+        let req_pts: Vec<redaction.RawNumberPoint> = []
+        let req_counts: [i64; 3] = [10i64, 24i64, 39i64]
+        for idx in 0u64..3u64 {
+            let dp = redaction.RawNumberPointBuilder.new(
+                ts_offset(t0, (idx + 1u64) * 15u64 * SEC_NS)
+                redaction.NumberValue.Int(req_counts[idx])
+            )
+            dp.set_start_time(t0)
+            let da = redaction.RawMapBuilder.with_capacity(2u64)
+            da.put_str("http.request.method", "POST")
+            da.put_str("http.route", "/api/v2/orders")
+            dp.with_attributes(da.into_raw())
+            if idx == 0u64 {
+                let ex = redaction.RawExemplarBuilder.new(
+                    ts_offset(t0, 145u64 * MS_NS)
+                    redaction.NumberValue.Int(1i64)
+                )
+                ex.set_trace_context(tid_ok, s_ok_gw)
+                let ex_a = redaction.RawMapBuilder.with_capacity(1u64)
+                ex_a.put_str("request.id", "order-ok-001")
+                ex.with_filtered_attributes(ex_a.into_raw())
+                dp.push_exemplar(ex.build())
+            }
+            req_pts.push(dp.build())
+        }
+        let m_req = redaction.RawMetricBuilder.new(
+            "http.server.request.count"
+            "Total HTTP requests served by api-gateway."
+            "{request}"
+        )
+        sm.push_metric(m_req.build_sum(move req_pts, 2i32, true))
+
+        let rm = redaction.RawResourceMetricsBuilder.new(
+            make_service_resource("api-gateway", "1.4.0", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rm.push_scope_metrics(sm.build())
+        batch.push_resource_metrics(rm.build())
+    }
+
+    // --- Resource 2: checkout-service (Delta Explicit Histogram with Exemplar) ---
+    {
+        let sm = redaction.RawScopeMetricsBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let h_pts: Vec<redaction.RawHistogramPoint> = []
+        let h1 = redaction.RawHistogramPointBuilder.new(ts_offset(t0, 30u64 * SEC_NS), 12u64)
+        h1.set_start_time(t0)
+        h1.set_sum(.Some(1.86))
+        h1.set_min_max(.Some(0.018), .Some(0.412))
+        h1.set_buckets(
+            [1u64, 3u64, 4u64, 2u64, 2u64, 0u64, 0u64]
+            [0.01, 0.05, 0.1, 0.25, 0.5, 1.0]
+        )
+        let ha1 = redaction.RawMapBuilder.with_capacity(1u64)
+        ha1.put_str("http.route", "/api/v2/orders")
+        h1.with_attributes(ha1.into_raw())
+        let ex_h = redaction.RawExemplarBuilder.new(
+            ts_offset(t0, 138u64 * MS_NS)
+            redaction.NumberValue.Double(0.13)
+        )
+        ex_h.set_trace_context(tid_ok, s_ok_co)
+        h1.push_exemplar(ex_h.build())
+        h_pts.push(h1.build())
+
+        let h2 = redaction.RawHistogramPointBuilder.new(ts_offset(t0, 60u64 * SEC_NS), 8u64)
+        h2.set_start_time(ts_offset(t0, 30u64 * SEC_NS))
+        h2.set_sum(.Some(1.12))
+        h2.set_min_max(.Some(0.022), .Some(0.310))
+        h2.set_buckets(
+            [0u64, 2u64, 3u64, 2u64, 1u64, 0u64, 0u64]
+            [0.01, 0.05, 0.1, 0.25, 0.5, 1.0]
+        )
+        let ha2 = redaction.RawMapBuilder.with_capacity(1u64)
+        ha2.put_str("http.route", "/api/v2/orders")
+        h2.with_attributes(ha2.into_raw())
+        h_pts.push(h2.build())
+
+        let m_hist = redaction.RawMetricBuilder.new(
+            "http.server.request.duration"
+            "Duration of checkout requests."
+            "s"
+        )
+        sm.push_metric(m_hist.build_histogram(move h_pts, 1i32))
+
+        let rm = redaction.RawResourceMetricsBuilder.new(
+            make_service_resource("checkout-service", "2.1.0", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rm.push_scope_metrics(sm.build())
+        batch.push_resource_metrics(rm.build())
+    }
+
+    // --- Resource 3: payment-service (Cumulative Exponential Histogram with Exemplar) ---
+    {
+        let sm = redaction.RawScopeMetricsBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let eh_pts: Vec<redaction.RawExpHistogramPoint> = []
+        let eh = redaction.RawExpHistogramPointBuilder.new(ts_offset(t0, 45u64 * SEC_NS), 15u64, 2i32)
+        eh.set_start_time(t0)
+        eh.set_sum(.Some(1420.5))
+        eh.set_zero(1u64, 0.001)
+        eh.set_positive(16i32, [2u64, 4u64, 5u64, 2u64, 1u64])
+        eh.set_negative(0i32, [])
+        eh.set_min_max(.Some(0.0), .Some(240.0))
+        let eha = redaction.RawMapBuilder.with_capacity(1u64)
+        eha.put_str("payment.provider", "stripe-sandbox")
+        eh.with_attributes(eha.into_raw())
+        let ex_eh = redaction.RawExemplarBuilder.new(
+            ts_offset(t0, 2u64 * SEC_NS + 240u64 * MS_NS)
+            redaction.NumberValue.Double(180.0)
+        )
+        ex_eh.set_trace_context(tid_err, s_err_pay)
+        let ex_a = redaction.RawMapBuilder.with_capacity(1u64)
+        ex_a.put_str("payment.decline_code", "insufficient_funds")
+        ex_eh.with_filtered_attributes(ex_a.into_raw())
+        eh.push_exemplar(ex_eh.build())
+        eh_pts.push(eh.build())
+
+        let m_eh = redaction.RawMetricBuilder.new(
+            "payment.charge.duration"
+            "Latency of upstream payment charges."
+            "ms"
+        )
+        sm.push_metric(m_eh.build_exponential_histogram(move eh_pts, 2i32))
+
+        let rm = redaction.RawResourceMetricsBuilder.new(
+            make_service_resource("payment-service", "3.0.1", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rm.push_scope_metrics(sm.build())
+        batch.push_resource_metrics(rm.build())
+    }
+
+    batch.build()
+}

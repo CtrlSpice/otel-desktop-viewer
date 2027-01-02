@@ -1,0 +1,302 @@
+namespace otlp_file_io
+
+priv fn signal_label(sig: ingest.SignalKind) -> str {
+    sig.as_str().to_owned()
+}
+
+priv fn decode_err_to_rejection(sig: ingest.SignalKind, kind: receiver_otlp_http.DecodeErrorKind) -> ingest.RejectionSample {
+    match kind {
+        .Malformed => .MalformedWire { signal: sig }
+        .BudgetExceeded => .BudgetExceeded { signal: sig }
+        .InvalidUtf8 => .InvalidUtf8 { signal: sig }
+    }
+}
+
+priv fn format_sink_error(e: ingest.SinkError) -> str {
+    match e {
+        .Overloaded { retry_after_secs } => "receiver overloaded (retry after ${retry_after_secs}s)"
+        .ShuttingDown => "receiver shutting down"
+        .Storage { message } => message.clone()
+    }
+}
+
+priv fn map_safe_fs_import_err(path: str, max_bytes: u64, e: safe_fs.Error) -> ImportError {
+    match e {
+        .TooLarge { .. } => .FileTooLarge { path: path.clone(), max_bytes }
+        .SymlinkRefused { .. } | .NotRegularFile { .. } | .InvalidPath { .. } | .NotDirectory { .. } => .UnsafePath {
+            path: path.clone()
+            reason: "import requires a regular JSON or JSONL file (${e})"
+        }
+        .NotFound { .. } | .PermissionDenied { .. } | .AlreadyExists { .. } | .Io { .. } => .Io {
+            message: "read import file '${path}': ${e}"
+        }
+    }
+}
+
+priv fn ends_with_ci(s: view str, suffix_lower: str) -> bool {
+    let b: [u8] = s
+    let sb: [u8] = suffix_lower
+    if b.len < sb.len {
+        return false
+    }
+    let base = b.len - sb.len
+    for i in 0u64..sb.len {
+        let c = b[base + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Detects gzip or zstd encoding by extension or wire magic bytes without touching plain JSON/UTF-8.
+priv fn detect_import_encoding(label: str, raw: [u8]) -> decompress.Encoding {
+    if ends_with_ci(label, ".gz") || ends_with_ci(label, ".gzip") {
+        return .Gzip
+    }
+    if ends_with_ci(label, ".zst") || ends_with_ci(label, ".zstd") {
+        return .Zstd
+    }
+    if raw.len >= 2u64 && raw[0u64] == 0x1fu8 && raw[1u64] == 0x8bu8 {
+        return .Gzip
+    }
+    if raw.len >= 4u64
+        && raw[0u64] == 0x28u8
+        && raw[1u64] == 0xb5u8
+        && raw[2u64] == 0x2fu8
+        && raw[3u64] == 0xfdu8
+    {
+        return .Zstd
+    }
+    .Identity
+}
+
+priv fn maybe_decompress_import(
+    label: str
+    raw: [u8]
+    max_bytes: u64
+) -> Option<Vec<u8>> fails { ImportError } {
+    let enc = detect_import_encoding(label, raw)
+    if enc == .Identity {
+        return .None
+    }
+    let decoded = decompress.decompress_bounded(enc, raw, max_bytes) catch {
+        e => {
+            if e is .OutputTooLarge { .. } {
+                fail ImportError.FileTooLarge { path: label.clone(), max_bytes }
+            }
+            fail ImportError.Decompress { error: e }
+        }
+    }
+    .Some(move decoded)
+}
+
+@derive(Copy)
+priv struct ImportCounters {
+    accepted_requests: u64
+    traces_accepted: u64
+    logs_accepted: u64
+    metrics_accepted: u64
+    rejected_records: u64
+}
+
+priv fn ImportCounters.empty() -> ImportCounters {
+    ImportCounters {
+        accepted_requests: 0u64
+        traces_accepted: 0u64
+        logs_accepted: 0u64
+        metrics_accepted: 0u64
+        rejected_records: 0u64
+    }
+}
+
+priv fn ImportCounters.into_report(move acc: ImportCounters, path: str, move issues: Vec<str>) -> ImportFileReport {
+    ImportFileReport {
+        path: path.clone()
+        accepted_requests: acc.accepted_requests
+        traces_accepted: acc.traces_accepted
+        logs_accepted: acc.logs_accepted
+        metrics_accepted: acc.metrics_accepted
+        rejected_records: acc.rejected_records
+        issues: move issues
+    }
+}
+
+priv fn ImportCounters.record_batch_result(
+    mut acc: ImportCounters
+    mut issues: Vec<str>
+    sig: ingest.SignalKind
+    accepted: u64
+    dec_rej: u64
+    sink_rej: u64
+) {
+    let batch_rej = dec_rej + sink_rej
+    match sig {
+        .Traces => acc.traces_accepted += accepted
+        .Logs => acc.logs_accepted += accepted
+        .Metrics => acc.metrics_accepted += accepted
+        .Profiles | .Evals => {}
+    }
+    acc.rejected_records += batch_rej
+    if batch_rej > 0u64 {
+        issues.push("${signal_label(sig)}: The receiver rejected ${batch_rej} records")
+    } else {
+        acc.accepted_requests += 1u64
+    }
+}
+
+/// Decodes and submits one framed OTLP batch into `ingest.TelemetrySink`.
+/// A per-batch decode/budget failure records the rejection and appends to `issues` without
+/// aborting remaining batches; a `SinkError` propagates with partial counts.
+priv fn submit_framed_batch(
+    sig: ingest.SignalKind
+    payload: [u8]
+    budget: redaction.IngestBudget
+    mut acc: ImportCounters
+    mut issues: Vec<str>
+) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
+    let (rep, dec_rej): (ingest.SubmitReport, u64) = match sig {
+        .Traces => {
+            let decoded = receiver_otlp_http.decode_traces_json_with_budget(payload, budget) catch {
+                e => {
+                    ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Traces, e.kind))
+                    issues.push("traces: ${e.message}")
+                    return
+                }
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedTraces.into_parts(move decoded)
+            if rej > 0u64 {
+                ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Traces }, rej)
+            }
+            let submitted = ingest.TelemetrySink.submit_traces(move batch) catch {
+                e => {
+                    issues.push("traces: ${format_sink_error(e)}")
+                    fail e
+                }
+            }
+            (submitted, rej)
+        }
+        .Logs => {
+            let decoded = receiver_otlp_http.decode_logs_json_with_budget(payload, budget) catch {
+                e => {
+                    ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Logs, e.kind))
+                    issues.push("logs: ${e.message}")
+                    return
+                }
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedLogs.into_parts(move decoded)
+            if rej > 0u64 {
+                ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Logs }, rej)
+            }
+            let submitted = ingest.TelemetrySink.submit_logs(move batch) catch {
+                e => {
+                    issues.push("logs: ${format_sink_error(e)}")
+                    fail e
+                }
+            }
+            (submitted, rej)
+        }
+        .Metrics => {
+            let decoded = receiver_otlp_http.decode_metrics_json_with_budget(payload, budget) catch {
+                e => {
+                    ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Metrics, e.kind))
+                    issues.push("metrics: ${e.message}")
+                    return
+                }
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedMetrics.into_parts(move decoded)
+            if rej > 0u64 {
+                ingest.TelemetrySink.record_rejections(.MalformedWire { signal: .Metrics }, rej)
+            }
+            let submitted = ingest.TelemetrySink.submit_metrics(move batch) catch {
+                e => {
+                    issues.push("metrics: ${format_sink_error(e)}")
+                    fail e
+                }
+            }
+            (submitted, rej)
+        }
+        .Profiles | .Evals => return
+    }
+    acc.record_batch_result(mut issues, sig, rep.accepted, dec_rej, rep.rejected)
+}
+
+priv fn flush_packer_to_sink(
+    mut packer: SignalBatchPacker
+    budget: redaction.IngestBudget
+    mut acc: ImportCounters
+    mut issues: Vec<str>
+) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
+    if !packer_finish_batch_in_place(mut packer) {
+        return
+    }
+    submit_framed_batch(packer.signal, packer.buf.view_of(), budget, mut acc, mut issues)?
+    packer_reset(mut packer)
+}
+
+priv fn submit_signal_spans_from_slice(
+    raw: [u8]
+    sig: ingest.SignalKind
+    spans: Vec<ByteSpan>
+    config: ImportConfig
+    mut acc: ImportCounters
+    mut issues: Vec<str>
+) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
+    let budget = config.budget()
+    pack_signal_spans_with(raw, sig, spans, config.max_request_bytes(), mut issues) { mut packer, mut iss, _is_final =>
+        flush_packer_to_sink(mut packer, budget, mut acc, mut iss)?
+    }?
+}
+
+priv fn import_uncompressed_bytes(
+    label: str
+    raw: [u8]
+    config: ImportConfig
+) -> ImportFileReport needs { ingest.TelemetrySink } fails { ImportError } {
+    let scanned = scan_otlp_spans(raw)?
+    let issues = move scanned.issues
+    let acc = ImportCounters.empty()
+    let submit_res: Result<(), ingest.SinkError> = try {
+        submit_signal_spans_from_slice(raw, .Traces, scanned.traces, config, mut acc, mut issues)?
+        submit_signal_spans_from_slice(raw, .Logs, scanned.logs, config, mut acc, mut issues)?
+        submit_signal_spans_from_slice(raw, .Metrics, scanned.metrics, config, mut acc, mut issues)?
+    }
+    let report = acc.into_report(label, move issues)
+    match submit_res {
+        .Ok(_) => move report
+        .Err(error) => fail ImportError.Sink { error, partial: move report }
+    }
+}
+
+/// Imports an OTLP JSON, JSONL, `.gz`, or `.zst` byte slice through `pkg/decompress` and
+/// `receiver_otlp_http` decoders, submitting every linear `redaction.Unredacted*` batch
+/// through `ingest.TelemetrySink` one `max_request_bytes` buffer at a time.
+pub fn import_otlp_bytes(
+    label: str
+    raw: [u8]
+    config: ImportConfig
+) -> ImportFileReport needs { ingest.TelemetrySink } fails { ImportError } {
+    let decompressed = maybe_decompress_import(label, raw, config.max_file_bytes())?
+    match decompressed {
+        .Some(buf) => import_uncompressed_bytes(label, buf.view_of(), config)?
+        .None => import_uncompressed_bytes(label, raw, config)?
+    }
+}
+
+/// Hardened OTLP JSON/JSONL/gzip/zstd file importer layered on `pkg/safe_fs` (`O_NOFOLLOW`,
+/// regular-file check, bounded read) and `pkg/decompress` (bounded gzip/zstd), routing all
+/// linear unredacted batches through `ingest.TelemetrySink`.
+pub fn import_otlp_file(
+    path: str
+    config: ImportConfig
+) -> ImportFileReport needs { ingest.TelemetrySink, safe_fs.SafeFs } fails { ImportError } {
+    if path.trim().is_empty() {
+        fail ImportError.UnsafePath { path: path.clone(), reason: "import file path cannot be empty" }
+    }
+    let max_bytes = config.max_file_bytes()
+    let raw = safe_fs.read_regular_bounded(path, max_bytes) catch {
+        e => fail map_safe_fs_import_err(path, max_bytes, e)
+    }
+    import_otlp_bytes(path, raw.view_of(), config)?
+}

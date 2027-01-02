@@ -1,0 +1,241 @@
+namespace session
+
+// ============================================================================
+// Linear ReadLease & LeasedReadHandle Acquisition and Execution
+// ============================================================================
+
+/// Acquires a linear `ReadLease` AND its matching `(active_path, mode, rejection_snapshot)`
+/// atomically under a single `CoordState` lock acquisition (preventing torn snapshots across
+/// concurrent database switches).
+pub fn Coordinator.acquire_read_lease_with_meta(
+    c: Coordinator
+) -> (ReadLease, str, CatalogMode, ingest.RejectionSnapshot) fails { Error } {
+    let res: Result<(Epoch, CommitGen, str, CatalogMode, ingest.RejectionSnapshot), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => {
+                if !st.store_attached {
+                    Result.Err(Error.Closed)
+                } else {
+                    st.active_readers += 1u64
+                    Result.Ok((st.epoch.clone(), st.commit_gen, st.active_path.clone(), st.mode, st.rejection_ring.snapshot()))
+                }
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    let (epoch, gen, path, mode, rej) = match move res {
+        .Ok(tuple) => move tuple
+        .Err(e) => fail e
+    }
+    let lease = ReadLease {
+        state: std.sync.Shared.share(c.state)
+        epoch: move epoch
+        commit_gen: gen
+    }
+    (move lease, move path, mode, move rej)
+}
+
+/// Acquires a linear `ReadLease` pinned to the current `session.Epoch`.
+/// Rejected with `SwitchingEpoch` while a switch is draining or executing, and `Closed` once closed.
+pub fn Coordinator.acquire_read_lease(
+    c: Coordinator
+) -> ReadLease fails { Error } {
+    let (lease, _path, _mode, _rej) = c.acquire_read_lease_with_meta()?
+    move lease
+}
+
+pub fn ReadLease.epoch(l: ReadLease) -> Epoch {
+    l.epoch.clone()
+}
+
+pub fn ReadLease.commit_gen(l: ReadLease) -> CommitGen {
+    l.commit_gen
+}
+
+pub fn ReadLease.fence(l: ReadLease) -> EpochFence {
+    EpochFence.new(l.epoch, l.commit_gen)
+}
+
+pub fn ReadLease.schema_version(l: ReadLease) -> i64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<i64, Error> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        match st.active_store {
+            .Some(s) => match try { s.schema_version()? } {
+                .Ok(v) => Result.Ok(v)
+                .Err(e) => Result.Err(Error.Storage { message: e.message })
+            }
+            .None => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn ReadLease.table_counts(l: ReadLease) -> store.TableCounts needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<store.TableCounts, Error> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        match st.active_store {
+            .Some(s) => match try { s.table_counts()? } {
+                .Ok(v) => Result.Ok(v)
+                .Err(e) => Result.Err(Error.Storage { message: e.message })
+            }
+            .None => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn ReadLease.trace_count(l: ReadLease) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<u64, Error> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        match st.active_store {
+            .Some(s) => match try { s.trace_count()? } {
+                .Ok(v) => Result.Ok(v)
+                .Err(e) => Result.Err(Error.Storage { message: e.message })
+            }
+            .None => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn ReadLease.service_names(l: ReadLease) -> Vec<str> needs { duckdb_sys.DuckDb } fails { Error } {
+    let res: Result<Vec<str>, Error> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        match st.active_store {
+            .Some(s) => match try { s.service_names()? } {
+                .Ok(v) => Result.Ok(v)
+                .Err(e) => Result.Err(Error.Storage { message: e.message })
+            }
+            .None => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn ReadLease.size_bytes(l: ReadLease) -> u64 needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let res: Result<u64, Error> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        match st.active_store {
+            .Some(s) => match try { s.size_bytes()? } {
+                .Ok(v) => Result.Ok(v)
+                .Err(e) => Result.Err(Error.Storage { message: e.message })
+            }
+            .None => Result.Err(Error.Closed)
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Linear read-only DuckDB connection handle coupled to its owning `ReadLease`.
+///
+/// Consuming `ReadLease` via `ReadLease.into_read_handle` makes it compile-time impossible to
+/// release the `ReadLease` (and allow `Store.close`) while the underlying DuckDB connection is
+/// still open: `LeasedReadHandle.close` unconditionally disconnects `store.ReadHandle` FIRST
+/// and releases `ReadLease` SECOND.
+pub linear struct LeasedReadHandle {
+    priv handle: store.ReadHandle
+    priv lease: ReadLease
+}
+
+/// Converts a live `ReadLease` into a `LeasedReadHandle`, acquiring the coordinator mutex only
+/// long enough to open the connection. Releases `l` automatically if opening fails.
+pub fn ReadLease.into_read_handle(
+    move l: ReadLease
+) -> LeasedReadHandle needs { duckdb_sys.DuckDb } fails { Error } {
+    let handle_res: Result<store.ReadHandle, Error> = std.sync.Shared.with_mutex(l.state) { mut st =>
+        match st.active_store {
+            .Some(s) => match try { s.open_read_handle()? } {
+                .Ok(h) => Result.Ok(move h)
+                .Err(e) => Result.Err(Error.Storage { message: e.message })
+            }
+            .None => Result.Err(Error.Closed)
+        }
+    }
+    match move handle_res {
+        .Ok(h) => LeasedReadHandle { handle: move h, lease: move l }
+        .Err(e) => {
+            ReadLease.release(move l)
+            fail e
+        }
+    }
+}
+
+pub fn LeasedReadHandle.epoch(h: LeasedReadHandle) -> Epoch {
+    h.lease.epoch()
+}
+
+pub fn LeasedReadHandle.commit_gen(h: LeasedReadHandle) -> CommitGen {
+    h.lease.commit_gen()
+}
+
+pub fn LeasedReadHandle.prepare(
+    h: LeasedReadHandle
+    sql: str
+) -> duckdb_sys.Statement needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.prepare(sql)?
+}
+
+pub fn LeasedReadHandle.query(
+    h: LeasedReadHandle
+    sql: str
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.query(sql)?
+}
+
+pub fn LeasedReadHandle.query_u64(
+    h: LeasedReadHandle
+    sql: str
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.query_u64(sql)?
+}
+
+pub fn LeasedReadHandle.query_readonly(
+    h: LeasedReadHandle
+    sql: str
+    max_rows: u64
+) -> (duckdb_sys.ResultSet, bool) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.query_readonly(sql, max_rows)?
+}
+
+pub fn LeasedReadHandle.begin_read_only_tx(
+    h: LeasedReadHandle
+) needs { duckdb_sys.DuckDb } fails { duckdb_sys.DbError } {
+    h.handle.begin_read_only_tx()?
+}
+
+pub fn LeasedReadHandle.end_read_only_tx(
+    h: LeasedReadHandle
+) needs { duckdb_sys.DuckDb } {
+    h.handle.end_read_only_tx()
+}
+
+pub fn LeasedReadHandle.close(move h: LeasedReadHandle) needs { duckdb_sys.DuckDb } {
+    let LeasedReadHandle { handle, lease } = h
+    store.ReadHandle.close(move handle)
+    ReadLease.release(move lease)
+}
+
+/// Releases a linear `ReadLease`, waking any pending database switch once all readers & writers drain.
+pub fn ReadLease.release(move l: ReadLease) needs { duckdb_sys.DuckDb } {
+    let ReadLease { state, epoch: _, commit_gen: _ } = l
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.active_readers > 0u64 {
+            st.active_readers -= 1u64
+        }
+        if coord_is_drained(st) {
+            wake_all_drain_waiters(mut st)
+        }
+    }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+}

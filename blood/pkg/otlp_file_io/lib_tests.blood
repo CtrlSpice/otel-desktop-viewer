@@ -1,0 +1,338 @@
+namespace otlp_file_io
+
+priv fn find_test_ddl_dir() -> str needs { std.sys.Fs } {
+    let candidates: [str; 3] = [
+        "../desktopexporter/internal/store/queries/ddl"
+        "../../desktopexporter/internal/store/queries/ddl"
+        "desktopexporter/internal/store/queries/ddl"
+    ]
+    for i in 0u64..3u64 {
+        let p = candidates[i]
+        let ok = std.sys.Fs.exists("${p}/tables/_order") catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return p.clone()
+        }
+    }
+    candidates[0u64].clone()
+}
+
+priv fn test_acquire_write_lease(
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+) -> session.WriteLease needs { duckdb_sys.DuckDb } fails { ingest.SinkError } {
+    let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+    defer session.Coordinator.release(move c)
+    c.acquire_write_lease() catch {
+        e => fail ingest.SinkError.Storage { message: "${e}" }
+    }
+}
+
+priv layer DirectCoordSink(
+    policy: redaction.Policy
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let wl = match try test_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_traces(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_traces(policy, move batch) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
+        }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let wl = match try test_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_logs(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_logs(policy, move batch) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
+        }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let wl = match try test_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_metrics(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_metrics(policy, move batch) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
+        }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_profiles(move batch)
+        fail ingest.SinkError.Storage { message: "profiles unsupported" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_evals(move batch)
+        fail ingest.SinkError.Storage { message: "evals unsupported" }
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejections(sample, count) }
+    }
+}
+
+priv layer FailOnSecondBatchSink(
+    policy: redaction.Policy
+    calls: std.sync.Shared<std.sync.Mutex<u64>>
+): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_traces(move batch)
+        let n = std.sync.Shared.with_mutex(calls) { mut c => c += 1u64; c }
+        if n == 2u64 { fail ingest.SinkError.Storage { message: "simulated disk full" } }
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_logs(move batch)
+        let n = std.sync.Shared.with_mutex(calls) { mut c => c += 1u64; c }
+        if n == 2u64 { fail ingest.SinkError.Storage { message: "simulated disk full" } }
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_metrics(move batch)
+        let n = std.sync.Shared.with_mutex(calls) { mut c => c += 1u64; c }
+        if n == 2u64 { fail ingest.SinkError.Storage { message: "simulated disk full" } }
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_profiles(move batch)
+        fail ingest.SinkError.Storage { message: "profiles unsupported" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_evals(move batch)
+        fail ingest.SinkError.Storage { message: "evals unsupported" }
+    }
+
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
+}
+
+test "SafeFs.Memory + decompress handles gzip, zstd, symlink refusal, and bomb size caps without disk I/O" {
+    let mem = std.sync.Shared.new_mutex(safe_fs.MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+    let policy = redaction.Policy.default()?
+
+    let jsonl = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"mem-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"op\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\"}]}]}]}\n"
+    let plain_bytes = std.bytes.of_str(jsonl)
+    let gz_bytes = std.compress.gzip.compress(plain_bytes.view_of())
+    let zst_bytes = std.compress.zstd.compress(plain_bytes.view_of())
+
+    provide { std.os.Libc, safe_fs.SafeFs.Memory(mem), BenchNoopSink(policy) } {
+        {
+            let d = safe_fs.SafeFs.ensure_dir("/in")?
+            defer safe_fs.SafeFs.close_dir(move d)
+            safe_fs.SafeFs.write_file_atomic(d, "sample.jsonl.gz", gz_bytes.view_of())?
+            safe_fs.SafeFs.write_file_atomic(d, "sample.jsonl.zst", zst_bytes.view_of())?
+            safe_fs.SafeFs.write_file_atomic(d, "bad.jsonl.gz", std.bytes.of_str("not-gzip").view_of())?
+        }
+        std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_symlink("/in/sym.jsonl", "/in/sample.jsonl.gz")
+        }
+
+        let r_gz = import_otlp_file("/in/sample.jsonl.gz", ImportConfig.default())?
+        assert r_gz.traces_accepted == 1u64 && r_gz.issues.is_empty()
+
+        let r_zst = import_otlp_file("/in/sample.jsonl.zst", ImportConfig.default())?
+        assert r_zst.traces_accepted == 1u64 && r_zst.issues.is_empty()
+
+        // Symlink and corrupt compressed payload are rejected cleanly.
+        assert (try import_otlp_file("/in/sym.jsonl", ImportConfig.default())) is .Err(.UnsafePath { .. })
+        assert (try import_otlp_file("/in/bad.jsonl.gz", ImportConfig.default())) is .Err(.Decompress { .. })
+
+        // Decompression bomb exceeding max_file_bytes is rejected with FileTooLarge.
+        let tiny_cfg = ImportConfig.new(1024u64, 64u64, redaction.IngestBudget.default())?
+        assert (try import_otlp_bytes("bomb.jsonl.gz", gz_bytes.view_of(), tiny_cfg)) is .Err(.FileTooLarge { .. })
+    }
+}
+
+test "partial-batch decode failure and mid-file SinkError preserve accepted counts and issues" {
+    provide { std.sys.Host, safe_fs.SafeFsLive, duckdb_sys.DuckDbLive } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-otlp-partial-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ddl_dir = find_test_ddl_dir()
+        let db_path = std.path.join(tmp.path(), "partial.duckdb")
+        let coord = session.Coordinator.open_pinned(db_path, ddl_dir)?
+        defer session.Coordinator.close(move coord)
+
+        let policy = redaction.Policy.default()?
+        let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+        defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+        let sink_ref = std.sync.Shared.share(shared_coord)
+        defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
+
+        let line1 = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"partial-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"ok-span\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\"}]}]}]}"
+        let line2 = "{\"resourceLogs\":[{\"scopeLogs\":\"not-an-array\"}]}"
+        let line3 = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"partial-svc\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"io\"},\"metrics\":[{\"name\":\"ok.gauge\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791360000300000000\",\"asDouble\":7.0}]}}]}]}]}"
+        let jsonl_path = std.path.join(tmp.path(), "partial.jsonl")
+        std.sys.write_text(jsonl_path, "${line1}\n${line2}\n${line3}\n")?
+
+        let rep = provide { DirectCoordSink(policy, sink_ref) } {
+            import_otlp_file(jsonl_path, ImportConfig.default())?
+        }
+        assert rep.accepted_requests == 2u64
+        assert rep.traces_accepted == 1u64
+        assert rep.logs_accepted == 0u64
+        assert rep.metrics_accepted == 1u64
+        assert rep.issues.len() == 1u64 && rep.issues[0u64].starts_with("logs: ")
+
+        let counts = {
+            let lease = coord.acquire_read_lease()?
+            defer session.ReadLease.release(move lease)
+            lease.table_counts()?
+        }
+        assert counts.spans == 1u64 && counts.logs == 0u64 && counts.metric_points == 1u64
+
+        // Mid-file SinkError preserves batch 1 counters on both import_otlp_bytes and import_otlp_file.
+        let good_log = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sink-err-svc\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"io\"},\"logRecords\":[{\"timeUnixNano\":\"1791360000200000000\",\"observedTimeUnixNano\":\"1791360000200000000\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"batch-2-fails\"}}]}]}]}"
+        let err_body = "${line1}\n${good_log}\n${line3}\n"
+        let err_bytes: [u8] = err_body
+        let err_path = std.path.join(tmp.path(), "sink_err.jsonl")
+        std.sys.write_text(err_path, err_body)?
+
+        let calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let calls_ref = std.sync.Shared.share(calls)
+        defer std.sync.Shared.release_mutex(move calls_ref)
+        match (provide { FailOnSecondBatchSink(policy, calls_ref) } {
+            try import_otlp_bytes("mem.jsonl", err_bytes, ImportConfig.default())
+        }) {
+            .Err(.Sink { error, partial }) => {
+                assert error == .Storage { message: "simulated disk full" }
+                assert partial.accepted_requests == 1u64 && partial.traces_accepted == 1u64
+                assert partial.issues == ["logs: simulated disk full"]
+            }
+            _ => assert false
+        }
+
+        let file_calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move file_calls)
+        let file_calls_ref = std.sync.Shared.share(file_calls)
+        defer std.sync.Shared.release_mutex(move file_calls_ref)
+        match (provide { FailOnSecondBatchSink(policy, file_calls_ref) } {
+            try import_otlp_file(err_path, ImportConfig.default())
+        }) {
+            .Err(.Sink { error, partial }) => {
+                assert error == .Storage { message: "simulated disk full" }
+                assert partial.accepted_requests == 1u64 && partial.traces_accepted == 1u64
+                assert partial.issues == ["logs: simulated disk full"]
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "end-to-end OTLP JSONL file import and epoch-fenced .duckdb snapshot export preserve parent dir mode" {
+    provide { std.sys.Host, safe_fs.SafeFsLive, duckdb_sys.DuckDbLive } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-otlp-io-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ddl_dir = find_test_ddl_dir()
+        let db_path = std.path.join(tmp.path(), "live.duckdb")
+        let coord = session.Coordinator.open_pinned(db_path, ddl_dir)?
+        defer session.Coordinator.close(move coord)
+
+        let policy = redaction.Policy.default()?
+        let jsonl_path = std.path.join(tmp.path(), "mixed.jsonl")
+        let jsonl_body = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"import-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"op-1\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\",\"attributes\":[{\"key\":\"api_key\",\"value\":{\"stringValue\":\"secret-key-999\"}}]}]}]}]}\n{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"import-svc\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"io\"},\"logRecords\":[{\"timeUnixNano\":\"1791360000200000000\",\"observedTimeUnixNano\":\"1791360000200000000\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"Bearer tok_secret_123456\"}}]}]}]}\n{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"import-svc\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"io\"},\"metrics\":[{\"name\":\"import.gauge\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791360000300000000\",\"asDouble\":42.5}]}}]}]}]}\n"
+        std.sys.write_text(jsonl_path, jsonl_body)?
+
+        {
+            let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+            defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+            let sink_ref1 = std.sync.Shared.share(shared_coord)
+            defer std.sync.Shared.release_mutex_with(move sink_ref1) { move c => session.Coordinator.release(move c) }
+            let sink_ref2 = std.sync.Shared.share(shared_coord)
+            defer std.sync.Shared.release_mutex_with(move sink_ref2) { move c => session.Coordinator.release(move c) }
+
+            let sym_in = std.path.join(tmp.path(), "link.jsonl")
+            std.sys.Fs.symlink(jsonl_path, sym_in)?
+            assert (provide { DirectCoordSink(policy, sink_ref1) } {
+                try import_otlp_file(sym_in, ImportConfig.default())
+            }) is .Err(.UnsafePath { .. })
+
+            let imp = provide { DirectCoordSink(policy, sink_ref2) } {
+                import_otlp_file(jsonl_path, ImportConfig.default())?
+            }
+            assert imp.issues.is_empty() && imp.accepted_requests == 3u64
+            assert imp.traces_accepted == 1u64 && imp.logs_accepted == 1u64 && imp.metrics_accepted == 1u64
+        }
+
+        // Export into a 0755 user directory must preserve 0755 on the parent directory while writing 0600 snapshot.
+        let out_dir = std.path.join(tmp.path(), "user_exports")
+        std.sys.Fs.create_dir_mode(out_dir, 0o755u32)?
+        assert (try export_snapshot(coord, db_path, true)) is .Err(.SameAsActiveDb { .. })
+
+        let snap_path = std.path.join(out_dir, "snapshot.duckdb")
+        let exp = export_snapshot(coord, snap_path, false)?
+        assert exp.bytes_written > 0u64
+
+        if !std.os.windows() {
+            assert (std.sys.Fs.lstat(out_dir)?.mode & 0o777u16) == 0o755u16
+            assert (std.sys.Fs.lstat(snap_path)?.mode & 0o777u16) == 0o600u16
+        }
+
+        // Overwrite protection + stale .wal / -shm cleanup on --force.
+        assert (try export_snapshot(coord, snap_path, false)) is .Err(.AlreadyExists { .. })
+        let stale_wal = "${snap_path}.wal"
+        let stale_shm = "${snap_path}-shm"
+        std.sys.write_text(stale_wal, "stale-wal")?
+        std.sys.write_text(stale_shm, "stale-shm")?
+        let exp2 = export_snapshot(coord, snap_path, true)?
+        assert exp2.bytes_written > 0u64
+        assert !(std.sys.Fs.exists(stale_wal)?) && !(std.sys.Fs.exists(stale_shm)?)
+
+        // Symlinked sidecar, hardlinked sidecar, and symlinked destination are all rejected.
+        let sym_shm_dest = std.path.join(out_dir, "sym_shm.duckdb")
+        std.sys.Fs.symlink(snap_path, "${sym_shm_dest}-shm")?
+        assert (try export_snapshot(coord, sym_shm_dest, true)) is .Err(.UnsafePath { .. })
+
+        let hardlink_dest = std.path.join(out_dir, "hardlink_wal.duckdb")
+        std.sys.Fs.link_os(std.path.OsPath.from_str(db_path), std.path.OsPath.from_str("${hardlink_dest}.wal"))?
+        assert (try export_snapshot(coord, hardlink_dest, true)) is .Err(.SameAsActiveDb { .. })
+
+        let sym_out = std.path.join(out_dir, "sym_out.duckdb")
+        std.sys.Fs.symlink(snap_path, sym_out)?
+        assert (try export_snapshot(coord, sym_out, true)) is .Err(.UnsafePath { .. })
+
+        // Verify standalone snapshot table counts match live DB.
+        let live_counts = {
+            let live_lease = coord.acquire_read_lease()?
+            defer session.ReadLease.release(move live_lease)
+            live_lease.table_counts()?
+        }
+        let snap_counts = {
+            let snap_v30 = store.open_verified_v30(snap_path, ddl_dir)?
+            let snap_store = store.VerifiedV30Db.into_store(move snap_v30)
+            defer store.Store.close(move snap_store)
+            snap_store.table_counts()?
+        }
+        assert snap_counts == live_counts && snap_counts.spans == 1u64
+    }
+}

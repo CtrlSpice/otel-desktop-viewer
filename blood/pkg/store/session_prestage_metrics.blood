@@ -1,0 +1,343 @@
+namespace store
+
+priv fn prestage_metrics_batch(
+    bi: u64
+    metrics_batch: redaction.RedactedMetrics
+    mut st: PreStageState
+    mut ring: ingest.RejectionRing
+) needs { std.sys.Random } fails { Error } {
+    for ri in 0..metrics_batch.resource_metrics_len() {
+        let .Some(rm) = metrics_batch.resource_metrics_at(ri) else { continue }
+        let res = rm.resource()
+        let res_schema = rm.schema_url().to_owned()
+        let svc_name = searchindex.service_name_with_key(res.attributes(), st.sip_key)
+        let res_interned: Option<(u32, ids.EntityUuid, ids.EntityUuid)> = .None
+        for si in 0..rm.scope_metrics_len() {
+            let .Some(sm) = rm.scope_metrics_at(si) else { continue }
+            let sc = sm.scope()
+            let sc_schema = sm.schema_url().to_owned()
+            let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+            for mi in 0..sm.metrics_len() {
+                let .Some(m) = sm.metric_at(mi) else { continue }
+                let m_kind = m.kind()
+                if m_kind == .Summary {
+                    let sum_n = m.summary_points_len()
+                    add_rejected(mut st.outcomes, bi, sum_n)
+                    for _ in 0..sum_n {
+                        ring.push(ingest.RejectionSample.UnsupportedSummary)
+                    }
+                    continue
+                }
+                let pt_total: u64 = match m_kind {
+                    .Gauge | .Sum => m.number_points_len()
+                    .Histogram => m.histogram_points_len()
+                    .ExponentialHistogram => m.exp_histogram_points_len()
+                    .Summary => 0
+                }
+                let meta_blob = match encode_map_try(mut st.enc, m.metadata(), mut st.vbuf, mut st.variant_encode_ns) {
+                    .Ok(b) => b
+                    .Err(ve) => {
+                        let rej_n = if pt_total == 0 { 1 } else { pt_total }
+                        add_rejected(mut st.outcomes, bi, rej_n)
+                        for _ in 0..rej_n {
+                            record_variant_rejection(mut ring, .Metrics, ve)
+                        }
+                        continue
+                    }
+                }
+                let (res_local_id, res_id, res_payload_id) = match res_interned {
+                    .Some(triple) => triple
+                    .None => {
+                        match intern_resource_pre(
+                            mut st.ctx_stager
+                            mut st.res_refs
+                            bi
+                            ri
+                            false
+                            false
+                            res
+                            res_schema
+                            mut st.enc
+                            mut st.vbuf
+                            mut st.variant_encode_ns
+                        ) {
+                            .Ok((lid, rid, pid)) => {
+                                res_interned = .Some((lid, rid, pid))
+                                (lid, rid, pid)
+                            }
+                            .Err(ve) => {
+                                let rej_n = if pt_total == 0 { 1 } else { pt_total }
+                                add_rejected(mut st.outcomes, bi, rej_n)
+                                for _ in 0..rej_n {
+                                    record_variant_rejection(mut ring, .Metrics, ve)
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
+                let (sc_local_id, sc_id) = match sc_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        match intern_scope_pre(
+                            mut st.ctx_stager
+                            mut st.sc_refs
+                            bi
+                            ri
+                            si
+                            false
+                            false
+                            sc
+                            sc_schema
+                            mut st.enc
+                            mut st.vbuf
+                            mut st.variant_encode_ns
+                        ) {
+                            .Ok((lid, scid)) => {
+                                sc_interned = .Some((lid, scid))
+                                (lid, scid)
+                            }
+                            .Err(ve) => {
+                                let rej_n = if pt_total == 0 { 1 } else { pt_total }
+                                add_rejected(mut st.outcomes, bi, rej_n)
+                                for _ in 0..rej_n {
+                                    record_variant_rejection(mut ring, .Metrics, ve)
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
+                let m_type = metric_type_name(m_kind)
+                let temporality = m.aggregation_temporality()
+                let is_mono = m.is_monotonic()
+                let m_id = searchindex.metric_id(res_payload_id, sc_id, m.name(), m.unit(), m_type, temporality, is_mono)
+                let rec_id = next_uuid(mut st.ugen)?
+                let m_id_str = m_id.to_uuid()
+                let rec_id_str = rec_id.to_uuid()
+                let res_id_str = res_id.to_uuid()
+
+                let pts_start = st.metric_points.len()
+                let ex_start = st.exemplars.len()
+                let accepted_pts: u64 = 0
+                let point_ordinal: u32 = 0
+                let point_ids: Vec<ids.EntityUuid> = []
+                let point_src_indices: Vec<u64> = []
+                match m_kind {
+                    .Gauge | .Sum => {
+                        for pi in 0..m.number_points_len() {
+                            let .Some(dp) = m.number_point_at(pi) else { continue }
+                            let attrs_blob = match encode_map_try(mut st.enc, dp.attributes(), mut st.vbuf, mut st.variant_encode_ns) {
+                                .Ok(b) => b
+                                .Err(ve) => {
+                                    add_rejected(mut st.outcomes, bi, 1)
+                                    record_variant_rejection(mut ring, .Metrics, ve)
+                                    continue
+                                }
+                            }
+                            let pt_id = next_uuid(mut st.ugen)?
+                            let pt_id_str = pt_id.to_uuid()
+                            let ex_len = dp.exemplars_len()
+                            if stage_exemplars_pre(ex_len, m_id_str, pt_id_str, |ei| dp.exemplar_at(ei), mut st.ugen, mut st.enc, mut st.vbuf, mut st.variant_encode_ns, mut st.exemplars)? is .Some(ve) {
+                                add_rejected(mut st.outcomes, bi, 1)
+                                record_variant_rejection(mut ring, .Metrics, ve)
+                                continue
+                            }
+                            let (dbl_opt, int_opt, vt): (Option<f64>, Option<i64>, str) = match dp.value() {
+                                .Double(v) => (.Some(v), .None, "Double")
+                                .Int(v) => (.None, .Some(v), "Int")
+                                .Empty => (.None, .None, "Empty")
+                            }
+                            st.metric_points.push(StagedMetricPoint {
+                                id_str: move pt_id_str
+                                record_id_str: rec_id_str.clone()
+                                point_ordinal: point_ordinal
+                                metric_id_str: m_id_str.clone()
+                                resource_id_str: res_id_str.clone()
+                                timestamp: dp.time_unix_nano().as_u64()
+                                start_time: dp.start_time_unix_nano().as_u64()
+                                flags: dp.flags()
+                                double_value: dbl_opt
+                                int_value: int_opt
+                                value_type: .Some(move vt)
+                                count: .None
+                                sum: .None
+                                min: .None
+                                max: .None
+                                bucket_counts: .None
+                                explicit_bounds: .None
+                                scale: .None
+                                zero_count: .None
+                                zero_threshold: .None
+                                positive_bucket_offset: .None
+                                positive_bucket_counts: .None
+                                negative_bucket_offset: .None
+                                negative_bucket_counts: .None
+                                attrs_blob: move attrs_blob
+                                attribute_key: searchindex.attribute_key_str_with_key(dp.attributes(), st.sip_key)
+                                exemplar_count: ex_len.to_u32()
+                            })
+                            point_ids.push(pt_id)
+                            point_src_indices.push(pi)
+                            point_ordinal += 1
+                            accepted_pts += 1
+                        }
+                    }
+                    .Histogram => {
+                        for pi in 0..m.histogram_points_len() {
+                            let .Some(dp) = m.histogram_point_at(pi) else { continue }
+                            let attrs_blob = match encode_map_try(mut st.enc, dp.attributes(), mut st.vbuf, mut st.variant_encode_ns) {
+                                .Ok(b) => b
+                                .Err(ve) => {
+                                    add_rejected(mut st.outcomes, bi, 1)
+                                    record_variant_rejection(mut ring, .Metrics, ve)
+                                    continue
+                                }
+                            }
+                            let pt_id = next_uuid(mut st.ugen)?
+                            let pt_id_str = pt_id.to_uuid()
+                            let ex_len = dp.exemplars_len()
+                            if stage_exemplars_pre(ex_len, m_id_str, pt_id_str, |ei| dp.exemplar_at(ei), mut st.ugen, mut st.enc, mut st.vbuf, mut st.variant_encode_ns, mut st.exemplars)? is .Some(ve) {
+                                add_rejected(mut st.outcomes, bi, 1)
+                                record_variant_rejection(mut ring, .Metrics, ve)
+                                continue
+                            }
+                            let bc: Vec<u64> = []
+                            let bc_view = dp.bucket_counts()
+                            for k in 0..bc_view.len { bc.push(bc_view[k]) }
+                            let eb: Vec<f64> = []
+                            let eb_view = dp.explicit_bounds()
+                            for k in 0..eb_view.len { eb.push(eb_view[k]) }
+                            st.metric_points.push(StagedMetricPoint {
+                                id_str: move pt_id_str
+                                record_id_str: rec_id_str.clone()
+                                point_ordinal: point_ordinal
+                                metric_id_str: m_id_str.clone()
+                                resource_id_str: res_id_str.clone()
+                                timestamp: dp.time_unix_nano().as_u64()
+                                start_time: dp.start_time_unix_nano().as_u64()
+                                flags: dp.flags()
+                                double_value: .None
+                                int_value: .None
+                                value_type: .None
+                                count: .Some(dp.count())
+                                sum: dp.sum()
+                                min: dp.min()
+                                max: dp.max()
+                                bucket_counts: .Some(move bc)
+                                explicit_bounds: .Some(move eb)
+                                scale: .None
+                                zero_count: .None
+                                zero_threshold: .None
+                                positive_bucket_offset: .None
+                                positive_bucket_counts: .None
+                                negative_bucket_offset: .None
+                                negative_bucket_counts: .None
+                                attrs_blob: move attrs_blob
+                                attribute_key: searchindex.attribute_key_str_with_key(dp.attributes(), st.sip_key)
+                                exemplar_count: ex_len.to_u32()
+                            })
+                            point_ids.push(pt_id)
+                            point_src_indices.push(pi)
+                            point_ordinal += 1
+                            accepted_pts += 1
+                        }
+                    }
+                    .ExponentialHistogram => {
+                        for pi in 0..m.exp_histogram_points_len() {
+                            let .Some(dp) = m.exp_histogram_point_at(pi) else { continue }
+                            let attrs_blob = match encode_map_try(mut st.enc, dp.attributes(), mut st.vbuf, mut st.variant_encode_ns) {
+                                .Ok(b) => b
+                                .Err(ve) => {
+                                    add_rejected(mut st.outcomes, bi, 1)
+                                    record_variant_rejection(mut ring, .Metrics, ve)
+                                    continue
+                                }
+                            }
+                            let pt_id = next_uuid(mut st.ugen)?
+                            let pt_id_str = pt_id.to_uuid()
+                            let ex_len = dp.exemplars_len()
+                            if stage_exemplars_pre(ex_len, m_id_str, pt_id_str, |ei| dp.exemplar_at(ei), mut st.ugen, mut st.enc, mut st.vbuf, mut st.variant_encode_ns, mut st.exemplars)? is .Some(ve) {
+                                add_rejected(mut st.outcomes, bi, 1)
+                                record_variant_rejection(mut ring, .Metrics, ve)
+                                continue
+                            }
+                            let pos_b: Vec<u64> = []
+                            let pos_view = dp.positive_buckets()
+                            for k in 0..pos_view.len { pos_b.push(pos_view[k]) }
+                            let neg_b: Vec<u64> = []
+                            let neg_view = dp.negative_buckets()
+                            for k in 0..neg_view.len { neg_b.push(neg_view[k]) }
+                            st.metric_points.push(StagedMetricPoint {
+                                id_str: move pt_id_str
+                                record_id_str: rec_id_str.clone()
+                                point_ordinal: point_ordinal
+                                metric_id_str: m_id_str.clone()
+                                resource_id_str: res_id_str.clone()
+                                timestamp: dp.time_unix_nano().as_u64()
+                                start_time: dp.start_time_unix_nano().as_u64()
+                                flags: dp.flags()
+                                double_value: .None
+                                int_value: .None
+                                value_type: .None
+                                count: .Some(dp.count())
+                                sum: dp.sum()
+                                min: dp.min()
+                                max: dp.max()
+                                bucket_counts: .None
+                                explicit_bounds: .None
+                                scale: .Some(dp.scale())
+                                zero_count: .Some(dp.zero_count())
+                                zero_threshold: .Some(dp.zero_threshold())
+                                positive_bucket_offset: .Some(dp.positive_offset())
+                                positive_bucket_counts: .Some(move pos_b)
+                                negative_bucket_offset: .Some(dp.negative_offset())
+                                negative_bucket_counts: .Some(move neg_b)
+                                attrs_blob: move attrs_blob
+                                attribute_key: searchindex.attribute_key_str_with_key(dp.attributes(), st.sip_key)
+                                exemplar_count: ex_len.to_u32()
+                            })
+                            point_ids.push(pt_id)
+                            point_src_indices.push(pi)
+                            point_ordinal += 1
+                            accepted_pts += 1
+                        }
+                    }
+                    .Summary => {}
+                }
+                if accepted_pts == 0 && pt_total > 0 {
+                    truncate_vec(mut st.exemplars, ex_start)
+                    truncate_vec(mut st.metric_points, pts_start)
+                    continue
+                }
+                st.metric_records.push(StagedMetricRecord {
+                    id_str: move m_id_str
+                    res_local_id: res_local_id
+                    sc_local_id: sc_local_id
+                    name: m.name().to_owned()
+                    description: m.description().to_owned()
+                    unit: m.unit().to_owned()
+                    metadata_blob: move meta_blob
+                    metric_type: move m_type
+                    aggregation_temporality: temporality
+                    is_monotonic: is_mono
+                    service_name: svc_name.clone()
+                    record_id_str: move rec_id_str
+                })
+                st.metric_refs.push(PreStagedMetricRef {
+                    caller_idx: bi
+                    ri: ri
+                    si: si
+                    mi: mi
+                    res_local_id: res_local_id
+                    sc_local_id: sc_local_id
+                    res_id: res_id
+                    sc_id: sc_id
+                    accepted_points: accepted_pts
+                    point_ids: move point_ids
+                    point_src_indices: move point_src_indices
+                })
+            }
+        }
+    }
+}

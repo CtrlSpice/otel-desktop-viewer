@@ -1,0 +1,8 @@
+Package {
+    name: "otel_blood_oracle_harness"
+    entry: "otel_blood_oracle_harness.main"
+    deps: [
+        Dep { name: "hostguard" }
+        Dep { name: "settings" }
+    ]
+}

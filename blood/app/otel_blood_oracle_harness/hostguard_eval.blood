@@ -1,4 +1,4 @@
-namespace otel_blood_ingest
+namespace otel_blood_oracle_harness
 
 priv const HOSTGUARD_EVAL_MAX_INPUT_BYTES: u64 = 16_777_216u64
 
@@ -106,8 +106,6 @@ priv fn write_hostguard_case_result(mut w: std.json.Writer, item: std.json.DocNo
     }
 }
 
-/// Pure batch differential-oracle evaluator for `pkg/hostguard`: reads a JSON array
-/// of host/origin test cases from stdin and emits a JSON array of results to stdout.
 priv fn run_hostguard_eval_subcommand() -> u8 needs { std.sys.Stdio } {
     let raw = std.sys.Stdio.read_all_bytes(HOSTGUARD_EVAL_MAX_INPUT_BYTES) catch {
         e => {

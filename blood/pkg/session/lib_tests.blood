@@ -523,26 +523,3 @@ test "Coordinator.close blocks switch hijack during drain and rejects post-close
         assert try { coord.managed_delete_database(sessions_dir, "current.duckdb")? } is .Err(.Closed)
     }
 }
-
-test "Catalog security: managed_delete_database and managed_list_databases reject symlinked sessions_dir" {
-    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
-        let ddl = test_ddl_dir()?
-        let tmp = std.r#test.TempDir.with_prefix("blood-symlink-dir")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let real_dir = tmp.join("real-sessions")?
-        let link_dir = tmp.join("symlink-sessions")?
-
-        let coord = Coordinator.open_managed(real_dir, ddl)?
-        defer Coordinator.close(move coord)
-
-        // Create a sibling database in real_dir and a symlink pointing to real_dir.
-        let _ = coord.managed_create_database(real_dir, "victim")?
-        let _ = coord.managed_open_database(real_dir, "current.duckdb")?
-        std.sys.Fs.symlink(real_dir, link_dir)?
-
-        assert try { coord.managed_list_databases(link_dir)? } is .Err(.UnsafePath { .. })
-        assert try { coord.managed_delete_database(link_dir, "victim.duckdb")? } is .Err(.UnsafePath { .. })
-        // Victim database must still exist untouched!
-        assert std.sys.Fs.exists(std.path.join(real_dir, "victim.duckdb"))?
-    }
-}

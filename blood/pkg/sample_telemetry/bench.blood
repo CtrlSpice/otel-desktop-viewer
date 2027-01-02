@@ -1,0 +1,47 @@
+namespace sample_telemetry
+
+priv layer BenchSampleSink(policy: redaction.Policy): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let n = batch.item_count()
+        let _r = policy.redact_traces(move batch)
+        ingest.SubmitReport { accepted: n, rejected: 0u64 }
+    }
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let n = batch.item_count()
+        let _r = policy.redact_logs(move batch)
+        ingest.SubmitReport { accepted: n, rejected: 0u64 }
+    }
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let n = batch.item_count()
+        let _r = policy.redact_metrics(move batch)
+        ingest.SubmitReport { accepted: n, rejected: 0u64 }
+    }
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
+}
+
+/// Benchmarks synthetic multi-service sample telemetry generation + redaction via TelemetrySink.
+pub fn bench_sample_emit_bundle(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(policy) = try redaction.Policy.default() else { return 0u64 }
+    let acc: u64 = 0u64
+    let seed: u64 = 1u64
+    provide { BenchSampleSink(policy) } {
+        while b.step() {
+            let cfg = SampleConfig.at(ids.TimestampNs.from_u64(DEFAULT_BASE_TIME_NS), seed)
+            seed += 1u64
+            let .Ok(rep) = try emit_sample(cfg) else {
+                return 0u64
+            }
+            acc = acc.wrapping_add(rep.traces_accepted + rep.logs_accepted + rep.metrics_accepted)
+        }
+    }
+    acc
+}

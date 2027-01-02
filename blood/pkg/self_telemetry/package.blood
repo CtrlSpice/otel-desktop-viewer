@@ -3,7 +3,10 @@ Package {
     deps: [
         Dep { name: "ids" }
         Dep { name: "signals" }
+        Dep { name: "redaction" }
+        Dep { name: "ingest" }
         Dep { name: "proto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [

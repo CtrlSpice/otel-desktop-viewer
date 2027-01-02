@@ -1,0 +1,384 @@
+namespace otlp_file_io
+
+/// Typed failure returned by epoch-fenced `.duckdb` snapshot export.
+@derive(Eq, Show)
+pub enum ExportError {
+    InvalidPath { path: str, reason: str }
+    UnsafePath { path: str, reason: str }
+    AlreadyExists { path: str }
+    SameAsActiveDb { path: str }
+    InMemoryUnsupported
+    Session { error: session.Error }
+    Io { message: str }
+}
+
+/// Summary of one completed epoch-fenced standalone `.duckdb` snapshot export.
+@derive(Eq, Show)
+pub struct ExportSnapshotReport {
+    pub source_path: str
+    pub dest_path: str
+    pub bytes_written: u64
+    pub epoch_id: u64
+    pub commit_gen: u64
+}
+
+priv fn ascii_lower_b(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn has_duckdb_ext_ci(s: view str) -> bool {
+    let b: [u8] = s
+    if b.len < 8u64 {
+        return false
+    }
+    let ext: [u8] = ".duckdb"
+    let base = b.len - 7u64
+    for i in 0u64..7u64 {
+        if ascii_lower_b(b[base + i]) != ext[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Pure destination path validation for `.duckdb` snapshot exports.
+/// Rejects empty paths, control characters, `?`/`%` URI metacharacters, `..` path traversal
+/// segments, trailing separators, and non-`.duckdb` filenames.
+pub fn validate_export_dest_path(dest_path: str) -> str fails { ExportError } {
+    let trimmed = dest_path.trim()
+    if trimmed.is_empty() {
+        fail ExportError.InvalidPath { path: dest_path.clone(), reason: "export destination path cannot be empty" }
+    }
+    let b: [u8] = trimmed
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            fail ExportError.InvalidPath { path: dest_path.clone(), reason: "export destination cannot contain control characters" }
+        }
+        if c == '?' || c == '%' {
+            fail ExportError.InvalidPath { path: dest_path.clone(), reason: "export destination cannot contain '?' or '%'" }
+        }
+    }
+    let last = b[b.len - 1u64]
+    if last == '/' || last == '\\' {
+        fail ExportError.InvalidPath { path: dest_path.clone(), reason: "export destination must be a file path, not a directory" }
+    }
+
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == '/' || b[i] == '\\' {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && b[seg_start] == '.' && b[seg_start + 1u64] == '.' {
+                fail ExportError.UnsafePath {
+                    path: dest_path.clone()
+                    reason: "export destination cannot contain '..' path traversal segments"
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    let base_name = std.path.file_name_in(std.path.host_flavor(), trimmed) catch {
+        std.NotFound { .. } => fail ExportError.InvalidPath {
+            path: dest_path.clone()
+            reason: "export destination must include a filename"
+        }
+    }
+    if !has_duckdb_ext_ci(base_name) || base_name.starts_with(".") {
+        fail ExportError.InvalidPath {
+            path: dest_path.clone()
+            reason: "export destination filename must be a non-hidden .duckdb file"
+        }
+    }
+    trimmed
+}
+
+priv fn map_safe_fs_export_err(path: str, action: str, e: safe_fs.Error) -> ExportError {
+    match e {
+        .SymlinkRefused { .. } | .NotRegularFile { .. } | .NotDirectory { .. } | .InvalidPath { .. } => .UnsafePath {
+            path: path.clone()
+            reason: "${action}: ${e}"
+        }
+        .AlreadyExists { .. } => .AlreadyExists { path: path.clone() }
+        .NotFound { .. } | .PermissionDenied { .. } | .TooLarge { .. } | .Io { .. } => .Io {
+            message: "${action} '${path}': ${e}"
+        }
+    }
+}
+
+priv fn same_entry_inode(a: safe_fs.EntryMeta, b: safe_fs.EntryMeta) -> bool {
+    a.dev == b.dev && a.ino == b.ino
+}
+
+priv struct ResolvedDest {
+    path: str
+    parent: str
+    leaf: str
+    canon_dest: str
+}
+
+priv fn resolve_dest(dest: str) -> ResolvedDest needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let (parent, leaf) = safe_fs.split_parent_and_leaf(dest) catch {
+        e => fail map_safe_fs_export_err(dest, "invalid export path", e)
+    }
+    // Verify parent directory via `SafeFs.open_dir` (refusing symlinks and preserving parent mode).
+    let pdir = safe_fs.SafeFs.open_dir(parent) catch {
+        e => fail map_safe_fs_export_err(dest, "inspect export parent directory", e)
+    }
+    safe_fs.SafeFs.close_dir(move pdir)
+
+    let canon_parent = std.sys.Fs.resolve(parent) catch {
+        e => fail ExportError.Io { message: "resolve export parent directory '${parent}': ${e}" }
+    }
+    let canon_dest = std.path.join_in(std.path.host_flavor(), canon_parent, leaf)
+    ResolvedDest {
+        path: dest.clone()
+        parent: move parent
+        leaf: move leaf
+        canon_dest: move canon_dest
+    }
+}
+
+priv struct ActiveDbMeta {
+    canon_db: str
+    canon_wal: str
+    canon_shm: str
+    db_meta: Option<safe_fs.EntryMeta>
+    wal_meta: Option<safe_fs.EntryMeta>
+    shm_meta: Option<safe_fs.EntryMeta>
+}
+
+priv fn load_active_db_meta(
+    source_path: str
+    src_dir: safe_fs.SafeDir
+    src_leaf: str
+) -> ActiveDbMeta needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let canon_db = std.sys.Fs.resolve(source_path) catch {
+        e => fail ExportError.Io { message: "resolve active database path '${source_path}': ${e}" }
+    }
+    let db_meta = safe_fs.SafeFs.stat_entry(src_dir, src_leaf) catch {
+        e => fail map_safe_fs_export_err(source_path, "stat active database", e)
+    }
+    let wal_meta = safe_fs.SafeFs.stat_entry(src_dir, "${src_leaf}.wal") catch {
+        e => fail map_safe_fs_export_err("${source_path}.wal", "stat active .wal sidecar", e)
+    }
+    let shm_meta = safe_fs.SafeFs.stat_entry(src_dir, "${src_leaf}-shm") catch {
+        e => fail map_safe_fs_export_err("${source_path}-shm", "stat active -shm sidecar", e)
+    }
+    ActiveDbMeta {
+        canon_wal: "${canon_db}.wal"
+        canon_shm: "${canon_db}-shm"
+        canon_db: move canon_db
+        db_meta
+        wal_meta
+        shm_meta
+    }
+}
+
+priv fn ActiveDbMeta.matches_path(a: ActiveDbMeta, canon_candidate: str) -> bool {
+    canon_candidate == a.canon_db || canon_candidate == a.canon_wal || canon_candidate == a.canon_shm
+}
+
+priv fn ActiveDbMeta.matches_meta(a: ActiveDbMeta, m: safe_fs.EntryMeta) -> bool {
+    (a.db_meta is .Some(s) && same_entry_inode(s, m))
+        || (a.wal_meta is .Some(s) && same_entry_inode(s, m))
+        || (a.shm_meta is .Some(s) && same_entry_inode(s, m))
+}
+
+priv fn check_sidecar_safety(
+    dst_dir: safe_fs.SafeDir
+    sidecar_leaf: str
+    canon_sidecar: str
+    sidecar_label: str
+    active: ActiveDbMeta
+    force: bool
+) needs { safe_fs.SafeFs } fails { ExportError } {
+    if active.matches_path(canon_sidecar) {
+        fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
+    }
+    let st_opt = safe_fs.SafeFs.stat_entry(dst_dir, sidecar_leaf) catch {
+        e => fail map_safe_fs_export_err(canon_sidecar, "stat export destination ${sidecar_label}", e)
+    }
+    if st_opt is .Some(st) {
+        if !(st.kind is .File) {
+            fail ExportError.UnsafePath {
+                path: canon_sidecar.clone()
+                reason: "export destination has a non-regular ${sidecar_label} sidecar"
+            }
+        }
+        if active.matches_meta(st) {
+            fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
+        }
+        if !force {
+            fail ExportError.AlreadyExists { path: canon_sidecar.clone() }
+        }
+    }
+}
+
+priv fn check_dest_safety_pinned(
+    source_path: str
+    src_dir: safe_fs.SafeDir
+    src_leaf: str
+    dst_dir: safe_fs.SafeDir
+    dest: ResolvedDest
+    force: bool
+) -> ActiveDbMeta needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let active = load_active_db_meta(source_path, src_dir, src_leaf)?
+    if active.matches_path(dest.canon_dest) {
+        fail ExportError.SameAsActiveDb { path: dest.path.clone() }
+    }
+
+    let dest_st_opt = safe_fs.SafeFs.stat_entry(dst_dir, dest.leaf) catch {
+        e => fail map_safe_fs_export_err(dest.path, "stat export destination", e)
+    }
+    if dest_st_opt is .Some(dst) {
+        if !(dst.kind is .File) {
+            fail ExportError.UnsafePath {
+                path: dest.path.clone()
+                reason: "export destination must not be a symlink, directory, or special file"
+            }
+        }
+        if active.matches_meta(dst) {
+            fail ExportError.SameAsActiveDb { path: dest.path.clone() }
+        }
+        if !force {
+            fail ExportError.AlreadyExists { path: dest.path.clone() }
+        }
+    }
+
+    check_sidecar_safety(dst_dir, "${dest.leaf}.wal", "${dest.canon_dest}.wal", ".wal", active, force)?
+    check_sidecar_safety(dst_dir, "${dest.leaf}-shm", "${dest.canon_dest}-shm", "-shm", active, force)?
+
+    let tmp_st_opt = safe_fs.SafeFs.stat_entry(dst_dir, "${dest.leaf}.tmp") catch {
+        e => fail map_safe_fs_export_err("${dest.canon_dest}.tmp", "stat export destination .tmp", e)
+    }
+    if tmp_st_opt is .Some(tst) && (tst.kind is .Symlink || tst.kind is .Other) {
+        fail ExportError.UnsafePath {
+            path: "${dest.canon_dest}.tmp"
+            reason: "export destination has a symlink or special .tmp sidecar"
+        }
+    }
+    active
+}
+
+priv fn remove_stale_regular_sidecar(
+    dst_dir: safe_fs.SafeDir
+    sidecar_leaf: str
+    canon_sidecar: str
+    sidecar_label: str
+    active: ActiveDbMeta
+) needs { safe_fs.SafeFs } fails { ExportError } {
+    if active.matches_path(canon_sidecar) {
+        fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
+    }
+    let st_opt = safe_fs.SafeFs.stat_entry(dst_dir, sidecar_leaf) catch {
+        e => fail map_safe_fs_export_err(canon_sidecar, "stat stale ${sidecar_label} sidecar", e)
+    }
+    let .Some(st) = st_opt else {
+        return
+    }
+    if !(st.kind is .File) {
+        fail ExportError.UnsafePath {
+            path: canon_sidecar.clone()
+            reason: "export destination has a non-regular ${sidecar_label} sidecar"
+        }
+    }
+    if active.matches_meta(st) {
+        fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
+    }
+    match try safe_fs.SafeFs.remove_file(dst_dir, sidecar_leaf) {
+        .Ok(_) | .Err(safe_fs.Error.NotFound { .. }) => {}
+        .Err(e) => fail map_safe_fs_export_err(canon_sidecar, "remove stale ${sidecar_label} sidecar", e)
+    }
+}
+
+priv fn copy_checkpointed_file_atomic(
+    source_path: str
+    dest: ResolvedDest
+    force: bool
+) -> u64 needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let (src_parent, src_leaf) = safe_fs.split_parent_and_leaf(source_path) catch {
+        e => fail map_safe_fs_export_err(source_path, "invalid active database path", e)
+    }
+    // Pin both directories via `SafeFs.open_dir` — never calls `ensure_dir` / `chmod 0700` on user output dirs!
+    let src_dir = safe_fs.SafeFs.open_dir(src_parent) catch {
+        e => fail map_safe_fs_export_err(source_path, "open active database directory", e)
+    }
+    defer safe_fs.SafeFs.close_dir(move src_dir)
+
+    let dst_dir = safe_fs.SafeFs.open_dir(dest.parent) catch {
+        e => fail map_safe_fs_export_err(dest.path, "open export destination directory", e)
+    }
+    defer safe_fs.SafeFs.close_dir(move dst_dir)
+
+    let active = check_dest_safety_pinned(source_path, src_dir, src_leaf, dst_dir, dest, force)?
+    if force {
+        remove_stale_regular_sidecar(dst_dir, "${dest.leaf}.wal", "${dest.canon_dest}.wal", ".wal", active)?
+        remove_stale_regular_sidecar(dst_dir, "${dest.leaf}-shm", "${dest.canon_dest}-shm", "-shm", active)?
+    }
+
+    safe_fs.SafeFs.copy_file_atomic(src_dir, src_leaf, dst_dir, dest.leaf, force) catch {
+        e => fail map_safe_fs_export_err(dest.path, "publish snapshot", e)
+    }
+}
+
+/// Exports a clean, standalone, `0600`-private `.duckdb` snapshot of `coord`'s active
+/// database under the 3-phase epoch fence using `pkg/safe_fs` (preserving the destination
+/// directory's existing permissions via `SafeFs.open_dir`).
+pub fn export_snapshot(
+    coord: session.Coordinator
+    dest_path: str
+    force: bool
+) -> ExportSnapshotReport needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let clean_dest = validate_export_dest_path(dest_path)?
+    let source_preview = coord.active_path()
+    if source_preview.is_empty() || source_preview == ":memory:" {
+        fail ExportError.InMemoryUnsupported
+    }
+    let resolved_dest = resolve_dest(clean_dest)?
+
+    // Fail fast before disturbing readers/writers when destination is obviously invalid.
+    {
+        let (src_parent, src_leaf) = safe_fs.split_parent_and_leaf(source_preview) catch {
+            e => fail map_safe_fs_export_err(source_preview, "invalid active database path", e)
+        }
+        let src_dir = safe_fs.SafeFs.open_dir(src_parent) catch {
+            e => fail map_safe_fs_export_err(source_preview, "open active database directory", e)
+        }
+        defer safe_fs.SafeFs.close_dir(move src_dir)
+        let dst_dir = safe_fs.SafeFs.open_dir(resolved_dest.parent) catch {
+            e => fail map_safe_fs_export_err(resolved_dest.path, "open export destination directory", e)
+        }
+        defer safe_fs.SafeFs.close_dir(move dst_dir)
+        let _precheck = check_dest_safety_pinned(source_preview, src_dir, src_leaf, dst_dir, resolved_dest, force)?
+    }
+
+    let lease = coord.acquire_snapshot_lease() catch {
+        e => fail ExportError.Session { error: e }
+    }
+    let active_path = lease.active_path()
+    let epoch_id = lease.epoch_id()
+    let commit_gen = lease.commit_gen()
+    let copy_res: Result<u64, ExportError> = try {
+        copy_checkpointed_file_atomic(active_path, resolved_dest, force)?
+    }
+    let finish_res = try { session.SnapshotLease.finish(move lease)? }
+    match (copy_res, finish_res) {
+        (.Ok(written), .Ok(_)) => ExportSnapshotReport {
+            source_path: move active_path
+            dest_path: move clean_dest
+            bytes_written: written
+            epoch_id
+            commit_gen
+        }
+        (.Ok(_), .Err(se)) => fail ExportError.Session { error: se }
+        (.Err(e), .Ok(_)) => fail e
+        (.Err(e), .Err(se)) => fail ExportError.Session {
+            error: session.Error.Storage {
+                message: "snapshot export failed (${e}); reopening active database also failed (${se})"
+            }
+        }
+    }
+}

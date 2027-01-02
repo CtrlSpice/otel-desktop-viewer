@@ -1,0 +1,453 @@
+namespace session
+
+// ============================================================================
+// 3-Phase Epoch-Fenced Database Switch & Managed Catalog Operations
+// ============================================================================
+
+priv fn fence_and_take_store_for_switch(
+    c: Coordinator
+) -> (store.Store, str, Epoch) needs { duckdb_sys.DuckDb } fails { Error } {
+    let init_res: Result<Option<std.sync.Channel<()>>, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Closed => Result.Err(Error.Closed)
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Running => {
+                st.phase = CoordPhase.DrainingSwitch
+                let eid = st.epoch.id()
+                notify_subscribers(mut st, Event.DrainStarted { epoch_id: eid })
+                if coord_is_drained(st) {
+                    Result.Ok(Option.None)
+                } else {
+                    let ch = std.sync.Channel.new<()>(1u64)
+                    st.drain_waiters.push_linear(ch.sink())
+                    Result.Ok(Option.Some(move ch))
+                }
+            }
+        }
+    }
+    let first_wait = match init_res {
+        .Ok(w) => move w
+        .Err(e) => fail e
+    }
+    match move first_wait {
+        .None => {}
+        .Some(ch) => {
+            let _woke = wait_drain_signal(ch)
+            std.sync.Channel.release(move ch)
+
+            loop {
+                let step_res: Result<Option<std.sync.Channel<()>>, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+                    match st.phase {
+                        .Closed => Result.Err(Error.Closed)
+                        .DrainingSwitch => {
+                            if coord_is_drained(st) {
+                                Result.Ok(Option.None)
+                            } else {
+                                let ch2 = std.sync.Channel.new<()>(1u64)
+                                st.drain_waiters.push_linear(ch2.sink())
+                                Result.Ok(Option.Some(move ch2))
+                            }
+                        }
+                        _ => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+                    }
+                }
+                let wait_opt = match step_res {
+                    .Ok(w) => move w
+                    .Err(e) => fail e
+                }
+                match move wait_opt {
+                    .None => break
+                    .Some(ch2) => {
+                        let _woke = wait_drain_signal(ch2)
+                        std.sync.Channel.release(move ch2)
+                    }
+                }
+            }
+        }
+    }
+
+    close_cached_writer(c.writer_slot)
+    let take_res: Result<(store.Store, str, Epoch), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Closed => Result.Err(Error.Closed)
+            .DrainingSwitch => {
+                if !coord_is_drained(st) {
+                    Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+                } else {
+                    let old_store_opt = std.Option.take(mut st.active_store)
+                    st.store_attached = false
+                    match old_store_opt {
+                        .Some(s) => {
+                            st.phase = CoordPhase.Switching
+                            Result.Ok((move s, st.active_path.clone(), st.epoch.clone()))
+                        }
+                        .None => {
+                            st.phase = CoordPhase.Closed
+                            Result.Err(Error.Closed)
+                        }
+                    }
+                }
+            }
+            _ => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+        }
+    }
+    match take_res {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+}
+
+priv fn restore_epoch_after_failed_switch(
+    c: Coordinator
+    old_path: str
+) -> Result<(), Error> needs { duckdb_sys.DuckDb, std.sys.Fs } {
+    let reopen = try { store.open_verified_v30(old_path, c.ddl_dir)? }
+    match reopen {
+        .Ok(verified) => {
+            let restored = store.VerifiedV30Db.into_store(move verified)
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                if st.phase is .Closed {
+                    store.Store.close(move restored)
+                    Result.Err(Error.Closed)
+                } else {
+                    replace_active_store(mut st, .Some(move restored))
+                    st.store_attached = true
+                    st.phase = CoordPhase.Running
+                    wake_all_drain_waiters(mut st)
+                    Result.Ok(())
+                }
+            }
+        }
+        .Err(mig_err) => {
+            std.sync.Shared.with_mutex(c.state) { mut st =>
+                st.store_attached = false
+                st.phase = CoordPhase.Closed
+                let final_id = st.epoch.id()
+                notify_subscribers(mut st, Event.Closed { final_epoch_id: final_id })
+                wake_all_drain_waiters(mut st)
+                Result.Err(Error.Storage {
+                    message: "failed to reopen active database '${old_path}': ${mig_err}"
+                })
+            }
+        }
+    }
+}
+
+priv fn commit_switched_store(
+    c: Coordinator
+    move next_store: store.Store
+    target_path: str
+    target_name: str
+) -> Epoch needs { duckdb_sys.DuckDb } {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let prev_id = st.epoch.id()
+        let next_epoch = epoch_advance(st.epoch, target_name)
+        let next_ingest = st.ingest_epoch.next()
+        let next_gen = commit_gen_next(st.commit_gen)
+        replace_active_store(mut st, .Some(move next_store))
+        st.store_attached = true
+        st.active_path = target_path.clone()
+        st.epoch = next_epoch.clone()
+        st.ingest_epoch = next_ingest
+        st.commit_gen = next_gen
+        st.rejection_ring.reset_for_epoch(next_ingest)
+        st.phase = CoordPhase.Running
+        notify_subscribers(
+            mut st
+            Event.EpochSwitched {
+                prev_epoch_id: prev_id
+                next_epoch: next_epoch.clone()
+                commit_gen: next_gen
+            }
+        )
+        wake_all_drain_waiters(mut st)
+        next_epoch
+    }
+}
+
+priv fn switch_managed_locked(
+    c: Coordinator
+    sessions_dir: str
+    target_name: str
+    create: bool
+) -> DatabaseList needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
+    let guard_res: Result<(), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.mode is .Pinned {
+            Result.Err(Error.PinnedMode {
+                operation: if create { "create_database" } else { "open_database" }
+            })
+        } else if st.phase is .Closed {
+            Result.Err(Error.Closed)
+        } else if !(st.phase is .Running) {
+            Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+        } else {
+            Result.Ok(())
+        }
+    }
+    if guard_res is .Err(e) {
+        fail e
+    }
+    let _ = ensure_managed_dirs(sessions_dir)?
+
+    let canonical_name: str = ""
+    if create {
+        let norm = normalize_new_session_name(target_name)?
+        if find_session_entry(sessions_dir, norm)? is .Some(existing) {
+            fail Error.DatabaseAlreadyExists { name: existing }
+        }
+        check_create_target_and_sidecars_absent(std.path.join(sessions_dir, norm), norm)?
+        canonical_name = move norm
+    } else {
+        if !is_valid_session_filename(target_name) {
+            fail Error.InvalidDatabaseName {
+                raw: target_name.clone()
+                reason: "must be a safe .duckdb filename in the managed directory"
+            }
+        }
+        let found = match find_session_entry(sessions_dir, target_name)? {
+            .Some(cn) => cn
+            .None => fail Error.DatabaseNotFound { name: target_name.clone() }
+        }
+        let _ = verify_regular_in_dir(sessions_dir, found)?
+        canonical_name = move found
+
+        let cur_epoch = c.epoch()
+        if cur_epoch.db_name() == canonical_name {
+            write_selection(sessions_dir, canonical_name)?
+            return list_managed_entries(sessions_dir, canonical_name)?
+        }
+    }
+
+    let (old_store, old_path, _old_epoch) = fence_and_take_store_for_switch(c)?
+    let _ck = checkpoint_best_effort(old_store)
+    store.Store.close(move old_store)
+
+    let dir_check = try { ensure_managed_dirs(sessions_dir)? }
+    if dir_check is .Err(e) {
+        let _ = restore_epoch_after_failed_switch(c, old_path)
+        fail e
+    }
+
+    let target_path: str = ""
+    let created_inode: Option<std.sys.FileId> = .None
+    if create {
+        let stage_res = try { stage_and_publish_new_database(sessions_dir, canonical_name, c.ddl_dir)? }
+        match stage_res {
+            .Ok((pub_path, pub_id)) => {
+                target_path = move pub_path
+                created_inode = pub_id
+            }
+            .Err(e) => {
+                let _ = restore_epoch_after_failed_switch(c, old_path)
+                fail e
+            }
+        }
+        if !same_owned_file(target_path, created_inode) {
+            let _ = restore_epoch_after_failed_switch(c, old_path)
+            fail Error.DatabaseAlreadyExists { name: canonical_name.clone() }
+        }
+    } else {
+        let verify_res = try { verify_regular_in_dir(sessions_dir, canonical_name)? }
+        match verify_res {
+            .Ok((full_path, _)) => {
+                target_path = move full_path
+            }
+            .Err(e) => {
+                let _ = restore_epoch_after_failed_switch(c, old_path)
+                fail e
+            }
+        }
+    }
+
+    let next_verified_res = try { store.open_verified_v30(target_path, c.ddl_dir)? }
+    let next_store = match next_verified_res {
+        .Ok(v) => store.VerifiedV30Db.into_store(move v)
+        .Err(mig_err) => {
+            if create {
+                remove_owned_database_artifacts(target_path, created_inode)
+            }
+            let _ = restore_epoch_after_failed_switch(c, old_path)
+            fail Error.Migration { error: mig_err }
+        }
+    }
+
+    if create && !same_owned_file(target_path, created_inode) {
+        store.Store.close(move next_store)
+        let _ = restore_epoch_after_failed_switch(c, old_path)
+        fail Error.DatabaseAlreadyExists { name: canonical_name.clone() }
+    }
+
+    let sel_res = try { write_selection(sessions_dir, canonical_name)? }
+    if sel_res is .Err(e) {
+        store.Store.close(move next_store)
+        if create {
+            remove_owned_database_artifacts(target_path, created_inode)
+        }
+        let _ = restore_epoch_after_failed_switch(c, old_path)
+        fail e
+    }
+
+    let next_epoch = commit_switched_store(c, move next_store, target_path, canonical_name)
+    list_managed_entries(sessions_dir, next_epoch.db_name())?
+}
+
+priv fn delete_managed_locked(
+    c: Coordinator
+    sessions_dir: str
+    name: str
+) -> DatabaseList needs { std.sys.Fs } fails { Error } {
+    if c.mode() is .Pinned {
+        fail Error.PinnedMode { operation: "delete_database" }
+    }
+    if c.phase() is .Closed {
+        fail Error.Closed
+    }
+    ensure_private_dir(sessions_dir)?
+    if !is_valid_session_filename(name) {
+        fail Error.InvalidDatabaseName {
+            raw: name.clone()
+            reason: "must be a safe .duckdb filename in the managed directory"
+        }
+    }
+    let canonical = match find_session_entry(sessions_dir, name)? {
+        .Some(cn) => cn
+        .None => fail Error.DatabaseNotFound { name: name.clone() }
+    }
+    let (active_name, active_path) = coord_check_managed_delete_guard(c, canonical)?
+    let (_target_path, target_st) = verify_regular_in_dir(sessions_dir, canonical)?
+    let active_st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(active_path))? }
+    if active_st_res is .Ok(ast) {
+        match (target_st.file_id(), ast.file_id()) {
+            (.Some(tid), .Some(aid)) => {
+                if tid.dev == aid.dev && tid.low == aid.low && tid.high == aid.high {
+                    fail Error.ActiveDatabaseDelete { name: canonical }
+                }
+            }
+            _ => {}
+        }
+    }
+    safe_remove_database_artifacts(sessions_dir, canonical)?
+    list_managed_entries(sessions_dir, active_name)?
+}
+
+pub fn Coordinator.managed_list_databases(
+    c: Coordinator
+    sessions_dir: str
+) -> DatabaseList needs { std.sys.Fs } fails { Error } {
+    let res: Result<DatabaseList, Error> = std.sync.Shared.with_mutex(c.switch_lock) { mut _guard =>
+        if c.phase() is .Closed {
+            Result.Err(Error.Closed)
+        } else {
+            let active_name = c.epoch().db_name()
+            try {
+                ensure_private_dir(sessions_dir)?
+                list_managed_entries(sessions_dir, active_name)?
+            }
+        }
+    }
+    match res {
+        .Ok(list) => list
+        .Err(e) => fail e
+    }
+}
+
+pub fn Coordinator.managed_create_database(
+    c: Coordinator
+    sessions_dir: str
+    raw_name: str
+) -> DatabaseList needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
+    let res: Result<DatabaseList, Error> = std.sync.Shared.with_mutex(c.switch_lock) { mut _guard =>
+        try { switch_managed_locked(c, sessions_dir, raw_name, true)? }
+    }
+    match res {
+        .Ok(list) => list
+        .Err(e) => fail e
+    }
+}
+
+pub fn Coordinator.managed_open_database(
+    c: Coordinator
+    sessions_dir: str
+    name: str
+) -> DatabaseList needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
+    let res: Result<DatabaseList, Error> = std.sync.Shared.with_mutex(c.switch_lock) { mut _guard =>
+        try { switch_managed_locked(c, sessions_dir, name, false)? }
+    }
+    match res {
+        .Ok(list) => list
+        .Err(e) => fail e
+    }
+}
+
+pub fn Coordinator.managed_delete_database(
+    c: Coordinator
+    sessions_dir: str
+    name: str
+) -> DatabaseList needs { std.sys.Fs } fails { Error } {
+    let res: Result<DatabaseList, Error> = std.sync.Shared.with_mutex(c.switch_lock) { mut _guard =>
+        try { delete_managed_locked(c, sessions_dir, name)? }
+    }
+    match res {
+        .Ok(list) => list
+        .Err(e) => fail e
+    }
+}
+
+// ============================================================================
+// session.Catalog Algebraic Effect Layers: Managed vs Pinned
+// ============================================================================
+
+/// Managed session catalog layer backed by `sessions_dir`, `settings/active-database`,
+/// and epoch-fenced switches on `coord`.
+pub layer Catalog.Managed(
+    coord: Coordinator
+    sessions_dir: str
+): Catalog needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } {
+    fn mode() -> CatalogMode {
+        CatalogMode.Managed
+    }
+
+    fn list_databases() -> DatabaseList fails { Error } {
+        coord.managed_list_databases(sessions_dir)?
+    }
+
+    fn create_database(raw_name: str) -> DatabaseList fails { Error } {
+        coord.managed_create_database(sessions_dir, raw_name)?
+    }
+
+    fn open_database(name: str) -> DatabaseList fails { Error } {
+        coord.managed_open_database(sessions_dir, name)?
+    }
+
+    fn delete_database(name: str) -> DatabaseList fails { Error } {
+        coord.managed_delete_database(sessions_dir, name)?
+    }
+}
+
+/// Pinned (`--db` or `:memory:`) session catalog layer.
+/// Lists the single pinned database as unmanaged and refuses create/open/delete with `PinnedMode`.
+pub layer Catalog.Pinned(coord: Coordinator): Catalog {
+    fn mode() -> CatalogMode {
+        CatalogMode.Pinned
+    }
+
+    fn list_databases() -> DatabaseList fails { Error } {
+        DatabaseList {
+            managed: false
+            active: coord.epoch().db_name()
+            databases: []
+        }
+    }
+
+    fn create_database(_raw_name: str) -> DatabaseList fails { Error } {
+        fail Error.PinnedMode { operation: "create_database" }
+    }
+
+    fn open_database(_name: str) -> DatabaseList fails { Error } {
+        fail Error.PinnedMode { operation: "open_database" }
+    }
+
+    fn delete_database(_name: str) -> DatabaseList fails { Error } {
+        fail Error.PinnedMode { operation: "delete_database" }
+    }
+}

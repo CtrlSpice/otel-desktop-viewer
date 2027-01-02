@@ -1,0 +1,304 @@
+namespace session
+
+// ============================================================================
+// Linear WriteLease Acquisition, 1-Pass Streaming Commits, and Coalesced Writes
+// ============================================================================
+
+/// Acquires a linear `WriteLease` pinned to the current `session.Epoch`.
+/// Fenced immediately during `DrainingSwitch` / `Switching` and after `Closed`.
+pub fn Coordinator.acquire_write_lease(
+    c: Coordinator
+) -> WriteLease fails { Error } {
+    let res: Result<Epoch, Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        match st.phase {
+            .Running => {
+                if !st.store_attached {
+                    Result.Err(Error.Closed)
+                } else {
+                    st.active_writers += 1u64
+                    Result.Ok(st.epoch.clone())
+                }
+            }
+            .DrainingSwitch | .Switching => Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+            .Closed => Result.Err(Error.Closed)
+        }
+    }
+    let epoch = match res {
+        .Ok(e) => e
+        .Err(err) => fail err
+    }
+    WriteLease {
+        state: std.sync.Shared.share(c.state)
+        writer_slot: std.sync.Shared.share(c.writer_slot)
+        epoch: move epoch
+    }
+}
+
+pub fn WriteLease.epoch(l: WriteLease) -> Epoch {
+    l.epoch.clone()
+}
+
+priv fn finish_write_lease_locked(mut st: CoordState, did_commit: bool) -> CommitGen {
+    if did_commit {
+        st.commit_gen = commit_gen_next(st.commit_gen)
+        let eid = st.epoch.id()
+        let g = st.commit_gen
+        notify_subscribers(mut st, Event.Committed { epoch_id: eid, commit_gen: g })
+    }
+    if st.active_writers > 0u64 {
+        st.active_writers -= 1u64
+    }
+    if coord_is_drained(st) {
+        wake_all_drain_waiters(mut st)
+    }
+    st.commit_gen
+}
+
+priv fn finalize_write_commit_result(
+    mut st: CoordState
+    move r: Result<store.IngestReport, store.Error>
+) -> Result<(store.IngestReport, CommitGen), Error> {
+    match move r {
+        .Ok(report) => {
+            let gen = finish_write_lease_locked(mut st, true)
+            Result.Ok((report, gen))
+        }
+        .Err(e) => {
+            let _ = finish_write_lease_locked(mut st, false)
+            Result.Err(Error.Storage { message: move e.message })
+        }
+    }
+}
+
+pub fn WriteLease.commit_traces(
+    move l: WriteLease
+    traces: redaction.RedactedTraces
+) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
+        let r: Result<store.IngestReport, store.Error> = match st.active_store {
+            .Some(s) => try { s.ingest_traces(traces)? }
+            .None => Result.Err(store.Error { message: "store is closed" })
+        }
+        finalize_write_commit_result(mut st, move r)
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn WriteLease.commit_logs(
+    move l: WriteLease
+    logs: redaction.RedactedLogs
+) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
+        let r: Result<store.IngestReport, store.Error> = match st.active_store {
+            .Some(s) => try { s.ingest_logs(logs)? }
+            .None => Result.Err(store.Error { message: "store is closed" })
+        }
+        finalize_write_commit_result(mut st, move r)
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn WriteLease.commit_metrics(
+    move l: WriteLease
+    metrics: redaction.RedactedMetrics
+) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
+        let r: Result<store.IngestReport, store.Error> = match st.active_store {
+            .Some(s) => try { s.ingest_metrics(metrics)? }
+            .None => Result.Err(store.Error { message: "store is closed" })
+        }
+        finalize_write_commit_result(mut st, move r)
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// 1-pass streaming trace ingest through `Policy.stream_traces` (`RedactProof`) and
+/// `duckdb_appender_create_query` without materializing an intermediate `RedactedTraces` tree.
+pub fn WriteLease.commit_unredacted_traces(
+    move l: WriteLease
+    policy: redaction.Policy
+    move raw: redaction.UnredactedTraces
+) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let raw_slot: Option<redaction.UnredactedTraces> = .Some(move raw)
+    let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
+        let taken = std.Option.take(mut raw_slot)
+        let r: Result<store.IngestReport, store.Error> = match move taken {
+            .Some(batch) => match st.active_store {
+                .Some(s) => try { s.ingest_unredacted_traces(policy, move batch)? }
+                .None => {
+                    redaction.abort_unredacted_traces(move batch)
+                    Result.Err(store.Error { message: "store is closed" })
+                }
+            }
+            .None => Result.Err(store.Error { message: "trace batch already consumed" })
+        }
+        finalize_write_commit_result(mut st, move r)
+    }
+    if move raw_slot is .Some(leftover) {
+        redaction.abort_unredacted_traces(move leftover)
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// 1-pass streaming log ingest through `Policy.stream_logs` (`RedactProof`) and
+/// `duckdb_appender_create_query` without materializing an intermediate `RedactedLogs` tree.
+pub fn WriteLease.commit_unredacted_logs(
+    move l: WriteLease
+    policy: redaction.Policy
+    move raw: redaction.UnredactedLogs
+) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let raw_slot: Option<redaction.UnredactedLogs> = .Some(move raw)
+    let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
+        let taken = std.Option.take(mut raw_slot)
+        let r: Result<store.IngestReport, store.Error> = match move taken {
+            .Some(batch) => match st.active_store {
+                .Some(s) => try { s.ingest_unredacted_logs(policy, move batch)? }
+                .None => {
+                    redaction.abort_unredacted_logs(move batch)
+                    Result.Err(store.Error { message: "store is closed" })
+                }
+            }
+            .None => Result.Err(store.Error { message: "log batch already consumed" })
+        }
+        finalize_write_commit_result(mut st, move r)
+    }
+    if move raw_slot is .Some(leftover) {
+        redaction.abort_unredacted_logs(move leftover)
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// 1-pass streaming metric ingest through `Policy.stream_metrics` (`RedactProof`) and
+/// `duckdb_appender_create_query` without materializing an intermediate `RedactedMetrics` tree.
+pub fn WriteLease.commit_unredacted_metrics(
+    move l: WriteLease
+    policy: redaction.Policy
+    move raw: redaction.UnredactedMetrics
+) -> (store.IngestReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let raw_slot: Option<redaction.UnredactedMetrics> = .Some(move raw)
+    let res: Result<(store.IngestReport, CommitGen), Error> = std.sync.Shared.with_mutex(state) { mut st =>
+        let taken = std.Option.take(mut raw_slot)
+        let r: Result<store.IngestReport, store.Error> = match move taken {
+            .Some(batch) => match st.active_store {
+                .Some(s) => try { s.ingest_unredacted_metrics(policy, move batch)? }
+                .None => {
+                    redaction.abort_unredacted_metrics(move batch)
+                    Result.Err(store.Error { message: "store is closed" })
+                }
+            }
+            .None => Result.Err(store.Error { message: "metric batch already consumed" })
+        }
+        finalize_write_commit_result(mut st, move r)
+    }
+    if move raw_slot is .Some(leftover) {
+        redaction.abort_unredacted_metrics(move leftover)
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// Commits a coalesced mixed batch using the epoch's warm `WriterSession` without holding
+/// `CoordState`'s mutex during DuckDB execution, so concurrent `ReadLease` queries never block.
+pub fn WriteLease.commit_mixed_staged(
+    move l: WriteLease
+    batches: [store.SignalBatch]
+) -> (store.MixedBatchReport, CommitGen) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let res: Result<(store.MixedBatchReport, CommitGen), Error> = std.sync.Shared.with_mutex(writer_slot) { mut slot =>
+        let ws_opt = std.Option.take(mut slot)
+        let opened_ws: Result<(store.WriterSession, ingest.SessionEpoch), Error> = match move ws_opt {
+            .Some(ws) => {
+                let ie = std.sync.Shared.with_mutex(state) { mut st => st.ingest_epoch }
+                Result.Ok((move ws, ie))
+            }
+            .None => std.sync.Shared.with_mutex(state) { mut st =>
+                match st.active_store {
+                    .Some(s) => match try { store.Store.open_writer(s)? } {
+                        .Ok(ws) => Result.Ok((move ws, st.ingest_epoch))
+                        .Err(e) => Result.Err(Error.Storage { message: e.message })
+                    }
+                    .None => Result.Err(Error.Closed)
+                }
+            }
+        }
+        match move opened_ws {
+            .Err(e) => {
+                let _ = std.sync.Shared.with_mutex(state) { mut st => finish_write_lease_locked(mut st, false) }
+                Result.Err(e)
+            }
+            .Ok((ws, ie)) => {
+                let batch_ring = ingest.RejectionRing.new(ie)
+                let (next_ws, commit_res) = store.WriterSession.write_mixed_staged_with_ring(
+                    move ws
+                    batches
+                    mut batch_ring
+                )
+                let prev_ws = std.mem.replace(mut slot, .Some(move next_ws))
+                drop_writer_slot(move prev_ws)
+                match commit_res {
+                    .Ok(report) => {
+                        let gen = std.sync.Shared.with_mutex(state) { mut st =>
+                            if batch_ring.total_rejected() > 0u64 && st.ingest_epoch == ie {
+                                st.rejection_ring.merge_from(batch_ring)
+                            }
+                            finish_write_lease_locked(mut st, true)
+                        }
+                        Result.Ok((report, gen))
+                    }
+                    .Err(e) => {
+                        let _ = std.sync.Shared.with_mutex(state) { mut st => finish_write_lease_locked(mut st, false) }
+                        Result.Err(Error.Storage { message: e.message })
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub fn WriteLease.abort(move l: WriteLease) needs { duckdb_sys.DuckDb } {
+    let WriteLease { state, writer_slot, epoch: _ } = l
+    let _ = std.sync.Shared.with_mutex(state) { mut st => finish_write_lease_locked(mut st, false) }
+    std.sync.Shared.release_mutex_with(move writer_slot) { move ws => drop_writer_slot(move ws) }
+    std.sync.Shared.release_mutex_with(move state) { move st => drop_coord_state(move st) }
+}

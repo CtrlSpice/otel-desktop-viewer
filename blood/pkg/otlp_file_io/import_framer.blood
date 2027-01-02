@@ -1,0 +1,512 @@
+namespace otlp_file_io
+
+/// Classifies a top-level OTLP resource wrapper field without allocating a `str` for known keys.
+priv fn classify_wrapper_field(f: std.json.Field) -> Option<ingest.SignalKind> {
+    if f.key_eq("resourceSpans") || f.key_eq("resource_spans") {
+        .Some(.Traces)
+    } else if f.key_eq("resourceLogs") || f.key_eq("resource_logs") {
+        .Some(.Logs)
+    } else if f.key_eq("resourceMetrics") || f.key_eq("resource_metrics") {
+        .Some(.Metrics)
+    } else if f.key_eq("resourceProfiles") || f.key_eq("resource_profiles") {
+        .Some(.Profiles)
+    } else {
+        .None
+    }
+}
+
+/// Scans one top-level JSON object starting at `doc` (`doc_base` in the logical input stream),
+/// validates RFC 8259 + `MAX_DEPTH` in a single pass, appends lightweight absolute-offset
+/// `ByteSpan`s into `scanned`, and returns the number of bytes consumed from `doc_slice`.
+priv fn scan_doc_cursor_spans(
+    doc: std.json.Cursor
+    doc_slice: [u8]
+    doc_base: u64
+    mut scanned: ScannedImportSpans
+) -> u64 fails { ImportError } {
+    let doc_kind = doc.kind() catch {
+        e => fail ImportError.InvalidJson {
+            byte_offset: doc_base + e.offset() + 1u64
+            message: e.format_in(doc_slice)
+        }
+    }
+    if doc_kind != std.json.Kind.Object {
+        let check_cur = doc
+        let _ = check_cur.next_doc() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: doc_base + e.offset() + 1u64
+                message: e.format_in(doc_slice)
+            }
+        }
+        fail ImportError.InvalidJson {
+            byte_offset: doc_base + 1u64
+            message: "OTLP input must contain JSON objects"
+        }
+    }
+
+    let obj_cur = doc
+    loop {
+        let field_opt = obj_cur.next_field() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: doc_base + e.offset() + 1u64
+                message: e.format_in(doc_slice)
+            }
+        }
+        let .Some(f) = field_opt else {
+            break
+        }
+        scanned.wrappers += 1u64
+
+        let sig_opt = classify_wrapper_field(f)
+        if sig_opt is .Some(.Profiles) {
+            scanned.issues.push("Profiles support coming soon")
+            continue
+        }
+        let .Some(sig) = sig_opt else {
+            let key = f.key_str() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: doc_base + e.offset() + 1u64
+                    message: e.format_in(doc_slice)
+                }
+            }
+            scanned.issues.push("Invalid OTLP wrapper: ${key}")
+            continue
+        }
+
+        let val_raw = f.value.raw() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: doc_base + e.offset() + 1u64
+                message: e.format_in(doc_slice)
+            }
+        }
+        let val_end = obj_cur.offset()
+        let val_start = val_end - val_raw.len
+        let val_base = doc_base + val_start
+
+        let val_kind = f.value.kind() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: val_base + e.offset() + 1u64
+                message: e.format_in(val_raw)
+            }
+        }
+        if val_kind != std.json.Kind.Array {
+            let key = f.key_str() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: doc_base + e.offset() + 1u64
+                    message: e.format_in(doc_slice)
+                }
+            }
+            scanned.issues.push("${key} must be an array")
+            continue
+        }
+
+        let arr = f.value
+        loop {
+            let elem_opt = arr.next_elem() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: val_base + e.offset() + 1u64
+                    message: e.format_in(val_raw)
+                }
+            }
+            let .Some(elem) = elem_opt else {
+                break
+            }
+            let elem_raw = elem.raw() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: val_base + e.offset() + 1u64
+                    message: e.format_in(val_raw)
+                }
+            }
+            let elem_end = arr.offset()
+            let elem_start = elem_end - elem_raw.len
+            let elem_base = val_base + elem_start
+
+            let ek = elem.kind() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: elem_base + e.offset() + 1u64
+                    message: e.format_in(elem_raw)
+                }
+            }
+            if ek != std.json.Kind.Object {
+                let key = f.key_str() catch {
+                    e => fail ImportError.InvalidJson {
+                        byte_offset: doc_base + e.offset() + 1u64
+                        message: e.format_in(doc_slice)
+                    }
+                }
+                scanned.issues.push("${key} must contain resource objects")
+                continue
+            }
+            let span = ByteSpan { start: elem_base, end: val_base + elem_end }
+            match sig {
+                .Traces => scanned.traces.push(span)
+                .Logs => scanned.logs.push(span)
+                .Metrics => scanned.metrics.push(span)
+                .Profiles | .Evals => {}
+            }
+        }
+    }
+    obj_cur.offset()
+}
+
+/// Validates UTF-8 (when non-ASCII bytes were seen), enforces JSONL newline separation,
+/// and scans one top-level JSON object slice starting at `doc_abs`.
+priv fn finish_object_doc(
+    doc_slice: [u8]
+    doc_abs: u64
+    has_non_ascii: bool
+    missing_newline: bool
+    mut scanned: ScannedImportSpans
+) fails { ImportError } {
+    if has_non_ascii {
+        validate_utf8_at(doc_slice, doc_abs)?
+    }
+    if missing_newline {
+        let cur = std.json.Cursor.new(doc_slice)
+        let _ = cur.next_doc() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: doc_abs + e.offset() + 1u64
+                message: e.format_in(doc_slice)
+            }
+        }
+        fail ImportError.MissingNewlineSeparator { byte_offset: doc_abs + 1u64 }
+    }
+    let doc = std.json.Cursor.new(doc_slice)
+    let _ = scan_doc_cursor_spans(doc, doc_slice, doc_abs, mut scanned)?
+}
+
+/// Scans an in-memory OTLP JSON/JSONL byte slice into lightweight `ByteSpan` offsets
+/// using the exact same framing, UTF-8, and non-object rules as `StreamingDocScanner`.
+priv fn scan_otlp_spans(raw: [u8]) -> ScannedImportSpans fails { ImportError } {
+    let base: u64 = if raw.len >= 3u64 && raw[0u64] == 0xefu8 && raw[1u64] == 0xbbu8 && raw[2u64] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let src = raw[base..raw.len]
+
+    let scanned = scanned_spans_new()
+    let doc_count: u64 = 0u64
+    let pos: u64 = 0u64
+    loop {
+        let (next_start, saw_nl) = skip_ws_track_nl(src, pos, false)
+        if next_start >= src.len {
+            break
+        }
+        let missing_nl = doc_count > 0u64 && !saw_nl
+        let first = src[next_start]
+        if first == '{' {
+            let (end_pos, _depth, _mode, or_bytes, completed) = scan_delimited_end(
+                src
+                next_start + 1u64
+                '{'
+                '}'
+                1u64
+                .Code
+                0u8
+            )
+            let doc_slice = src[next_start..end_pos]
+            let doc_abs = base + next_start
+            finish_object_doc(doc_slice, doc_abs, (or_bytes & 0x80u8) != 0u8, missing_nl, mut scanned)?
+            if !completed {
+                fail ImportError.InvalidJson {
+                    byte_offset: doc_abs + doc_slice.len + 1u64
+                    message: "incomplete JSON object"
+                }
+            }
+            doc_count += 1u64
+            pos = end_pos
+        } else if first == '[' {
+            let (end_pos, _depth, _mode, or_bytes, _done) = scan_delimited_end(
+                src
+                next_start + 1u64
+                '['
+                ']'
+                1u64
+                .Code
+                0u8
+            )
+            finish_non_object_doc(src[next_start..end_pos], base + next_start, (or_bytes & 0x80u8) != 0u8, missing_nl)?
+        } else if first == '"' {
+            let (end_pos, _mode, or_bytes, _done) = scan_string_end(src, next_start + 1u64, .InString, 0u8)
+            finish_non_object_doc(src[next_start..end_pos], base + next_start, (or_bytes & 0x80u8) != 0u8, missing_nl)?
+        } else if is_scalar_start(first) {
+            let (end_pos, or_bytes, _done) = scan_scalar_end(src, next_start + 1u64, first)
+            finish_non_object_doc(src[next_start..end_pos], base + next_start, (or_bytes & 0x80u8) != 0u8, missing_nl)?
+        } else {
+            fail_unexpected_start_byte(src[next_start..src.len], base + next_start)?
+        }
+    }
+    scanned_spans_finalize(mut scanned)
+    scanned
+}
+
+/// Incremental O(N) top-level JSON object stream scanner for chunked file reads.
+/// Compacts trailing partial lines in-place via `Vec.copy_within` (zero compaction allocs).
+priv struct StreamingDocScanner {
+    bom_checked: bool
+    file_offset: u64
+    buf: Vec<u8>
+    head: u64
+    scan_pos: u64
+    doc_count: u64
+    state: ScannerState
+    scanned: ScannedImportSpans
+}
+
+priv fn scanner_new() -> StreamingDocScanner {
+    StreamingDocScanner {
+        bom_checked: false
+        file_offset: 0u64
+        buf: Vec.with_capacity_u8(8192u64)
+        head: 0u64
+        scan_pos: 0u64
+        doc_count: 0u64
+        state: .BetweenDocs { saw_newline: false }
+        scanned: scanned_spans_new()
+    }
+}
+
+priv fn scanner_compact(mut s: StreamingDocScanner) {
+    if s.head == 0u64 {
+        return
+    }
+    let rem = s.buf.len() - s.head
+    if rem == 0u64 {
+        s.buf.clear()
+    } else if s.head >= rem {
+        s.buf.copy_within(0u64, s.head, rem)
+        s.buf.truncate(rem)
+    } else {
+        return
+    }
+    s.file_offset += s.head
+    s.state = match s.state {
+        .BetweenDocs { saw_newline } => .BetweenDocs { saw_newline }
+        .InObject { doc_start, depth, mode, or_bytes, missing_newline } => .InObject {
+            doc_start: doc_start - s.head
+            depth
+            mode
+            or_bytes
+            missing_newline
+        }
+        .InNonObject { doc_start, kind, or_bytes, missing_newline } => .InNonObject {
+            doc_start: doc_start - s.head
+            kind
+            or_bytes
+            missing_newline
+        }
+    }
+    s.scan_pos -= s.head
+    s.head = 0u64
+}
+
+priv fn scanner_drain_ready_docs(mut s: StreamingDocScanner, is_eof: bool) fails { ImportError } {
+    if !s.bom_checked {
+        let avail = s.buf.len() - s.head
+        if avail < 3u64 && !is_eof {
+            return
+        }
+        s.bom_checked = true
+        if avail >= 3u64
+            && s.buf[s.head] == 0xefu8
+            && s.buf[s.head + 1u64] == 0xbbu8
+            && s.buf[s.head + 2u64] == 0xbfu8
+        {
+            s.head += 3u64
+            s.scan_pos = s.head
+        }
+    }
+
+    loop {
+        match s.state {
+            .BetweenDocs { saw_newline } => {
+                let (ws_end, saw_nl) = skip_ws_track_nl(s.buf.view_of(), s.scan_pos, saw_newline)
+                s.scan_pos = ws_end
+                s.head = ws_end
+                s.state = .BetweenDocs { saw_newline: saw_nl }
+                if s.scan_pos >= s.buf.len() {
+                    break
+                }
+                let first = s.buf[s.scan_pos]
+                let missing_nl = s.doc_count > 0u64 && !saw_nl
+                if first == '{' {
+                    s.state = .InObject {
+                        doc_start: s.scan_pos
+                        depth: 1u64
+                        mode: .Code
+                        or_bytes: 0u8
+                        missing_newline: missing_nl
+                    }
+                    s.scan_pos += 1u64
+                } else if first == '[' {
+                    s.state = .InNonObject {
+                        doc_start: s.scan_pos
+                        kind: .Array { depth: 1u64, mode: .Code }
+                        or_bytes: 0u8
+                        missing_newline: missing_nl
+                    }
+                    s.scan_pos += 1u64
+                } else if first == '"' {
+                    s.state = .InNonObject {
+                        doc_start: s.scan_pos
+                        kind: .String { mode: .InString }
+                        or_bytes: 0u8
+                        missing_newline: missing_nl
+                    }
+                    s.scan_pos += 1u64
+                } else if is_scalar_start(first) {
+                    s.state = .InNonObject {
+                        doc_start: s.scan_pos
+                        kind: .Scalar
+                        or_bytes: first
+                        missing_newline: missing_nl
+                    }
+                    s.scan_pos += 1u64
+                } else {
+                    let tail = s.buf.view_of()[s.scan_pos..s.buf.len()]
+                    if first >= 0x80u8 && !is_eof && std.bytes.utf8_safe_prefix_len(tail, tail.len) == 0u64 {
+                        break
+                    }
+                    fail_unexpected_start_byte(tail, s.file_offset + s.scan_pos)?
+                }
+            }
+            .InObject { doc_start, depth, mode, or_bytes, missing_newline } => {
+                let (next_pos, next_depth, next_mode, next_or, completed) = scan_delimited_end(
+                    s.buf.view_of()
+                    s.scan_pos
+                    '{'
+                    '}'
+                    depth
+                    mode
+                    or_bytes
+                )
+                s.scan_pos = next_pos
+                if !completed {
+                    s.state = .InObject {
+                        doc_start
+                        depth: next_depth
+                        mode: next_mode
+                        or_bytes: next_or
+                        missing_newline
+                    }
+                    break
+                }
+                let doc_slice = s.buf.view_of()[doc_start..s.scan_pos]
+                let doc_abs = s.file_offset + doc_start
+                finish_object_doc(doc_slice, doc_abs, (next_or & 0x80u8) != 0u8, missing_newline, mut s.scanned)?
+                s.doc_count += 1u64
+                s.state = .BetweenDocs { saw_newline: false }
+                s.head = s.scan_pos
+            }
+            .InNonObject { doc_start, kind, or_bytes, missing_newline } => {
+                let (next_pos, next_kind, next_or, completed): (u64, NonObjectKind, u8, bool) = match kind {
+                    .Array { depth, mode } => {
+                        let (np, nd, nm, no, done) = scan_delimited_end(
+                            s.buf.view_of()
+                            s.scan_pos
+                            '['
+                            ']'
+                            depth
+                            mode
+                            or_bytes
+                        )
+                        (np, NonObjectKind.Array { depth: nd, mode: nm }, no, done)
+                    }
+                    .String { mode } => {
+                        let (np, nm, no, done) = scan_string_end(s.buf.view_of(), s.scan_pos, mode, or_bytes)
+                        (np, NonObjectKind.String { mode: nm }, no, done)
+                    }
+                    .Scalar => {
+                        let (np, no, done) = scan_scalar_end(s.buf.view_of(), s.scan_pos, or_bytes)
+                        (np, NonObjectKind.Scalar, no, done)
+                    }
+                }
+                s.scan_pos = next_pos
+                if !completed && !is_eof {
+                    s.state = .InNonObject {
+                        doc_start
+                        kind: next_kind
+                        or_bytes: next_or
+                        missing_newline
+                    }
+                    break
+                }
+                let tail = s.buf.view_of()[doc_start..s.scan_pos]
+                let abs_pos = s.file_offset + doc_start
+                finish_non_object_doc(tail, abs_pos, (next_or & 0x80u8) != 0u8, missing_newline)?
+            }
+        }
+    }
+
+    scanner_compact(mut s)
+}
+
+priv fn scanner_feed_chunk(mut s: StreamingDocScanner, chunk: [u8]) fails { ImportError } {
+    if chunk.is_empty() {
+        return
+    }
+    s.buf.push_bytes(chunk)
+    scanner_drain_ready_docs(mut s, false)?
+}
+
+priv fn scanner_finish(move s: StreamingDocScanner) -> ScannedImportSpans fails { ImportError } {
+    let cur = move s
+    scanner_drain_ready_docs(mut cur, true)?
+    match cur.state {
+        .BetweenDocs { .. } => {}
+        .InObject { doc_start, or_bytes, missing_newline, .. } => {
+            let tail = cur.buf.view_of()[doc_start..cur.buf.len()]
+            let abs_pos = cur.file_offset + doc_start
+            finish_object_doc(tail, abs_pos, (or_bytes & 0x80u8) != 0u8, missing_newline, mut cur.scanned)?
+            fail ImportError.InvalidJson {
+                byte_offset: abs_pos + tail.len + 1u64
+                message: "incomplete JSON object"
+            }
+        }
+        .InNonObject { doc_start, or_bytes, missing_newline, .. } => {
+            let tail = cur.buf.view_of()[doc_start..cur.buf.len()]
+            let abs_pos = cur.file_offset + doc_start
+            finish_non_object_doc(tail, abs_pos, (or_bytes & 0x80u8) != 0u8, missing_newline)?
+        }
+    }
+    let out = move cur.scanned
+    scanned_spans_finalize(mut out)
+    out
+}
+
+priv fn pack_signal_batches_from_spans(
+    raw: [u8]
+    signal: ingest.SignalKind
+    spans: Vec<ByteSpan>
+    max_request_bytes: u64
+    mut out_batches: Vec<FramedBatch>
+    mut issues: Vec<str>
+) {
+    pack_signal_spans_with(raw, signal, spans, max_request_bytes, mut issues) { mut packer, mut _iss, is_final =>
+        if packer_take_framed_batch(mut packer, is_final) is .Some(b) {
+            out_batches.push(move b)
+        }
+    }
+}
+
+/// Pure, byte-preserving OTLP JSON and JSONL scanner and batch splitter matching
+/// Go `internal/cli/import_file.go`.
+pub fn plan_otlp_json_import(
+    raw: [u8]
+    max_request_bytes: u64
+) -> ImportPlan fails { ImportError } {
+    if max_request_bytes < 32u64 {
+        fail ImportError.InvalidConfig { message: "max_request_bytes must be at least 32 bytes" }
+    }
+    let scanned = scan_otlp_spans(raw)?
+    let issues = scanned.issues
+    let batches: Vec<FramedBatch> = []
+    pack_signal_batches_from_spans(raw, .Traces, scanned.traces, max_request_bytes, mut batches, mut issues)
+    pack_signal_batches_from_spans(raw, .Logs, scanned.logs, max_request_bytes, mut batches, mut issues)
+    pack_signal_batches_from_spans(raw, .Metrics, scanned.metrics, max_request_bytes, mut batches, mut issues)
+    ImportPlan {
+        batches: move batches
+        issues: move issues
+    }
+}

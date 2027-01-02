@@ -1,0 +1,463 @@
+namespace settings
+
+/// Environment variable overriding the default per-user application data directory
+/// (exact match with Go `internal/settings/paths.go`).
+pub const APP_DATA_DIR_ENV: str = "OTEL_DESKTOP_APP_DATA_DIR"
+
+/// Subdirectory inside the app-data folder storing `active-database` and `settings.json`.
+pub const SETTINGS_DIR_NAME: str = "settings"
+
+/// Filename for persistent viewer startup settings.
+pub const SETTINGS_FILE_NAME: str = "settings.json"
+
+/// Hard cap on `settings.json` size on disk (64 KiB).
+pub const MAX_SETTINGS_FILE_BYTES: u64 = 65_536u64
+
+/// Service seam isolating OS-level private-directory operations (`O_DIRECTORY | O_NOFOLLOW`,
+/// `fstat` mode/UID checks, `fstatat`/`openat`/`renameat`, and `0700` ancestor creation)
+/// from the pure `caps: []` `settings` package.
+pub shareable service PrivateDirStore {
+    /// Reads `filename` inside verified private directory `dir` (up to `max_bytes`),
+    /// returning `Option.None` when `dir` or `filename` does not exist yet.
+    fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { Error }
+
+    /// Creates missing ancestors with `0700`, verifies private mode/UID on `dir`, and
+    /// atomically replaces `filename` with `bytes` (`0600` temp + `fsync` + `renameat`).
+    fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { Error }
+
+    /// Creates `dir` and every missing ancestor with `0700` permissions, then verifies
+    /// private mode and owner UID without following symlinks.
+    fn ensure_private_dir(dir: str) fails { Error }
+
+    /// Verifies `dir` is a real non-symlink directory with private mode and current-user ownership.
+    fn check_private_dir(dir: str) fails { Error }
+}
+
+/// Parses Linux `/proc/meminfo` text and returns `MemTotal` in bytes.
+pub fn parse_proc_meminfo_bytes(meminfo: view str) -> Option<u64> {
+    let lines = meminfo.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.starts_with("MemTotal:") {
+            let rest = trim_unicode_space_view(line[9u64..line.len()])
+            let rb: [u8] = rest
+            let end: u64 = 0u64
+            while end < rb.len && rb[end] >= '0' && rb[end] <= '9' {
+                end += 1u64
+            }
+            if end == 0u64 {
+                return .None
+            }
+            let kb = std.text.parse_u64(rest[0u64..end]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            if kb == 0u64 || kb > std.u64.MAX / 1024u64 {
+                return .None
+            }
+            return .Some(kb * 1024u64)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Pure + Live Platform App-Data and Settings Paths (exact match with paths.go)
+// ============================================================================
+
+priv fn contains_query_or_percent(s: view str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if b[i] == '?' || b[i] == '%' {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure platform path resolver matching Go `internal/settings/paths.go` line-for-line:
+/// `OTEL_DESKTOP_APP_DATA_DIR`, then OS-specific user data location (`~/Library/Application Support`
+/// on macOS, `%LOCALAPPDATA%` on Windows, `$XDG_DATA_HOME` or `~/.local/share` on Linux/Unix).
+pub fn resolve_app_data_dir_pure(
+    target_os: std.os.Os
+    app_data_override: Option<str>
+    xdg_data_home: Option<str>
+    home_dir: Option<str>
+) -> str fails { Error } {
+    let flavor = match target_os {
+        .Windows => std.path.PathFlavor.Windows
+        _ => std.path.PathFlavor.Posix
+    }
+
+    if app_data_override is .Some(raw) {
+        let trimmed = trim_space_owned(raw)
+        if !trimmed.is_empty() {
+            if !std.path.is_abs_in(flavor, trimmed) || contains_query_or_percent(trimmed) {
+                fail Error.SettingsFile { message: "invalid application data directory '${trimmed}'" }
+            }
+            return std.path.normalize_in(flavor, trimmed)
+        }
+    }
+
+    let dir: str = match target_os {
+        .MacOs => {
+            let .Some(home) = home_dir else {
+                fail Error.SettingsFile { message: "HOME environment variable is not set" }
+            }
+            if home.is_empty() {
+                fail Error.SettingsFile { message: "HOME environment variable is empty" }
+            }
+            let root = std.path.join_in(flavor, home, "Library/Application Support")
+            std.path.join_in(flavor, root, "com.ctrlspice.otel-desktop-viewer")
+        }
+        .Windows => {
+            let .Some(local_app_data) = home_dir else {
+                fail Error.SettingsFile { message: "LOCALAPPDATA environment variable is not set" }
+            }
+            if local_app_data.is_empty() {
+                fail Error.SettingsFile { message: "LOCALAPPDATA environment variable is empty" }
+            }
+            std.path.join_in(flavor, local_app_data, "OTel Desktop Viewer")
+        }
+        _ => {
+            let xdg_root: Option<str> = match xdg_data_home {
+                .Some(r) => if std.path.is_abs_in(flavor, r) { .Some(r.clone()) } else { .None }
+                .None => .None
+            }
+            let root = match xdg_root {
+                .Some(r) => move r
+                .None => {
+                    let .Some(home) = home_dir else {
+                        fail Error.SettingsFile { message: "HOME environment variable is not set" }
+                    }
+                    if home.is_empty() {
+                        fail Error.SettingsFile { message: "HOME environment variable is empty" }
+                    }
+                    std.path.join_in(flavor, home, ".local/share")
+                }
+            }
+            std.path.join_in(flavor, root, "otel-desktop-viewer")
+        }
+    }
+
+    if !std.path.is_abs_in(flavor, dir) || contains_query_or_percent(dir) {
+        fail Error.SettingsFile { message: "invalid application data directory '${dir}'" }
+    }
+    std.path.normalize_in(flavor, dir)
+}
+
+/// Returns the OS-specific private application data directory from environment variables.
+pub fn default_app_data_dir() -> str needs { std.sys.Env } fails { Error } {
+    let env_app_data = std.sys.Env.var(APP_DATA_DIR_ENV)
+    let env_xdg_data = std.sys.Env.var("XDG_DATA_HOME")
+    let env_home = if std.os.windows() {
+        std.sys.Env.var("LOCALAPPDATA")
+    } else {
+        std.sys.Env.var("HOME")
+    }
+    resolve_app_data_dir_pure(std.os.target(), env_app_data, env_xdg_data, env_home)?
+}
+
+/// Returns the `settings.json` path inside `app_data_dir`.
+pub fn file_path(app_data_dir: str) -> str {
+    let settings_dir = std.path.join(app_data_dir, SETTINGS_DIR_NAME)
+    std.path.join(settings_dir, SETTINGS_FILE_NAME)
+}
+
+/// Returns the default per-user `settings.json` path.
+pub fn default_file_path() -> str needs { std.sys.Env } fails { Error } {
+    file_path(default_app_data_dir()?)
+}
+
+priv fn same_file_id(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match (a.file_id(), b.file_id()) {
+        (.Some(fa), .Some(fb)) => fa.dev == fb.dev && fa.low == fb.low && fa.high == fb.high
+        _ => false
+    }
+}
+
+priv fn current_working_dir(flavor: std.path.PathFlavor) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if !(flavor is .Windows) {
+        if std.sys.Env.var("PWD") is .Some(pwd) {
+            if std.path.is_abs_in(flavor, pwd) {
+                let pwd_st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(pwd))? }
+                let dot_st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("."))? }
+                if pwd_st is .Ok(ps) && dot_st is .Ok(ds) && same_file_id(ps, ds) {
+                    return pwd
+                }
+            }
+        }
+    }
+    std.sys.Fs.resolve(".") catch {
+        e => fail Error.SettingsFile { message: "resolve current working directory: ${e}" }
+    }
+}
+
+priv fn eval_symlinks_existing(flavor: std.path.PathFlavor, path: str) -> Option<str> needs { std.sys.Fs } {
+    // Match Go filepath.EvalSymlinks: succeed only when the path (and symlink target) exists.
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+    if !(st is .Ok(_)) {
+        return .None
+    }
+    match try { std.sys.Fs.resolve(path)? } {
+        .Ok(r) => .Some(std.path.normalize_in(flavor, r))
+        .Err(_) => .None
+    }
+}
+
+/// Canonicalizes a storage path identically to Go `internal/settings/storage_id.go`:
+/// 1. Make absolute + lexically clean `.` and `..` BEFORE resolving symlinks (so `/tmp/missing/../target.duckdb` works).
+/// 2. Resolve symlinks if the target exists, otherwise walk upward to the nearest existing ancestor,
+///    resolve symlinks on that ancestor, and rejoin the missing trailing segments.
+/// 3. Lowercase on Windows.
+pub fn canonical_storage_path(raw_path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let flavor = std.path.host_flavor()
+    let trimmed = trim_space_owned(raw_path)
+    let raw_abs = if std.path.is_abs_in(flavor, trimmed) {
+        move trimmed
+    } else {
+        let cwd = current_working_dir(flavor)?
+        if trimmed.is_empty() { move cwd } else { std.path.join_in(flavor, cwd, trimmed) }
+    }
+    let abs = std.path.normalize_in(flavor, raw_abs)
+
+    let resolved_abs = match eval_symlinks_existing(flavor, abs) {
+        .Some(r) => move r
+        .None => {
+            let cur = abs.clone()
+            let missing: Vec<str> = []
+            let found = abs.clone()
+            loop {
+                let parent = std.path.parent_in(flavor, cur) catch {
+                    std.NotFound { .. } => break
+                }
+                if parent == cur {
+                    break
+                }
+                let base = std.path.file_name_in(flavor, cur) catch {
+                    std.NotFound { .. } => break
+                }
+                missing.push(move base)
+                cur = move parent
+                if eval_symlinks_existing(flavor, cur) is .Some(r) {
+                    let joined = move r
+                    let k = missing.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        joined = std.path.join_in(flavor, joined, missing[k])
+                    }
+                    found = std.path.normalize_in(flavor, joined)
+                    break
+                }
+            }
+            move found
+        }
+    }
+    canonicalize_storage_path_for_os(std.os.target(), resolved_abs)
+}
+
+/// Computes the canonical `StorageId` for either managed directory mode or a pinned `--db` path,
+/// matching Go `internal/settings/storage_id.go` across lexical cleaning, symlinked ancestors,
+/// and Windows case folding.
+pub fn compute_storage_id(
+    managed_dir: str
+    db_path: str
+) -> StorageId needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let trimmed_db = trim_space_owned(db_path)
+    let (scope, target): (StorageScope, str) = if !trimmed_db.is_empty() {
+        (StorageScope.Db, move trimmed_db)
+    } else {
+        let trimmed_dir = trim_space_owned(managed_dir)
+        let resolved_dir = if trimmed_dir.is_empty() {
+            default_app_data_dir()?
+        } else {
+            move trimmed_dir
+        }
+        (StorageScope.Managed, move resolved_dir)
+    }
+    let canon = canonical_storage_path(target)?
+    storage_id_from_canonical(scope, canon)
+}
+
+// ============================================================================
+// Private Directory & Settings File Persistence via PrivateDirStore Service
+// ============================================================================
+
+priv fn split_settings_path(path: str) -> (str, str) fails { Error } {
+    let trimmed = trim_space_owned(path)
+    if trimmed.is_empty() {
+        fail Error.SettingsFile { message: "settings file path cannot be empty" }
+    }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.parent_in(flavor, trimmed) catch {
+        std.NotFound { .. } => "."
+    }
+    let base = std.path.file_name_in(flavor, trimmed) catch {
+        std.NotFound { .. } => fail Error.SettingsFile { message: "settings file path '${trimmed}' must include a filename" }
+    }
+    (move dir, move base)
+}
+
+/// Verifies `dir` is a real directory with `0700`-private permissions and owned by
+/// the current effective user ID on Unix.
+pub fn check_private_dir(dir: str) needs { PrivateDirStore } fails { Error } {
+    PrivateDirStore.check_private_dir(dir)?
+}
+
+/// Creates `dir` (and every missing ancestor) with `0700` permissions if absent, then verifies
+/// private permissions and directory owner UID.
+pub fn ensure_private_dir(dir: str) needs { PrivateDirStore } fails { Error } {
+    PrivateDirStore.ensure_private_dir(dir)?
+}
+
+/// Reads and validates persisted `settings.json` from `path`.
+/// Returns empty `FileValues` when the directory or file does not exist yet.
+/// Rejects symlinks, non-private or foreign-owned directories, oversized files (> 64 KiB),
+/// unknown/duplicate JSON keys, and invalid setting values.
+pub fn load_file(path: str) -> FileValues needs { PrivateDirStore, HostMemory } fails { Error } {
+    let (dir, base) = split_settings_path(path)?
+    let .Some(raw_bytes) = PrivateDirStore.read_private_file(dir, base, MAX_SETTINGS_FILE_BYTES)? else {
+        return FileValues.empty()
+    }
+    let raw_values = decode_file_values_strict(raw_bytes.view_of())?
+    let resolved = resolve(raw_values, Overrides.empty()) catch {
+        e => fail Error.SettingsFile { message: e.message() }
+    }
+    resolved.saved()
+}
+
+/// Validates and atomically writes `values` to `path` (`0600` temp file + `fsync` + `renameat` + dir sync).
+/// Enforces `MAX_SETTINGS_FILE_BYTES` before creating parent directories or modifying disk.
+pub fn save_file(
+    path: str
+    values: FileValues
+) needs { PrivateDirStore, HostMemory } fails { Error } {
+    let (dir, base) = split_settings_path(path)?
+    let resolved = resolve(values, Overrides.empty())?
+    let encoded = encode_file_values_pretty(resolved.saved())
+    let enc_bytes: [u8] = encoded
+    if enc_bytes.len > MAX_SETTINGS_FILE_BYTES {
+        fail Error.OversizedSettingsFile { max_bytes: MAX_SETTINGS_FILE_BYTES }
+    }
+    PrivateDirStore.write_private_file_atomic(dir, base, enc_bytes)?
+}
+
+// ============================================================================
+// Settings Manager (matching internal/settings/manager.go)
+// ============================================================================
+
+/// Stateful settings manager tracking running process values against persisted `settings.json`.
+pub struct Manager {
+    priv path: str
+    priv running: Values
+    priv sources: Sources
+    priv startup_saved: FileValues
+    priv flag_key_patterns: Vec<str>
+    priv flag_values: Vec<str>
+}
+
+pub fn Manager.new(
+    path: str
+    running: Values
+    sources: Sources
+    startup_saved: FileValues
+) -> Manager {
+    let norm_running = running.clone()
+    norm_running.blocked_key_patterns = normalize_pattern_slice(norm_running.blocked_key_patterns)
+    norm_running.blocked_values = normalize_pattern_slice(norm_running.blocked_values)
+    let norm_startup = normalize_file_values(startup_saved)
+    let flag_keys: Vec<str> = if sources.blocked_key_patterns == .Flag {
+        subtract_patterns(norm_running.blocked_key_patterns, deref_patterns(norm_startup.blocked_key_patterns))
+    } else {
+        []
+    }
+    let flag_vals: Vec<str> = if sources.blocked_values == .Flag {
+        subtract_patterns(norm_running.blocked_values, deref_patterns(norm_startup.blocked_values))
+    } else {
+        []
+    }
+    Manager {
+        path: path.clone()
+        running: move norm_running
+        sources: sources
+        startup_saved: move norm_startup
+        flag_key_patterns: move flag_keys
+        flag_values: move flag_vals
+    }
+}
+
+pub fn Manager.with_flag_redaction_patterns(
+    move m: Manager
+    blocked_key_patterns: Vec<str>
+    blocked_values: Vec<str>
+) -> Manager {
+    Manager {
+        path: m.path
+        running: m.running
+        sources: m.sources
+        startup_saved: m.startup_saved
+        flag_key_patterns: normalize_pattern_slice(blocked_key_patterns)
+        flag_values: normalize_pattern_slice(blocked_values)
+    }
+}
+
+priv fn Manager.redaction_flag_overrides(m: Manager) -> Overrides {
+    let ov = Overrides.empty()
+    if !m.flag_key_patterns.is_empty() {
+        ov.blocked_key_patterns = .Some(m.flag_key_patterns.clone())
+    }
+    if !m.flag_values.is_empty() {
+        ov.blocked_values = .Some(m.flag_values.clone())
+    }
+    ov
+}
+
+priv fn Manager.snapshot_for(m: Manager, saved: FileValues) -> Snapshot needs { HostMemory } {
+    let ram = HostMemory.total_ram_bytes() ?? 0u64
+    let fields = restart_required_fields_with_flags_for_ram(
+        m.running
+        m.sources
+        m.startup_saved
+        saved
+        m.flag_key_patterns
+        m.flag_values
+        ram
+    )
+    let running_copy = m.running.clone()
+    running_copy.blocked_key_patterns = normalize_pattern_slice(running_copy.blocked_key_patterns)
+    running_copy.blocked_values = normalize_pattern_slice(running_copy.blocked_values)
+    Snapshot {
+        effective: move running_copy
+        saved: saved.clone()
+        defaults: defaults_for_ram(ram)
+        sources: m.sources
+        restart_required: !fields.is_empty()
+        restart_required_fields: move fields
+    }
+}
+
+/// Reads current saved settings from disk and computes restart state against the running process.
+pub fn Manager.get(m: Manager) -> Snapshot needs { PrivateDirStore, HostMemory } fails { Error } {
+    let saved = load_file(m.path)?
+    m.snapshot_for(saved)
+}
+
+/// Validates and atomically persists `next`, optionally hot-applying live redaction patterns.
+pub fn Manager.update(
+    mut m: Manager
+    next: FileValues
+    apply_live_redaction: bool
+) -> Snapshot needs { PrivateDirStore, HostMemory } fails { Error } {
+    let _check = resolve(next, Overrides.empty())?
+    let resolved = resolve(next, m.redaction_flag_overrides())?
+    let saved = resolved.saved()
+    save_file(m.path, saved)?
+    if apply_live_redaction {
+        let eff = resolved.effective()
+        let src = resolved.sources()
+        m.running.blocked_key_patterns = normalize_pattern_slice(eff.blocked_key_patterns)
+        m.sources.blocked_key_patterns = src.blocked_key_patterns
+        m.running.blocked_values = normalize_pattern_slice(eff.blocked_values)
+        m.sources.blocked_values = src.blocked_values
+    }
+    m.snapshot_for(saved)
+}

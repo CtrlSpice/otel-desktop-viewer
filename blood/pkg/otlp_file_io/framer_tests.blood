@@ -1,0 +1,357 @@
+namespace otlp_file_io
+
+@budget(max_heap_allocs: 0)
+priv fn skip_ws_and_newline_zero_alloc(src: [u8]) -> (u64, bool) {
+    let end = skip_ascii_ws(src, 0u64)
+    (end, range_has_newline(src, 0u64, end))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn detect_encoding_zero_alloc(label: str, raw: [u8]) -> decompress.Encoding {
+    detect_import_encoding(label, raw)
+}
+
+test "budget: whitespace, newline, and compression detection helpers allocate zero heap" {
+    let ws: [u8] = "  \t\r\n  {}"
+    let (end, has_nl) = skip_ws_and_newline_zero_alloc(ws)
+    assert end == 7u64 && has_nl
+
+    let gz: [u8] = [0x1fu8, 0x8bu8, 0x08u8]
+    let zst: [u8] = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8]
+    let plain: [u8] = "{\"resourceSpans\":[]}"
+    assert detect_encoding_zero_alloc("trace.jsonl", gz) == .Gzip
+    assert detect_encoding_zero_alloc("trace.jsonl", zst) == .Zstd
+    assert detect_encoding_zero_alloc("trace.jsonl.gz", plain) == .Gzip
+    assert detect_encoding_zero_alloc("trace.jsonl.zst", plain) == .Zstd
+    assert detect_encoding_zero_alloc("trace.jsonl", plain) == .Identity
+}
+
+test "pure OTLP JSON and JSONL framing preserves bytes, splits cleanly, and reports exact cursor error offsets" {
+    let resource = "{\"resource\":{\"attributes\":[{\"key\":\"precise\",\"value\":{\"intValue\":18446744073709551615}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"x\"},\"spans\":[{\"startTimeUnixNano\":18446744073709551615,\"attributes\":[{\"key\":\"n\",\"value\":{\"doubleValue\":-0}},{\"key\":\"text\",\"value\":{\"stringValue\":\"\\\\u1234\"}}]}]}]}"
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0xefu8)
+    buf.push_byte(0xbbu8)
+    buf.push_byte(0xbfu8)
+    buf.push_str("{\"resourceSpans\":[${resource}],\"resourceLogs\":[{}],\"resourceMetrics\":[{}]}\n{\"resourceSpans\":[{}]}")
+
+    let plan = plan_otlp_json_import(buf.view_of(), DEFAULT_MAX_REQUEST_BYTES)?
+    assert plan.issues.is_empty()
+    assert plan.batches.len() == 3u64
+    assert plan.batches[0u64].signal == .Traces
+    assert std.text.from_utf8_slice(plan.batches[0u64].payload.view_of())? == "{\"resourceSpans\":[${resource},{}]}"
+    assert plan.batches[1u64].signal == .Logs
+    assert std.text.from_utf8_slice(plan.batches[1u64].payload.view_of())? == "{\"resourceLogs\":[{}]}"
+    assert plan.batches[2u64].signal == .Metrics
+    assert std.text.from_utf8_slice(plan.batches[2u64].payload.view_of())? == "{\"resourceMetrics\":[{}]}"
+
+    // Streaming scanner fed 7 bytes at a time yields identical ByteSpans as whole-buffer scan.
+    let raw_slice = buf.view_of()
+    let direct_scanned = scan_otlp_spans(raw_slice)?
+    let st_scanner = scanner_new()
+    let off: u64 = 0u64
+    while off < raw_slice.len {
+        let end = if off + 7u64 < raw_slice.len { off + 7u64 } else { raw_slice.len }
+        scanner_feed_chunk(mut st_scanner, raw_slice[off..end])?
+        off = end
+    }
+    let chunked_scanned = scanner_finish(move st_scanner)?
+    assert chunked_scanned.traces == direct_scanned.traces
+    assert chunked_scanned.logs == direct_scanned.logs
+    assert chunked_scanned.metrics == direct_scanned.metrics
+    assert chunked_scanned.issues == direct_scanned.issues
+
+    // Splitting metric dataPoints preserves resource, scope, and metric metadata.
+    let pt = "{\"asInt\":\"9223372036854775807\",\"timeUnixNano\":\"18446744073709551615\"}"
+    let m_in = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[]},\"scopeMetrics\":[{\"scope\":{\"name\":\"s\"},\"metrics\":[{\"name\":\"m\",\"unit\":\"s\",\"gauge\":{\"dataPoints\":[${pt},${pt},${pt}]}}]}]}]}"
+    let m_bytes: [u8] = m_in
+    let split_plan = plan_otlp_json_import(m_bytes, m_bytes.len - pt.len() - 1u64)?
+    assert split_plan.issues.is_empty()
+    assert split_plan.batches.len() == 2u64
+    for i in 0u64..split_plan.batches.len() {
+        let s = std.text.from_utf8_slice(split_plan.batches[i].payload.view_of())?
+        assert s.contains("\"name\":\"m\",\"unit\":\"s\"")
+        assert s.contains("\"name\":\"s\"")
+    }
+
+    // Missing newline between JSONL objects must fail cleanly.
+    let no_nl: [u8] = "{\"resourceSpans\":[{}]}{\"resourceSpans\":[{}]}"
+    assert (try plan_otlp_json_import(no_nl, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.MissingNewlineSeparator { .. })
+
+    // Top-level array and truncated JSON must fail with exact Cursor error byte offset.
+    let arr_in: [u8] = "[]"
+    assert (try plan_otlp_json_import(arr_in, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.InvalidJson { byte_offset: 1u64, .. })
+    let bad_mid: [u8] = "{\"resourceSpans\":[@]}"
+    match try plan_otlp_json_import(bad_mid, DEFAULT_MAX_REQUEST_BYTES) {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 19u64
+        _ => assert false
+    }
+    let bad_line2: [u8] = "{\"resourceSpans\":[{}]}\n{\"resourceLogs\":[@]}"
+    match try plan_otlp_json_import(bad_line2, DEFAULT_MAX_REQUEST_BYTES) {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 41u64
+        _ => assert false
+    }
+    let bad_st = scanner_new()
+    let bad_st_res = try {
+        scanner_feed_chunk(mut bad_st, bad_line2[0u64..30u64])?
+        scanner_feed_chunk(mut bad_st, bad_line2[30u64..bad_line2.len])?
+        let _ = scanner_finish(move bad_st)?
+    }
+    match bad_st_res {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 41u64
+        _ => assert false
+    }
+
+    // Malformed non-object tokens and missing-newline transitions match between direct and streaming scanners.
+    let bad_str_bytes: Vec<u8> = ['"', 'b', 'a', 'd', 0x01u8, '"']
+    let direct_bad_str = try scan_otlp_spans(bad_str_bytes.view_of())
+    let stream_bad_str = {
+        let s = scanner_new()
+        try {
+            for k in 0u64..bad_str_bytes.len() {
+                scanner_feed_chunk(mut s, bad_str_bytes.view_of()[k..(k + 1u64)])?
+            }
+            let _ = scanner_finish(move s)?
+        }
+    }
+    match (direct_bad_str, stream_bad_str) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == b
+            assert ma == mb
+            assert ma != "OTLP input must contain JSON objects"
+        }
+        _ => assert false
+    }
+
+    let truex_bytes: [u8] = "truex"
+    let direct_truex = try scan_otlp_spans(truex_bytes)
+    let stream_truex = {
+        let s = scanner_new()
+        try {
+            scanner_feed_chunk(mut s, truex_bytes[0u64..2u64])?
+            scanner_feed_chunk(mut s, truex_bytes[2u64..truex_bytes.len])?
+            let _ = scanner_finish(move s)?
+        }
+    }
+    match (direct_truex, stream_truex) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == b && ma == mb
+        }
+        _ => assert false
+    }
+
+    let bad_num_bytes: [u8] = "123.x"
+    let direct_bad_num = try scan_otlp_spans(bad_num_bytes)
+    let stream_bad_num = {
+        let s = scanner_new()
+        try {
+            scanner_feed_chunk(mut s, bad_num_bytes[0u64..2u64])?
+            scanner_feed_chunk(mut s, bad_num_bytes[2u64..bad_num_bytes.len])?
+            let _ = scanner_finish(move s)?
+        }
+    }
+    match (direct_bad_num, stream_bad_num) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == b && ma == mb && ma != "OTLP input must contain JSON objects"
+        }
+        _ => assert false
+    }
+
+    let bad_arr_bytes: [u8] = "[1, @]"
+    let direct_bad_arr = try scan_otlp_spans(bad_arr_bytes)
+    let stream_bad_arr = {
+        let s = scanner_new()
+        try {
+            scanner_feed_chunk(mut s, bad_arr_bytes[0u64..3u64])?
+            scanner_feed_chunk(mut s, bad_arr_bytes[3u64..bad_arr_bytes.len])?
+            let _ = scanner_finish(move s)?
+        }
+    }
+    match (direct_bad_arr, stream_bad_arr) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == 5u64 && b == a && ma == mb
+        }
+        _ => assert false
+    }
+
+    let no_nl_arr: [u8] = "{\"resourceSpans\":[{}]}[]"
+    let direct_no_nl_arr = try scan_otlp_spans(no_nl_arr)
+    let stream_no_nl_arr = {
+        let s = scanner_new()
+        try {
+            scanner_feed_chunk(mut s, no_nl_arr[0u64..23u64])?
+            scanner_feed_chunk(mut s, no_nl_arr[23u64..no_nl_arr.len])?
+            let _ = scanner_finish(move s)?
+        }
+    }
+    match (direct_no_nl_arr, stream_no_nl_arr) {
+        (.Err(.MissingNewlineSeparator { byte_offset: a }), .Err(.MissingNewlineSeparator { byte_offset: b })) => {
+            assert a == 23u64 && b == a
+        }
+        _ => assert false
+    }
+
+    let trunc_in: [u8] = "{\"resourceLogs\":["
+    match try plan_otlp_json_import(trunc_in, DEFAULT_MAX_REQUEST_BYTES) {
+        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset > 1u64
+        _ => assert false
+    }
+
+    let mixed_issues: [u8] = "{\"resourceProfiles\":[],\"wrong\":[],\"resourceSpans\":null,\"resourceLogs\":[true,{}]}"
+    let ip = plan_otlp_json_import(mixed_issues, DEFAULT_MAX_REQUEST_BYTES)?
+    assert ip.issues.len() == 4u64
+    assert ip.batches.len() == 1u64
+    assert ip.batches[0u64].signal == .Logs
+
+    let empty_in: [u8] = ""
+    let ep = plan_otlp_json_import(empty_in, DEFAULT_MAX_REQUEST_BYTES)?
+    assert ep.batches.is_empty()
+    assert ep.issues.len() == 1u64
+}
+
+priv fn run_stream_scan(raw: [u8], step: u64) -> Result<ScannedImportSpans, ImportError> {
+    let s = scanner_new()
+    try {
+        let pos: u64 = 0u64
+        while pos < raw.len {
+            let end = if pos + step < raw.len { pos + step } else { raw.len }
+            scanner_feed_chunk(mut s, raw[pos..end])?
+            pos = end
+        }
+        scanner_finish(move s)?
+    }
+}
+
+test "StreamingDocScanner aligns invalid UTF-8 and handles >64 KiB non-object tokens without premature failure" {
+
+    // 1. Invalid UTF-8 in leading position, after whitespace, inside doc 2, and split across 1-byte chunks.
+    let utf8_cases: Vec<(Vec<u8>, u64)> = [
+        ([0xffu8], 1u64)
+        ([' ', ' ', 0xffu8], 3u64)
+        ([0xe2u8, 0x82u8], 3u64)
+        ([0xe2u8, 0x82u8, 0x20u8], 3u64)
+        (['"', 0xe2u8, 0x82u8, 0x20u8, '"'], 4u64)
+        ({
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"resourceSpans\":[{}]}\n{\"k\":\"")
+            b.push_byte(0xffu8)
+            b.push_str("\"}")
+            std.bytes.Bytes.into_vec(move b)
+        }, 30u64)
+    ]
+    for ci in 0u64..utf8_cases.len() {
+        let (bytes, want_off) = (utf8_cases[ci].0.view_of(), utf8_cases[ci].1)
+        let direct = try scan_otlp_spans(bytes)
+        let streamed = run_stream_scan(bytes, 1u64)
+        match (direct, streamed) {
+            (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+                assert a == want_off && b == want_off
+                assert ma == "input must be valid UTF-8" && mb == "input must be valid UTF-8"
+            }
+            _ => assert false
+        }
+    }
+
+    // Valid multi-byte UTF-8 non-JSON start split 1 byte at a time reports JSON syntax error (not UTF-8).
+    let euro_bytes: Vec<u8> = [0xe2u8, 0x82u8, 0xacu8]
+    match (try scan_otlp_spans(euro_bytes.view_of()), run_stream_scan(euro_bytes.view_of(), 1u64)) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == 1u64 && b == 1u64 && ma == mb && ma != "input must be valid UTF-8"
+        }
+        _ => assert false
+    }
+
+    // 2. >64 KiB malformed array must wait past STREAM_CHUNK_BYTES and report exact syntax offset.
+    let big_bad_arr = std.bytes.Bytes.with_capacity(72_000u64)
+    big_bad_arr.push_byte('[')
+    for _ in 0u64..35_000u64 {
+        big_bad_arr.push_str("1,")
+    }
+    let at_offset = big_bad_arr.len() + 1u64
+    big_bad_arr.push_str("@]")
+    assert big_bad_arr.len() > STREAM_CHUNK_BYTES
+    match (try scan_otlp_spans(big_bad_arr.view_of()), run_stream_scan(big_bad_arr.view_of(), 16_384u64)) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == at_offset && b == at_offset && ma == mb
+            assert ma != "OTLP input must contain JSON objects"
+        }
+        _ => assert false
+    }
+
+    // 3. >64 KiB valid string, malformed string (control byte), and invalid UTF-8 string.
+    let big_str = std.bytes.Bytes.with_capacity(70_000u64)
+    big_str.push_byte('"')
+    for _ in 0u64..68_000u64 {
+        big_str.push_byte('a')
+    }
+    big_str.push_byte('"')
+    match (try scan_otlp_spans(big_str.view_of()), run_stream_scan(big_str.view_of(), 16_384u64)) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == 1u64 && b == 1u64 && ma == "OTLP input must contain JSON objects" && mb == ma
+        }
+        _ => assert false
+    }
+
+    let big_bad_utf8 = std.bytes.Bytes.with_capacity(70_000u64)
+    big_bad_utf8.push_byte('"')
+    for _ in 0u64..68_000u64 {
+        big_bad_utf8.push_byte('a')
+    }
+    let bad_utf8_off = big_bad_utf8.len() + 1u64
+    big_bad_utf8.push_byte(0xffu8)
+    big_bad_utf8.push_byte('"')
+    match (try scan_otlp_spans(big_bad_utf8.view_of()), run_stream_scan(big_bad_utf8.view_of(), 16_384u64)) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == bad_utf8_off && b == bad_utf8_off
+            assert ma == "input must be valid UTF-8" && mb == ma
+        }
+        _ => assert false
+    }
+
+    // 4. >64 KiB valid and malformed scalars wait past STREAM_CHUNK_BYTES and match direct scan.
+    let big_num = std.bytes.Bytes.with_capacity(70_000u64)
+    big_num.push_byte('1')
+    for _ in 0u64..68_000u64 {
+        big_num.push_byte('0')
+    }
+    match (try scan_otlp_spans(big_num.view_of()), run_stream_scan(big_num.view_of(), 16_384u64)) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == 1u64 && b == 1u64 && ma == "OTLP input must contain JSON objects" && mb == ma
+        }
+        _ => assert false
+    }
+    big_num.push_byte('x')
+    match (try scan_otlp_spans(big_num.view_of()), run_stream_scan(big_num.view_of(), 16_384u64)) {
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
+            assert a == b && ma == mb && ma != "OTLP input must contain JSON objects"
+        }
+        _ => assert false
+    }
+
+    // 5. Missing newline before a >64 KiB valid array reports MissingNewlineSeparator.
+    let no_nl_big = std.bytes.Bytes.with_capacity(72_000u64)
+    no_nl_big.push_str("{\"resourceSpans\":[{}]}")
+    let sep_off = no_nl_big.len() + 1u64
+    no_nl_big.push_byte('[')
+    for _ in 0u64..35_000u64 {
+        no_nl_big.push_str("1,")
+    }
+    no_nl_big.push_str("1]")
+    match (try scan_otlp_spans(no_nl_big.view_of()), run_stream_scan(no_nl_big.view_of(), 16_384u64)) {
+        (.Err(.MissingNewlineSeparator { byte_offset: a }), .Err(.MissingNewlineSeparator { byte_offset: b })) => {
+            assert a == sep_off && b == sep_off
+        }
+        _ => assert false
+    }
+}
+
+test "export destination path validator rejects traversal, URI chars, and non-duckdb names" {
+    assert validate_export_dest_path("/tmp/snap.duckdb")? == "/tmp/snap.duckdb"
+    assert (try validate_export_dest_path("")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("../escape.duckdb")) is .Err(.UnsafePath { .. })
+    assert (try validate_export_dest_path("/tmp/a/../b.duckdb")) is .Err(.UnsafePath { .. })
+    assert (try validate_export_dest_path("/tmp/snap.duckdb?mode=rw")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/snap%20.duckdb")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/not-a-db.txt")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/.hidden.duckdb")) is .Err(.InvalidPath { .. })
+    assert (try validate_export_dest_path("/tmp/dir/")) is .Err(.InvalidPath { .. })
+}

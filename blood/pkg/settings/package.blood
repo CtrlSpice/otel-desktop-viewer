@@ -1,0 +1,11 @@
+Package {
+    name: "settings"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "redaction" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

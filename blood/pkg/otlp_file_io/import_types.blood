@@ -1,0 +1,434 @@
+namespace otlp_file_io
+
+/// Default maximum OTLP JSON request payload size per framed batch (20 MiB),
+/// matching Go `internal/cli/import_file.go`'s `importRequestBytes`.
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 20_971_520u64
+
+/// Default hard cap on total OTLP JSON/JSONL file size accepted by streaming import (256 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 268_435_456u64
+
+/// Bounded chunk size for streaming file scans and snapshot copies (64 KiB).
+pub const STREAM_CHUNK_BYTES: u64 = 65_536u64
+
+/// Durable summary returned after importing one OTLP JSON or JSONL file through `TelemetrySink`.
+@derive(Eq, Show)
+pub struct ImportFileReport {
+    pub path: str
+    pub accepted_requests: u64
+    pub traces_accepted: u64
+    pub logs_accepted: u64
+    pub metrics_accepted: u64
+    pub rejected_records: u64
+    pub issues: Vec<str>
+}
+
+/// Typed OTLP file import failure.
+@derive(Eq, Show)
+pub enum ImportError {
+    InvalidJson { byte_offset: u64, message: str }
+    MissingNewlineSeparator { byte_offset: u64 }
+    FileTooLarge { path: str, max_bytes: u64 }
+    UnsafePath { path: str, reason: str }
+    InvalidConfig { message: str }
+    Decompress { error: decompress.Error }
+    Decode { signal: ingest.SignalKind, message: str }
+    Sink { error: ingest.SinkError, partial: ImportFileReport }
+    Io { message: str }
+}
+
+/// One framed, byte-preserving OTLP JSON request payload targeting a single signal.
+@derive(Eq, Show)
+pub struct FramedBatch {
+    pub signal: ingest.SignalKind
+    pub payload: Vec<u8>
+}
+
+/// Pure result of scanning and batching an OTLP JSON or JSONL byte stream.
+@derive(Eq, Show)
+pub struct ImportPlan {
+    pub batches: Vec<FramedBatch>
+    pub issues: Vec<str>
+}
+
+/// Sealed configuration for OTLP file import enforcing positive bounds.
+@derive(Copy, Eq, Show)
+pub struct ImportConfig {
+    priv max_request_bytes: u64
+    priv max_file_bytes: u64
+    priv budget: redaction.IngestBudget
+}
+
+pub fn ImportConfig.default() -> ImportConfig {
+    ImportConfig {
+        max_request_bytes: DEFAULT_MAX_REQUEST_BYTES
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES
+        budget: redaction.IngestBudget.default()
+    }
+}
+
+pub fn ImportConfig.new(
+    max_request_bytes: u64
+    max_file_bytes: u64
+    budget: redaction.IngestBudget
+) -> ImportConfig fails { ImportError } {
+    if max_request_bytes < 32u64 {
+        fail ImportError.InvalidConfig { message: "max_request_bytes must be at least 32 bytes" }
+    }
+    if max_file_bytes == 0u64 {
+        fail ImportError.InvalidConfig { message: "max_file_bytes must be greater than zero" }
+    }
+    ImportConfig {
+        max_request_bytes
+        max_file_bytes
+        budget
+    }
+}
+
+pub fn ImportConfig.max_request_bytes(c: ImportConfig) -> u64 { c.max_request_bytes }
+pub fn ImportConfig.max_file_bytes(c: ImportConfig) -> u64 { c.max_file_bytes }
+pub fn ImportConfig.budget(c: ImportConfig) -> redaction.IngestBudget { c.budget }
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_ascii_ws(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len && is_ascii_ws(src[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn range_has_newline(src: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to && i < src.len {
+        if src[i] == '\n' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn signal_wrapper_key(sig: ingest.SignalKind) -> str {
+    match sig {
+        .Traces => "resourceSpans"
+        .Logs => "resourceLogs"
+        .Metrics => "resourceMetrics"
+        .Profiles => "resourceProfiles"
+        .Evals => "resourceEvals"
+    }
+}
+
+priv fn signal_open_prefix(sig: ingest.SignalKind) -> str {
+    match sig {
+        .Traces => "{\"resourceSpans\":["
+        .Logs => "{\"resourceLogs\":["
+        .Metrics => "{\"resourceMetrics\":["
+        .Profiles => "{\"resourceProfiles\":["
+        .Evals => "{\"resourceEvals\":["
+    }
+}
+
+priv fn signal_scope_keys(sig: ingest.SignalKind) -> (str, str) {
+    match sig {
+        .Traces => ("scopeSpans", "scope_spans")
+        .Logs => ("scopeLogs", "scope_logs")
+        .Metrics => ("scopeMetrics", "scope_metrics")
+        .Profiles => ("scopeProfiles", "scope_profiles")
+        .Evals => ("scopeEvals", "scope_evals")
+    }
+}
+
+priv fn signal_record_keys(sig: ingest.SignalKind) -> (str, str) {
+    match sig {
+        .Traces => ("spans", "spans")
+        .Logs => ("logRecords", "log_records")
+        .Metrics => ("metrics", "metrics")
+        .Profiles => ("profiles", "profiles")
+        .Evals => ("evals", "evals")
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ByteSpan {
+    start: u64
+    end: u64
+}
+
+@derive(Copy, Eq)
+priv struct SpanSeg {
+    start: u64
+    end: u64
+    is_comma: bool
+}
+
+priv struct SpanPiece {
+    segs: Vec<SpanSeg>
+    byte_len: u64
+}
+
+priv struct ScannedImportSpans {
+    traces: Vec<ByteSpan>
+    logs: Vec<ByteSpan>
+    metrics: Vec<ByteSpan>
+    issues: Vec<str>
+    wrappers: u64
+}
+
+priv fn scanned_spans_new() -> ScannedImportSpans {
+    ScannedImportSpans {
+        traces: Vec.with_capacity<ByteSpan>(16u64)
+        logs: Vec.with_capacity<ByteSpan>(16u64)
+        metrics: Vec.with_capacity<ByteSpan>(16u64)
+        issues: []
+        wrappers: 0u64
+    }
+}
+
+priv fn scanned_spans_finalize(mut s: ScannedImportSpans) {
+    if s.wrappers == 0u64 {
+        s.issues.push("No OTLP resource wrappers found (byte 1)")
+    }
+}
+
+/// Skips ASCII whitespace starting at `start`, tracking whether any `\n` was seen.
+@overflow(wrap)
+priv fn skip_ws_track_nl(src: [u8], start: u64, init_nl: bool) -> (u64, bool) {
+    let pos = start
+    let n = src.len
+    let saw_nl = init_nl
+    while pos < n {
+        let b = src[pos]
+        if is_ascii_ws(b) {
+            if b == '\n' {
+                saw_nl = true
+            }
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    (pos, saw_nl)
+}
+
+/// String/escape lexing state for brace/bracket/string scanning without parallel booleans.
+@derive(Copy, Eq)
+priv enum LexStringMode {
+    Code
+    InString
+    InStringEscape
+}
+
+/// Kind and progress state of a non-object top-level JSON token in `StreamingDocScanner`.
+@derive(Copy, Eq)
+priv enum NonObjectKind {
+    Array { depth: u64, mode: LexStringMode }
+    String { mode: LexStringMode }
+    Scalar
+}
+
+/// Explicit state machine for `StreamingDocScanner` replacing parallel boolean flags.
+@derive(Copy, Eq)
+priv enum ScannerState {
+    BetweenDocs { saw_newline: bool }
+    InObject {
+        doc_start: u64
+        depth: u64
+        mode: LexStringMode
+        or_bytes: u8
+        missing_newline: bool
+    }
+    InNonObject {
+        doc_start: u64
+        kind: NonObjectKind
+        or_bytes: u8
+        missing_newline: bool
+    }
+}
+
+priv fn is_scalar_start(b: u8) -> bool {
+    b == 't' || b == 'f' || b == 'n' || b == '-' || (b >= '0' && b <= '9')
+}
+
+priv fn is_scalar_delimiter(b: u8) -> bool {
+    is_ascii_ws(b)
+        || b == '{'
+        || b == '}'
+        || b == '['
+        || b == ']'
+        || b == ','
+        || b == ':'
+        || b == '"'
+}
+
+/// Scans `src[start_pos..]` for the matching `close_byte` of a delimited JSON container
+/// (`{`/`}` or `[`/`]`), accumulating bitwise-OR across all scanned bytes so pure-ASCII
+/// documents can skip redundant UTF-8 validation.
+@overflow(wrap)
+priv fn scan_delimited_end(
+    src: [u8]
+    start_pos: u64
+    open_byte: u8
+    close_byte: u8
+    start_depth: u64
+    start_mode: LexStringMode
+    start_or_bytes: u8
+) -> (u64, u64, LexStringMode, u8, bool) {
+    let pos = start_pos
+    let n = src.len
+    let depth = start_depth
+    let mode = start_mode
+    let or_bytes = start_or_bytes
+    while pos < n {
+        let b = src[pos]
+        pos += 1u64
+        or_bytes = or_bytes | b
+        match mode {
+            .InStringEscape => {
+                mode = .InString
+            }
+            .InString => {
+                if b == '\\' {
+                    mode = .InStringEscape
+                } else if b == '"' {
+                    mode = .Code
+                }
+            }
+            .Code => {
+                if b == '"' {
+                    mode = .InString
+                } else if b == open_byte {
+                    depth += 1u64
+                } else if b == close_byte {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        return (pos, 0u64, .Code, or_bytes, true)
+                    }
+                }
+            }
+        }
+    }
+    (pos, depth, mode, or_bytes, false)
+}
+
+/// Scans `src[start_pos..]` for the closing `"` of a top-level JSON string literal,
+/// accumulating bitwise-OR across all scanned bytes.
+@overflow(wrap)
+priv fn scan_string_end(
+    src: [u8]
+    start_pos: u64
+    start_mode: LexStringMode
+    start_or_bytes: u8
+) -> (u64, LexStringMode, u8, bool) {
+    let pos = start_pos
+    let n = src.len
+    let mode = start_mode
+    let or_bytes = start_or_bytes
+    while pos < n {
+        let b = src[pos]
+        pos += 1u64
+        or_bytes = or_bytes | b
+        match mode {
+            .InStringEscape => {
+                mode = .InString
+            }
+            .InString => {
+                if b == '\\' {
+                    mode = .InStringEscape
+                } else if b == '"' {
+                    return (pos, .Code, or_bytes, true)
+                }
+            }
+            .Code => {
+                return (pos, .Code, or_bytes, true)
+            }
+        }
+    }
+    (pos, mode, or_bytes, false)
+}
+
+/// Scans `src[start_pos..]` until a JSON token delimiter ends a top-level scalar token,
+/// accumulating bitwise-OR across the token's bytes.
+@overflow(wrap)
+priv fn scan_scalar_end(
+    src: [u8]
+    start_pos: u64
+    start_or_bytes: u8
+) -> (u64, u8, bool) {
+    let pos = start_pos
+    let n = src.len
+    let or_bytes = start_or_bytes
+    while pos < n {
+        let b = src[pos]
+        if is_scalar_delimiter(b) {
+            return (pos, or_bytes, true)
+        }
+        or_bytes = or_bytes | b
+        pos += 1u64
+    }
+    (pos, or_bytes, false)
+}
+
+priv fn validate_utf8_at(slice: [u8], base_offset: u64) fails { ImportError } {
+    std.bytes.validate_utf8(slice) catch {
+        e => fail ImportError.InvalidJson {
+            byte_offset: base_offset + e.at + 1u64
+            message: "input must be valid UTF-8"
+        }
+    }
+}
+
+priv fn fail_unexpected_start_byte(tail: [u8], abs_pos: u64) fails { ImportError } {
+    let first = tail[0u64]
+    let sample_len: u64 = if first < 0x80u8 {
+        1u64
+    } else {
+        std.bytes.utf8_step(tail, 0u64) catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: abs_pos + e.at + 1u64
+                message: "input must be valid UTF-8"
+            }
+        }
+    }
+    let sample = tail[0u64..sample_len]
+    let cur = std.json.Cursor.new(sample)
+    let _ = cur.next_doc() catch {
+        e => fail ImportError.InvalidJson {
+            byte_offset: abs_pos + e.offset() + 1u64
+            message: e.format_in(sample)
+        }
+    }
+    fail ImportError.InvalidJson {
+        byte_offset: abs_pos + 1u64
+        message: "OTLP input must contain JSON objects"
+    }
+}
+
+/// Validates UTF-8 before running `std.json.Cursor` on a complete (or EOF-terminated)
+/// non-object JSON token and reports exact syntax, newline-separator, or object-required errors.
+priv fn finish_non_object_doc(
+    tail: [u8]
+    abs_pos: u64
+    has_non_ascii: bool
+    missing_newline: bool
+) fails { ImportError } {
+    if has_non_ascii {
+        validate_utf8_at(tail, abs_pos)?
+    }
+    let cur = std.json.Cursor.new(tail)
+    let _ = cur.next_doc() catch {
+        e => fail ImportError.InvalidJson {
+            byte_offset: abs_pos + e.offset() + 1u64
+            message: e.format_in(tail)
+        }
+    }
+    if missing_newline {
+        fail ImportError.MissingNewlineSeparator { byte_offset: abs_pos + 1u64 }
+    }
+    fail ImportError.InvalidJson {
+        byte_offset: abs_pos + 1u64
+        message: "OTLP input must contain JSON objects"
+    }
+}

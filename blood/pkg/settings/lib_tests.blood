@@ -1,0 +1,317 @@
+namespace settings
+
+priv fn test_ram_16g() -> u64 { 16u64 << 30u64 }
+
+test "size parser, memory minimum, and formatter parity" {
+    assert parse_byte_size("")? == -1i64
+    assert parse_byte_size("   \t\n")? == -1i64
+    assert parse_byte_size("0")? == 0i64
+    assert parse_byte_size("0GB")? == 0i64
+    assert parse_byte_size("512B")? == 512i64
+    assert parse_byte_size("4kb")? == 4096i64
+    assert parse_byte_size("512MB")? == 512i64 * 1_048_576i64
+    assert parse_byte_size("2GB")? == 2i64 * 1_073_741_824i64
+    assert parse_byte_size("1tb")? == 1_099_511_627_776i64
+    assert parse_byte_size(" 128 mb ")? == 134_217_728i64
+    assert parse_byte_size("0000001GB")? == 1_073_741_824i64
+
+    assert (try parse_byte_size("+2GB")) is .Err(.PlusSign)
+    assert (try parse_byte_size("-1GB")) is .Err(.Negative)
+    assert (try parse_byte_size("huge")) is .Err(.InvalidSyntax)
+    assert (try parse_byte_size("99999999TB")) is .Err(.Overflow)
+
+    assert parse_db_max_memory("")? == -1i64
+    assert parse_db_max_memory("  ")? == -1i64
+    assert parse_db_max_memory("128MB")? == MIN_DB_MAX_MEMORY_BYTES
+    assert parse_db_max_memory("134217728")? == MIN_DB_MAX_MEMORY_BYTES
+    assert parse_db_max_memory("2GB")? == 2i64 << 30i64
+    assert (try parse_db_max_memory("0")) is .Err(.BelowMinimumMemory)
+    assert (try parse_db_max_memory("0MB")) is .Err(.BelowMinimumMemory)
+    assert (try parse_db_max_memory("1B")) is .Err(.BelowMinimumMemory)
+    assert (try parse_db_max_memory("64MB")) is .Err(.BelowMinimumMemory)
+    assert (try parse_db_max_memory("134217727")) is .Err(.BelowMinimumMemory)
+
+    assert format_byte_limit(0i64) == "0"
+    assert format_byte_limit(-5i64) == "0"
+    assert format_byte_limit(1i64) == "1MB"
+    assert format_byte_limit(1i64 << 30i64) == "1GB"
+    assert format_byte_limit(1536i64 << 20i64) == "1536MB"
+    assert format_byte_limit(8i64 << 30i64) == "8GB"
+    let max_fmt = format_byte_limit(9_223_372_036_854_775_807i64)
+    assert max_fmt == "8796093022207MB"
+    let parsed_max = parse_byte_size(max_fmt)?
+    assert parsed_max > 0i64
+}
+
+test "default DB max memory sizing across host RAM table" {
+    let mib: i64 = 1i64 << 20i64
+    let gib: i64 = 1i64 << 30i64
+
+    assert default_db_max_memory_bytes_for_ram(0u64) == 2i64 * gib
+    assert default_db_max_memory_for_ram(0u64) == "2GB"
+    assert default_db_max_memory_bytes_for_ram(1u64) == 1i64 * gib
+    assert default_db_max_memory_for_ram(4u64 << 30u64) == "1GB"
+    assert default_db_max_memory_for_ram((4u64 << 30u64) + 1u64) == "1GB"
+    assert default_db_max_memory_bytes_for_ram((4u64 << 30u64) + (2u64 << 20u64)) == 1025i64 * mib
+    assert default_db_max_memory_for_ram((4u64 << 30u64) + (2u64 << 20u64)) == "1025MB"
+    assert default_db_max_memory_for_ram(6u64 << 30u64) == "1536MB"
+    assert default_db_max_memory_for_ram(8u64 << 30u64) == "2GB"
+    assert default_db_max_memory_for_ram(12u64 << 30u64) == "3GB"
+    assert default_db_max_memory_for_ram(16u64 << 30u64) == "4GB"
+    assert default_db_max_memory_for_ram((16u64 << 30u64) - (128u64 << 20u64)) == "4064MB"
+    assert default_db_max_memory_for_ram(18u64 << 30u64) == "4608MB"
+    assert default_db_max_memory_for_ram(24u64 << 30u64) == "6GB"
+    assert default_db_max_memory_for_ram((32u64 << 30u64) - 1u64) == "8GB"
+    assert default_db_max_memory_for_ram(32u64 << 30u64) == "8GB"
+    assert default_db_max_memory_for_ram(64u64 << 30u64) == "8GB"
+    assert default_db_max_memory_for_ram(std.u64.MAX) == "8GB"
+    assert default_db_max_memory_for_ram(10_000_000_000u64) == "2384MB"
+
+    assert parse_proc_meminfo_bytes("MemTotal:       16384000 kB\nMemFree: 100 kB\n") == .Some(16384000u64 * 1024u64)
+    assert parse_proc_meminfo_bytes("MemFree: 100 kB\n") is .None
+}
+
+test "resolve precedence, validation, normalization, and restart detection" {
+    let ram = test_ram_16g()
+    let base = resolve_for_ram(FileValues.empty(), Overrides.empty(), ram)?
+    assert base.effective() == defaults_for_ram(ram)
+    assert base.sources() == default_sources()
+
+    let saved = FileValues {
+        host: .Some(" 127.0.0.1 ")
+        http_port: .Some(4418i32)
+        grpc_port: .Some(4417i32)
+        db_max_size: .Some("0")
+        db_max_memory: .Some("512MB")
+        self_telemetry_endpoint: .Some(" HTTP://localhost:4327/ ")
+        blocked_key_patterns: .Some(["  (?i)^customer_id$  ", "(?i)^customer_id$"])
+        blocked_values: .Some(["/Users/moya"])
+    }
+    let flags = Overrides {
+        http_port: .Some(4518i32)
+        db_max_size: .Some("512MB")
+        db_max_memory: .Some("1GB")
+        blocked_values: .Some(["\\bacme_[0-9]+"])
+    }
+    let r = resolve_for_ram(saved, flags, ram)?
+    let eff = r.effective()
+    let src = r.sources()
+    assert eff.host == "127.0.0.1"
+    assert eff.http_port == 4518i32
+    assert eff.grpc_port == 4417i32
+    assert eff.db_max_size == "512MB"
+    assert eff.db_max_memory == "1GB"
+    assert eff.self_telemetry_endpoint == "http://localhost:4327"
+    assert eff.blocked_key_patterns == ["(?i)^customer_id$"]
+    assert eff.blocked_values == ["/Users/moya", "\\bacme_[0-9]+"]
+    assert src.host == .File
+    assert src.http_port == .Flag
+    assert src.grpc_port == .File
+    assert src.blocked_key_patterns == .File
+    assert src.blocked_values == .Flag
+
+    // Empty flag resets size/memory to defaults while keeping Flag source.
+    let reset_flag = resolve_for_ram(
+        FileValues { db_max_size: .Some("512MB"), db_max_memory: .Some("512MB") }
+        Overrides { db_max_size: .Some(""), db_max_memory: .Some("") }
+        ram
+    )?
+    assert reset_flag.effective().db_max_size == DEFAULT_DB_MAX_SIZE
+    assert reset_flag.effective().db_max_memory == "4GB"
+    assert reset_flag.sources().db_max_size == .Flag
+    assert reset_flag.sources().db_max_memory == .Flag
+
+    // Equivalent byte units do not require restart.
+    let defs = defaults_for_ram(ram)
+    assert restart_required_fields_for_ram(
+        defs
+        default_sources()
+        FileValues.empty()
+        FileValues { db_max_size: .Some("2048MB"), db_max_memory: .Some("4096MB") }
+        ram
+    ).is_empty()
+
+    let changed = restart_required_fields_for_ram(
+        defs
+        default_sources()
+        FileValues.empty()
+        FileValues { host: .Some("0.0.0.0"), http_port: .Some(4418i32) }
+        ram
+    )
+    assert changed == ["host", "httpPort"]
+
+    // Validation errors match Go cases.
+    let bad_hosts: Vec<str> = [
+        "   ", "local host", "localhost/path", "localhost?a=1", "100%host",
+        "[::1]", "[::]", "localhost:8000", "user@localhost", "bad<host", "fe80::1%en0",
+    ]
+    for i in 0u64..bad_hosts.len() {
+        let res = try resolve_for_ram(FileValues { host: .Some(bad_hosts[i].clone()) }, Overrides.empty(), ram)
+        assert res is .Err(.InvalidSettings { .. })
+    }
+
+    // Valid unbracketed IPv6 hosts succeed.
+    let v6_ok = resolve_for_ram(FileValues { host: .Some("::1") }, Overrides.empty(), ram)?
+    assert v6_ok.effective().host == "::1"
+
+    // Bad endpoints fail cleanly.
+    let bad_eps: Vec<str> = [
+        "http://local\nhost:4327", "http://localhost:4327 /bad", "http://[::1",
+        "ftp://localhost:4327", "not-an-endpoint", "http://localhost:4327/v1/traces",
+        "http://localhost:4327//", "http://localhost:4327?", "http://localhost:4327#",
+        "http://localhost%20:4327", "http://localhost:", "localhost:+4317",
+        "[localhost]:4317", "[127.0.0.1]:4317", "http://[localhost]:4317",
+        "bad<host:4317", "http://localhost\\",
+    ]
+    for i in 0u64..bad_eps.len() {
+        let res = try resolve_for_ram(FileValues { self_telemetry_endpoint: .Some(bad_eps[i].clone()) }, Overrides.empty(), ram)
+        assert res is .Err(.InvalidSettings { .. })
+    }
+
+    // Port collision fails cleanly.
+    let port_col = try resolve_for_ram(FileValues { grpc_port: .Some(4318i32) }, Overrides.empty(), ram)
+    assert port_col is .Err(.InvalidSettings { .. })
+
+    // Invalid regex patterns fail cleanly.
+    let empty_match = try resolve_for_ram(FileValues { blocked_key_patterns: .Some([".*"]) }, Overrides.empty(), ram)
+    assert empty_match is .Err(.InvalidSettings { .. })
+    let unclosed_re = try resolve_for_ram(FileValues { blocked_values: .Some(["(unclosed"]) }, Overrides.empty(), ram)
+    assert unclosed_re is .Err(.InvalidSettings { .. })
+}
+
+test "platform path resolution and storage ID hashing" {
+    assert resolve_app_data_dir_pure(.MacOs, .None, .None, .Some("/Users/alice"))?
+        == "/Users/alice/Library/Application Support/com.ctrlspice.otel-desktop-viewer"
+    assert resolve_app_data_dir_pure(.Windows, .None, .None, .Some("C:\\Users\\Alice\\AppData\\Local"))?
+        == "C:\\Users\\Alice\\AppData\\Local\\OTel Desktop Viewer"
+    assert (try resolve_app_data_dir_pure(.Windows, .None, .None, .Some(""))) is .Err(.SettingsFile { .. })
+    assert resolve_app_data_dir_pure(.Linux, .None, .Some("/srv/xdg"), .Some("/home/alice"))?
+        == "/srv/xdg/otel-desktop-viewer"
+    assert resolve_app_data_dir_pure(.Linux, .None, .None, .Some("/home/alice"))?
+        == "/home/alice/.local/share/otel-desktop-viewer"
+    assert resolve_app_data_dir_pure(.Linux, .Some("/tmp/custom//data/"), .None, .Some("/home/alice"))?
+        == "/tmp/custom/data"
+    assert (try resolve_app_data_dir_pure(.Linux, .Some("relative/path"), .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
+    assert (try resolve_app_data_dir_pure(.Linux, .Some("/tmp/bad?dir"), .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
+    assert (try resolve_app_data_dir_pure(.Linux, .Some("/tmp/bad%dir"), .None, .Some("/home/alice"))) is .Err(.SettingsFile { .. })
+
+    assert canonicalize_storage_path_for_os(.Windows, "C:\\Users\\Alice\\Data.DuckDB")
+        == "c:\\users\\alice\\data.duckdb"
+    assert canonicalize_storage_path_for_os(.Linux, "/Tmp/MixedCase.DuckDB")
+        == "/Tmp/MixedCase.DuckDB"
+
+    let id1 = storage_id_from_canonical(.Managed, "/tmp/managed")
+    let id2 = storage_id_from_canonical(.Db, "/tmp/managed")
+    assert id1.as_str().len() == 64u64
+    assert id1 != id2
+    let validated = validate_storage_id(id1.to_owned_str())?
+    assert validated == id1
+    assert (try validate_storage_id("not-hex")) is .Err(.InvalidSettings { .. })
+    assert (try validate_storage_id("000000000000000000000000000000000000000000000000000000000000000A")) is .Err(.InvalidSettings { .. })
+}
+
+test "canonical_storage_path folds lexical missing/.. segments before resolving symlinked ancestors" {
+    provide {
+        std.sys.SystemFs
+        std.sys.SystemEnv
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-sid-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let real_dir = std.path.join(tmp.path(), "real-dir")
+        std.sys.Fs.create_dir_mode(real_dir, 0o700u32)?
+        let sym_dir = std.path.join(tmp.path(), "sym-dir")
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+
+        let direct = compute_storage_id("", std.path.join(real_dir, "target.duckdb"))?
+        let via_sym = compute_storage_id("", "${sym_dir}/missing/../target.duckdb")?
+        assert direct == via_sym
+
+        let nested_direct = compute_storage_id("", "${real_dir}/sub/target.duckdb")?
+        let nested_sym = compute_storage_id("", "${sym_dir}/sub/missing/../target.duckdb")?
+        assert nested_direct == nested_sym
+    }
+}
+
+priv layer MemoryPrivateDirStore(
+    files: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>
+): PrivateDirStore {
+    fn read_private_file(dir: str, filename: str, max_bytes: u64) -> Option<Vec<u8>> fails { Error } {
+        let key = "${dir}/${filename}"
+        let data_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(files) { mut m =>
+            match try m.get(key) {
+                .Ok(v) => .Some(move v)
+                .Err(_) => .None
+            }
+        }
+        match data_opt {
+            .None => .None
+            .Some(v) => {
+                if v.len() > max_bytes {
+                    fail Error.SettingsFile { message: "file exceeds ${max_bytes} bytes" }
+                }
+                .Some(move v)
+            }
+        }
+    }
+
+    fn write_private_file_atomic(dir: str, filename: str, bytes: [u8]) fails { Error } {
+        let key = "${dir}/${filename}"
+        let owned: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+        owned.push_bytes(bytes)
+        std.sync.Shared.with_mutex(files) { mut m =>
+            m.insert(key, move owned)
+        }
+    }
+
+    fn ensure_private_dir(_dir: str) fails { Error } {}
+    fn check_private_dir(_dir: str) fails { Error } {}
+}
+
+test "pure load_file, save_file, oversized guard, and manager lifecycle via PrivateDirStore" {
+    let store_map: Map<str, Vec<u8>> = Map.new()
+    let shared_files = std.sync.Shared.new_mutex(move store_map)
+    defer std.sync.Shared.release_mutex(move shared_files)
+    let files_ref = std.sync.Shared.share(shared_files)
+    defer std.sync.Shared.release_mutex(move files_ref)
+
+    provide {
+        HostMemory.Fixed(.Some(test_ram_16g()))
+        MemoryPrivateDirStore(files_ref)
+    } {
+        let path = file_path("/virtual/app")
+        assert load_file(path)? == FileValues.empty()
+
+        let to_save = FileValues {
+            host: .Some("127.0.0.1")
+            http_port: .Some(4418i32)
+            grpc_port: .Some(4417i32)
+            db_max_size: .Some("512MB")
+            db_max_memory: .Some("1GB")
+            self_telemetry_endpoint: .Some("HTTP://localhost:4327/")
+        }
+        save_file(path, to_save)?
+        let reloaded = load_file(path)?
+        assert reloaded.http_port == .Some(4418i32)
+        assert reloaded.grpc_port == .Some(4417i32)
+        assert reloaded.self_telemetry_endpoint == .Some("http://localhost:4327")
+
+        let padded = "${std.text.repeat("0", MAX_SETTINGS_FILE_BYTES)}1GB"
+        assert (try save_file(path, FileValues { db_max_memory: .Some(move padded) })) is .Err(.OversizedSettingsFile { .. })
+        assert load_file(path)?.http_port == .Some(4418i32)
+
+        let mgr = Manager.new(file_path("/virtual/mgr"), defaults(), default_sources(), FileValues.empty())
+        let s0 = mgr.get()?
+        assert !s0.restart_required
+        let s1 = mgr.update(FileValues { http_port: .Some(4518i32), blocked_key_patterns: .Some(["(?i)^ssn$"]) }, true)?
+        assert s1.restart_required
+        assert s1.restart_required_fields == ["httpPort"]
+        assert s1.effective.blocked_key_patterns == ["(?i)^ssn$"]
+        assert s1.sources.blocked_key_patterns == .File
+        let tbl = format_snapshot_table(s1)
+        assert tbl.contains("SETTING")
+        assert tbl.contains("restart required")
+        let json_out = encode_snapshot_json(s1)
+        assert json_out.contains("\"restartRequired\":true")
+    }
+}

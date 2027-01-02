@@ -1,0 +1,199 @@
+namespace otel_blood_oracle_harness
+
+priv const SETTINGS_EVAL_MAX_INPUT_BYTES: u64 = 16_777_216u64
+
+priv fn opt_doc_str(obj: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(field) = obj.get(key) else { return .None }
+    if field.is_null() { return .None }
+    field.as_str()
+}
+
+priv fn opt_doc_i32(obj: std.json.DocNode, key: str) -> Option<i32> {
+    let .Some(field) = obj.get(key) else { return .None }
+    if field.is_null() { return .None }
+    match field.as_i64() {
+        .Some(v) => {
+            if v > std.i32.MAX.to_i64() {
+                .Some(std.i32.MAX)
+            } else if v < std.i32.MIN.to_i64() {
+                .Some(std.i32.MIN)
+            } else {
+                .Some(v.to_i32())
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn opt_doc_str_list(obj: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let .Some(field) = obj.get(key) else { return .None }
+    if field.is_null() || !field.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0u64..field.len() {
+        if field.at(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn parse_doc_file_values(node: std.json.DocNode) -> settings.FileValues {
+    settings.FileValues {
+        host: opt_doc_str(node, "host")
+        http_port: opt_doc_i32(node, "httpPort")
+        grpc_port: opt_doc_i32(node, "grpcPort")
+        db_max_size: opt_doc_str(node, "dbMaxSize")
+        db_max_memory: opt_doc_str(node, "dbMaxMemory")
+        self_telemetry_endpoint: opt_doc_str(node, "selfTelemetryEndpoint")
+        blocked_key_patterns: opt_doc_str_list(node, "blockedKeyPatterns")
+        blocked_values: opt_doc_str_list(node, "blockedValues")
+    }
+}
+
+priv fn parse_doc_overrides(node: std.json.DocNode) -> settings.Overrides {
+    settings.Overrides {
+        host: opt_doc_str(node, "host")
+        http_port: opt_doc_i32(node, "httpPort")
+        grpc_port: opt_doc_i32(node, "grpcPort")
+        db_max_size: opt_doc_str(node, "dbMaxSize")
+        db_max_memory: opt_doc_str(node, "dbMaxMemory")
+        self_telemetry_endpoint: opt_doc_str(node, "selfTelemetryEndpoint")
+        blocked_key_patterns: opt_doc_str_list(node, "blockedKeyPatterns")
+        blocked_values: opt_doc_str_list(node, "blockedValues")
+    }
+}
+
+priv fn run_settings_eval_subcommand() -> u8 needs { std.sys.Stdio } {
+    let raw = std.sys.Stdio.read_all_bytes(SETTINGS_EVAL_MAX_INPUT_BYTES) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to read stdin: ${e}")
+            return 1u8
+        }
+    }
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: invalid JSON input: ${e}")
+            return 1u8
+        }
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        std.sys.Stdio.eprintln("error: expected top-level JSON array")
+        return 1u8
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for idx in 0u64..root.len() {
+        if idx > 0u64 { out.push_byte(',') }
+        let .Some(item) = root.at(idx) else {
+            out.push_str("{}")
+            continue
+        }
+        let kind = opt_doc_str(item, "kind") ?? ""
+        if kind == "size" {
+            let input = opt_doc_str(item, "input") ?? ""
+            let (sz_ok, sz_val) = match try settings.parse_byte_size(input) {
+                .Ok(v) => (true, v)
+                .Err(_) => (false, 0i64)
+            }
+            let (mem_ok, mem_val) = match try settings.parse_db_max_memory(input) {
+                .Ok(v) => (true, v)
+                .Err(_) => (false, 0i64)
+            }
+            let fmt_in = match item.get("formatBytes") {
+                .Some(n) => n.as_i64() ?? 0i64
+                .None => 0i64
+            }
+            let formatted = settings.format_byte_limit(fmt_in)
+            out.push_str("{\"parseSizeOk\":")
+            out.push_str(if sz_ok { "true" } else { "false" })
+            out.push_str(",\"parseSizeBytes\":")
+            out.push_i64(sz_val)
+            out.push_str(",\"parseMemOk\":")
+            out.push_str(if mem_ok { "true" } else { "false" })
+            out.push_str(",\"parseMemBytes\":")
+            out.push_i64(mem_val)
+            out.push_str(",\"formatted\":")
+            std.json.push_str(mut out, formatted)
+            out.push_byte('}')
+        } else if kind == "ram" {
+            let ram = match item.get("totalRam") {
+                .Some(n) => n.as_u64() ?? 0u64
+                .None => 0u64
+            }
+            let b = settings.default_db_max_memory_bytes_for_ram(ram)
+            let txt = settings.default_db_max_memory_for_ram(ram)
+            out.push_str("{\"memBytes\":")
+            out.push_i64(b)
+            out.push_str(",\"memText\":")
+            std.json.push_str(mut out, txt)
+            out.push_byte('}')
+        } else if kind == "resolve" {
+            let ram = match item.get("totalRam") {
+                .Some(n) => n.as_u64() ?? 0u64
+                .None => 0u64
+            }
+            let saved = match item.get("saved") {
+                .Some(s) => parse_doc_file_values(s)
+                .None => settings.FileValues.empty()
+            }
+            let flags = match item.get("flags") {
+                .Some(fl) => parse_doc_overrides(fl)
+                .None => settings.Overrides.empty()
+            }
+            let next_saved = match item.get("nextSaved") {
+                .Some(ns) => parse_doc_file_values(ns)
+                .None => saved.clone()
+            }
+            match try settings.resolve_for_ram(saved, flags, ram) {
+                .Ok(res) => {
+                    let eff = res.effective()
+                    let src = res.sources()
+                    let sv = res.saved()
+                    let defs = res.defaults()
+                    let restart = settings.restart_required_fields_for_ram(eff, src, sv, next_saved, ram)
+                    let snap = settings.Snapshot {
+                        effective: move eff
+                        saved: move sv
+                        defaults: move defs
+                        sources: src
+                        restart_required: !restart.is_empty()
+                        restart_required_fields: move restart
+                    }
+                    out.push_str("{\"ok\":true,\"snapshot\":")
+                    out.push_str(settings.encode_snapshot_json(snap))
+                    out.push_byte('}')
+                }
+                .Err(e) => {
+                    out.push_str("{\"ok\":false,\"invalidSettings\":")
+                    out.push_str(if e.is_invalid_settings() { "true" } else { "false" })
+                    out.push_str(",\"error\":")
+                    std.json.push_str(mut out, e.message())
+                    out.push_byte('}')
+                }
+            }
+        } else if kind == "storage_id" {
+            let scope_str = opt_doc_str(item, "scope") ?? "managed"
+            let canon = opt_doc_str(item, "canonicalPath") ?? ""
+            let scope = if scope_str == "db" { settings.StorageScope.Db } else { settings.StorageScope.Managed }
+            let sid = settings.storage_id_from_canonical(scope, canon)
+            out.push_str("{\"storageId\":")
+            std.json.push_str(mut out, sid.to_owned_str())
+            out.push_byte('}')
+        } else {
+            out.push_str("{\"error\":\"unknown kind\"}")
+        }
+    }
+    out.push_byte(']')
+    let text = out.into_str_lossy()
+    std.sys.Stdio.write_out("${text}\n") catch {
+        e => {
+            std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+            return 1u8
+        }
+    }
+    0u8
+}

@@ -1,0 +1,515 @@
+namespace otel_blood_ingest
+
+priv fn is_ops_subcommand(s: str) -> bool {
+    s == "settings"
+        || s == "sample"
+        || s == "import"
+        || s == "import-otlp"
+        || s == "export"
+}
+
+priv fn direct_acquire_write_lease(
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+) -> session.WriteLease needs { duckdb_sys.DuckDb } fails { ingest.SinkError } {
+    let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+    defer session.Coordinator.release(move c)
+    c.acquire_write_lease() catch {
+        e => fail ingest.SinkError.Storage { message: "${e}" }
+    }
+}
+
+/// Shareable 5-signal `ingest.TelemetrySink` backed directly by `session.Coordinator` +
+/// `redaction.Policy` using 1-pass streaming redaction (`RedactProof` + `duckdb_appender_create_query`)
+/// for offline CLI operations (`sample`, `import`, `--sample` startup seeding).
+priv layer DirectOpsSink(
+    policy: redaction.Policy
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let wl = match try direct_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_traces(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_traces(policy, move batch) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
+        }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let wl = match try direct_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_logs(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_logs(policy, move batch) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
+        }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let wl = match try direct_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_metrics(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_metrics(policy, move batch) catch {
+            e => fail ingest.SinkError.Storage { message: "${e}" }
+        }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_profiles(move batch)
+        fail ingest.SinkError.Storage { message: "profiles ingestion is not yet enabled on this store" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_evals(move batch)
+        fail ingest.SinkError.Storage { message: "evals ingestion is not yet enabled on this store" }
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejections(sample, count) }
+    }
+}
+
+priv fn load_policy_with_custom_rules(
+    policy_path: Option<str>
+    settings_file: Option<str>
+    extra_keys: Vec<str>
+    extra_values: Vec<str>
+) -> redaction.Policy needs { settings.HostMemory, settings.PrivateDirStore, std.sys.Fs, std.sys.Random } fails { CliError } {
+    let base = load_policy(policy_path)?
+    let merged_keys: Vec<str> = []
+    let merged_values: Vec<str> = []
+
+    if settings_file is .Some(sf) {
+        let saved = settings.load_file(sf) catch {
+            e => fail cli_err("failed to load settings file '${sf}': ${e.message()}")
+        }
+        if saved.blocked_key_patterns is .Some(ks) {
+            for i in 0u64..ks.len() { merged_keys.push(ks[i].clone()) }
+        }
+        if saved.blocked_values is .Some(vs) {
+            for i in 0u64..vs.len() { merged_values.push(vs[i].clone()) }
+        }
+    }
+    for i in 0u64..extra_keys.len() { merged_keys.push(extra_keys[i].clone()) }
+    for i in 0u64..extra_values.len() { merged_values.push(extra_values[i].clone()) }
+
+    let with_rules = if !merged_keys.is_empty() || !merged_values.is_empty() {
+        redaction.Policy.with_custom_rules(base, merged_keys, merged_values) catch {
+            e => fail cli_err("invalid custom redaction rules: ${e}")
+        }
+    } else {
+        move base
+    }
+    let key = std.crypto.SipKey.random() catch {
+        e => fail cli_err("failed to initialize SipHash key: ${e}")
+    }
+    with_rules.with_sip_key(key)
+}
+
+/// Feeds synthetic multi-service sample telemetry into `coord` through `DirectOpsSink`
+/// when `--sample` is supplied at server startup.
+priv fn seed_sample_into_coordinator(
+    coord: session.Coordinator
+    policy: redaction.Policy
+    base_time_ns: ids.TimestampNs
+    seed: u64
+) -> sample_telemetry.SampleReport needs { duckdb_sys.DuckDb, std.sys.Random } fails { CliError } {
+    let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+    let sink_ref = std.sync.Shared.share(shared_coord)
+    defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
+
+    provide { DirectOpsSink(policy, sink_ref) } {
+        sample_telemetry.emit_sample(sample_telemetry.SampleConfig.at(base_time_ns, seed)) catch {
+            e => fail cli_err("failed to emit sample telemetry: ${e}")
+        }
+    }
+}
+
+priv fn run_sample_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, settings.HostMemory, settings.PrivateDirStore, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let policy_opt: Option<str> = .None
+    let settings_file_opt: Option<str> = .None
+    let seed: u64 = 1u64
+    let base_time_opt: Option<u64> = .None
+    let i: u64 = 0u64
+
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--policy" {
+                policy_opt = .Some(next_flag_value(args, mut i, "--policy")?)
+            } else if a == "--settings-file" {
+                settings_file_opt = .Some(next_flag_value(args, mut i, "--settings-file")?)
+            } else if a == "--seed" {
+                let raw = next_flag_value(args, mut i, "--seed")?
+                seed = parse_u64_strict(raw, "--seed")?
+            } else if a == "--base-time-ns" {
+                let raw = next_flag_value(args, mut i, "--base-time-ns")?
+                base_time_opt = .Some(parse_u64_strict(raw, "--base-time-ns")?)
+            } else {
+                fail cli_err("unknown flag for sample: ${a}")
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+
+    let target = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let policy = load_policy_with_custom_rules(policy_opt, settings_file_opt, [], []) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    defer session.Coordinator.close(move coord)
+
+    let base_ns = match base_time_opt {
+        .Some(v) => v
+        .None => {
+            let wall = std.sys.Clock.wall()
+            if wall.ns > 0i64 { wall.ns.to_u64() } else { sample_telemetry.DEFAULT_BASE_TIME_NS }
+        }
+    }
+    let report = seed_sample_into_coordinator(coord, policy, ids.TimestampNs.from_u64(base_ns), seed) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let json = "{\"tracesAccepted\":${report.traces_accepted},\"logsAccepted\":${report.logs_accepted},\"metricsAccepted\":${report.metrics_accepted},\"rejected\":${report.total_rejected}}"
+    (0u8, move json, "")
+}
+
+priv fn format_import_reports_json(
+    reports: Vec<otlp_file_io.ImportFileReport>
+    file_errors: Vec<(str, str)>
+) -> str {
+    let b = std.bytes.Bytes.new()
+    let total_reqs: u64 = 0u64
+    let total_traces: u64 = 0u64
+    let total_logs: u64 = 0u64
+    let total_metrics: u64 = 0u64
+    let total_rej: u64 = 0u64
+
+    b.push_str("{\"files\":[")
+    let emitted: u64 = 0u64
+    for i in 0u64..reports.len() {
+        let r = reports[i]
+        if emitted > 0u64 { b.push_byte(',') }
+        emitted += 1u64
+        total_reqs += r.accepted_requests
+        total_traces += r.traces_accepted
+        total_logs += r.logs_accepted
+        total_metrics += r.metrics_accepted
+        total_rej += r.rejected_records
+        b.push_str("{\"file\":")
+        std.json.push_str(mut b, r.path)
+        b.push_str(",\"acceptedRequests\":")
+        b.push_u64(r.accepted_requests)
+        b.push_str(",\"tracesAccepted\":")
+        b.push_u64(r.traces_accepted)
+        b.push_str(",\"logsAccepted\":")
+        b.push_u64(r.logs_accepted)
+        b.push_str(",\"metricsAccepted\":")
+        b.push_u64(r.metrics_accepted)
+        b.push_str(",\"rejectedRecords\":")
+        b.push_u64(r.rejected_records)
+        b.push_str(",\"issues\":[")
+        for j in 0u64..r.issues.len() {
+            if j > 0u64 { b.push_byte(',') }
+            std.json.push_str(mut b, r.issues[j])
+        }
+        b.push_str("]}")
+    }
+    for i in 0u64..file_errors.len() {
+        let (path, msg) = file_errors[i]
+        if emitted > 0u64 { b.push_byte(',') }
+        emitted += 1u64
+        b.push_str("{\"file\":")
+        std.json.push_str(mut b, path)
+        b.push_str(",\"acceptedRequests\":0,\"tracesAccepted\":0,\"logsAccepted\":0,\"metricsAccepted\":0,\"rejectedRecords\":0,\"issues\":[")
+        std.json.push_str(mut b, msg)
+        b.push_str("]}")
+    }
+    b.push_str("],\"totalAcceptedRequests\":")
+    b.push_u64(total_reqs)
+    b.push_str(",\"tracesAccepted\":")
+    b.push_u64(total_traces)
+    b.push_str(",\"logsAccepted\":")
+    b.push_u64(total_logs)
+    b.push_str(",\"metricsAccepted\":")
+    b.push_u64(total_metrics)
+    b.push_str(",\"rejectedRecords\":")
+    b.push_u64(total_rej)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+priv fn run_import_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, settings.HostMemory, settings.PrivateDirStore, std.sys.Fs, std.sys.Random } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let policy_opt: Option<str> = .None
+    let settings_file_opt: Option<str> = .None
+    let redact_keys: Vec<str> = []
+    let redact_values: Vec<str> = []
+    let max_req_bytes: u64 = otlp_file_io.DEFAULT_MAX_REQUEST_BYTES
+    let max_file_bytes: u64 = otlp_file_io.DEFAULT_MAX_FILE_BYTES
+    let files: Vec<str> = []
+    let end_of_opts = false
+    let i: u64 = 0u64
+
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if end_of_opts {
+                files.push(a.clone())
+            } else if a == "--" {
+                end_of_opts = true
+            } else if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--policy" {
+                policy_opt = .Some(next_flag_value(args, mut i, "--policy")?)
+            } else if a == "--settings-file" {
+                settings_file_opt = .Some(next_flag_value(args, mut i, "--settings-file")?)
+            } else if a == "--redact-key-pattern" {
+                redact_keys.push(next_flag_value(args, mut i, "--redact-key-pattern")?)
+            } else if a == "--redact-value-pattern" {
+                redact_values.push(next_flag_value(args, mut i, "--redact-value-pattern")?)
+            } else if a == "--max-request-bytes" {
+                let raw = next_flag_value(args, mut i, "--max-request-bytes")?
+                max_req_bytes = parse_u64_strict(raw, "--max-request-bytes")?
+            } else if a == "--max-file-bytes" {
+                let raw = next_flag_value(args, mut i, "--max-file-bytes")?
+                max_file_bytes = parse_u64_strict(raw, "--max-file-bytes")?
+            } else if a.starts_with("-") {
+                fail cli_err("unknown flag for import: ${a}")
+            } else {
+                files.push(a.clone())
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+    if files.is_empty() {
+        return (1u8, "", "error: import requires at least one OTLP JSON or JSONL file path")
+    }
+
+    let import_cfg = otlp_file_io.ImportConfig.new(max_req_bytes, max_file_bytes, redaction.IngestBudget.default()) catch {
+        e => return (1u8, "", "error: invalid import config: ${e}")
+    }
+    let target = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let policy = load_policy_with_custom_rules(policy_opt, settings_file_opt, redact_keys, redact_values) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    defer session.Coordinator.close(move coord)
+
+    let shared_coord = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+    let sink_ref = std.sync.Shared.share(shared_coord)
+    defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
+
+    let reports: Vec<otlp_file_io.ImportFileReport> = []
+    let file_errors: Vec<(str, str)> = []
+    let had_issues = false
+
+    provide { DirectOpsSink(policy, sink_ref) } {
+        for fi in 0u64..files.len() {
+            let p = files[fi]
+            match try otlp_file_io.import_otlp_file(p, import_cfg) {
+                .Ok(rep) => {
+                    if !rep.issues.is_empty() || rep.rejected_records > 0u64 {
+                        had_issues = true
+                    }
+                    reports.push(move rep)
+                }
+                .Err(otlp_file_io.ImportError.Sink { error, partial }) => {
+                    had_issues = true
+                    let rep = move partial
+                    if rep.issues.is_empty() {
+                        rep.issues.push("${error}")
+                    }
+                    reports.push(move rep)
+                }
+                .Err(e) => {
+                    had_issues = true
+                    file_errors.push((p.clone(), "${e}"))
+                }
+            }
+        }
+    }
+
+    let json = format_import_reports_json(reports, file_errors)
+    if had_issues {
+        (1u8, move json, "error: one or more files had import issues; accepted requests may already have stored telemetry")
+    } else {
+        (0u8, move json, "")
+    }
+}
+
+priv fn run_export_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Fs, std.sys.Random } {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let output_path: str = ""
+    let force = false
+    let end_of_opts = false
+    let i: u64 = 0u64
+
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if end_of_opts {
+                if output_path.is_empty() {
+                    output_path = a.clone()
+                } else {
+                    fail cli_err("unexpected positional argument for export: ${a}")
+                }
+            } else if a == "--" {
+                end_of_opts = true
+            } else if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--output" || a == "-o" {
+                output_path = next_flag_value(args, mut i, a)?
+            } else if a == "--force" || a == "-f" {
+                force = true
+            } else if a.starts_with("-") {
+                fail cli_err("unknown flag for export: ${a}")
+            } else if output_path.is_empty() {
+                output_path = a.clone()
+            } else {
+                fail cli_err("unexpected positional argument for export: ${a}")
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+    if output_path.is_empty() {
+        return (1u8, "", "error: export requires destination path (--output <dest.duckdb> or positional <dest.duckdb>)")
+    }
+
+    let target = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    defer session.Coordinator.close(move coord)
+
+    let rep = otlp_file_io.export_snapshot(coord, output_path, force) catch {
+        e => return (1u8, "", "error: export failed: ${e}")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"source\":")
+    std.json.push_str(mut b, rep.source_path)
+    b.push_str(",\"output\":")
+    std.json.push_str(mut b, rep.dest_path)
+    b.push_str(",\"bytesWritten\":")
+    b.push_u64(rep.bytes_written)
+    b.push_str(",\"epochId\":")
+    b.push_u64(rep.epoch_id)
+    b.push_str(",\"commitGen\":")
+    b.push_u64(rep.commit_gen)
+    b.push_byte('}')
+    (0u8, b.into_str_lossy(), "")
+}
+
+/// Top-level dispatcher for operational CLI subcommands (`settings`, `sample`,
+/// `import`, `import-otlp`, `export`).
+priv fn run_ops_subcommand(
+    subcmd: str
+    args: [str]
+) -> u8 needs {
+    duckdb_sys.DuckDb
+    safe_fs.SafeFs
+    settings.HostMemory
+    settings.PrivateDirStore
+    std.sys.Clock
+    std.sys.Env
+    std.sys.Fs
+    std.sys.Random
+    std.sys.Stdio
+} {
+    let (code, out, err) = if subcmd == "settings" {
+        run_settings_subcommand(args)
+    } else if subcmd == "sample" {
+        run_sample_subcommand(args)
+    } else if subcmd == "import" || subcmd == "import-otlp" {
+        run_import_subcommand(args)
+    } else if subcmd == "export" {
+        run_export_subcommand(args)
+    } else {
+        (1u8, "", "error: unknown operational subcommand '${subcmd}'")
+    }
+    if !out.is_empty() {
+        std.sys.Stdio.write_out("${out}\n") catch {
+            e => {
+                std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
+                return 1u8
+            }
+        }
+    }
+    if !err.is_empty() {
+        std.sys.Stdio.eprintln(err)
+    }
+    code
+}

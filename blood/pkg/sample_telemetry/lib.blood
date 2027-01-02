@@ -1,0 +1,154 @@
+namespace sample_telemetry
+
+/// OpenTelemetry semantic schema URL shared across generated sample resources and scopes.
+pub const SAMPLE_SCHEMA_URL: str = "https://opentelemetry.io/schemas/1.34.0"
+
+/// Instrumentation scope name attached to generated synthetic shop telemetry.
+pub const SAMPLE_SCOPE_NAME: str = "otel-desktop-viewer.sample"
+
+/// Instrumentation scope version attached to generated synthetic shop telemetry.
+pub const SAMPLE_SCOPE_VERSION: str = "1.0.0"
+
+/// Default deterministic anchor timestamp (2026-10-07T08:00:00Z) used when callers
+/// do not supply a wall-clock base timestamp.
+pub const DEFAULT_BASE_TIME_NS: u64 = 1_791_360_000_000_000_000u64
+
+priv const MS_NS: u64 = 1_000_000u64
+priv const SEC_NS: u64 = 1_000_000_000u64
+
+/// Configuration controlling anchor time and deterministic ID seeding for sample telemetry.
+@derive(Copy, Eq, Show)
+pub struct SampleConfig {
+    pub base_time_ns: ids.TimestampNs
+    pub seed: u64
+}
+
+pub fn SampleConfig.default() -> SampleConfig {
+    SampleConfig {
+        base_time_ns: ids.TimestampNs.from_u64(DEFAULT_BASE_TIME_NS)
+        seed: 1u64
+    }
+}
+
+pub fn SampleConfig.at(base_time_ns: ids.TimestampNs, seed: u64) -> SampleConfig {
+    SampleConfig { base_time_ns, seed }
+}
+
+/// Linear bundle of unredacted synthetic traces, logs, and metrics.
+///
+/// Linearity guarantees callers cannot drop generated telemetry without passing every
+/// signal through `redaction.Policy` or `ingest.TelemetrySink`.
+pub linear struct SampleBundle {
+    priv traces: redaction.UnredactedTraces
+    priv logs: redaction.UnredactedLogs
+    priv metrics: redaction.UnredactedMetrics
+}
+
+pub fn SampleBundle.into_parts(
+    move b: SampleBundle
+) -> (redaction.UnredactedTraces, redaction.UnredactedLogs, redaction.UnredactedMetrics) {
+    let SampleBundle { traces, logs, metrics } = move b
+    (move traces, move logs, move metrics)
+}
+
+pub fn SampleBundle.item_counts(b: SampleBundle) -> (u64, u64, u64) {
+    (b.traces.item_count(), b.logs.item_count(), b.metrics.item_count())
+}
+
+/// Durable ingest summary returned after emitting a `SampleBundle` through `TelemetrySink`.
+@derive(Copy, Eq, Show)
+pub struct SampleReport {
+    pub traces_accepted: u64
+    pub logs_accepted: u64
+    pub metrics_accepted: u64
+    pub total_rejected: u64
+}
+
+// --- Deterministic non-zero ID derivation (never fails, zero I/O) ---
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    let z2 = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let z3 = (z2 ^ (z2 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z3 ^ (z3 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn sample_trace_id(seed: u64, tag: u64) -> Option<ids.TraceId> {
+    let hi = splitmix64(seed ^ (tag * 0x1000_0000_01b3u64)) | 1u64
+    let lo = splitmix64(hi ^ 0xa5a5_5a5a_dead_beefu64) | 1u64
+    match try ids.TraceId.from_parts(hi, lo) {
+        .Ok(id) => .Some(id)
+        .Err(_) => .None
+    }
+}
+
+priv fn sample_span_id(seed: u64, trace_tag: u64, span_tag: u64) -> Option<ids.SpanId> {
+    let bits = splitmix64(seed ^ (trace_tag << 16u64) ^ span_tag) | 1u64
+    match try ids.SpanId.from_u64(bits) {
+        .Ok(id) => .Some(id)
+        .Err(_) => .None
+    }
+}
+
+priv fn ts_offset(base: ids.TimestampNs, delta_ns: u64) -> ids.TimestampNs {
+    let b = base.as_u64()
+    if b > std.u64.MAX - delta_ns {
+        ids.TimestampNs.from_u64(std.u64.MAX)
+    } else {
+        ids.TimestampNs.from_u64(b + delta_ns)
+    }
+}
+
+priv fn make_service_resource(service: str, version: str, cloud_region: str) -> redaction.RawResource {
+    let attrs = redaction.RawMapBuilder.with_capacity(4u64)
+    attrs.put_str("service.name", service)
+    attrs.put_str("service.version", version)
+    attrs.put_str("cloud.region", cloud_region)
+    attrs.put_str("deployment.environment.name", "local-sample")
+    redaction.RawResource.new(attrs.into_raw(), 0u32)
+}
+
+priv fn make_sample_scope() -> redaction.RawScope {
+    let attrs = redaction.RawMapBuilder.with_capacity(1u64)
+    attrs.put_str("telemetry.sample", "true")
+    redaction.RawScope.new(SAMPLE_SCOPE_NAME, SAMPLE_SCOPE_VERSION, attrs.into_raw(), 0u32)
+}
+
+/// Generates a complete linear `SampleBundle` containing traces, logs, and metrics.
+pub fn generate_bundle(config: SampleConfig) -> SampleBundle {
+    SampleBundle {
+        traces: generate_traces(config)
+        logs: generate_logs(config)
+        metrics: generate_metrics(config)
+    }
+}
+
+/// Emits a `SampleBundle` through `ingest.TelemetrySink`, enforcing linear redaction.
+/// Consumes all three linear batches even if an earlier sink submission fails.
+pub fn emit_sample_bundle(
+    move bundle: SampleBundle
+) -> SampleReport needs { ingest.TelemetrySink } fails { ingest.SinkError } {
+    let (traces, logs, metrics) = SampleBundle.into_parts(move bundle)
+    let tr_res = try { ingest.TelemetrySink.submit_traces(move traces)? }
+    let lg_res = try { ingest.TelemetrySink.submit_logs(move logs)? }
+    let mt_res = try { ingest.TelemetrySink.submit_metrics(move metrics)? }
+
+    let tr = tr_res?
+    let lg = lg_res?
+    let mt = mt_res?
+    SampleReport {
+        traces_accepted: tr.accepted
+        logs_accepted: lg.accepted
+        metrics_accepted: mt.accepted
+        total_rejected: tr.rejected + lg.rejected + mt.rejected
+    }
+}
+
+/// Generates and emits synthetic multi-service telemetry directly into `ingest.TelemetrySink`.
+pub fn emit_sample(
+    config: SampleConfig
+) -> SampleReport needs { ingest.TelemetrySink } fails { ingest.SinkError } {
+    emit_sample_bundle(generate_bundle(config))?
+}

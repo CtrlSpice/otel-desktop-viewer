@@ -1,0 +1,240 @@
+namespace sample_telemetry
+
+// ============================================================================
+// Pure Synthetic Traces Generator (4 services, 3 distributed traces, 10 spans)
+// ============================================================================
+
+/// Generates realistic multi-service synthetic traces covering healthy checkout,
+/// payment decline errors with exception events and span links, and catalog DB reads.
+pub fn generate_traces(config: SampleConfig) -> redaction.UnredactedTraces {
+    let t0 = config.base_time_ns
+    let seed = config.seed
+
+    let tid_ok = sample_trace_id(seed, 1u64)
+    let tid_err = sample_trace_id(seed, 2u64)
+    let tid_cat = sample_trace_id(seed, 3u64)
+
+    let s_ok_gw = sample_span_id(seed, 1u64, 1u64)
+    let s_ok_co = sample_span_id(seed, 1u64, 2u64)
+    let s_ok_inv = sample_span_id(seed, 1u64, 3u64)
+    let s_ok_pay = sample_span_id(seed, 1u64, 4u64)
+
+    let s_err_gw = sample_span_id(seed, 2u64, 1u64)
+    let s_err_co = sample_span_id(seed, 2u64, 2u64)
+    let s_err_inv = sample_span_id(seed, 2u64, 3u64)
+    let s_err_pay = sample_span_id(seed, 2u64, 4u64)
+
+    let s_cat_gw = sample_span_id(seed, 3u64, 1u64)
+    let s_cat_inv = sample_span_id(seed, 3u64, 2u64)
+
+    let batch = redaction.TraceBatchBuilder.new()
+
+    // --- Resource 1: api-gateway ---
+    {
+        let ss = redaction.RawScopeSpansBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let sp1 = redaction.RawSpanBuilder.new("POST /api/v2/orders")
+        sp1.set_trace_id(tid_ok)
+        sp1.set_span_id(s_ok_gw)
+        sp1.set_kind(2i32)
+        sp1.set_times(ts_offset(t0, 0u64), ts_offset(t0, 145u64 * MS_NS))
+        sp1.set_status(1i32, "")
+        let a1 = redaction.RawMapBuilder.with_capacity(6u64)
+        a1.put_str("http.request.method", "POST")
+        a1.put_str("http.route", "/api/v2/orders")
+        a1.put_int("http.response.status_code", 200i64)
+        a1.put_str("request.id", "order-ok-001")
+        a1.put_str("customer.tier", "plus")
+        a1.put_int("order.total_cents", 4890i64)
+        sp1.with_attributes(a1.into_raw())
+        ss.push_span(sp1.build())
+
+        let sp2 = redaction.RawSpanBuilder.new("POST /api/v2/orders")
+        sp2.set_trace_id(tid_err)
+        sp2.set_span_id(s_err_gw)
+        sp2.set_kind(2i32)
+        sp2.set_times(ts_offset(t0, 2u64 * SEC_NS), ts_offset(t0, 2u64 * SEC_NS + 260u64 * MS_NS))
+        sp2.set_status(2i32, "payment declined")
+        let a2 = redaction.RawMapBuilder.with_capacity(5u64)
+        a2.put_str("http.request.method", "POST")
+        a2.put_str("http.route", "/api/v2/orders")
+        a2.put_int("http.response.status_code", 402i64)
+        a2.put_str("request.id", "order-declined-002")
+        a2.put_int("order.total_cents", 19900i64)
+        sp2.with_attributes(a2.into_raw())
+        ss.push_span(sp2.build())
+
+        let sp3 = redaction.RawSpanBuilder.new("GET /api/v2/catalog")
+        sp3.set_trace_id(tid_cat)
+        sp3.set_span_id(s_cat_gw)
+        sp3.set_kind(2i32)
+        sp3.set_times(ts_offset(t0, 4u64 * SEC_NS), ts_offset(t0, 4u64 * SEC_NS + 82u64 * MS_NS))
+        sp3.set_status(1i32, "")
+        let a3 = redaction.RawMapBuilder.with_capacity(4u64)
+        a3.put_str("http.request.method", "GET")
+        a3.put_str("http.route", "/api/v2/catalog")
+        a3.put_int("http.response.status_code", 200i64)
+        a3.put_bool("cache.hit", false)
+        sp3.with_attributes(a3.into_raw())
+        ss.push_span(sp3.build())
+
+        let rs = redaction.RawResourceSpansBuilder.new(
+            make_service_resource("api-gateway", "1.4.0", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rs.push_scope_spans(ss.build())
+        batch.push_resource_spans(rs.build())
+    }
+
+    // --- Resource 2: checkout-service ---
+    {
+        let ss = redaction.RawScopeSpansBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let sp1 = redaction.RawSpanBuilder.new("checkout.process")
+        sp1.set_trace_id(tid_ok)
+        sp1.set_span_id(s_ok_co)
+        sp1.set_parent_span_id(s_ok_gw)
+        sp1.set_kind(1i32)
+        sp1.set_times(ts_offset(t0, 8u64 * MS_NS), ts_offset(t0, 138u64 * MS_NS))
+        sp1.set_status(1i32, "")
+        let a1 = redaction.RawMapBuilder.with_capacity(3u64)
+        a1.put_int("cart.items", 3i64)
+        a1.put_str("currency", "CAD")
+        a1.put_double("discount.rate", 0.1)
+        sp1.with_attributes(a1.into_raw())
+        let ev1 = redaction.RawEventBuilder.new("cart.validated", ts_offset(t0, 15u64 * MS_NS))
+        let ev1_a = redaction.RawMapBuilder.with_capacity(1u64)
+        ev1_a.put_int("cart.items", 3i64)
+        ev1.with_attributes(ev1_a.into_raw())
+        sp1.push_event(ev1.build())
+        let ev2 = redaction.RawEventBuilder.new("order.committed", ts_offset(t0, 132u64 * MS_NS))
+        sp1.push_event(ev2.build())
+        ss.push_span(sp1.build())
+
+        let sp2 = redaction.RawSpanBuilder.new("checkout.process")
+        sp2.set_trace_id(tid_err)
+        sp2.set_span_id(s_err_co)
+        sp2.set_parent_span_id(s_err_gw)
+        sp2.set_kind(1i32)
+        sp2.set_times(ts_offset(t0, 2u64 * SEC_NS + 10u64 * MS_NS), ts_offset(t0, 2u64 * SEC_NS + 248u64 * MS_NS))
+        sp2.set_status(2i32, "payment charge failed")
+        let a2 = redaction.RawMapBuilder.with_capacity(2u64)
+        a2.put_int("cart.items", 1i64)
+        a2.put_str("currency", "CAD")
+        sp2.with_attributes(a2.into_raw())
+        ss.push_span(sp2.build())
+
+        let rs = redaction.RawResourceSpansBuilder.new(
+            make_service_resource("checkout-service", "2.1.0", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rs.push_scope_spans(ss.build())
+        batch.push_resource_spans(rs.build())
+    }
+
+    // --- Resource 3: inventory-service ---
+    {
+        let ss = redaction.RawScopeSpansBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let sp1 = redaction.RawSpanBuilder.new("inventory.reserve")
+        sp1.set_trace_id(tid_ok)
+        sp1.set_span_id(s_ok_inv)
+        sp1.set_parent_span_id(s_ok_co)
+        sp1.set_kind(2i32)
+        sp1.set_times(ts_offset(t0, 20u64 * MS_NS), ts_offset(t0, 56u64 * MS_NS))
+        sp1.set_status(1i32, "")
+        let a1 = redaction.RawMapBuilder.with_capacity(3u64)
+        a1.put_str("db.system", "postgresql")
+        a1.put_str("db.operation.name", "UPDATE")
+        a1.put_int("inventory.reserved_units", 3i64)
+        sp1.with_attributes(a1.into_raw())
+        ss.push_span(sp1.build())
+
+        let sp2 = redaction.RawSpanBuilder.new("inventory.reserve")
+        sp2.set_trace_id(tid_err)
+        sp2.set_span_id(s_err_inv)
+        sp2.set_parent_span_id(s_err_co)
+        sp2.set_kind(2i32)
+        sp2.set_times(ts_offset(t0, 2u64 * SEC_NS + 22u64 * MS_NS), ts_offset(t0, 2u64 * SEC_NS + 54u64 * MS_NS))
+        sp2.set_status(1i32, "")
+        let a2 = redaction.RawMapBuilder.with_capacity(2u64)
+        a2.put_str("db.system", "postgresql")
+        a2.put_int("inventory.reserved_units", 1i64)
+        sp2.with_attributes(a2.into_raw())
+        ss.push_span(sp2.build())
+
+        let sp3 = redaction.RawSpanBuilder.new("db.query.catalog")
+        sp3.set_trace_id(tid_cat)
+        sp3.set_span_id(s_cat_inv)
+        sp3.set_parent_span_id(s_cat_gw)
+        sp3.set_kind(3i32)
+        sp3.set_times(ts_offset(t0, 4u64 * SEC_NS + 9u64 * MS_NS), ts_offset(t0, 4u64 * SEC_NS + 74u64 * MS_NS))
+        sp3.set_status(1i32, "")
+        let a3 = redaction.RawMapBuilder.with_capacity(3u64)
+        a3.put_str("db.system", "postgresql")
+        a3.put_str("db.operation.name", "SELECT")
+        a3.put_int("db.rows_returned", 42i64)
+        sp3.with_attributes(a3.into_raw())
+        ss.push_span(sp3.build())
+
+        let rs = redaction.RawResourceSpansBuilder.new(
+            make_service_resource("inventory-service", "1.9.2", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rs.push_scope_spans(ss.build())
+        batch.push_resource_spans(rs.build())
+    }
+
+    // --- Resource 4: payment-service ---
+    {
+        let ss = redaction.RawScopeSpansBuilder.new(make_sample_scope(), SAMPLE_SCHEMA_URL)
+
+        let sp1 = redaction.RawSpanBuilder.new("payment.charge")
+        sp1.set_trace_id(tid_ok)
+        sp1.set_span_id(s_ok_pay)
+        sp1.set_parent_span_id(s_ok_co)
+        sp1.set_kind(2i32)
+        sp1.set_times(ts_offset(t0, 62u64 * MS_NS), ts_offset(t0, 128u64 * MS_NS))
+        sp1.set_status(1i32, "")
+        let a1 = redaction.RawMapBuilder.with_capacity(3u64)
+        a1.put_str("payment.provider", "stripe-sandbox")
+        a1.put_str("payment.method", "card")
+        a1.put_int("payment.amount_cents", 4890i64)
+        sp1.with_attributes(a1.into_raw())
+        ss.push_span(sp1.build())
+
+        let sp2 = redaction.RawSpanBuilder.new("payment.charge")
+        sp2.set_trace_id(tid_err)
+        sp2.set_span_id(s_err_pay)
+        sp2.set_parent_span_id(s_err_co)
+        sp2.set_kind(2i32)
+        sp2.set_times(ts_offset(t0, 2u64 * SEC_NS + 60u64 * MS_NS), ts_offset(t0, 2u64 * SEC_NS + 240u64 * MS_NS))
+        sp2.set_status(2i32, "card declined by issuer")
+        let a2 = redaction.RawMapBuilder.with_capacity(3u64)
+        a2.put_str("payment.provider", "stripe-sandbox")
+        a2.put_str("payment.decline_code", "insufficient_funds")
+        a2.put_int("payment.amount_cents", 19900i64)
+        sp2.with_attributes(a2.into_raw())
+        let exc = redaction.RawEventBuilder.new("exception", ts_offset(t0, 2u64 * SEC_NS + 235u64 * MS_NS))
+        let exc_a = redaction.RawMapBuilder.with_capacity(2u64)
+        exc_a.put_str("exception.type", "PaymentDeclinedError")
+        exc_a.put_str("exception.message", "issuer returned insufficient_funds")
+        exc.with_attributes(exc_a.into_raw())
+        sp2.push_event(exc.build())
+        let link = redaction.RawLinkBuilder.new(tid_ok, s_ok_pay)
+        let lk_a = redaction.RawMapBuilder.with_capacity(1u64)
+        lk_a.put_str("link.reason", "prior_successful_charge")
+        link.with_attributes(lk_a.into_raw())
+        sp2.push_link(link.build())
+        ss.push_span(sp2.build())
+
+        let rs = redaction.RawResourceSpansBuilder.new(
+            make_service_resource("payment-service", "3.0.1", "ca-central-1")
+            SAMPLE_SCHEMA_URL
+        )
+        rs.push_scope_spans(ss.build())
+        batch.push_resource_spans(rs.build())
+    }
+
+    batch.build()
+}

@@ -1,0 +1,77 @@
+namespace settings
+
+/// Storage scope distinguishing managed session directories from single `--db` files.
+@derive(Copy, Eq, Hash, Show)
+pub enum StorageScope {
+    Managed
+    Db
+}
+
+pub fn StorageScope.as_str(s: StorageScope) -> str {
+    match s {
+        .Managed => "managed"
+        .Db => "db"
+    }
+}
+
+/// Sealed opaque lowercase 64-character SHA-256 hex digest identifying the active
+/// storage target without exposing local filesystem paths over HTTP.
+/// Private field prevents forging unvalidated storage IDs.
+@derive(Eq, Hash, Show)
+pub struct StorageId {
+    priv hex: str
+}
+
+pub fn StorageId.as_str(id: StorageId) -> view str {
+    id.hex
+}
+
+pub fn StorageId.to_owned_str(id: StorageId) -> str {
+    id.hex.clone()
+}
+
+priv fn is_lower_hex_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+/// Strictly validates a 64-character lowercase SHA-256 hex digest into a sealed `StorageId`.
+pub fn validate_storage_id(raw: str) -> StorageId fails { Error } {
+    let b: [u8] = raw
+    if b.len != 64u64 {
+        fail Error.InvalidSettings { message: "storage ID must be exactly 64 lowercase hex characters" }
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex_byte(b[i]) {
+            fail Error.InvalidSettings { message: "storage ID must contain only lowercase hexadecimal characters" }
+        }
+    }
+    StorageId { hex: raw.clone() }
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+/// Normalizes canonical path casing for the target OS (lowercasing on Windows to match
+/// Go `internal/settings/storage_id.go:65-67`).
+pub fn canonicalize_storage_path_for_os(target_os: std.os.Os, canonical_path: str) -> str {
+    match target_os {
+        .Windows => std.text.lower(canonical_path)
+        _ => canonical_path.clone()
+    }
+}
+
+/// Computes the deterministic SHA-256 `StorageId` for a canonicalized storage target path,
+/// matching Go `internal/settings/storage_id.go` (`sha256(scope + ":" + canon)`).
+pub fn storage_id_from_canonical(scope: StorageScope, canonical_path: str) -> StorageId {
+    let payload = "${scope.as_str()}:${canonical_path}"
+    let payload_bytes: [u8] = payload
+    let digest = std.crypto.sha256(payload_bytes)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let byte = digest[i]
+        out.push_byte(hex_nibble_lower(byte >> 4u8))
+        out.push_byte(hex_nibble_lower(byte & 0x0fu8))
+    }
+    StorageId { hex: out.into_str_lossy() }
+}

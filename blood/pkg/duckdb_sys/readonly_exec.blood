@@ -1,0 +1,279 @@
+namespace duckdb_sys
+
+// Read-only SQL transaction execution with external-access lockdown and single-pass VARIANT projection.
+
+priv fn exec_raw_discard_quiet(conn: RawConn, sql: str) needs { RawDuckDb } {
+    let res: RawResult = raw_result_zeroed()
+    let rc: i32 = provide { std.mem.Arena } {
+        let c_sql = std.ffi.CStr.from_str(sql) catch { std.Malformed { .. } => return }
+        RawDuckDb.query(conn, c_sql, mut res)
+    }
+    if rc == DUCKDB_SUCCESS {
+        loop {
+            match RawDuckDb.fetch_chunk(mut res) {
+                .None => break
+                .Some(ch) => destroy_chunk(ch)
+            }
+        }
+    }
+    RawDuckDb.destroy_result(mut res)
+}
+
+priv fn verify_external_access_disabled(conn: RawConn) needs { RawDuckDb } fails { DbError } {
+    let ext_res: RawResult = raw_result_zeroed()
+    let ext_rc: i32 = RawDuckDb.query(conn, c"select current_setting('enable_external_access')::boolean", mut ext_res)
+    if ext_rc != DUCKDB_SUCCESS {
+        let msg = cstr_to_owned_or(RawDuckDb.result_error(mut ext_res), "failed to verify enable_external_access setting")
+        RawDuckDb.destroy_result(mut ext_res)
+        fail DbError { message: "query rejected: failed to verify enable_external_access: ${msg}" }
+    }
+    let ext_rs = materialize_result(mut ext_res)?
+    let verified_disabled = if ext_rs.row_count == 1u64 && ext_rs.col_count >= 1u64 {
+        match locate_cell(ext_rs, 0u64, 0u64) {
+            .Some((vec, idx)) => vec_row_valid(vec, idx) && RawDuckDb.vec_read_i64(vec, ext_rs.col_types.items.get(0u64), idx) == 0i64
+            .None => false
+        }
+    } else {
+        false
+    }
+    let ResultSet { chunks: ext_chunks, .. } = ext_rs
+    destroy_chunks(mut ext_chunks)
+    if !verified_disabled {
+        fail DbError { message: "query rejected: enable_external_access must be false for read-only queries" }
+    }
+}
+
+priv fn exec_variant_projection(
+    conn: RawConn
+    trimmed: str
+    orig_names: Vec<str>
+    orig_types: Vec<u32>
+    max_rows: u64
+) -> (ResultSet, bool) needs { RawDuckDb } fails { DbError } {
+    let proj = std.bytes.Bytes.new()
+    proj.push_str("select ")
+    for c in 0u64..orig_names.len() {
+        if c > 0u64 {
+            proj.push_str(", ")
+        }
+        let qn = quote_ident(orig_names.items.get(c).clone())
+        if orig_types.items.get(c) == DUCKDB_TYPE_VARIANT {
+            proj.push_str("variant_to_parquet_variant(variant_normalize(_q._c")
+            proj.push_u64(c)
+            proj.push_str("))::struct(metadata blob, value blob) as ")
+            proj.push_str(qn)
+        } else {
+            proj.push_str("_q._c")
+            proj.push_u64(c)
+            proj.push_str(" as ")
+            proj.push_str(qn)
+        }
+    }
+    proj.push_str(" from query($1) as _q(")
+    for c in 0u64..orig_names.len() {
+        if c > 0u64 {
+            proj.push_str(", ")
+        }
+        proj.push_str("_c")
+        proj.push_u64(c)
+    }
+    proj.push_str(") limit ")
+    let fetch_lim = if max_rows == std.u64.MAX { max_rows } else { max_rows + 1u64 }
+    proj.push_u64(fetch_lim)
+
+    let wrap_stmt_opt: Option<RawStmt> = .None
+    let wrap_prep_rc: i32 = provide { std.mem.Arena } {
+        let c_wrap = to_cstr(proj.into_str_lossy())?
+        RawDuckDb.prepare(conn, c_wrap, mut wrap_stmt_opt)
+    }
+    if wrap_prep_rc != DUCKDB_SUCCESS {
+        let err = match wrap_stmt_opt {
+            .Some(ws) => {
+                let e = stmt_error(ws, "failed to prepare variant projection")
+                RawDuckDb.destroy_prepare(mut wrap_stmt_opt)
+                e
+            }
+            .None => DbError { message: "failed to prepare variant projection" }
+        }
+        fail err
+    }
+    let .Some(wstmt) = wrap_stmt_opt else {
+        fail DbError { message: "null variant projection statement" }
+    }
+    let sql_bytes: [u8] = trimmed
+    let bind_rc = if sql_bytes.len == 0u64 {
+        let dummy: [u8; 1] = [0u8]
+        RawDuckDb.bind_varchar_length(wstmt, 1u64, dummy, 0u64)
+    } else {
+        RawDuckDb.bind_varchar_length(wstmt, 1u64, sql_bytes, sql_bytes.len)
+    }
+    if bind_rc != DUCKDB_SUCCESS {
+        let e = stmt_error(wstmt, "failed to bind query text")
+        RawDuckDb.destroy_prepare(mut wrap_stmt_opt)
+        fail e
+    }
+    let wres: RawResult = raw_result_zeroed()
+    let wexec_rc = RawDuckDb.execute_prepared(wstmt, mut wres)
+    RawDuckDb.destroy_prepare(mut wrap_stmt_opt)
+    if wexec_rc != DUCKDB_SUCCESS {
+        let msg = cstr_to_owned_or(RawDuckDb.result_error(mut wres), "variant projection failed")
+        RawDuckDb.destroy_result(mut wres)
+        fail DbError { message: msg }
+    }
+    let (wrs, wtrunc) = materialize_result_bounded(mut wres, .Some(max_rows))?
+    for c in 0u64..orig_types.len() {
+        if c < wrs.col_is_variant_parts.len() && orig_types.items.get(c) == DUCKDB_TYPE_VARIANT {
+            wrs.col_is_variant_parts[c] = true
+        }
+    }
+    (move wrs, wtrunc)
+}
+
+priv fn live_query_readonly(
+    conn: Connection
+    sql: str
+    max_rows: u64
+) -> (ResultSet, bool) needs { RawDuckDb } fails { DbError } {
+    if raw_conn_is_null(conn.raw) {
+        fail DbError { message: "invalid connection handle" }
+    }
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        fail DbError { message: "query rejected: SQL statement must not be empty" }
+    }
+    if sql_has_blocked_leading_keyword(trimmed) {
+        fail DbError { message: "query rejected: PRAGMA and CALL statements are not allowed in read-only mode" }
+    }
+    if sql_is_explain_analyze(trimmed) {
+        fail DbError { message: "query rejected: EXPLAIN ANALYZE is not allowed in read-only mode" }
+    }
+    if sql_calls_blocked_side_effect_fn(trimmed) {
+        fail DbError { message: "query rejected: side-effecting DuckDB functions are not allowed in read-only mode" }
+    }
+
+    // Parse statement boundaries without executing anything.
+    let extracted_opt: Option<RawExtracted> = .None
+    let stmt_count: u64 = provide { std.mem.Arena } {
+        let c_sql = to_cstr(trimmed)?
+        RawDuckDb.extract_statements(conn.raw, c_sql, mut extracted_opt)
+    }
+    if stmt_count == 0u64 {
+        let msg = match extracted_opt {
+            .Some(ex) => cstr_to_owned_or(RawDuckDb.extract_statements_error(ex), "failed to parse SQL statement")
+            .None => "failed to parse SQL statement"
+        }
+        if extracted_opt is .Some(_) {
+            RawDuckDb.destroy_extracted(mut extracted_opt)
+        }
+        fail DbError { message: msg }
+    }
+    if stmt_count != 1u64 {
+        if extracted_opt is .Some(_) {
+            RawDuckDb.destroy_extracted(mut extracted_opt)
+        }
+        fail DbError { message: "query rejected: only a single read-only SQL statement is allowed (got ${stmt_count})" }
+    }
+    let .Some(extracted) = extracted_opt else {
+        fail DbError { message: "duckdb_extract_statements returned null handle" }
+    }
+
+    // Open a strictly read-only transaction before preparing/executing.
+    let begin_res: RawResult = raw_result_zeroed()
+    let begin_rc: i32 = RawDuckDb.query(conn.raw, c"begin transaction read only", mut begin_res)
+    if begin_rc != DUCKDB_SUCCESS {
+        let msg = cstr_to_owned_or(RawDuckDb.result_error(mut begin_res), "failed to begin read-only transaction")
+        RawDuckDb.destroy_result(mut begin_res)
+        RawDuckDb.destroy_extracted(mut extracted_opt)
+        fail DbError { message: msg }
+    }
+    let drain_begin = try { drain_result_discard(mut begin_res)? }
+    if drain_begin is .Err(e) {
+        RawDuckDb.destroy_extracted(mut extracted_opt)
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        fail e
+    }
+
+    // Self-defending external-access lockdown check (fail closed).
+    let ext_check = try { verify_external_access_disabled(conn.raw)? }
+    if ext_check is .Err(e) {
+        RawDuckDb.destroy_extracted(mut extracted_opt)
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        fail e
+    }
+
+    let stmt_opt: Option<RawStmt> = .None
+    let prep_rc: i32 = RawDuckDb.prepare_extracted_statement(conn.raw, extracted, 0u64, mut stmt_opt)
+    RawDuckDb.destroy_extracted(mut extracted_opt)
+    if prep_rc != DUCKDB_SUCCESS {
+        let err = match stmt_opt {
+            .Some(s) => {
+                let e = stmt_error(s, "duckdb_prepare_extracted_statement failed")
+                RawDuckDb.destroy_prepare(mut stmt_opt)
+                e
+            }
+            .None => DbError { message: "duckdb_prepare_extracted_statement failed" }
+        }
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        fail err
+    }
+    let .Some(stmt) = stmt_opt else {
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        fail DbError { message: "prepare_extracted_statement returned null handle" }
+    }
+
+    let stmt_type: u32 = RawDuckDb.prepared_statement_type(stmt)
+    if stmt_type != DUCKDB_STATEMENT_TYPE_SELECT && stmt_type != DUCKDB_STATEMENT_TYPE_EXPLAIN {
+        RawDuckDb.destroy_prepare(mut stmt_opt)
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        fail DbError { message: "query rejected: only read-only SELECT, WITH, SHOW, DESCRIBE, SUMMARIZE, or EXPLAIN statements are allowed" }
+    }
+
+    let prep_col_count: u64 = if stmt_type == DUCKDB_STATEMENT_TYPE_SELECT {
+        RawDuckDb.prepared_statement_column_count(stmt)
+    } else {
+        0u64
+    }
+    let orig_names: Vec<str> = Vec.with_capacity<str>(prep_col_count)
+    let orig_types: Vec<u32> = Vec.with_capacity<u32>(prep_col_count)
+    let has_variant = false
+    for c in 0u64..prep_col_count {
+        let cname = take_duckdb_err_opt(RawDuckDb.prepared_statement_column_name(stmt, c), "col_${c}")
+        let cty = RawDuckDb.prepared_statement_column_type(stmt, c)
+        if cty == DUCKDB_TYPE_VARIANT {
+            has_variant = true
+        }
+        orig_names.push(move cname)
+        orig_types.push(cty)
+    }
+
+    if has_variant {
+        RawDuckDb.destroy_prepare(mut stmt_opt)
+        let (wrs, wtrunc) = exec_variant_projection(conn.raw, trimmed, orig_names, orig_types, max_rows) catch {
+            e => {
+                exec_raw_discard_quiet(conn.raw, "rollback")
+                fail e
+            }
+        }
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        return (move wrs, wtrunc)
+    }
+
+    let raw_res: RawResult = raw_result_zeroed()
+    let exec_rc: i32 = RawDuckDb.execute_prepared(stmt, mut raw_res)
+    RawDuckDb.destroy_prepare(mut stmt_opt)
+    if exec_rc != DUCKDB_SUCCESS {
+        let msg = cstr_to_owned_or(RawDuckDb.result_error(mut raw_res), "read-only query execution failed")
+        RawDuckDb.destroy_result(mut raw_res)
+        exec_raw_discard_quiet(conn.raw, "rollback")
+        fail DbError { message: msg }
+    }
+
+    let (rs, truncated) = materialize_result_bounded(mut raw_res, .Some(max_rows)) catch {
+        e => {
+            exec_raw_discard_quiet(conn.raw, "rollback")
+            fail e
+        }
+    }
+    exec_raw_discard_quiet(conn.raw, "rollback")
+    (move rs, truncated)
+}

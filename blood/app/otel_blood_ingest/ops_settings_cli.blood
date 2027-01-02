@@ -1,0 +1,218 @@
+namespace otel_blood_ingest
+
+priv fn parse_cli_i32_strict(raw: str, flag: str) -> i32 fails { CliError } {
+    let v = parse_u64_strict(raw, flag)?
+    if v > std.i32.MAX.to_u64() {
+        fail cli_err("integer out of range for ${flag}: ${raw}")
+    }
+    v.to_i32()
+}
+
+priv fn run_settings_subcommand(
+    args: [str]
+) -> (u8, str, str) needs { settings.HostMemory, settings.PrivateDirStore, std.sys.Env, std.sys.Fs } {
+    let action: str = ""
+    let settings_file_opt: Option<str> = .None
+    let app_data_dir_opt: Option<str> = .None
+    let storage_id_mode = false
+    let db_path_for_sid: str = ""
+    let json_output = false
+    let reset_flag = false
+
+    let host_set: Option<str> = .None
+    let http_set: Option<i32> = .None
+    let grpc_set: Option<i32> = .None
+    let db_max_size_set: Option<str> = .None
+    let db_max_memory_set: Option<str> = .None
+    let self_telem_set: Option<str> = .None
+    let redact_keys: Vec<str> = []
+    let has_redact_keys = false
+    let clear_redact_keys = false
+    let redact_values: Vec<str> = []
+    let has_redact_values = false
+    let clear_redact_values = false
+
+    let i: u64 = 0u64
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "get" || a == "set" || a == "reset" {
+                if !action.is_empty() {
+                    fail cli_err("unexpected settings sub-action '${a}'")
+                }
+                action = a.clone()
+                if a == "reset" {
+                    reset_flag = true
+                }
+            } else if a == "--json" {
+                json_output = true
+            } else if a == "--reset" {
+                reset_flag = true
+            } else if a == "--settings-file" {
+                settings_file_opt = .Some(next_flag_value(args, mut i, "--settings-file")?)
+            } else if a == "--app-data-dir" {
+                app_data_dir_opt = .Some(next_flag_value(args, mut i, "--app-data-dir")?)
+            } else if a == "--storage-id" {
+                storage_id_mode = true
+            } else if a == "--db" {
+                db_path_for_sid = next_flag_value(args, mut i, "--db")?
+            } else if a == "--host" {
+                host_set = .Some(next_flag_value(args, mut i, "--host")?)
+            } else if a == "--http" {
+                let raw = next_flag_value(args, mut i, "--http")?
+                http_set = .Some(parse_cli_i32_strict(raw, "--http")?)
+            } else if a == "--grpc" {
+                let raw = next_flag_value(args, mut i, "--grpc")?
+                grpc_set = .Some(parse_cli_i32_strict(raw, "--grpc")?)
+            } else if a == "--db-max-size" {
+                db_max_size_set = .Some(next_flag_value(args, mut i, "--db-max-size")?)
+            } else if a == "--db-max-memory" {
+                db_max_memory_set = .Some(next_flag_value(args, mut i, "--db-max-memory")?)
+            } else if a == "--self-telemetry-endpoint" {
+                self_telem_set = .Some(next_flag_value(args, mut i, "--self-telemetry-endpoint")?)
+            } else if a == "--redact-key-pattern" {
+                has_redact_keys = true
+                redact_keys.push(next_flag_value(args, mut i, "--redact-key-pattern")?)
+            } else if a == "--clear-redact-key-patterns" {
+                clear_redact_keys = true
+            } else if a == "--redact-value-pattern" {
+                has_redact_values = true
+                redact_values.push(next_flag_value(args, mut i, "--redact-value-pattern")?)
+            } else if a == "--clear-redact-value-patterns" {
+                clear_redact_values = true
+            } else {
+                fail cli_err("unknown argument for settings: ${a}")
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+
+    let has_field_update = host_set.is_some()
+        || http_set.is_some()
+        || grpc_set.is_some()
+        || db_max_size_set.is_some()
+        || db_max_memory_set.is_some()
+        || self_telem_set.is_some()
+        || has_redact_keys
+        || clear_redact_keys
+        || has_redact_values
+        || clear_redact_values
+
+    if storage_id_mode {
+        if action == "set" || action == "reset" || reset_flag || has_field_update || settings_file_opt.is_some() {
+            return (1u8, "", "error: cannot combine --storage-id with set, reset, --settings-file, or field update flags")
+        }
+        let managed = app_data_dir_opt ?? ""
+        let sid = settings.compute_storage_id(managed, db_path_for_sid) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        if json_output {
+            return (0u8, "{\"storageId\":\"${sid.as_str()}\"}", "")
+        }
+        return (0u8, sid.to_owned_str(), "")
+    }
+
+    if clear_redact_keys && has_redact_keys {
+        return (1u8, "", "error: cannot combine --redact-key-pattern with --clear-redact-key-patterns")
+    }
+    if clear_redact_values && has_redact_values {
+        return (1u8, "", "error: cannot combine --redact-value-pattern with --clear-redact-value-patterns")
+    }
+    if reset_flag && has_field_update {
+        return (1u8, "", "error: cannot combine --reset with field update flags")
+    }
+    if action == "set" && !has_field_update {
+        return (1u8, "", "error: settings set requires at least one field flag")
+    }
+    if action == "get" && (reset_flag || has_field_update) {
+        return (1u8, "", "error: cannot combine settings get with mutation flags")
+    }
+
+    let path = match settings_file_opt {
+        .Some(p) => p
+        .None => match app_data_dir_opt {
+            .Some(d) => settings.file_path(d)
+            .None => settings.default_file_path() catch {
+                e => return (1u8, "", "error: ${e.message()}")
+            }
+        }
+    }
+
+    let current_saved = settings.load_file(path) catch {
+        e => return (1u8, "", "error: ${e.message()}")
+    }
+    let defs = settings.defaults()
+
+    let resolved = if reset_flag {
+        let empty = settings.FileValues.empty()
+        settings.save_file(path, empty) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        settings.resolve(empty, settings.Overrides.empty()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+    } else if has_field_update {
+        let next = settings.normalize_file_values(current_saved)
+        if host_set is .Some(raw_h) {
+            let v = raw_h.trim()
+            next.host = if v == defs.host { .None } else { .Some(move v) }
+        }
+        if http_set is .Some(v) {
+            next.http_port = if v == defs.http_port { .None } else { .Some(v) }
+        }
+        if grpc_set is .Some(v) {
+            next.grpc_port = if v == defs.grpc_port { .None } else { .Some(v) }
+        }
+        if db_max_size_set is .Some(raw_sz) {
+            let v = raw_sz.trim()
+            next.db_max_size = if v == defs.db_max_size { .None } else { .Some(move v) }
+        }
+        if db_max_memory_set is .Some(raw_mem) {
+            let v = raw_mem.trim()
+            next.db_max_memory = if v == defs.db_max_memory { .None } else { .Some(move v) }
+        }
+        if self_telem_set is .Some(raw_ep) {
+            let v = settings.normalize_endpoint(raw_ep)
+            next.self_telemetry_endpoint = if v == defs.self_telemetry_endpoint { .None } else { .Some(move v) }
+        }
+        if clear_redact_keys {
+            next.blocked_key_patterns = .None
+        } else if has_redact_keys {
+            next.blocked_key_patterns = .Some(move redact_keys)
+        }
+        if clear_redact_values {
+            next.blocked_values = .None
+        } else if has_redact_values {
+            next.blocked_values = .Some(move redact_values)
+        }
+        let next_resolved = settings.resolve(next, settings.Overrides.empty()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        settings.save_file(path, next_resolved.saved()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+        move next_resolved
+    } else {
+        settings.resolve(current_saved, settings.Overrides.empty()) catch {
+            e => return (1u8, "", "error: ${e.message()}")
+        }
+    }
+
+    let snap = settings.Snapshot {
+        effective: resolved.effective()
+        saved: resolved.saved()
+        defaults: resolved.defaults()
+        sources: resolved.sources()
+        restart_required: false
+        restart_required_fields: []
+    }
+    let out = if json_output {
+        settings.encode_snapshot_json(snap)
+    } else {
+        settings.format_snapshot_table(snap)
+    }
+    (0u8, move out, "")
+}

@@ -1,0 +1,227 @@
+namespace store
+
+// Direct `duckdb_appender_create_query` constructors and typed row-append helpers for all
+// telemetry signal tables (`logs`, `spans`, `metric_records`, `metric_points`, `exemplars`).
+// Eliminates all `stage_*` TEMP tables and multi-way SQL JOINs.
+
+priv fn conn_appender_create_query(
+    conn: duckdb_sys.Connection
+    sql: str
+    col_types: [duckdb_sys.ColType]
+    table_name: str
+    col_names: [str]
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    conn.appender_create_query(sql, col_types, table_name, col_names) catch { e => fail map_db_err(e) }
+}
+
+priv fn append_resource_cols(
+    app: duckdb_sys.Appender
+    r: view StagedResource
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    app.append_str(r.id_str) catch { e => fail map_db_err(e) }
+    app.append_str(r.payload_id_str) catch { e => fail map_db_err(e) }
+    app.append_str(r.schema_url) catch { e => fail map_db_err(e) }
+    app.append_blob(r.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+    app.append_u32(r.dropped) catch { e => fail map_db_err(e) }
+}
+
+priv fn append_scope_cols(
+    app: duckdb_sys.Appender
+    sc: view StagedScope
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    app.append_str(sc.id_str) catch { e => fail map_db_err(e) }
+    app.append_str(sc.name) catch { e => fail map_db_err(e) }
+    app.append_str(sc.version) catch { e => fail map_db_err(e) }
+    app.append_str(sc.schema_url) catch { e => fail map_db_err(e) }
+    app.append_blob(sc.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+    app.append_u32(sc.dropped) catch { e => fail map_db_err(e) }
+}
+
+priv fn open_logs_query_appender(
+    conn: duckdb_sys.Connection
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_appender_create_query(
+        conn
+        "insert into logs select id::uuid, timestamp, observed_timestamp, trace_id::uuid, span_id, severity_text, severity_number, variant_bytes_to_variant(body), {'id': res_id::uuid, 'payload_id': res_payload_id::uuid, 'schema_url': res_schema_url, 'attributes': variant_bytes_to_variant(res_attributes), 'dropped_attributes_count': res_dropped}::otel_resource, {'id': sc_id::uuid, 'name': sc_name, 'version': sc_version, 'schema_url': sc_schema_url, 'attributes': variant_bytes_to_variant(sc_attributes), 'dropped_attributes_count': sc_dropped}::otel_scope, variant_bytes_to_variant(attributes), dropped_attrs, flags, event_name, service_name from appended_data"
+        [
+            .Varchar, .UInt64, .UInt64, .Varchar, .UInt64,
+            .Varchar, .Int32, .Blob,
+            .Varchar, .Varchar, .Varchar, .Blob, .UInt32,
+            .Varchar, .Varchar, .Varchar, .Varchar, .Blob, .UInt32,
+            .Blob, .UInt32, .UInt32, .Varchar, .Varchar,
+        ]
+        "appended_data"
+        [
+            "id", "timestamp", "observed_timestamp", "trace_id", "span_id",
+            "severity_text", "severity_number", "body",
+            "res_id", "res_payload_id", "res_schema_url", "res_attributes", "res_dropped",
+            "sc_id", "sc_name", "sc_version", "sc_schema_url", "sc_attributes", "sc_dropped",
+            "attributes", "dropped_attrs", "flags", "event_name", "service_name",
+        ]
+    )?
+}
+
+priv fn open_spans_query_appender(
+    conn: duckdb_sys.Connection
+    has_events: bool
+    has_links: bool
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    let ev_sql = if has_events {
+        "list_transform(list_zip(ev_ids, ev_names, ev_ts, ev_attrs, ev_dropped, ev_ord), lambda x: {'id': x[1]::uuid, 'name': x[2], 'timestamp': x[3], 'attributes': variant_bytes_to_variant(x[4]), 'dropped_attributes_count': x[5], 'ordinal': x[6]})::struct(id uuid, name varchar, timestamp ubigint, attributes variant, dropped_attributes_count uinteger, ordinal uinteger)[]"
+    } else {
+        "[]::struct(id uuid, name varchar, timestamp ubigint, attributes variant, dropped_attributes_count uinteger, ordinal uinteger)[]"
+    }
+    let lk_sql = if has_links {
+        "list_transform(list_zip(lk_ids, lk_tids, lk_has_sids, lk_sids, lk_states, lk_attrs, lk_dropped, lk_flags, lk_ord), lambda x: {'id': x[1]::uuid, 'linked_trace_id': nullif(x[2], '')::uuid, 'linked_span_id': case when x[3] then x[4] else null end, 'trace_state': x[5], 'attributes': variant_bytes_to_variant(x[6]), 'dropped_attributes_count': x[7], 'flags': x[8], 'ordinal': x[9]})::struct(id uuid, linked_trace_id uuid, linked_span_id ubigint, trace_state varchar, attributes variant, dropped_attributes_count uinteger, flags uinteger, ordinal uinteger)[]"
+    } else {
+        "[]::struct(id uuid, linked_trace_id uuid, linked_span_id ubigint, trace_state varchar, attributes variant, dropped_attributes_count uinteger, flags uinteger, ordinal uinteger)[]"
+    }
+    let sql = "insert into spans select trace_id::uuid, trace_state, span_id, parent_span_id, flags, name, kind, start_time, end_time, {'id': res_id::uuid, 'payload_id': res_payload_id::uuid, 'schema_url': res_schema_url, 'attributes': variant_bytes_to_variant(res_attributes), 'dropped_attributes_count': res_dropped}::otel_resource, {'id': sc_id::uuid, 'name': sc_name, 'version': sc_version, 'schema_url': sc_schema_url, 'attributes': variant_bytes_to_variant(sc_attributes), 'dropped_attributes_count': sc_dropped}::otel_scope, variant_bytes_to_variant(attributes), dropped_attrs, dropped_events, dropped_links, status_code, status_message, service_name, ${ev_sql}, ${lk_sql} from appended_data"
+
+    let col_types: Vec<duckdb_sys.ColType> = [
+        .Varchar, .Varchar, .UInt64, .UInt64, .UInt32, .Varchar, .Int32, .UInt64, .UInt64,
+        .Varchar, .Varchar, .Varchar, .Blob, .UInt32,
+        .Varchar, .Varchar, .Varchar, .Varchar, .Blob, .UInt32,
+        .Blob, .UInt32, .UInt32, .UInt32, .Int32, .Varchar, .Varchar,
+    ]
+    let col_names: Vec<str> = [
+        "trace_id", "trace_state", "span_id", "parent_span_id", "flags", "name", "kind", "start_time", "end_time",
+        "res_id", "res_payload_id", "res_schema_url", "res_attributes", "res_dropped",
+        "sc_id", "sc_name", "sc_version", "sc_schema_url", "sc_attributes", "sc_dropped",
+        "attributes", "dropped_attrs", "dropped_events", "dropped_links", "status_code", "status_message", "service_name",
+    ]
+    if has_events {
+        col_types.push(.ListVarchar)
+        col_types.push(.ListVarchar)
+        col_types.push(.ListUBigInt)
+        col_types.push(.ListBlob)
+        col_types.push(.ListUInt32)
+        col_types.push(.ListUInt32)
+        col_names.push("ev_ids")
+        col_names.push("ev_names")
+        col_names.push("ev_ts")
+        col_names.push("ev_attrs")
+        col_names.push("ev_dropped")
+        col_names.push("ev_ord")
+    }
+    if has_links {
+        col_types.push(.ListVarchar)
+        col_types.push(.ListVarchar)
+        col_types.push(.ListBool)
+        col_types.push(.ListUBigInt)
+        col_types.push(.ListVarchar)
+        col_types.push(.ListBlob)
+        col_types.push(.ListUInt32)
+        col_types.push(.ListUInt32)
+        col_types.push(.ListUInt32)
+        col_names.push("lk_ids")
+        col_names.push("lk_tids")
+        col_names.push("lk_has_sids")
+        col_names.push("lk_sids")
+        col_names.push("lk_states")
+        col_names.push("lk_attrs")
+        col_names.push("lk_dropped")
+        col_names.push("lk_flags")
+        col_names.push("lk_ord")
+    }
+    conn_appender_create_query(conn, sql, col_types.view_of(), "appended_data", col_names.view_of())?
+}
+
+priv fn open_metric_records_query_appender(
+    conn: duckdb_sys.Connection
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_appender_create_query(
+        conn
+        "insert into metric_records (id, resource_id, resource_payload_id, scope_id, name, description, unit, metadata, metric_type, aggregation_temporality, is_monotonic, service_name, resource, scope, record_id) select id::uuid, res_id::uuid, res_payload_id::uuid, sc_id::uuid, name, description, unit, variant_bytes_to_variant(metadata), metric_type, aggregation_temporality, is_monotonic, service_name, {'id': res_id::uuid, 'payload_id': res_payload_id::uuid, 'schema_url': res_schema_url, 'attributes': variant_bytes_to_variant(res_attributes), 'dropped_attributes_count': res_dropped}::otel_resource, {'id': sc_id::uuid, 'name': sc_name, 'version': sc_version, 'schema_url': sc_schema_url, 'attributes': variant_bytes_to_variant(sc_attributes), 'dropped_attributes_count': sc_dropped}::otel_scope, record_id::uuid from appended_data"
+        [
+            .Varchar,
+            .Varchar, .Varchar, .Varchar, .Blob, .UInt32,
+            .Varchar, .Varchar, .Varchar, .Varchar, .Blob, .UInt32,
+            .Varchar, .Varchar, .Varchar, .Blob, .Varchar, .Int32, .Bool, .Varchar, .Varchar,
+        ]
+        "appended_data"
+        [
+            "id",
+            "res_id", "res_payload_id", "res_schema_url", "res_attributes", "res_dropped",
+            "sc_id", "sc_name", "sc_version", "sc_schema_url", "sc_attributes", "sc_dropped",
+            "name", "description", "unit", "metadata", "metric_type", "aggregation_temporality", "is_monotonic", "service_name", "record_id",
+        ]
+    )?
+}
+
+priv fn open_metric_points_query_appender(
+    conn: duckdb_sys.Connection
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_appender_create_query(
+        conn
+        "insert into metric_points (id, record_id, point_ordinal, metric_id, resource_id, series_id, timestamp, start_time, flags, double_value, int_value, value_type, count, sum, min, max, bucket_counts, explicit_bounds, scale, zero_count, zero_threshold, positive_bucket_offset, positive_bucket_counts, negative_bucket_offset, negative_bucket_counts, attributes, attribute_key, exemplar_count) select id::uuid, record_id::uuid, point_ordinal, metric_id::uuid, resource_id::uuid, md5(metric_id::uuid::varchar || ':' || attribute_key)::uuid, timestamp, start_time, flags, double_value, int_value, value_type, count, sum, min, max, bucket_counts, explicit_bounds, scale, zero_count, zero_threshold, positive_bucket_offset, positive_bucket_counts, negative_bucket_offset, negative_bucket_counts, variant_bytes_to_variant(attributes), attribute_key, exemplar_count from appended_data"
+        [
+            .Varchar, .Varchar, .UInt32, .Varchar, .Varchar, .UInt64, .UInt64, .UInt32,
+            .Double, .Int64, .Varchar, .UInt64, .Double, .Double, .Double,
+            .ListUBigInt, .ListDouble, .Int32, .UInt64, .Double,
+            .Int32, .ListUBigInt, .Int32, .ListUBigInt,
+            .Blob, .Varchar, .UInt32,
+        ]
+        "appended_data"
+        [
+            "id", "record_id", "point_ordinal", "metric_id", "resource_id", "timestamp", "start_time", "flags",
+            "double_value", "int_value", "value_type", "count", "sum", "min", "max",
+            "bucket_counts", "explicit_bounds", "scale", "zero_count", "zero_threshold",
+            "positive_bucket_offset", "positive_bucket_counts", "negative_bucket_offset", "negative_bucket_counts",
+            "attributes", "attribute_key", "exemplar_count",
+        ]
+    )?
+}
+
+priv fn open_exemplars_query_appender(
+    conn: duckdb_sys.Connection
+) -> duckdb_sys.Appender needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_appender_create_query(
+        conn
+        "insert into exemplars select id::uuid, metric_datapoint_id::uuid, metric_id::uuid, exemplar_ordinal, timestamp, double_value, int_value, trace_id::uuid, span_id, variant_bytes_to_variant(attributes) from appended_data"
+        [
+            .Varchar, .Varchar, .Varchar, .UInt32, .UInt64,
+            .Double, .Int64, .Varchar, .UInt64, .Blob,
+        ]
+        "appended_data"
+        [
+            "id", "metric_datapoint_id", "metric_id", "exemplar_ordinal", "timestamp",
+            "double_value", "int_value", "trace_id", "span_id", "attributes",
+        ]
+    )?
+}
+
+priv fn append_opt_f64(app: duckdb_sys.Appender, v: Option<f64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(x) => app.append_f64(x) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn append_opt_i64(app: duckdb_sys.Appender, v: Option<i64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(x) => app.append_i64(x) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn append_opt_u64(app: duckdb_sys.Appender, v: Option<u64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(x) => app.append_u64(x) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn append_opt_i32(app: duckdb_sys.Appender, v: Option<i32>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(x) => app.append_i32(x) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn append_opt_str(app: duckdb_sys.Appender, v: Option<str>) needs { duckdb_sys.DuckDb } fails { Error } {
+    match v {
+        .Some(x) => app.append_str(x) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+}
