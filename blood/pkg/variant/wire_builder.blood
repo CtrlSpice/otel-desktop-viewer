@@ -1,0 +1,203 @@
+namespace variant
+
+// Reusable low-level Parquet VARIANT v1 wire builder sharing wire constants and offset helpers
+// with `variant.Encoder` so eval/arbitrary-depth redacted domains don't duplicate VARIANT encoding.
+
+/// Reusable scratch builder emitting Parquet VARIANT v1 (`metadata || value`) blobs.
+pub struct WireBuilder {
+    priv dict_bytes: std.bytes.Bytes
+    priv dict_spans: Vec<KeySpan>
+    priv dict_index: std.SecureMap<str, u32>
+    priv val_buf: std.bytes.Bytes
+}
+
+pub fn WireBuilder.with_sip_key(sip_key: std.crypto.SipKey) -> WireBuilder {
+    WireBuilder {
+        dict_bytes: std.bytes.Bytes.with_capacity(256u64)
+        dict_spans: Vec.with_capacity<KeySpan>(32u64)
+        dict_index: std.SecureMap.with_key<str, u32>(sip_key)
+        val_buf: std.bytes.Bytes.with_capacity(512u64)
+    }
+}
+
+/// Resets the builder for the next value, retaining warmed buffers up to `MAX_RETAINED_SCRATCH_BYTES`.
+pub fn WireBuilder.reset(mut w: WireBuilder, sip_key: std.crypto.SipKey) {
+    if w.val_buf.cap() > MAX_RETAINED_SCRATCH_BYTES {
+        w.val_buf = std.bytes.Bytes.with_capacity(512u64)
+    } else {
+        w.val_buf.clear()
+    }
+    if w.dict_bytes.cap() > MAX_RETAINED_SCRATCH_BYTES {
+        w.dict_bytes = std.bytes.Bytes.with_capacity(256u64)
+    } else {
+        w.dict_bytes.clear()
+    }
+    if w.dict_spans.cap() > MAX_RETAINED_DICT_KEYS {
+        w.dict_spans = Vec.with_capacity<KeySpan>(32u64)
+    } else {
+        w.dict_spans.clear()
+    }
+    if !w.dict_index.is_empty() {
+        w.dict_index = std.SecureMap.with_key<str, u32>(sip_key)
+    }
+}
+
+pub fn WireBuilder.val_len(w: WireBuilder) -> u64 {
+    w.val_buf.len()
+}
+
+pub fn WireBuilder.push_null(mut w: WireBuilder) {
+    w.val_buf.push_byte(PRIM_NULL)
+}
+
+pub fn WireBuilder.push_bool(mut w: WireBuilder, b: bool) {
+    w.val_buf.push_byte(if b { PRIM_BOOL_TRUE } else { PRIM_BOOL_FALSE })
+}
+
+pub fn WireBuilder.push_i64(mut w: WireBuilder, n: i64) {
+    if n >= INT8_MIN && n <= INT8_MAX {
+        w.val_buf.push_byte(PRIM_INT8)
+        w.val_buf.push_byte((n & 0xFFi64).to_u8())
+    } else if n >= INT16_MIN && n <= INT16_MAX {
+        w.val_buf.push_byte(PRIM_INT16)
+        w.val_buf.push_u16_le(n.to_u16())
+    } else if n >= INT32_MIN && n <= INT32_MAX {
+        w.val_buf.push_byte(PRIM_INT32)
+        w.val_buf.push_u32_le(n.to_u32())
+    } else {
+        w.val_buf.push_byte(PRIM_INT64)
+        w.val_buf.push_u64_le(n.to_u64())
+    }
+}
+
+pub fn WireBuilder.push_f64(mut w: WireBuilder, f: f64) {
+    w.val_buf.push_byte(PRIM_DOUBLE)
+    w.val_buf.push_u64_le(std.f64.to_bits(f))
+}
+
+pub fn WireBuilder.push_str(mut w: WireBuilder, s: str) fails { Error } {
+    let sb: [u8] = s
+    if sb.len <= MAX_SHORT_STRING {
+        w.val_buf.push_byte(variant_short_string_header(sb.len))
+        w.val_buf.push_bytes(sb)
+    } else {
+        if sb.len > U32_MAX {
+            fail .ValueTooLarge { size: sb.len }
+        }
+        w.val_buf.push_byte(PRIM_LONG_STRING)
+        w.val_buf.push_u32_le(sb.len.to_u32())
+        w.val_buf.push_bytes(sb)
+    }
+}
+
+pub fn WireBuilder.push_bytes(mut w: WireBuilder, bs: [u8]) fails { Error } {
+    if bs.len > U32_MAX {
+        fail .ValueTooLarge { size: bs.len }
+    }
+    w.val_buf.push_byte(PRIM_BINARY)
+    w.val_buf.push_u32_le(bs.len.to_u32())
+    w.val_buf.push_bytes(bs)
+}
+
+pub fn WireBuilder.push_empty_array(mut w: WireBuilder) {
+    w.val_buf.push_byte(ARRAY_EMPTY_HEADER)
+    w.val_buf.push_byte(0u8)
+    w.val_buf.push_byte(0u8)
+}
+
+pub fn WireBuilder.push_empty_object(mut w: WireBuilder) {
+    w.val_buf.push_byte(OBJECT_EMPTY_HEADER)
+    w.val_buf.push_byte(0u8)
+    w.val_buf.push_byte(0u8)
+}
+
+pub fn WireBuilder.intern_key(mut w: WireBuilder, key: str) -> u32 fails { Error } {
+    if w.dict_index.get_cloned_str(key) is .Some(id) {
+        return id
+    }
+    let kb: [u8] = key
+    if w.dict_bytes.len() > METADATA_MAX_SIZE || kb.len > METADATA_MAX_SIZE - w.dict_bytes.len() {
+        fail .MetadataTooLarge { size: w.dict_bytes.len() }
+    }
+    let id: u32 = w.dict_spans.len().to_u32()
+    let start: u32 = w.dict_bytes.len().to_u32()
+    w.dict_bytes.push_bytes(kb)
+    w.dict_spans.push(KeySpan { start: start, len: kb.len.to_u32() })
+    w.dict_index.insert(key.clone(), id)
+    id
+}
+
+/// Swaps in a fresh sub-buffer to encode container elements; caller passes the saved buffer back
+/// to `restore_buffer` or `finish_array` / `finish_object`.
+pub fn WireBuilder.begin_container(mut w: WireBuilder) -> std.bytes.Bytes {
+    std.mem.replace(mut w.val_buf, std.bytes.Bytes.new())
+}
+
+pub fn WireBuilder.restore_buffer(mut w: WireBuilder, move saved: std.bytes.Bytes) -> std.bytes.Bytes {
+    std.mem.replace(mut w.val_buf, move saved)
+}
+
+pub fn WireBuilder.emit_array(
+    mut w: WireBuilder
+    count: u64
+    offsets: [u64]
+    elem_buf: [u8]
+) {
+    let off_sz = variant_int_size(elem_buf.len)
+    let is_large = count > 255u64
+    w.val_buf.push_byte(variant_array_header(is_large, off_sz))
+    if is_large {
+        w.val_buf.push_u32_le(count.to_u32())
+    } else {
+        w.val_buf.push_byte(count.to_u8())
+    }
+    for i in 0u64..offsets.len {
+        push_var_offset(mut w.val_buf, offsets[i], off_sz)
+    }
+    w.val_buf.push_bytes(elem_buf)
+}
+
+pub fn WireBuilder.emit_object(
+    mut w: WireBuilder
+    field_ids: [u32]
+    field_offsets: [u64]
+    max_id: u64
+    field_buf: [u8]
+) {
+    let count = field_ids.len
+    let off_sz = variant_int_size(field_buf.len)
+    let id_sz = variant_int_size(max_id)
+    let is_large = count > 255u64
+    w.val_buf.push_byte(variant_object_header(is_large, id_sz, off_sz))
+    if is_large {
+        w.val_buf.push_u32_le(count.to_u32())
+    } else {
+        w.val_buf.push_byte(count.to_u8())
+    }
+    for i in 0u64..count {
+        push_var_offset(mut w.val_buf, field_ids[i].to_u64(), id_sz)
+    }
+    for i in 0u64..count {
+        push_var_offset(mut w.val_buf, field_offsets[i], off_sz)
+    }
+    push_var_offset(mut w.val_buf, field_buf.len, off_sz)
+    w.val_buf.push_bytes(field_buf)
+}
+
+/// Emits the complete `metadata || value` Parquet VARIANT v1 byte vector.
+pub fn WireBuilder.finish_blob(w: WireBuilder) -> Vec<u8> {
+    let nkeys = w.dict_spans.len()
+    let total_dict = w.dict_bytes.len()
+    let max_meta = if total_dict > nkeys { total_dict } else { nkeys }
+    let off_sz = variant_int_size(max_meta)
+    let out = std.bytes.Bytes.with_capacity(1u64 + (nkeys + 2u64) * off_sz.to_u64() + total_dict + w.val_buf.len())
+    out.push_byte(VARIANT_VERSION | ((off_sz - 1u8) << 6u8))
+    push_var_offset(mut out, nkeys, off_sz)
+    for i in 0u64..nkeys {
+        push_var_offset(mut out, w.dict_spans.items.get(i).start.to_u64(), off_sz)
+    }
+    push_var_offset(mut out, total_dict, off_sz)
+    out.push_bytes(w.dict_bytes.view_of())
+    out.push_bytes(w.val_buf.view_of())
+    out.into_vec()
+}

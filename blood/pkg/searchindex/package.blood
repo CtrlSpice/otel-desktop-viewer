@@ -4,5 +4,6 @@ Package {
     deps: [
         Dep { name: "ids" }
         Dep { name: "redaction" }
+        Dep { name: "variant" }
     ]
 }

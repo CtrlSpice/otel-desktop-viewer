@@ -805,256 +805,92 @@ pub fn redact_eval_value(p: redaction.Policy, move raw: UnredactedEvalValue) -> 
 }
 
 // ============================================================================
-// Pure Parquet VARIANT v1 Encoder for Sealed RedactedEvalValue
+// Parquet VARIANT v1 Adapter for Sealed RedactedEvalValue (backed by shared `pkg/variant`)
 // ============================================================================
 
-priv const EV_VAR_VERSION: u8 = 1u8
-priv const EV_MAX_SHORT_STR: u64 = 63u64
-priv const EV_META_MAX_SIZE: u64 = 134_217_728u64
-priv const EV_PRIM_NULL: u8 = 0x00u8
-priv const EV_PRIM_TRUE: u8 = 0x04u8
-priv const EV_PRIM_FALSE: u8 = 0x08u8
-priv const EV_PRIM_INT8: u8 = 0x0Cu8
-priv const EV_PRIM_INT16: u8 = 0x10u8
-priv const EV_PRIM_INT32: u8 = 0x14u8
-priv const EV_PRIM_INT64: u8 = 0x18u8
-priv const EV_PRIM_DOUBLE: u8 = 0x1Cu8
-priv const EV_PRIM_BINARY: u8 = 0x3Cu8
-priv const EV_PRIM_LONG_STR: u8 = 0x40u8
-priv const EV_OBJ_EMPTY: u8 = 0x02u8
-priv const EV_ARR_EMPTY: u8 = 0x03u8
-
-@derive(Copy)
-priv struct EvDictSpan {
-    start: u32
-    len: u32
+priv fn map_variant_enc_err(e: variant.Error) -> ImportError {
+    ImportError.BudgetExceeded { message: "variant encode error: ${e}" }
 }
 
-@derive(Copy)
-priv struct EvFieldRef {
-    id: u32
-    offset: u64
-}
-
-priv struct EvalVariantEnc {
-    dict_bytes: std.bytes.Bytes
-    dict_spans: Vec<EvDictSpan>
-    dict_index: std.SecureMap<str, u32>
-    val_buf: std.bytes.Bytes
-}
-
-priv fn ev_int_size(max_val: u64) -> u8 {
-    if max_val <= 255u64 { 1u8 }
-    else if max_val <= 65_535u64 { 2u8 }
-    else if max_val <= 16_777_215u64 { 3u8 }
-    else { 4u8 }
-}
-
-priv fn ev_push_le_n(mut dst: std.bytes.Bytes, v: u64, n: u8) {
-    dst.push_byte((v & 0xFFu64).to_u8())
-    if n >= 2u8 { dst.push_byte(((v >> 8u64) & 0xFFu64).to_u8()) }
-    if n >= 3u8 { dst.push_byte(((v >> 16u64) & 0xFFu64).to_u8()) }
-    if n >= 4u8 { dst.push_byte(((v >> 24u64) & 0xFFu64).to_u8()) }
-}
-
-priv fn ev_enc_intern_key(mut enc: EvalVariantEnc, key: str) -> u32 fails { ImportError } {
-    if enc.dict_index.get_cloned_str(key) is .Some(id) {
-        return id
-    }
-    let kb: [u8] = key
-    if enc.dict_bytes.len() > EV_META_MAX_SIZE || kb.len > EV_META_MAX_SIZE - enc.dict_bytes.len() {
-        fail ImportError.BudgetExceeded { message: "variant metadata dictionary exceeds maximum size" }
-    }
-    let id: u32 = enc.dict_spans.len().to_u32()
-    let start: u32 = enc.dict_bytes.len().to_u32()
-    enc.dict_bytes.push_bytes(kb)
-    enc.dict_spans.push(EvDictSpan { start: start, len: kb.len.to_u32() })
-    enc.dict_index.insert(key.clone(), id)
-    id
-}
-
-priv fn ev_enc_append_str(mut enc: EvalVariantEnc, s: str) fails { ImportError } {
-    let sb: [u8] = s
-    if sb.len <= EV_MAX_SHORT_STR {
-        enc.val_buf.push_byte(((sb.len.to_u8()) << 2u8) | 1u8)
-        enc.val_buf.push_bytes(sb)
-    } else {
-        if sb.len > 4_294_967_295u64 {
-            fail ImportError.BudgetExceeded { message: "variant string exceeds u32 length" }
-        }
-        enc.val_buf.push_byte(EV_PRIM_LONG_STR)
-        ev_push_le_n(mut enc.val_buf, sb.len, 4u8)
-        enc.val_buf.push_bytes(sb)
-    }
-}
-
-priv fn ev_enc_append_int(mut enc: EvalVariantEnc, n: i64) {
-    if n >= -128i64 && n <= 127i64 {
-        enc.val_buf.push_byte(EV_PRIM_INT8)
-        enc.val_buf.push_byte((n & 0xFFi64).to_u8())
-    } else if n >= -32_768i64 && n <= 32_767i64 {
-        enc.val_buf.push_byte(EV_PRIM_INT16)
-        ev_push_le_n(mut enc.val_buf, n.to_u64(), 2u8)
-    } else if n >= -2_147_483_648i64 && n <= 2_147_483_647i64 {
-        enc.val_buf.push_byte(EV_PRIM_INT32)
-        ev_push_le_n(mut enc.val_buf, n.to_u64(), 4u8)
-    } else {
-        enc.val_buf.push_byte(EV_PRIM_INT64)
-        let u = n.to_u64()
-        ev_push_le_n(mut enc.val_buf, u & 0xFFFF_FFFFu64, 4u8)
-        ev_push_le_n(mut enc.val_buf, u >> 32u64, 4u8)
-    }
-}
-
-priv fn ev_enc_append_value(mut enc: EvalVariantEnc, v: EvalValue, depth: u64) fails { ImportError } {
+priv fn ev_enc_append_value(mut wb: variant.WireBuilder, v: EvalValue, depth: u64) fails { ImportError } {
     if depth > MAX_EVAL_VALUE_DEPTH {
         fail ImportError.BudgetExceeded { message: "variant nesting depth exceeded" }
     }
     match v {
         .Unrecorded => fail ImportError.UnrecordedContainerItem { message: "cannot encode unrecorded value" }
-        .Null => enc.val_buf.push_byte(EV_PRIM_NULL)
-        .Bool(b) => enc.val_buf.push_byte(if b { EV_PRIM_TRUE } else { EV_PRIM_FALSE })
-        .Int64(n) => ev_enc_append_int(mut enc, n)
+        .Null => wb.push_null()
+        .Bool(b) => wb.push_bool(b)
+        .Int64(n) => wb.push_i64(n)
         .Uint64(u) => {
             // Exact Go `evals/value.go`: uint64 > i64::MAX encodes as decimal string in VARIANT.
             let dec: str = ""
             std.text.push_u64(mut dec, u)
-            ev_enc_append_str(mut enc, dec)?
+            wb.push_str(dec) catch { e => fail map_variant_enc_err(e) }
         }
-        .Float64(f) => {
-            enc.val_buf.push_byte(EV_PRIM_DOUBLE)
-            let bits = std.f64.to_bits(f)
-            ev_push_le_n(mut enc.val_buf, bits & 0xFFFF_FFFFu64, 4u8)
-            ev_push_le_n(mut enc.val_buf, bits >> 32u64, 4u8)
-        }
-        .String(s) => ev_enc_append_str(mut enc, s)?
-        .Bytes(bs) => {
-            if bs.len() > 4_294_967_295u64 {
-                fail ImportError.BudgetExceeded { message: "variant binary exceeds u32 length" }
-            }
-            enc.val_buf.push_byte(EV_PRIM_BINARY)
-            ev_push_le_n(mut enc.val_buf, bs.len(), 4u8)
-            enc.val_buf.push_bytes(bs.view_of())
-        }
+        .Float64(f) => wb.push_f64(f)
+        .String(s) => wb.push_str(s) catch { e => fail map_variant_enc_err(e) }
+        .Bytes(bs) => wb.push_bytes(bs.view_of()) catch { e => fail map_variant_enc_err(e) }
         .Array(items) => {
             let n = items.len()
-            if n == 0u64 {
-                enc.val_buf.push_byte(EV_ARR_EMPTY)
-                enc.val_buf.push_byte(0u8)
-                enc.val_buf.push_byte(0u8)
-                return
-            }
-            let payload = std.bytes.Bytes.new()
+            if n == 0u64 { wb.push_empty_array(); return }
             let offsets: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
-            let saved = std.mem.replace(mut enc.val_buf, move payload)
+            let saved = wb.begin_container()
             let encode_res = try {
                 for i in 0u64..n {
-                    offsets.push(enc.val_buf.len())
-                    ev_enc_append_value(mut enc, items.items.get(i), depth + 1u64)?
+                    offsets.push(wb.val_len())
+                    ev_enc_append_value(mut wb, items.items.get(i), depth + 1u64)?
                 }
-                offsets.push(enc.val_buf.len())
+                offsets.push(wb.val_len())
             }
-            let elem_buf = std.mem.replace(mut enc.val_buf, move saved)
-            if encode_res is .Err(e) {
-                fail e
-            }
-            let total_size = elem_buf.len()
-            let off_sz = ev_int_size(total_size)
-            let is_large: u8 = if n > 255u64 { 1u8 } else { 0u8 }
-            let hdr: u8 = 3u8 | (((off_sz - 1u8) | (is_large << 2u8)) << 2u8)
-            enc.val_buf.push_byte(hdr)
-            if is_large != 0u8 {
-                ev_push_le_n(mut enc.val_buf, n, 4u8)
-            } else {
-                enc.val_buf.push_byte(n.to_u8())
-            }
-            for i in 0u64..offsets.len() {
-                ev_push_le_n(mut enc.val_buf, offsets.items.get(i), off_sz)
-            }
-            enc.val_buf.push_bytes(elem_buf.view_of())
+            let elem_buf = wb.restore_buffer(move saved)
+            if encode_res is .Err(e) { fail e }
+            wb.emit_array(n, offsets.view_of(), elem_buf.view_of())
         }
         .Map(entries) => {
             let indices = sorted_unique_eval_map_indices(entries.view_of())
             let n = indices.len()
-            if n == 0u64 {
-                enc.val_buf.push_byte(EV_OBJ_EMPTY)
-                enc.val_buf.push_byte(0u8)
-                enc.val_buf.push_byte(0u8)
-                return
-            }
-            let payload = std.bytes.Bytes.new()
-            let refs: Vec<EvFieldRef> = Vec.with_capacity<EvFieldRef>(n)
+            if n == 0u64 { wb.push_empty_object(); return }
+            let field_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+            let field_offs: Vec<u64> = Vec.with_capacity<u64>(n)
             let max_id: u64 = 0u64
-            let saved = std.mem.replace(mut enc.val_buf, move payload)
+            let saved = wb.begin_container()
             let encode_res = try {
                 for i in 0u64..n {
-                    let idx = indices.items.get(i)
-                    let e: view EvalMapEntry = entries.items.get(idx)
-                    let fid = ev_enc_intern_key(mut enc, e.key)?
-                    if fid.to_u64() > max_id {
-                        max_id = fid.to_u64()
-                    }
-                    let off = enc.val_buf.len()
-                    ev_enc_append_value(mut enc, e.value, depth + 1u64)?
-                    refs.push(EvFieldRef { id: fid, offset: off })
+                    let e: view EvalMapEntry = entries.items.get(indices.items.get(i))
+                    let fid = wb.intern_key(e.key) catch { err => fail map_variant_enc_err(err) }
+                    if fid.to_u64() > max_id { max_id = fid.to_u64() }
+                    field_offs.push(wb.val_len())
+                    field_ids.push(fid)
+                    ev_enc_append_value(mut wb, e.value, depth + 1u64)?
                 }
             }
-            let field_buf = std.mem.replace(mut enc.val_buf, move saved)
-            if encode_res is .Err(e) {
-                fail e
-            }
-            let total_size = field_buf.len()
-            let off_sz = ev_int_size(total_size)
-            let id_sz = ev_int_size(max_id)
-            let is_large: u8 = if n > 255u64 { 1u8 } else { 0u8 }
-            let hdr: u8 = 2u8 | (((off_sz - 1u8) | ((id_sz - 1u8) << 2u8) | (is_large << 4u8)) << 2u8)
-            enc.val_buf.push_byte(hdr)
-            if is_large != 0u8 {
-                ev_push_le_n(mut enc.val_buf, n, 4u8)
-            } else {
-                enc.val_buf.push_byte(n.to_u8())
-            }
-            for i in 0u64..refs.len() {
-                ev_push_le_n(mut enc.val_buf, refs.items.get(i).id.to_u64(), id_sz)
-            }
-            for i in 0u64..refs.len() {
-                ev_push_le_n(mut enc.val_buf, refs.items.get(i).offset, off_sz)
-            }
-            ev_push_le_n(mut enc.val_buf, total_size, off_sz)
-            enc.val_buf.push_bytes(field_buf.view_of())
+            let field_buf = wb.restore_buffer(move saved)
+            if encode_res is .Err(e) { fail e }
+            wb.emit_object(field_ids.view_of(), field_offs.view_of(), max_id, field_buf.view_of())
         }
     }
+}
+
+/// Encodes a sealed `RedactedEvalValue` reusing an existing `variant.WireBuilder` scratch buffer.
+pub fn encode_eval_variant_with(
+    mut wb: variant.WireBuilder
+    rv: RedactedEvalValue
+    sip_key: std.crypto.SipKey
+) -> Option<Vec<u8>> fails { ImportError } {
+    rv.val.validate()?
+    if !rv.val.is_recorded() {
+        return .None
+    }
+    wb.reset(sip_key)
+    ev_enc_append_value(mut wb, rv.val, 0u64)?
+    .Some(wb.finish_blob())
 }
 
 /// Encodes a sealed `RedactedEvalValue` into Parquet VARIANT v1 (`metadata || value`) bytes.
 /// Returns `.None` for `Unrecorded` so DuckDB writes SQL `NULL`.
 pub fn encode_eval_variant(rv: RedactedEvalValue, sip_key: std.crypto.SipKey) -> Option<Vec<u8>> fails { ImportError } {
-    rv.val.validate()?
-    if !rv.val.is_recorded() {
-        return .None
-    }
-    let enc = EvalVariantEnc {
-        dict_bytes: std.bytes.Bytes.new()
-        dict_spans: []
-        dict_index: std.SecureMap.with_key<str, u32>(sip_key)
-        val_buf: std.bytes.Bytes.new()
-    }
-    ev_enc_append_value(mut enc, rv.val, 0u64)?
-    let nkeys = enc.dict_spans.len()
-    let total_dict = enc.dict_bytes.len()
-    let max_meta = if total_dict > nkeys { total_dict } else { nkeys }
-    let off_sz = ev_int_size(max_meta)
-    let out = std.bytes.Bytes.with_capacity(1u64 + (nkeys + 2u64) * off_sz.to_u64() + total_dict + enc.val_buf.len())
-    // Note: sorted_strings bit = 0 because keys across nested objects may be interned in encounter order.
-    out.push_byte(EV_VAR_VERSION | ((off_sz - 1u8) << 6u8))
-    ev_push_le_n(mut out, nkeys, off_sz)
-    for i in 0u64..nkeys {
-        ev_push_le_n(mut out, enc.dict_spans.items.get(i).start.to_u64(), off_sz)
-    }
-    ev_push_le_n(mut out, total_dict, off_sz)
-    out.push_bytes(enc.dict_bytes.view_of())
-    out.push_bytes(enc.val_buf.view_of())
-    .Some(out.into_vec())
+    let wb = variant.WireBuilder.with_sip_key(sip_key)
+    encode_eval_variant_with(mut wb, rv, sip_key)?
 }
 
 // ============================================================================

@@ -1,0 +1,307 @@
+namespace variant
+
+// Shared Parquet VARIANT v1 wire decoder (zero-copy metadata/value reader + budgeted traversal).
+// Used by `eval_import` (Parquet VARIANT column decoding) and `searchindex` (EvalSearchObject).
+
+priv const DEC_PRIM_NULL: u8 = 0u8
+priv const DEC_PRIM_TRUE: u8 = 1u8
+priv const DEC_PRIM_FALSE: u8 = 2u8
+priv const DEC_PRIM_INT8: u8 = 3u8
+priv const DEC_PRIM_INT16: u8 = 4u8
+priv const DEC_PRIM_INT32: u8 = 5u8
+priv const DEC_PRIM_INT64: u8 = 6u8
+priv const DEC_PRIM_DOUBLE: u8 = 7u8
+priv const DEC_PRIM_FLOAT: u8 = 14u8
+priv const DEC_PRIM_BINARY: u8 = 15u8
+priv const DEC_PRIM_STRING: u8 = 16u8
+
+/// Typed Parquet VARIANT v1 decoding failure.
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    Truncated
+    InvalidHeader
+    UnsupportedVersion
+    UnsupportedPrimitive { code: u8 }
+    OutOfBounds
+    InvalidUtf8
+    DepthExceeded
+    BudgetExceeded
+}
+
+/// Parsed Parquet VARIANT v1 metadata dictionary header.
+@derive(Copy, Eq, Show)
+pub struct DecodedMeta {
+    pub offset_size: u64
+    pub dict_size: u64
+    pub offsets_start: u64
+    pub strings_start: u64
+    pub size_bytes: u64
+}
+
+/// Cumulative node and decoded-byte budget guarding against shared-offset VARIANT DAG bombs.
+@derive(Copy, Eq, Show)
+pub struct DecodeBudget {
+    pub remaining_nodes: u64
+    pub remaining_bytes: u64
+}
+
+pub fn DecodeBudget.new(max_nodes: u64, max_bytes: u64) -> DecodeBudget {
+    DecodeBudget { remaining_nodes: max_nodes, remaining_bytes: max_bytes }
+}
+
+pub fn DecodeBudget.charge(mut b: DecodeBudget, nodes: u64, bytes: u64) fails { DecodeError } {
+    if nodes > b.remaining_nodes || bytes > b.remaining_bytes {
+        fail .BudgetExceeded
+    }
+    b.remaining_nodes -= nodes
+    b.remaining_bytes -= bytes
+}
+
+/// Decoded single Parquet VARIANT v1 node (containers expose validated offset table metadata).
+@derive(Eq, Show)
+pub enum DecodedNode {
+    Null
+    Bool(bool)
+    Int64(i64)
+    Float64(f64)
+    String(str)
+    Bytes(Vec<u8>)
+    Array {
+        count: u64
+        offset_size: u64
+        offsets_start: u64
+        data_start: u64
+        payload_size: u64
+    }
+    Object {
+        count: u64
+        id_size: u64
+        offset_size: u64
+        id_start: u64
+        offsets_start: u64
+        data_start: u64
+        payload_size: u64
+    }
+}
+
+priv fn read_le_uint(buf: [u8], pos: u64, width: u64) -> u64 fails { DecodeError } {
+    if pos > buf.len || width > buf.len - pos {
+        fail .Truncated
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..width {
+        acc = acc | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+/// Parses a Parquet VARIANT v1 metadata buffer (either standalone or prefix of `metadata || value`).
+pub fn parse_metadata(raw: [u8]) -> DecodedMeta fails { DecodeError } {
+    if raw.len < 3u64 {
+        fail .Truncated
+    }
+    let header: u8 = raw[0]
+    if (header & 0x0Fu8) != VARIANT_VERSION {
+        fail .UnsupportedVersion
+    }
+    let offset_size: u64 = ((header >> 6u8) & 3u8).to_u64() + 1u64
+    let dict_size: u64 = read_le_uint(raw, 1u64, offset_size)?
+    if dict_size > 16_777_216u64 {
+        fail .OutOfBounds
+    }
+    let offsets_start: u64 = 1u64 + offset_size
+    if offsets_start > raw.len || dict_size >= (raw.len - offsets_start) / offset_size {
+        fail .Truncated
+    }
+    let offsets_bytes: u64 = (dict_size + 1u64) * offset_size
+    if offsets_bytes > raw.len - offsets_start {
+        fail .Truncated
+    }
+    let strings_start: u64 = offsets_start + offsets_bytes
+    let last_off: u64 = read_le_uint(raw, offsets_start + dict_size * offset_size, offset_size)?
+    if last_off > raw.len - strings_start {
+        fail .OutOfBounds
+    }
+    DecodedMeta {
+        offset_size: offset_size
+        dict_size: dict_size
+        offsets_start: offsets_start
+        strings_start: strings_start
+        size_bytes: strings_start + last_off
+    }
+}
+
+/// Splits a concatenated `metadata || value` VARIANT blob zero-copy and validates its metadata header.
+pub fn split_blob(raw: [u8]) -> (DecodedMeta, [u8], [u8]) from { raw } fails { DecodeError } {
+    let vm = parse_metadata(raw)?
+    if vm.size_bytes >= raw.len {
+        fail .Truncated
+    }
+    (vm, raw[0..vm.size_bytes], raw[vm.size_bytes..raw.len])
+}
+
+/// Returns the UTF-8 dictionary key string for field `id`.
+pub fn meta_key_str(meta: [u8], vm: DecodedMeta, id: u64) -> str fails { DecodeError } {
+    if id >= vm.dict_size {
+        fail .OutOfBounds
+    }
+    let o0 = read_le_uint(meta, vm.offsets_start + id * vm.offset_size, vm.offset_size)?
+    let o1 = read_le_uint(meta, vm.offsets_start + (id + 1u64) * vm.offset_size, vm.offset_size)?
+    if o1 < o0 || o1 > meta.len - vm.strings_start {
+        fail .OutOfBounds
+    }
+    std.text.from_utf8_slice(meta[(vm.strings_start + o0)..(vm.strings_start + o1)]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+/// Decodes one Parquet VARIANT v1 value header and payload at `pos`.
+pub fn decode_node(val: [u8], pos: u64) -> DecodedNode fails { DecodeError } {
+    if pos >= val.len {
+        fail .Truncated
+    }
+    let hdr = val[pos]
+    let basic = hdr & 0x03u8
+    let vh = hdr >> 2u8
+
+    if basic == BASIC_SHORT_STRING {
+        let slen = vh.to_u64()
+        let start = pos + 1u64
+        if slen > val.len - start { fail .Truncated }
+        let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8
+        }
+        return .String(move s)
+    }
+
+    if basic == BASIC_PRIMITIVE {
+        match vh {
+            DEC_PRIM_NULL => return .Null
+            DEC_PRIM_TRUE => return .Bool(true)
+            DEC_PRIM_FALSE => return .Bool(false)
+            DEC_PRIM_INT8 => {
+                if pos + 1u64 >= val.len { fail .Truncated }
+                return .Int64(val[pos + 1u64].to_i8().to_i64())
+            }
+            DEC_PRIM_INT16 => {
+                return .Int64(read_le_uint(val, pos + 1u64, 2u64)?.to_u16().to_i16().to_i64())
+            }
+            DEC_PRIM_INT32 => {
+                return .Int64(read_le_uint(val, pos + 1u64, 4u64)?.to_u32().to_i32().to_i64())
+            }
+            DEC_PRIM_INT64 => {
+                return .Int64(read_le_uint(val, pos + 1u64, 8u64)?.to_i64())
+            }
+            DEC_PRIM_DOUBLE => {
+                return .Float64(std.f64.from_bits(read_le_uint(val, pos + 1u64, 8u64)?))
+            }
+            DEC_PRIM_FLOAT => {
+                return .Float64(std.f32.from_bits(read_le_uint(val, pos + 1u64, 4u64)?.to_u32()).to_f64())
+            }
+            DEC_PRIM_BINARY => {
+                let blen = read_le_uint(val, pos + 1u64, 4u64)?
+                let start = pos + 5u64
+                if start > val.len || blen > val.len - start { fail .Truncated }
+                let out: Vec<u8> = Vec.with_capacity<u8>(blen)
+                out.push_bytes(val[start..(start + blen)])
+                return .Bytes(move out)
+            }
+            DEC_PRIM_STRING => {
+                let slen = read_le_uint(val, pos + 1u64, 4u64)?
+                let start = pos + 5u64
+                if start > val.len || slen > val.len - start { fail .Truncated }
+                let s = std.text.from_utf8_slice(val[start..(start + slen)]) catch {
+                    std.Malformed { .. } => fail .InvalidUtf8
+                }
+                return .String(move s)
+            }
+            _ => fail .UnsupportedPrimitive { code: vh }
+        }
+    }
+
+    if basic == BASIC_ARRAY {
+        let offset_size: u64 = (vh & 0x03u8).to_u64() + 1u64
+        let is_large: bool = ((vh >> 2u8) & 1u8) != 0u8
+        let cw: u64 = if is_large { 4u64 } else { 1u64 }
+        let count = read_le_uint(val, pos + 1u64, cw)?
+        if count > 16_777_216u64 { fail .OutOfBounds }
+        let offsets_start = pos + 1u64 + cw
+        if offsets_start > val.len || count >= (val.len - offsets_start) / offset_size {
+            fail .Truncated
+        }
+        let offsets_bytes = (count + 1u64) * offset_size
+        if offsets_bytes > val.len - offsets_start { fail .Truncated }
+        let data_start = offsets_start + offsets_bytes
+        let payload_size = read_le_uint(val, offsets_start + count * offset_size, offset_size)?
+        if data_start > val.len || payload_size > val.len - data_start { fail .OutOfBounds }
+        return .Array {
+            count: count
+            offset_size: offset_size
+            offsets_start: offsets_start
+            data_start: data_start
+            payload_size: payload_size
+        }
+    }
+
+    if basic == BASIC_OBJECT {
+        let offset_size: u64 = (vh & 0x03u8).to_u64() + 1u64
+        let id_size: u64 = ((vh >> 2u8) & 0x03u8).to_u64() + 1u64
+        let is_large: bool = ((vh >> 4u8) & 1u8) != 0u8
+        let cw: u64 = if is_large { 4u64 } else { 1u64 }
+        let count = read_le_uint(val, pos + 1u64, cw)?
+        if count > 16_777_216u64 { fail .OutOfBounds }
+        let id_start = pos + 1u64 + cw
+        if id_start > val.len || count > (val.len - id_start) / id_size { fail .Truncated }
+        let offsets_start = id_start + count * id_size
+        if offsets_start > val.len || count >= (val.len - offsets_start) / offset_size {
+            fail .Truncated
+        }
+        let offsets_bytes = (count + 1u64) * offset_size
+        if offsets_bytes > val.len - offsets_start { fail .Truncated }
+        let data_start = offsets_start + offsets_bytes
+        let payload_size = read_le_uint(val, offsets_start + count * offset_size, offset_size)?
+        if data_start > val.len || payload_size > val.len - data_start { fail .OutOfBounds }
+        return .Object {
+            count: count
+            id_size: id_size
+            offset_size: offset_size
+            id_start: id_start
+            offsets_start: offsets_start
+            data_start: data_start
+            payload_size: payload_size
+        }
+    }
+
+    fail .InvalidHeader
+}
+
+/// Resolves the byte position of element `idx` inside a decoded VARIANT array.
+pub fn array_elem_pos(
+    val: [u8]
+    offset_size: u64
+    offsets_start: u64
+    data_start: u64
+    payload_size: u64
+    idx: u64
+) -> u64 fails { DecodeError } {
+    let eo = read_le_uint(val, offsets_start + idx * offset_size, offset_size)?
+    if eo >= payload_size { fail .OutOfBounds }
+    data_start + eo
+}
+
+/// Resolves `(field_id, val_pos)` for field `idx` inside a decoded VARIANT object.
+pub fn object_field_ref(
+    val: [u8]
+    id_size: u64
+    offset_size: u64
+    id_start: u64
+    offsets_start: u64
+    data_start: u64
+    payload_size: u64
+    idx: u64
+) -> (u64, u64) fails { DecodeError } {
+    let fid = read_le_uint(val, id_start + idx * id_size, id_size)?
+    let fo = read_le_uint(val, offsets_start + idx * offset_size, offset_size)?
+    if fo >= payload_size { fail .OutOfBounds }
+    (fid, data_start + fo)
+}
