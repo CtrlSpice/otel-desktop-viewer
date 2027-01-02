@@ -1,0 +1,235 @@
+namespace coalescer
+
+impl verify.Named<QueueAction> for QueueModel {
+    fn action_name(_m: Self, a: QueueAction) -> str {
+        match a {
+            QueueAction.Submit(slot) => "submit_${slot}"
+            QueueAction.TimeoutWaiter(slot) => "timeout_${slot}"
+            QueueAction.GreedyDrainBatch => "drain_batch"
+            QueueAction.FinishCommit => "finish_commit"
+            QueueAction.FinishError => "finish_error"
+            QueueAction.CloseDrain => "close_drain"
+            QueueAction.WaitTick => "wait_tick"
+        }
+    }
+}
+
+impl verify.Model<QueueState, QueueAction> for QueueModel {
+    fn init(_m: Self, mut out: Vec<QueueState>) {
+        out.push(initial_queue_state())
+    }
+
+    fn actions(m: Self, s: QueueState, mut out: Vec<QueueAction>) {
+        for i in 0u8..MODEL_NUM_SLOTS {
+            match phase_of(s, i) {
+                SlotPhase.Idle => out.push(QueueAction.Submit(i))
+                SlotPhase.Waiting => out.push(QueueAction.TimeoutWaiter(i))
+                SlotPhase.Queued | SlotPhase.InOverflow | SlotPhase.InBatch | SlotPhase.Committed | SlotPhase.Failed | SlotPhase.TimedOut | SlotPhase.ShutDown => {}
+            }
+        }
+        let (bcount, _, _) = batch_counts(m, s)
+        if bcount == 0u64 && (overflow_slot(s) != MODEL_NO_SLOT || s.qlen > 0u8) {
+            out.push(QueueAction.GreedyDrainBatch)
+        }
+        if bcount > 0u64 {
+            out.push(QueueAction.FinishCommit)
+            out.push(QueueAction.FinishError)
+        }
+        if !s.closed {
+            out.push(QueueAction.CloseDrain)
+        }
+        // Unfair stuttering transition so liveness cannot pass vacuously on a finite DAG.
+        if any_active_or_waiting(s) {
+            out.push(QueueAction.WaitTick)
+        }
+    }
+
+    fn step(m: Self, s: QueueState, a: QueueAction) -> Option<QueueState> {
+        match a {
+            QueueAction.Submit(slot) => {
+                if slot >= MODEL_NUM_SLOTS {
+                    return .None
+                }
+                if !(phase_of(s, slot) is SlotPhase.Idle) {
+                    return .None
+                }
+                if s.closed {
+                    let cur = set_phase(s, slot, SlotPhase.ShutDown)
+                    cur = set_outcomes(cur, slot, outcomes_of(cur, slot) + 1u8)
+                    return .Some(cur)
+                }
+                let si = model_slot_items(m, slot)
+                let sb = model_slot_bytes(m, slot)
+                if model_can_admit(m, s, si, sb) {
+                    let cur = set_phase(s, slot, SlotPhase.Queued)
+                    cur = queue_push(cur, slot)
+                    cur = QueueState {
+                        queued_items: cur.queued_items + si
+                        queued_bytes: cur.queued_bytes + sb
+                        ..cur
+                    }
+                    .Some(cur)
+                } else {
+                    let cur = set_phase(s, slot, SlotPhase.Waiting)
+                    cur = waiter_push(cur, slot)
+                    .Some(cur)
+                }
+            }
+            QueueAction.TimeoutWaiter(slot) => {
+                if slot >= MODEL_NUM_SLOTS {
+                    return .None
+                }
+                if !(phase_of(s, slot) is SlotPhase.Waiting) {
+                    return .None
+                }
+                let cur = waiter_remove_slot(s, slot)
+                cur = set_phase(cur, slot, SlotPhase.TimedOut)
+                cur = set_outcomes(cur, slot, outcomes_of(cur, slot) + 1u8)
+                .Some(cur)
+            }
+            QueueAction.GreedyDrainBatch => step_drain_batch(m, s)
+            QueueAction.FinishCommit => step_finish_batch(m, s, SlotPhase.Committed)
+            QueueAction.FinishError => step_finish_batch(m, s, SlotPhase.Failed)
+            QueueAction.CloseDrain => {
+                if s.closed {
+                    return .None
+                }
+                let cur = QueueState { closed: true, ..s }
+                while cur.wlen > 0u8 {
+                    let ws = waiter_get(cur, 0u8)
+                    cur = waiter_remove_at(cur, 0u8)
+                    cur = set_phase(cur, ws, SlotPhase.ShutDown)
+                    cur = set_outcomes(cur, ws, outcomes_of(cur, ws) + 1u8)
+                }
+                if m.mutant is QueueMutant.DropOverflowOnClose {
+                    let ov = overflow_slot(cur)
+                    if ov != MODEL_NO_SLOT {
+                        cur = set_phase(cur, ov, SlotPhase.Idle)
+                    }
+                }
+                .Some(cur)
+            }
+            QueueAction.WaitTick => {
+                if any_active_or_waiting(s) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+
+    fn check(m: Self, s: QueueState, mut broken: Vec<verify.FailureId>) {
+        let (admitted_count, sum_items, sum_bytes) = admitted_counts(m, s)
+        if s.queued_items != sum_items {
+            broken.push(verify.FailureId.invariant("accounting", verify.FailureKind.Custom("exact_items")))
+        }
+        if s.queued_bytes != sum_bytes {
+            broken.push(verify.FailureId.invariant("accounting", verify.FailureKind.Custom("exact_bytes")))
+        }
+
+        let single_oversize_admitted = false
+        if admitted_count == 1u64 {
+            for i in 0u8..MODEL_NUM_SLOTS {
+                if is_admitted(phase_of(s, i)) && is_oversize_slot(m, i) {
+                    single_oversize_admitted = true
+                }
+            }
+        }
+        let within_queue_cap = s.queued_items <= m.max_queued_items && s.queued_bytes <= m.max_queued_bytes
+        if !within_queue_cap && !single_oversize_admitted {
+            broken.push(verify.FailureId.invariant("capacity", verify.FailureKind.Custom("capacity_bound")))
+        }
+
+        let (bcount, b_items, b_bytes) = batch_counts(m, s)
+        let single_oversize_batch = false
+        if bcount == 1u64 {
+            for i in 0u8..MODEL_NUM_SLOTS {
+                if (phase_of(s, i) is SlotPhase.InBatch) && is_oversize_slot(m, i) {
+                    single_oversize_batch = true
+                }
+            }
+        }
+        let within_batch_cap = b_items <= m.max_batch_items && b_bytes <= m.max_batch_bytes
+        if !within_batch_cap && !single_oversize_batch {
+            broken.push(verify.FailureId.invariant("batch", verify.FailureKind.Custom("batch_cap")))
+        }
+
+        for i in 0u8..MODEL_NUM_SLOTS {
+            let ph = phase_of(s, i)
+            let oc = outcomes_of(s, i)
+            if oc > 1u8 {
+                broken.push(verify.FailureId.invariant("delivery", verify.FailureKind.Custom("double_outcome")))
+            } else if is_terminal(ph) && oc != 1u8 {
+                broken.push(verify.FailureId.invariant("delivery", verify.FailureKind.Custom("missing_outcome")))
+            } else if !is_terminal(ph) && oc != 0u8 {
+                broken.push(verify.FailureId.invariant("delivery", verify.FailureKind.Custom("premature_outcome")))
+            }
+        }
+
+        let wcount = waiting_count(s)
+        if s.closed && admitted_count == 0u64 && wcount == 0u64 {
+            if s.queued_items != 0u64 || s.queued_bytes != 0u64 {
+                broken.push(verify.FailureId.invariant("drain", verify.FailureKind.Custom("dirty_drained")))
+            }
+            for i in 0u8..MODEL_NUM_SLOTS {
+                if !(phase_of(s, i) is SlotPhase.Idle) && outcomes_of(s, i) != 1u8 {
+                    broken.push(verify.FailureId.invariant("drain", verify.FailureKind.Custom("unresolved_after_close")))
+                }
+            }
+        }
+
+        if m.check_stranded_waiter {
+            let clean = QueueModel { mutant: QueueMutant.None, ..m }
+            for i in 0u8..MODEL_NUM_SLOTS {
+                if phase_of(s, i) is SlotPhase.Waiting {
+                    if model_can_admit(clean, s, model_slot_items(m, i), model_slot_bytes(m, i)) {
+                        broken.push(verify.FailureId.invariant("waiters", verify.FailureKind.Custom("stranded_waiter")))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl verify.Temporal<QueueState, QueueAction, QueuePred, QueueLaw> for QueueModel {
+    fn holds(m: Self, p: QueuePred, s: QueueState) -> bool {
+        match p {
+            QueuePred.HasActiveOrWaiting => any_active_or_waiting(s)
+            QueuePred.AllResolved => !any_active_or_waiting(s)
+            QueuePred.IsClosed => s.closed
+            QueuePred.DrainedZero => {
+                let (admitted_count, _, _) = admitted_counts(m, s)
+                s.closed && admitted_count == 0u64 && waiting_count(s) == 0u64
+                    && s.queued_items == 0u64 && s.queued_bytes == 0u64
+            }
+        }
+    }
+
+    fn law(_m: Self, a: QueueAction) -> Option<QueueLaw> {
+        match a {
+            QueueAction.GreedyDrainBatch => .Some(QueueLaw.Drain)
+            QueueAction.FinishCommit => .Some(QueueLaw.Finish)
+            QueueAction.FinishError => .Some(QueueLaw.Finish)
+            QueueAction.Submit(_) | QueueAction.TimeoutWaiter(_) | QueueAction.CloseDrain | QueueAction.WaitTick => .None
+        }
+    }
+
+    fn law_bit(_m: Self, law: QueueLaw) -> u8 {
+        match law {
+            QueueLaw.Drain => 0u8
+            QueueLaw.Finish => 1u8
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<QueuePred>>, mut fair: Vec<verify.Fairness<QueueLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: QueuePred.HasActiveOrWaiting, response: QueuePred.AllResolved })
+        props.push(verify.Property.LeadsTo { trigger: QueuePred.IsClosed, response: QueuePred.DrainedZero })
+        fair.push(verify.Fairness.Weak { law: QueueLaw.Drain })
+        fair.push(verify.Fairness.Weak { law: QueueLaw.Finish })
+    }
+}
+
+// Non-linear conformance driver for verify.Spec.conform (which requires Discard on Sut,
+// whereas PermitPool and PermitState are linear). Shares production release_permit_state_counts,
+// exceeds_batch_cap, can_admit, take_all_waiters, remove_waiter_by_id, and wake_and_release_waiter.

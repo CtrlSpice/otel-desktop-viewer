@@ -1,0 +1,92 @@
+namespace otel_blood_ingest
+
+// Unit tests for `run_mcp_stdio_proxy_checked`: malformed JSON stdin forwarding,
+// unexpected HTTP 202 on requests with `id` / `initialize`, and endpoint nonce mismatch cleanup.
+
+priv fn read_http_req_once(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4_096u64)
+    let _ = try { std.sys.Net.recv_upto(fd, mut buf, 4_096u64)? }
+    buf.into_str_lossy()
+}
+
+priv fn serve_scripted_http_responses(
+    listener: std.os.Fd
+    responses: Vec<str>
+    seen_reqs: std.sync.Shared<std.sync.Mutex<Vec<str>>>
+) needs { std.sys.Net } {
+    for i in 0u64..responses.len() {
+        let fd_res = try { std.sys.Net.accept(listener)? }
+        let .Ok(conn) = move fd_res else { break }
+        let req_txt = read_http_req_once(conn)
+        std.sync.Shared.with_mutex(seen_reqs) { mut log => log.push(move req_txt) }
+        let resp_bytes = std.bytes.of_str(responses[i])
+        let _ = try { std.sys.Net.send(conn, resp_bytes.view_of())? }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "stdio MCP proxy forwards malformed JSON errors, rejects 202 on requests/init, and closes session on nonce mismatch" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Disabled } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = cli_views.ViewerEndpoint.parse("http://127.0.0.1:${port}")?
+
+        let err_400_body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+        let init_ok_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}"
+        let responses: Vec<str> = [
+            // 1. Response to malformed JSON `{bad-json` -> HTTP 400 JSON-RPC Parse error.
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${err_400_body.len()}\r\n\r\n${err_400_body}",
+            // 2. Response to `ping` with id=42 -> unexpected HTTP 202 Accepted.
+            "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            // 3. Response to `initialize` with id=9 -> unexpected HTTP 202 with Mcp-Session-Id (must NOT be captured).
+            "HTTP/1.1 202 Accepted\r\nMcp-Session-Id: bogus-202-sid\r\nX-Otel-Viewer-Nonce: good-nonce\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            // 4. Response to `initialize` with id=1 -> HTTP 200 with WRONG nonce + session id (triggers mismatch error + DELETE).
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: evil-sid\r\nX-Otel-Viewer-Nonce: wrong-nonce\r\nConnection: close\r\nContent-Length: ${init_ok_body.len()}\r\n\r\n${init_ok_body}",
+            // 5. Response to DELETE /mcp cleanup sent by proxy after nonce mismatch.
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ]
+
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        let seen_srv = std.sync.Shared.share(seen)
+        defer std.sync.Shared.release_mutex(move seen)
+        defer std.sync.Shared.release_mutex(move seen_srv)
+
+        let stdin_payload = "{bad-json\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+        let captured_res: Result<str, std.Malformed> = .Ok("")
+        scope {
+            let srv = fork {
+                serve_scripted_http_responses(listener, responses, seen_srv)
+            }
+            captured_res = provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.CaptureControl.feed_text(stdin_payload)
+                let rc = run_mcp_stdio_proxy_checked(ep, .Some("good-nonce"))
+                assert rc == 0u8
+                try { std.sys.Stdio.CaptureControl.stdout_text()? }
+            }
+            std.tasks.Task.join_ok<()>(move srv)
+        }
+        let captured_stdout = captured_res?
+
+        let lines = captured_stdout.trim().lines()
+        assert lines.len() == 4u64
+        // Line 1: malformed JSON Parse error (-32700) forwarded verbatim!
+        assert lines[0u64].contains("-32700") && lines[0u64].contains("Parse error")
+        // Line 2: 202 on request with id=42 emitted JSON-RPC error line!
+        assert lines[1u64].contains("\"id\":42") && lines[1u64].contains("202")
+        // Line 3: 202 on initialize emitted JSON-RPC error line and did NOT capture session ID!
+        assert lines[2u64].contains("\"id\":9") && lines[2u64].contains("202")
+        // Line 4: nonce mismatch emitted JSON-RPC error line!
+        assert lines[3u64].contains("\"id\":1") && lines[3u64].contains("nonce mismatch")
+
+        // Verify the 5th request received by the stub server was DELETE /mcp with `evil-sid`
+        // (and never `bogus-202-sid`).
+        let saw_delete_evil = std.sync.Shared.with_mutex(seen) { mut log =>
+            log.len() == 5u64
+                && log[4u64].starts_with("DELETE /mcp")
+                && log[4u64].contains("evil-sid")
+                && !log[3u64].contains("bogus-202-sid")
+        }
+        assert saw_delete_evil
+    }
+}

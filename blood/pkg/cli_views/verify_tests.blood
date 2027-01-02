@@ -1,0 +1,312 @@
+namespace cli_views
+
+// ============================================================================
+// Formal Model + Mutant Proofs + Fuzz Tests for Proxy Fallback & Pure Decoders
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+priv enum ProxyAction {
+    SetExplicitEndpoint
+    LocalOpenOk
+    LocalOpenLocked
+    LocalOpenCorrupt
+    DiscoverViewerEndpoint
+    ClearDiscoveredEndpoint
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ProxyModelState {
+    has_explicit: bool
+    has_discovered: bool
+    last_db_locked: bool
+    last_db_corrupt: bool
+    resolved_proxy: bool
+    resolved_direct: bool
+    resolved_err: bool
+    bug_silent_proxy_on_corrupt: bool
+    bug_ignored_explicit: bool
+}
+
+@derive(Copy, Eq)
+priv struct ProxyFallbackModel {
+    mutant_proxy_on_corrupt: bool
+    mutant_ignore_explicit: bool
+}
+
+priv fn apply_proxy_resolution(
+    mut next: ProxyModelState
+    has_explicit: bool
+    has_discovered: bool
+    ep_exp: ViewerEndpoint
+    ep_disc: ViewerEndpoint
+    local_err: Option<view str>
+    flag_corrupt_proxy: bool
+) {
+    let exp_opt: Option<ViewerEndpoint> = if has_explicit { .Some(ep_exp.clone()) } else { .None }
+    let disc_opt: Option<ViewerEndpoint> = if has_discovered { .Some(ep_disc.clone()) } else { .None }
+    match try { resolve_proxy_mode(exp_opt, local_err, disc_opt)? } {
+        .Ok(.ProxyEndpoint { .. }) => {
+            next.resolved_proxy = true
+            next.resolved_direct = false
+            next.resolved_err = false
+            if flag_corrupt_proxy && !has_explicit {
+                next.bug_silent_proxy_on_corrupt = true
+            }
+        }
+        .Ok(.DirectLocal) => {
+            next.resolved_direct = true
+            next.resolved_proxy = false
+            next.resolved_err = false
+            if has_explicit {
+                next.bug_ignored_explicit = true
+            }
+        }
+        .Err(_) => {
+            next.resolved_proxy = false
+            next.resolved_direct = false
+            next.resolved_err = true
+        }
+    }
+}
+
+impl verify.Model<ProxyModelState, ProxyAction> for ProxyFallbackModel {
+    fn init(_m: Self, mut out: Vec<ProxyModelState>) {
+        out.push(ProxyModelState {
+            has_explicit: false
+            has_discovered: false
+            last_db_locked: false
+            last_db_corrupt: false
+            resolved_proxy: false
+            resolved_direct: false
+            resolved_err: false
+            bug_silent_proxy_on_corrupt: false
+            bug_ignored_explicit: false
+        })
+    }
+
+    fn actions(_m: Self, s: ProxyModelState, mut out: Vec<ProxyAction>) {
+        if !s.has_explicit {
+            out.push(.SetExplicitEndpoint)
+        }
+        out.push(.LocalOpenOk)
+        out.push(.LocalOpenLocked)
+        out.push(.LocalOpenCorrupt)
+        if !s.has_discovered {
+            out.push(.DiscoverViewerEndpoint)
+        } else {
+            out.push(.ClearDiscoveredEndpoint)
+        }
+    }
+
+    fn step(m: Self, s: ProxyModelState, a: ProxyAction) -> Option<ProxyModelState> {
+        let next = s
+        let ep_exp = match try { ViewerEndpoint.parse("http://127.0.0.1:4318")? } {
+            .Ok(ep) => ep
+            .Err(_) => return .None
+        }
+        let ep_disc = match try { ViewerEndpoint.parse("http://127.0.0.1:4319")? } {
+            .Ok(ep) => ep
+            .Err(_) => return .None
+        }
+        match a {
+            .SetExplicitEndpoint => {
+                next.has_explicit = true
+            }
+            .DiscoverViewerEndpoint => {
+                next.has_discovered = true
+            }
+            .ClearDiscoveredEndpoint => {
+                next.has_discovered = false
+            }
+            .LocalOpenOk => {
+                next.last_db_locked = false
+                next.last_db_corrupt = false
+                if s.has_explicit && m.mutant_ignore_explicit {
+                    next.resolved_direct = true
+                    next.resolved_proxy = false
+                    next.resolved_err = false
+                    next.bug_ignored_explicit = true
+                } else {
+                    apply_proxy_resolution(mut next, s.has_explicit, s.has_discovered, ep_exp, ep_disc, .None, false)
+                }
+            }
+            .LocalOpenLocked => {
+                next.last_db_locked = true
+                next.last_db_corrupt = false
+                apply_proxy_resolution(
+                    mut next
+                    s.has_explicit
+                    s.has_discovered
+                    ep_exp
+                    ep_disc
+                    .Some("IO Error: Could not set lock on file \"/tmp/test.duckdb\"")
+                    false
+                )
+            }
+            .LocalOpenCorrupt => {
+                next.last_db_locked = false
+                next.last_db_corrupt = true
+                if !s.has_explicit && m.mutant_proxy_on_corrupt && s.has_discovered {
+                    next.resolved_proxy = true
+                    next.resolved_direct = false
+                    next.resolved_err = false
+                    next.bug_silent_proxy_on_corrupt = true
+                } else {
+                    apply_proxy_resolution(
+                        mut next
+                        s.has_explicit
+                        s.has_discovered
+                        ep_exp
+                        ep_disc
+                        .Some("corrupt catalog")
+                        true
+                    )
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: ProxyModelState, mut broken: Vec<verify.FailureId>) {
+        if s.bug_silent_proxy_on_corrupt {
+            broken.push(verify.FailureId.invariant("proxy_fallback", verify.FailureKind.Custom("masked_corrupt_db")))
+        }
+        if s.bug_ignored_explicit {
+            broken.push(verify.FailureId.invariant("proxy_explicit", verify.FailureKind.Custom("ignored_explicit_endpoint")))
+        }
+        if s.resolved_proxy && s.resolved_direct {
+            broken.push(verify.FailureId.invariant("proxy_mutual_exclusion", verify.FailureKind.Custom("both_local_and_proxy")))
+        }
+    }
+}
+
+test "verify: proxy fallback state machine is proved and catches 2 injected mutants" {
+    let clean = verify.spec<ProxyFallbackModel, ProxyModelState, ProxyAction>(
+        ProxyFallbackModel { mutant_proxy_on_corrupt: false, mutant_ignore_explicit: false }
+    ).try_explore(.{ name: "proxy_fallback_clean", deadlock: false })
+    clean.verdict.assert_proved()
+
+    let v_corrupt = verify.spec<ProxyFallbackModel, ProxyModelState, ProxyAction>(
+        ProxyFallbackModel { mutant_proxy_on_corrupt: true, mutant_ignore_explicit: false }
+    ).try_explore(.{ name: "mut_proxy_on_corrupt", deadlock: false }).verdict
+
+    let v_explicit = verify.spec<ProxyFallbackModel, ProxyModelState, ProxyAction>(
+        ProxyFallbackModel { mutant_proxy_on_corrupt: false, mutant_ignore_explicit: true }
+    ).try_explore(.{ name: "mut_ignore_explicit", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("proxy_on_corrupt", v_corrupt, op: .Some("proxy_fallback"), kind: .Some(verify.FailureKind.Custom("masked_corrupt_db")))
+        verify.breaks("ignore_explicit", v_explicit, op: .Some("proxy_explicit"), kind: .Some(verify.FailureKind.Custom("ignored_explicit_endpoint")))
+    ])
+}
+
+test "fuzz: decode_parquet_variant never panics on arbitrary bytes" (_seed: u64, mut t: std.Tape) {
+    let mlen = (std.Draw.draw<u8>(mut t) % 48u8).to_u64()
+    let vlen = (std.Draw.draw<u8>(mut t) % 48u8).to_u64()
+    let meta: Vec<u8> = Vec.with_capacity<u8>(mlen)
+    for _ in 0u64..mlen {
+        meta.push(std.Draw.draw<u8>(mut t))
+    }
+    let val: Vec<u8> = Vec.with_capacity<u8>(vlen)
+    for _ in 0u64..vlen {
+        val.push(std.Draw.draw<u8>(mut t))
+    }
+    let checked = match decode_parquet_variant(meta.view_of(), val.view_of()) {
+        .Ok(v) => {
+            let j = format_tagged_value_json(v)
+            let parsed = try { std.json.Doc.parse(j)? }
+            parsed.is_ok()
+        }
+        .Err(e) => !e.message.is_empty()
+    }
+    assert checked
+}
+
+test "fuzz: format_unix_nano_utc and parse_rfc3339_ns round-trip exactly across Unix epoch..year 2500" (_seed: u64, mut t: std.Tape) {
+    // Limit to year ~2500 (~16_725_225_600_000_000_000 ns) so year fits 4 digits.
+    let raw = std.Draw.draw<u64>(mut t)
+    let ns = raw % 16_000_000_000_000_000_000u64
+    let formatted = format_unix_nano_utc(ns)
+    let reparsed = parse_rfc3339_ns(formatted)?
+    assert reparsed == ns
+}
+
+test "fuzz: compute_trace_self_durations never exceeds duration_ns and never produces negative self duration" (_seed: u64, mut t: std.Tape) {
+    let n = (std.Draw.draw<u8>(mut t) % 8u8).to_u64() + 1u64
+    let spans: Vec<TraceOverviewSpan> = Vec.with_capacity<TraceOverviewSpan>(n)
+    for i in 0u64..n {
+        let sid_b = std.bytes.Bytes.new()
+        sid_b.push_hex(i + 1u64, 16u64, .Lower)
+        let pid: Option<str> = if i == 0u64 {
+            .None
+        } else {
+            let p_idx = (std.Draw.draw<u8>(mut t).to_u64() % i) + 1u64
+            let pb = std.bytes.Bytes.new()
+            pb.push_hex(p_idx, 16u64, .Lower)
+            .Some(pb.into_str_lossy())
+        }
+        let off = (std.Draw.draw<u16>(mut t) % 1000u16).to_i64()
+        let dur = (std.Draw.draw<u16>(mut t) % 1000u16).to_i64()
+        spans.push(TraceOverviewSpan {
+            span_id: sid_b.into_str_lossy()
+            parent_span_id: move pid
+            service: "svc"
+            name: "op"
+            status_code: "Ok"
+            start_time_ns: 1_000_000u64 + off.to_u64()
+            end_time_ns: 1_000_000u64 + off.to_u64() + dur.to_u64()
+            start_offset_ns: off
+            duration_ns: dur
+            self_duration_ns: .None
+        })
+    }
+    compute_trace_self_durations(mut spans)
+    for i in 0u64..spans.len() {
+        let .Some(sd) = spans[i].self_duration_ns else {
+            assert false
+            return
+        }
+        assert sd >= 0i64
+        assert sd <= spans[i].duration_ns
+    }
+}
+
+test "fuzz: escape_query_display emits zero raw control bytes" (_seed: u64, mut t: std.Tape) {
+    let n = (std.Draw.draw<u8>(mut t) % 64u8).to_u64()
+    let b = std.bytes.Bytes.new()
+    for _ in 0u64..n {
+        // ASCII bytes including controls 0..=127
+        b.push_byte(std.Draw.draw<u8>(mut t) & 0x7fu8)
+    }
+    let raw = b.into_str_lossy()
+    let esc = escape_query_display(raw)
+    let eb: [u8] = esc
+    for i in 0u64..eb.len {
+        assert eb[i] >= 0x20u8 && eb[i] != 0x7fu8
+    }
+}
+
+test "fuzz: resolve_proxy_mode never masks non-lock errors and always honors explicit endpoint" (_seed: u64, mut t: std.Tape) {
+    let ep_exp = ViewerEndpoint.parse("http://127.0.0.1:4318")?
+    let ep_disc = ViewerEndpoint.parse("http://127.0.0.1:4319")?
+    let has_exp = (std.Draw.draw<u8>(mut t) & 1u8) != 0u8
+    let has_disc = (std.Draw.draw<u8>(mut t) & 1u8) != 0u8
+    let err_kind = std.Draw.draw<u8>(mut t) % 3u8
+    let exp_opt: Option<ViewerEndpoint> = if has_exp { .Some(ep_exp.clone()) } else { .None }
+    let disc_opt: Option<ViewerEndpoint> = if has_disc { .Some(ep_disc.clone()) } else { .None }
+    let err_opt: Option<view str> = match err_kind {
+        0u8 => .None
+        1u8 => .Some("IO Error: Could not set lock on file \"/tmp/test.duckdb\"")
+        _ => .Some("corrupt catalog")
+    }
+    let res = try { resolve_proxy_mode(exp_opt, err_opt, disc_opt)? }
+    if has_exp {
+        assert res == .Ok(.ProxyEndpoint { endpoint: ep_exp })
+    } else if err_kind == 0u8 {
+        assert res == .Ok(.DirectLocal)
+    } else if err_kind == 1u8 && has_disc {
+        assert res == .Ok(.ProxyEndpoint { endpoint: ep_disc })
+    } else {
+        assert res.is_err()
+    }
+}

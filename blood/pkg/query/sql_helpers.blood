@@ -1,5 +1,122 @@
 namespace query
 
+priv const CLI_IN_BATCH_SIZE: u64 = 256u64
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    !std.f64.is_nan(v) && !std.f64.is_infinite(v)
+}
+
+priv enum SqlParam {
+    Null
+    I32(i32)
+    I64(i64)
+    U64(u64)
+    Str(str)
+}
+
+priv struct SqlBuilder {
+    buf: std.bytes.Bytes
+    params: Vec<SqlParam>
+}
+
+pub fn SqlBuilder.new() -> SqlBuilder {
+    SqlBuilder {
+        buf: std.bytes.Bytes.new()
+        params: []
+    }
+}
+
+pub fn SqlBuilder.push(mut b: SqlBuilder, s: str) {
+    b.buf.push_str(s)
+}
+
+pub fn SqlBuilder.push_u64_lit(mut b: SqlBuilder, v: u64) {
+    b.buf.push_u64(v)
+}
+
+pub fn SqlBuilder.bind_str(mut b: SqlBuilder, s: str) {
+    b.params.push(.Str(s.clone()))
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+pub fn SqlBuilder.bind_uuid_str(mut b: SqlBuilder, uuid: str) {
+    b.bind_str(uuid)
+    b.buf.push_str("::uuid")
+}
+
+pub fn SqlBuilder.bind_u64(mut b: SqlBuilder, v: u64) {
+    b.params.push(.U64(v))
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+pub fn SqlBuilder.bind_i32(mut b: SqlBuilder, v: i32) {
+    b.params.push(.I32(v))
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+pub fn SqlBuilder.bind_opt_u64(mut b: SqlBuilder, v: Option<u64>) {
+    match v {
+        .Some(x) => b.params.push(.U64(x))
+        .None => b.params.push(.Null)
+    }
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+pub fn SqlBuilder.query(
+    b: SqlBuilder
+    conn: session.LeasedReadHandle
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { Error } {
+    let sql = std.bytes.to_str(b.buf.view_of()) catch {
+        std.Malformed { .. } => fail Error.storage("internal SQL buffer was not valid UTF-8")
+    }
+    let stmt = conn.prepare(sql) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.Statement.destroy(move stmt)
+    for i in 0u64..b.params.len() {
+        let idx = i + 1u64
+        match b.params.items.get(i) {
+            .Null => stmt.bind_null(idx) catch { e => fail Error.storage(e.message) }
+            .I32(v) => stmt.bind_i32(idx, v) catch { e => fail Error.storage(e.message) }
+            .I64(v) => stmt.bind_i64(idx, v) catch { e => fail Error.storage(e.message) }
+            .U64(v) => stmt.bind_u64(idx, v) catch { e => fail Error.storage(e.message) }
+            .Str(s) => stmt.bind_str(idx, s) catch { e => fail Error.storage(e.message) }
+        }
+    }
+    stmt.query() catch { e => fail Error.storage(e.message) }
+}
+
+priv fn append_where_variant_predicates(
+    mut qb: SqlBuilder
+    clauses: [WhereClause]
+    default_col: str
+    resource_col: str
+    scope_col: str
+) {
+    for i in 0u64..clauses.len {
+        let wc = clauses[i]
+        let col_expr = if wc.scope == "resource" {
+            resource_col
+        } else if wc.scope == "scope" {
+            scope_col
+        } else {
+            default_col
+        }
+        qb.push(" and otel_value_text(attribute_native_field(variant_to_parquet_variant(variant_normalize(")
+        qb.push(col_expr)
+        qb.push("))::struct(metadata blob, value blob), ")
+        qb.bind_str(wc.key)
+        qb.push(")) = ")
+        qb.bind_str(wc.value)
+    }
+}
+
 priv fn map_session_err(e: session.Error) -> Error {
     match e {
         session.Error.SwitchingEpoch { epoch_id } => Error.switching_epoch(epoch_id)
@@ -18,6 +135,32 @@ priv fn clamp_limit(requested: u64, default_lim: u64, max_lim: u64) -> u64 {
     }
 }
 
+priv fn pv_col_sql(expr: str) -> str {
+    "case when (${expr}) is null then null else variant_to_parquet_variant(variant_normalize(${expr}))::struct(metadata blob, value blob) end"
+}
+
+priv fn time_cond_sql(col: str, start_ns: Option<u64>, end_ns: Option<u64>) -> str {
+    match (start_ns, end_ns) {
+        (.Some(s), .Some(e)) => "${col} >= ${s}::ubigint and ${col} <= ${e}::ubigint"
+        (.Some(s), .None) => "${col} >= ${s}::ubigint"
+        (.None, .Some(e)) => "${col} <= ${e}::ubigint"
+        (.None, .None) => "true"
+    }
+}
+
+priv fn log_time_cond_sql(alias: str, start_ns: Option<u64>, end_ns: Option<u64>) -> str {
+    if start_ns.is_none() && end_ns.is_none() {
+        return "true"
+    }
+    let prefix = match start_ns {
+        .Some(s) => "greatest(${alias}.timestamp, ${alias}.observed_timestamp) >= ${s}::ubigint and "
+        .None => ""
+    }
+    let ts_cond = time_cond_sql("${alias}.timestamp", start_ns, end_ns)
+    let obs_cond = time_cond_sql("${alias}.observed_timestamp", start_ns, end_ns)
+    "${prefix}((${alias}.timestamp > 0 and ${ts_cond}) or ((${alias}.timestamp is null or ${alias}.timestamp = 0) and ${obs_cond}))"
+}
+
 priv fn rs_str_or_empty(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> str needs { duckdb_sys.DuckDb } {
     if rs.is_null(col, row) {
         return ""
@@ -28,36 +171,47 @@ priv fn rs_str_or_empty(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> str nee
     }
 }
 
-priv fn rs_opt_u64(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<u64> needs { duckdb_sys.DuckDb } {
+priv fn rs_opt_str(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<str> needs { duckdb_sys.DuckDb } {
     if rs.is_null(col, row) {
-        .None
-    } else {
-        .Some(rs.get_u64(col, row))
+        return .None
     }
+    match try { rs.get_str(col, row)? } {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn rs_opt_u64(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<u64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_u64(col, row)) }
 }
 
 priv fn rs_opt_i64(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<i64> needs { duckdb_sys.DuckDb } {
-    if rs.is_null(col, row) {
-        .None
-    } else {
-        .Some(rs.get_i64(col, row))
-    }
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_i64(col, row)) }
 }
 
 priv fn rs_opt_f64(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<f64> needs { duckdb_sys.DuckDb } {
-    if rs.is_null(col, row) {
-        .None
-    } else {
-        .Some(rs.get_f64(col, row))
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_f64(col, row)) }
+}
+
+priv fn rs_opt_f64_bits(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<u64> needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { .None } else { .Some(std.f64.to_bits(rs.get_f64(col, row))) }
+}
+
+priv fn rs_f64_bits_list(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Vec<u64> needs { duckdb_sys.DuckDb } {
+    let fs = rs.get_f64_list(col, row)
+    let out: Vec<u64> = Vec.with_capacity<u64>(fs.len())
+    for i in 0u64..fs.len() {
+        out.push(std.f64.to_bits(fs[i]))
     }
+    out
 }
 
 priv fn rs_opt_bool(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<bool> needs { duckdb_sys.DuckDb } {
-    if rs.is_null(col, row) {
-        .None
-    } else {
-        .Some(rs.get_bool(col, row))
-    }
+    if rs.is_null(col, row) { .None } else { .Some(rs.get_bool(col, row)) }
+}
+
+priv fn rs_bool_or_false(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> bool needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { false } else { rs.get_bool(col, row) }
 }
 
 priv fn rs_trace_id(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<ids.TraceId> needs { duckdb_sys.DuckDb } {
@@ -88,10 +242,60 @@ priv fn rs_entity_uuid(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<i
     .Some(ids.EntityUuid.from_parts(hi, lo))
 }
 
+priv fn rs_trace_hex_opt(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<str> needs { duckdb_sys.DuckDb } {
+    match rs_trace_id(rs, col, row) {
+        .Some(tid) => .Some(tid.to_hex())
+        .None => .None
+    }
+}
+
+priv fn rs_span_hex_opt(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<str> needs { duckdb_sys.DuckDb } {
+    match rs_span_id(rs, col, row) {
+        .Some(sid) => .Some(sid.to_hex())
+        .None => .None
+    }
+}
+
+priv fn rs_uuid_str_or_empty(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> str needs { duckdb_sys.DuckDb } {
+    match rs_entity_uuid(rs, col, row) {
+        .Some(u) => u.to_uuid()
+        .None => ""
+    }
+}
+
+priv fn rs_uuid_str_opt(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Option<str> needs { duckdb_sys.DuckDb } {
+    match rs_entity_uuid(rs, col, row) {
+        .Some(u) => .Some(u.to_uuid())
+        .None => .None
+    }
+}
+
 priv fn rs_variant_blob(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> VariantBlob needs { duckdb_sys.DuckDb } {
     match rs.get_variant_parts(col, row) {
         .Some((meta, val)) => VariantBlob { metadata: move meta, value: move val }
         .None => VariantBlob.empty()
+    }
+}
+
+/// Decodes a native Parquet VARIANT struct column directly into `cli_views.OtelValue` (zero hex/JSON roundtrip).
+priv fn rs_otel_value(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> cli_views.OtelValue needs { duckdb_sys.DuckDb } fails { Error } {
+    match rs.get_variant_parts(col, row) {
+        .None => .Empty
+        .Some((meta, val)) => match cli_views.decode_parquet_variant(meta.view_of(), val.view_of()) {
+            .Ok(v) => move v
+            .Err(e) => fail Error.storage("variant decode failed: ${e.message}")
+        }
+    }
+}
+
+/// Decodes a native Parquet VARIANT map column directly into sorted `Vec<cli_views.OtelKv>`.
+priv fn rs_otel_attrs(rs: duckdb_sys.ResultSet, col: u64, row: u64) -> Vec<cli_views.OtelKv> needs { duckdb_sys.DuckDb } fails { Error } {
+    match rs.get_variant_parts(col, row) {
+        .None => []
+        .Some((meta, val)) => match cli_views.decode_parquet_attrs(meta.view_of(), val.view_of()) {
+            .Ok(kvs) => move kvs
+            .Err(e) => fail Error.storage("variant attrs decode failed: ${e.message}")
+        }
     }
 }
 
@@ -161,4 +365,85 @@ priv fn query_time_bound(
         min_ns: ids.TimestampNs.from_u64(rs.get_u64(0u64, 0u64))
         max_ns: ids.TimestampNs.from_u64(rs.get_u64(1u64, 0u64))
     })
+}
+
+// ============================================================================
+// Package-internal `sb_*` aliases and time-condition helpers
+// ============================================================================
+
+priv fn sb_new() -> SqlBuilder { SqlBuilder.new() }
+priv fn sb_push(mut b: SqlBuilder, s: str) { b.push(s) }
+priv fn sb_push_u64_lit(mut b: SqlBuilder, v: u64) { b.push_u64_lit(v) }
+priv fn sb_bind_str(mut b: SqlBuilder, s: str) { b.bind_str(s) }
+priv fn sb_bind_u64(mut b: SqlBuilder, v: u64) { b.bind_u64(v) }
+priv fn sb_bind_i32(mut b: SqlBuilder, v: i32) { b.bind_i32(v) }
+priv fn sb_bind_opt_u64(mut b: SqlBuilder, v: Option<u64>) { b.bind_opt_u64(v) }
+
+priv fn sb_query(
+    b: SqlBuilder
+    conn: session.LeasedReadHandle
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { Error } {
+    b.query(conn)?
+}
+
+priv fn append_time_cond(mut qb: SqlBuilder, col: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, col)
+        sb_push(mut qb, " >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, col)
+        sb_push(mut qb, " <= ")
+        sb_bind_u64(mut qb, e)
+    }
+}
+
+priv fn append_log_time_cond(mut qb: SqlBuilder, alias: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns.is_none() && end_ns.is_none() {
+        return
+    }
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and greatest(")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp, ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp) >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    sb_push(mut qb, " and ((")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp > 0")
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp <= ")
+        sb_bind_u64(mut qb, e)
+    }
+    sb_push(mut qb, ") or ((")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp is null or ")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp = 0)")
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp <= ")
+        sb_bind_u64(mut qb, e)
+    }
+    sb_push(mut qb, "))")
 }

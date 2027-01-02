@@ -1,0 +1,448 @@
+namespace otel_blood_ingest
+
+// Stdio-to-HTTP `/mcp` proxy, read-command proxy forwarding, and detail backend dispatch (local Engine or remote RPC).
+
+priv fn write_stdio_jsonrpc_line(mut writer: std.io.StdoutWriter, line: str) -> bool needs { std.sys.Stdio } {
+    let wres = try {
+        writer.write_str(line)?
+        writer.write_byte('\n')?
+        writer.flush()?
+    }
+    wres.is_ok()
+}
+
+priv fn is_sse_content_type(ct_opt: Option<str>) -> bool {
+    let .Some(ct) = ct_opt else { return false }
+    let low = cli_views.ascii_lower(ct.trim())
+    low == "text/event-stream" || low.starts_with("text/event-stream;")
+}
+
+priv fn format_jsonrpc_proxy_error(id_raw: str, msg: str) -> str {
+    let eb = std.bytes.Bytes.new()
+    eb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    eb.push_str(id_raw)
+    eb.push_str(",\"error\":{\"code\":-32000,\"message\":")
+    std.json.push_str(mut eb, msg)
+    eb.push_str("}}")
+    eb.into_str_lossy()
+}
+
+priv fn extract_sse_jsonrpc_events(body: str) -> Result<Vec<str>, CliError> {
+    let b: [u8] = body
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_data = false
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= b.len {
+        if pos == b.len || b[pos] == '\n' {
+            let line_end = if pos > start && b[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+            if line_end == start {
+                if has_data {
+                    let compacted = cli_views.compact_json_single_line(cur.into_str_lossy()) catch {
+                        e => return .Err(cli_err("invalid JSON in SSE event: ${e.message}"))
+                    }
+                    out.push(move compacted)
+                    cur = std.bytes.Bytes.new()
+                    has_data = false
+                }
+            } else {
+                let lb = std.bytes.Bytes.new()
+                lb.push_bytes(b[start..line_end])
+                let line = lb.into_str_lossy()
+                if line.starts_with("data:") {
+                    let slice_start: u64 = if line.starts_with("data: ") { 6u64 } else { 5u64 }
+                    let lbytes: [u8] = line
+                    if has_data { cur.push_byte('\n') }
+                    cur.push_bytes(lbytes[slice_start..lbytes.len])
+                    has_data = true
+                }
+            }
+            start = pos + 1u64
+        }
+        pos += 1u64
+    }
+    if has_data {
+        let compacted = cli_views.compact_json_single_line(cur.into_str_lossy()) catch {
+            e => return .Err(cli_err("invalid JSON in SSE event: ${e.message}"))
+        }
+        out.push(move compacted)
+    }
+    if out.is_empty() {
+        return .Err(cli_err("viewer MCP SSE stream contained no JSON-RPC data frames"))
+    }
+    .Ok(move out)
+}
+
+priv fn is_jsonrpc_error_envelope(body: str) -> bool {
+    let .Ok(doc) = (try { std.json.Doc.parse(body)? }) else { return false }
+    let root = doc.root()
+    root.is_object() && root.get("jsonrpc").is_some() && root.get("error").is_some()
+}
+
+priv fn run_mcp_stdio_proxy_checked(
+    endpoint: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
+) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, tls.Tls
+} {
+    let sess = McpProxySession { endpoint: endpoint.clone(), session_id: .None, next_id: 1u64 }
+    defer sess.close()
+
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(4_194_304u64))
+    let writer = std.io.StdoutWriter.new()
+    loop {
+        let line_opt = reader.next_line() catch {
+            std.io.TooLong { max } => {
+                let err_line = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line exceeded ${max} bytes\"}}"
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+                continue
+            }
+            std.Malformed { .. } => {
+                let err_line = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line was not valid UTF-8\"}}"
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+                continue
+            }
+            std.sys.IoError { .. } => break
+        }
+        let .Some(line) = line_opt else { break }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parsed_ok = false
+        let is_init = false
+        let has_id = false
+        let req_id_raw: str = "null"
+        if try { std.json.Doc.parse(trimmed)? } is .Ok(doc) {
+            let root = doc.root()
+            if root.is_object() {
+                parsed_ok = true
+                if root.get("method") is .Some(m) && m.as_str() == .Some("initialize") { is_init = true }
+                if root.get("id") is .Some(idn) {
+                    has_id = true
+                    if try { std.bytes.to_str(idn.raw_bytes())? } is .Ok(raw_s) {
+                        if try { cli_views.compact_json_single_line(raw_s)? } is .Ok(c_id) { req_id_raw = move c_id }
+                    }
+                }
+            }
+        }
+        let expects_reply = has_id || !parsed_ok
+        let (status, sid_hdr, ct_hdr, nonce_hdr, body) = sess.post_raw(trimmed, !is_init) catch {
+            e => {
+                if !write_stdio_jsonrpc_line(mut writer, format_jsonrpc_proxy_error(req_id_raw, e.message)) { return 1u8 }
+                continue
+            }
+        }
+        let is_2xx = status >= 200u16 && status < 300u16
+        if is_init && is_2xx && status != 202u16 {
+            if !nonce_matches(expected_nonce, nonce_hdr) {
+                if sid_hdr is .Some(sid) && !sid.is_empty() {
+                    sess.session_id = .Some(move sid)
+                    sess.close()
+                }
+                if !write_stdio_jsonrpc_line(mut writer, format_jsonrpc_proxy_error(req_id_raw, "viewer endpoint nonce mismatch")) { return 1u8 }
+                continue
+            }
+            if sid_hdr is .Some(sid) && !sid.is_empty() { sess.session_id = .Some(move sid) }
+        }
+        if status == 202u16 {
+            if expects_reply || is_init {
+                let err_line = format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned unexpected HTTP 202 response")
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+            }
+            continue
+        }
+        if body.trim().is_empty() {
+            if expects_reply {
+                let err_line = format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned empty HTTP ${status} response")
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+            }
+            continue
+        }
+        if !is_2xx {
+            if expects_reply {
+                let out_line = if is_jsonrpc_error_envelope(body) {
+                    cli_views.compact_json_single_line(body) catch {
+                        e => format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned HTTP ${status}: ${e.message}")
+                    }
+                } else {
+                    format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned HTTP ${status}: ${body.trim()}")
+                }
+                if !write_stdio_jsonrpc_line(mut writer, out_line) { return 1u8 }
+            }
+            continue
+        }
+        if is_sse_content_type(ct_hdr) {
+            match extract_sse_jsonrpc_events(body) {
+                .Ok(events) => {
+                    for ei in 0u64..events.len() {
+                        if !write_stdio_jsonrpc_line(mut writer, events[ei]) { return 1u8 }
+                    }
+                }
+                .Err(e) => {
+                    if !write_stdio_jsonrpc_line(mut writer, format_jsonrpc_proxy_error(req_id_raw, e.message)) { return 1u8 }
+                }
+            }
+            continue
+        }
+        let compact_line = cli_views.compact_json_single_line(body) catch {
+            e => {
+                let err_line = format_jsonrpc_proxy_error(req_id_raw, "viewer MCP HTTP ${status} returned non-JSON body: ${e.message}")
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+                continue
+            }
+        }
+        if !write_stdio_jsonrpc_line(mut writer, compact_line) { return 1u8 }
+    }
+    0u8
+}
+
+priv fn run_mcp_stdio_proxy(
+    endpoint: cli_views.ViewerEndpoint
+) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, tls.Tls
+} {
+    run_mcp_stdio_proxy_checked(endpoint, .None)
+}
+
+priv fn push_opt_json_field(mut b: std.bytes.Bytes, mut first: bool, key: str, val: Option<str>) {
+    let .Some(v) = val else { return }
+    if !first { b.push_byte(',') }
+    first = false
+    std.json.push_str(mut b, key)
+    b.push_byte(':')
+    std.json.push_str(mut b, v)
+}
+
+priv fn push_opt_u64_json_field(mut b: std.bytes.Bytes, mut first: bool, key: str, val: Option<u64>) {
+    let .Some(v) = val else { return }
+    if !first { b.push_byte(',') }
+    first = false
+    std.json.push_str(mut b, key)
+    b.push_byte(':')
+    b.push_u64(v)
+}
+
+priv fn format_proxied_sql_table(json_str: str) -> str fails { CliError } {
+    let doc = std.json.Doc.parse(json_str) catch { e => fail cli_err("failed to parse query_telemetry JSON: ${e}") }
+    let root = doc.root()
+    let b = std.bytes.Bytes.new()
+    if root.get("columns") is .Some(cols) && cols.is_array() {
+        let it = cols.elems()
+        let ci: u64 = 0u64
+        while it.next(cols) is .Some(col) {
+            if ci > 0u64 { b.push_str(" | ") }
+            let nm = match col.get("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+            b.push_str(nm)
+            ci += 1u64
+        }
+        b.push_byte('\n')
+    }
+    if root.get("rows") is .Some(rows) && rows.is_array() {
+        let rit = rows.elems()
+        while rit.next(rows) is .Some(row) {
+            if row.is_array() {
+                let cit = row.elems()
+                let ci: u64 = 0u64
+                while cit.next(row) is .Some(cell) {
+                    if ci > 0u64 { b.push_str(" | ") }
+                    if cell.is_null() { b.push_str("NULL") }
+                    else if cell.as_str() is .Some(s) { b.push_str(s) }
+                    else {
+                        let raw = std.bytes.to_str(cell.raw_bytes()) catch { std.Malformed { at } => fail cli_err("invalid UTF-8 in SQL cell at byte ${at}") }
+                        b.push_str(raw)
+                    }
+                    ci += 1u64
+                }
+                b.push_byte('\n')
+            }
+        }
+    }
+    if root.get("truncated") is .Some(tn) && (tn.as_bool() ?? false) {
+        b.push_str("(truncated at limit)\n")
+    }
+    b.into_str_lossy()
+}
+
+priv fn proxy_existing_read_subcommand(
+    endpoint: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
+    subcmd: str
+    a: CliReadArgs
+) -> (u8, str, str) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} {
+    let sess = McpProxySession.connect_checked(endpoint, expected_nonce) catch { e => return (1u8, "", "error: ${e.message}") }
+    defer sess.close()
+
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    let tool_name = ""
+    let format_as_table = false
+
+    if subcmd == "status" {
+        tool_name = "discover_telemetry"
+        push_opt_json_field(mut b, mut first, "kind", .Some("overview"))
+        push_opt_json_field(mut b, mut first, "serviceName", a.service_opt)
+        push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+    } else if subcmd == "query" {
+        tool_name = "query_telemetry"
+        let sql = match a.sql_opt {
+            .Some(s) => s.clone()
+            .None => if !a.positionals.is_empty() { a.positionals[0u64].clone() } else { "" }
+        }
+        if sql.trim().is_empty() { return (1u8, "", "error: query requires SQL argument or --sql <sql>") }
+        push_opt_json_field(mut b, mut first, "sql", .Some(move sql))
+        push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        format_as_table = a.format_opt == "table"
+    } else if subcmd == "traces" {
+        if a.trace_id_opt.is_some() || a.span_id_opt.is_some() {
+            tool_name = "get_trace"
+            push_opt_json_field(mut b, mut first, "traceId", a.trace_id_opt)
+            push_opt_json_field(mut b, mut first, "spanId", a.span_id_opt)
+            push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        } else {
+            tool_name = "search_traces"
+            push_opt_json_field(mut b, mut first, "serviceName", a.service_opt)
+            push_opt_json_field(mut b, mut first, "name", a.name_opt)
+            push_opt_json_field(mut b, mut first, "status", a.status_opt)
+            push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        }
+    } else if subcmd == "logs" {
+        if a.log_id_opt.is_some() {
+            tool_name = "get_log"
+            push_opt_json_field(mut b, mut first, "logId", a.log_id_opt)
+        } else {
+            tool_name = "search_logs"
+            push_opt_json_field(mut b, mut first, "serviceName", a.service_opt)
+            push_opt_json_field(mut b, mut first, "severityMin", a.severity_min_opt)
+            push_opt_json_field(mut b, mut first, "bodyContains", a.body_opt)
+            push_opt_json_field(mut b, mut first, "traceId", a.trace_id_opt)
+            if a.count_only {
+                if !first { b.push_byte(',') }
+                first = false
+                b.push_str("\"countOnly\":true")
+            }
+            push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        }
+    } else if subcmd == "metrics" {
+        if a.detail_flag || a.metric_id_opt.is_some() || a.series_id_opt.is_some() || a.mode_opt.is_some() {
+            tool_name = "get_metric"
+            push_opt_json_field(mut b, mut first, "name", a.name_opt)
+            push_opt_json_field(mut b, mut first, "metricId", a.metric_id_opt)
+            push_opt_json_field(mut b, mut first, "seriesId", a.series_id_opt)
+            push_opt_json_field(mut b, mut first, "serviceName", a.service_opt)
+            push_opt_json_field(mut b, mut first, "mode", a.mode_opt)
+            push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        } else {
+            tool_name = "search_metrics"
+            push_opt_json_field(mut b, mut first, "serviceName", a.service_opt)
+            push_opt_json_field(mut b, mut first, "name", a.name_opt)
+            push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        }
+    } else if subcmd == "evals" {
+        if a.run_id_opt.is_some() || a.case_id_opt.is_some() || a.step_id_opt.is_some() {
+            tool_name = "get_eval"
+            push_opt_json_field(mut b, mut first, "runId", a.run_id_opt)
+            push_opt_json_field(mut b, mut first, "caseId", a.case_id_opt)
+            push_opt_json_field(mut b, mut first, "stepId", a.step_id_opt)
+            push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        } else {
+            tool_name = "search_evals"
+            push_opt_json_field(mut b, mut first, "kind", a.kind_opt)
+            push_opt_u64_json_field(mut b, mut first, "limit", a.limit_opt)
+        }
+    } else {
+        return (1u8, "", "error: '${subcmd}' does not support --endpoint proxy mode")
+    }
+    b.push_byte('}')
+
+    let payload = sess.call_tool(tool_name, b.into_str_lossy()) catch { e => return (1u8, "", "error: ${e.message}") }
+    if format_as_table {
+        let tbl = format_proxied_sql_table(payload) catch { e => return (1u8, "", "error: ${e.message}") }
+        return (0u8, move tbl, "")
+    }
+    (0u8, move payload, "")
+}
+
+priv fn proxy_detail_cli_over_mcp(
+    ep: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
+    subcmd: str
+    stripped_args: [str]
+) -> (u8, str, str) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} {
+    let sess = McpProxySession.connect_checked(ep, expected_nonce) catch { e => return (1u8, "", "error: ${e.message}") }
+    defer sess.close()
+    sess.call_cli_rpc(subcmd, stripped_args) catch { e => (1u8, "", "error: ${e.message}") }
+}
+
+/// Resolves direct local `query.Engine.Live` OR HTTP `/mcp` proxy (`--endpoint` / sidecar fallback)
+/// and executes a read-only detail subcommand cleanly without duplicating SQL on the client.
+priv fn run_detail_with_backend(
+    common: CommonTargetFlags
+    subcmd: str
+    stripped_args: [str]
+) -> (u8, str, str) needs {
+    duckdb_sys.DuckDb, metrics_math.TimeZone, safe_fs.SafeFs, std.sys.Clock, std.sys.Dns, std.sys.Env,
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} {
+    let target_res = validate_db_target_flags(common.db_path, common.sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+
+    if common.endpoint_opt is .Some(ep) {
+        return proxy_detail_cli_over_mcp(ep, .None, subcmd, stripped_args)
+    }
+
+    let target = match move target_res {
+        .Target(t) => t
+        .Unspecified => {
+            if discover_viewer_endpoint("", "") is .Some(disc) {
+                return proxy_detail_cli_over_mcp(disc.endpoint, disc.expected_nonce, subcmd, stripped_args)
+            }
+            return (1u8, "", "error: missing required flag --db <path> or --sessions-dir <dir>")
+        }
+    }
+    let ddl_dir = resolve_ddl_dir(common.ddl_dir) catch { e => return (1u8, "", "error: ${e.message}") }
+    let open_res = try { open_target_coordinator(target, ddl_dir)? }
+    match move open_res {
+        .Ok(coord) => {
+            let db_sz = coord_current_size_bytes(coord) ?? stat_db_file_size_bytes(coord.active_path())
+            let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+            let eng_ref = std.sync.Shared.share(shared)
+            let out = provide { query.Engine.Live(eng_ref) } {
+                run_detail_subcommand_on_engine(subcmd, stripped_args, db_sz)
+            }
+            std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
+            std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+            session.Coordinator.close(move coord)
+            out
+        }
+        .Err(open_err) => {
+            let disc_viewer: Option<DiscoveredViewer> = if cli_views.is_duckdb_lock_error(open_err.message) {
+                discover_viewer_endpoint(common.db_path, common.sessions_dir)
+            } else {
+                .None
+            }
+            let disc_ep: Option<cli_views.ViewerEndpoint> = match disc_viewer {
+                .Some(dv) => .Some(dv.endpoint.clone())
+                .None => .None
+            }
+            let disc_nonce: Option<str> = match disc_viewer {
+                .Some(dv) => dv.expected_nonce.clone()
+                .None => .None
+            }
+            let mode = cli_views.resolve_proxy_mode(.None, .Some(open_err.message), disc_ep) catch {
+                e => return (1u8, "", "error: ${e.message}")
+            }
+            match move mode {
+                .ProxyEndpoint { endpoint } => proxy_detail_cli_over_mcp(endpoint, disc_nonce, subcmd, stripped_args)
+                .DirectLocal => (1u8, "", "error: ${open_err.message}")
+            }
+        }
+    }
+}

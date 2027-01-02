@@ -1,5 +1,6 @@
 {
   "affine": [
+    "cli_views.PvBudget",
     "read_state.ReqAlloc"
   ]
 }

@@ -1,0 +1,271 @@
+namespace cli_views
+
+// Pure caps:[] view models and JSON/human formatters for `evals overview` and `--case`.
+
+@derive(Eq, Show)
+pub struct EvalOverviewSummaryView {
+    pub run_count: u64
+    pub model_count: u64
+    pub distinct_case_count: u64
+    pub total_result_count: u64
+    pub mean_pass_at_1: Option<f64>
+    pub mean_pass_pow_k: Option<f64>
+    pub mean_pass_at_k: Option<f64>
+    pub median_run_cost: Option<f64>
+    pub cost_currency: str
+    pub median_run_duration_ns: Option<u64>
+    pub partial_repeat_run_count: u64
+    pub ungraded_result_count: u64
+    pub error_result_count: u64
+    pub stored_cost_run_count: u64
+    pub computed_cost_run_count: u64
+    pub stored_duration_run_count: u64
+    pub computed_duration_run_count: u64
+}
+
+@derive(Eq, Show)
+pub struct EvalHardestCaseView {
+    pub canonical_case_key: str
+    pub case_name: str
+    pub run_count: u64
+    pub evaluated_run_count: u64
+    pub passed_all_runs: u64
+    pub passed_any_runs: u64
+    pub failed_all_runs: u64
+    pub error_runs: u64
+    pub pass_at_1: Option<f64>
+    pub pass_pow_k: Option<f64>
+    pub pass_at_k: Option<f64>
+    pub mean_score: Option<f64>
+    pub mean_cost: Option<f64>
+    pub cost_currency: str
+    pub mean_duration_ns: Option<u64>
+    pub mean_tool_calls: Option<f64>
+}
+
+@derive(Eq, Show)
+pub struct EvalDatasetOverviewView {
+    pub summary: EvalOverviewSummaryView
+    pub cases: Vec<EvalHardestCaseView>
+}
+
+@derive(Eq, Show)
+pub struct EvalCaseOutcomeRowView {
+    pub run_id: str
+    pub run_name: str
+    pub model: str
+    pub agent: str
+    pub trial_count: u64
+    pub passed_trials: u64
+    pub failed_trials: u64
+    pub error_trials: u64
+    pub ungraded_trials: u64
+    pub passed_all: Option<bool>
+    pub passed_any: Option<bool>
+    pub mean_score: Option<f64>
+    pub cost: Option<f64>
+    pub cost_currency: str
+    pub duration_ns: Option<u64>
+    pub tool_call_count: u64
+    pub first_error_message: str
+}
+
+@derive(Eq, Show)
+pub struct EvalCaseOutcomesView {
+    pub canonical_case_key: str
+    pub source_case_id: str
+    pub case_name: str
+    pub input_preview: str
+    pub metadata: Option<OtelValue>
+    pub outcomes: Vec<EvalCaseOutcomeRowView>
+}
+
+pub fn format_eval_overview_json(v: EvalDatasetOverviewView) -> str {
+    let s = v.summary
+    let b = std.bytes.Bytes.with_capacity(v.cases.len() * 256u64 + 512u64)
+    b.push_str("{\"summary\":{\"runCount\":")
+    b.push_u64(s.run_count)
+    b.push_str(",\"modelCount\":")
+    b.push_u64(s.model_count)
+    b.push_str(",\"distinctCaseCount\":")
+    b.push_u64(s.distinct_case_count)
+    b.push_str(",\"totalResultCount\":")
+    b.push_u64(s.total_result_count)
+    b.push_str(",\"meanPassAt1\":")
+    push_json_opt_f64(mut b, s.mean_pass_at_1)
+    b.push_str(",\"meanPassPowK\":")
+    push_json_opt_f64(mut b, s.mean_pass_pow_k)
+    b.push_str(",\"meanPassAtK\":")
+    push_json_opt_f64(mut b, s.mean_pass_at_k)
+    b.push_str(",\"medianRunCost\":")
+    push_json_opt_f64(mut b, s.median_run_cost)
+    b.push_str(",\"costCurrency\":")
+    std.json.push_str(mut b, s.cost_currency)
+    b.push_str(",\"medianRunDuration\":")
+    push_json_opt_u64_str(mut b, s.median_run_duration_ns)
+    b.push_str(",\"partialRepeatRunCount\":")
+    b.push_u64(s.partial_repeat_run_count)
+    b.push_str(",\"ungradedResultCount\":")
+    b.push_u64(s.ungraded_result_count)
+    b.push_str(",\"errorResultCount\":")
+    b.push_u64(s.error_result_count)
+    b.push_str(",\"storedCostRunCount\":")
+    b.push_u64(s.stored_cost_run_count)
+    b.push_str(",\"computedCostRunCount\":")
+    b.push_u64(s.computed_cost_run_count)
+    b.push_str(",\"storedDurationRunCount\":")
+    b.push_u64(s.stored_duration_run_count)
+    b.push_str(",\"computedDurationRunCount\":")
+    b.push_u64(s.computed_duration_run_count)
+    b.push_str("},\"cases\":[")
+    for i in 0u64..v.cases.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let c = v.cases[i]
+        b.push_str("{\"canonicalCaseKey\":")
+        std.json.push_str(mut b, c.canonical_case_key)
+        b.push_str(",\"caseName\":")
+        std.json.push_str(mut b, c.case_name)
+        b.push_str(",\"runCount\":")
+        b.push_u64(c.run_count)
+        b.push_str(",\"evaluatedRunCount\":")
+        b.push_u64(c.evaluated_run_count)
+        b.push_str(",\"passedAllRuns\":")
+        b.push_u64(c.passed_all_runs)
+        b.push_str(",\"passedAnyRuns\":")
+        b.push_u64(c.passed_any_runs)
+        b.push_str(",\"failedAllRuns\":")
+        b.push_u64(c.failed_all_runs)
+        b.push_str(",\"errorRuns\":")
+        b.push_u64(c.error_runs)
+        b.push_str(",\"passAt1\":")
+        push_json_opt_f64(mut b, c.pass_at_1)
+        b.push_str(",\"passPowK\":")
+        push_json_opt_f64(mut b, c.pass_pow_k)
+        b.push_str(",\"passAtK\":")
+        push_json_opt_f64(mut b, c.pass_at_k)
+        b.push_str(",\"meanScore\":")
+        push_json_opt_f64(mut b, c.mean_score)
+        b.push_str(",\"meanCost\":")
+        push_json_opt_f64(mut b, c.mean_cost)
+        b.push_str(",\"costCurrency\":")
+        std.json.push_str(mut b, c.cost_currency)
+        b.push_str(",\"meanDuration\":")
+        push_json_opt_u64_str(mut b, c.mean_duration_ns)
+        b.push_str(",\"meanToolCalls\":")
+        push_json_opt_f64(mut b, c.mean_tool_calls)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_eval_overview_human(v: EvalDatasetOverviewView) -> str {
+    let s = v.summary
+    let c_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.cases.len())
+    for i in 0u64..v.cases.len() {
+        let c = v.cases[i]
+        c_rows.push([
+            c.canonical_case_key.clone(), c.case_name.clone(), "${c.run_count}", "${c.evaluated_run_count}",
+            "${c.passed_all_runs}", "${c.passed_any_runs}", "${c.failed_all_runs}", "${c.error_runs}",
+            opt_f64_str(c.pass_at_1), opt_f64_str(c.pass_pow_k), opt_f64_str(c.pass_at_k), opt_f64_str(c.mean_score),
+            opt_f64_str(c.mean_cost), c.cost_currency.clone(), opt_u64_str(c.mean_duration_ns), opt_f64_str(c.mean_tool_calls)
+        ])
+    }
+    let s_tbl = format_detail_table(
+        ["runCount", "modelCount", "distinctCaseCount", "totalResultCount", "meanPassAt1", "meanPassPowK", "meanPassAtK", "medianRunCost", "costCurrency", "medianRunDuration", "partialRepeatRunCount", "ungradedResultCount", "errorResultCount", "storedCostRunCount", "computedCostRunCount", "storedDurationRunCount", "computedDurationRunCount"]
+        [[
+            "${s.run_count}", "${s.model_count}", "${s.distinct_case_count}", "${s.total_result_count}",
+            opt_f64_str(s.mean_pass_at_1), opt_f64_str(s.mean_pass_pow_k), opt_f64_str(s.mean_pass_at_k),
+            opt_f64_str(s.median_run_cost), s.cost_currency.clone(), opt_u64_str(s.median_run_duration_ns),
+            "${s.partial_repeat_run_count}", "${s.ungraded_result_count}", "${s.error_result_count}",
+            "${s.stored_cost_run_count}", "${s.computed_cost_run_count}", "${s.stored_duration_run_count}", "${s.computed_duration_run_count}"
+        ]]
+    )
+    let c_tbl = format_detail_table(
+        ["canonicalCaseKey", "caseName", "runCount", "evaluatedRunCount", "passedAllRuns", "passedAnyRuns", "failedAllRuns", "errorRuns", "passAt1", "passPowK", "passAtK", "meanScore", "meanCost", "costCurrency", "meanDuration", "meanToolCalls"]
+        c_rows.view_of()
+    )
+    "DATASET SUMMARY\n${s_tbl}\nHARDEST CASES (${v.cases.len()})\n${c_tbl}"
+}
+
+pub fn format_eval_case_outcomes_json(v: EvalCaseOutcomesView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.outcomes.len() * 256u64 + 256u64)
+    b.push_str("{\"canonicalCaseKey\":")
+    std.json.push_str(mut b, v.canonical_case_key)
+    b.push_str(",\"sourceCaseID\":")
+    std.json.push_str(mut b, v.source_case_id)
+    b.push_str(",\"caseName\":")
+    std.json.push_str(mut b, v.case_name)
+    b.push_str(",\"inputPreview\":")
+    std.json.push_str(mut b, v.input_preview)
+    b.push_str(",\"metadata\":")
+    match v.metadata {
+        .Some(m) => push_tagged_value_json(mut b, m)
+        .None => b.push_str("null")
+    }
+    b.push_str(",\"outcomes\":[")
+    for i in 0u64..v.outcomes.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let o = v.outcomes[i]
+        b.push_str("{\"runID\":")
+        std.json.push_str(mut b, o.run_id)
+        b.push_str(",\"runName\":")
+        std.json.push_str(mut b, o.run_name)
+        b.push_str(",\"model\":")
+        std.json.push_str(mut b, o.model)
+        b.push_str(",\"agent\":")
+        std.json.push_str(mut b, o.agent)
+        b.push_str(",\"trialCount\":")
+        b.push_u64(o.trial_count)
+        b.push_str(",\"passedTrials\":")
+        b.push_u64(o.passed_trials)
+        b.push_str(",\"failedTrials\":")
+        b.push_u64(o.failed_trials)
+        b.push_str(",\"errorTrials\":")
+        b.push_u64(o.error_trials)
+        b.push_str(",\"ungradedTrials\":")
+        b.push_u64(o.ungraded_trials)
+        b.push_str(",\"passedAll\":")
+        push_json_opt_bool(mut b, o.passed_all)
+        b.push_str(",\"passedAny\":")
+        push_json_opt_bool(mut b, o.passed_any)
+        b.push_str(",\"meanScore\":")
+        push_json_opt_f64(mut b, o.mean_score)
+        b.push_str(",\"cost\":")
+        push_json_opt_f64(mut b, o.cost)
+        b.push_str(",\"costCurrency\":")
+        std.json.push_str(mut b, o.cost_currency)
+        b.push_str(",\"duration\":")
+        push_json_opt_u64_str(mut b, o.duration_ns)
+        b.push_str(",\"toolCallCount\":")
+        b.push_u64(o.tool_call_count)
+        b.push_str(",\"firstErrorMessage\":")
+        std.json.push_str(mut b, o.first_error_message)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_eval_case_outcomes_human(v: EvalCaseOutcomesView) -> str {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.outcomes.len())
+    for i in 0u64..v.outcomes.len() {
+        let o = v.outcomes[i]
+        rows.push([
+            o.run_id.clone(), o.run_name.clone(), o.model.clone(), o.agent.clone(),
+            "${o.trial_count}", "${o.passed_trials}", "${o.failed_trials}", "${o.error_trials}", "${o.ungraded_trials}",
+            opt_bool_str(o.passed_all), opt_bool_str(o.passed_any), opt_f64_str(o.mean_score),
+            opt_f64_str(o.cost), o.cost_currency.clone(), opt_u64_str(o.duration_ns), "${o.tool_call_count}", o.first_error_message.clone()
+        ])
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("CASE\n")
+    b.push_str(format_detail_table(["canonicalCaseKey", "sourceCaseID", "caseName", "inputPreview"], [[v.canonical_case_key.clone(), v.source_case_id.clone(), v.case_name.clone(), v.input_preview.clone()]]))
+    if v.metadata is .Some(m) {
+        b.push_str("\nMETADATA\n")
+        b.push_str(format_detail_table(["kind", "value"], [[m.kind_label(), format_tagged_display_value(m)]]))
+    }
+    b.push_str("\nOUTCOMES (${v.outcomes.len()})\n")
+    b.push_str(format_detail_table(["runID", "runName", "model", "agent", "trialCount", "passedTrials", "failedTrials", "errorTrials", "ungradedTrials", "passedAll", "passedAny", "meanScore", "cost", "costCurrency", "duration", "toolCallCount", "firstErrorMessage"], rows.view_of()))
+    b.into_str_lossy()
+}

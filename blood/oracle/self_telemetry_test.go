@@ -5,10 +5,12 @@ package oracle
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -441,11 +443,11 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 			t.Fatalf("MCP unknown method failed: status=%d err=%v body=%s", st, err, string(body))
 		}
 
-		// 5. Malformed JSON MCP call -> fallback "desktopexporter.rpc" error span.
+		// 5. Malformed JSON MCP call -> HTTP 400 JSON-RPC -32700 + fallback "desktopexporter.rpc" error span.
 		st, _, _, err = postMCP(ctx, client, baseURL, sid, "", `{not-json`)
-		if err != nil || st != http.StatusOK {
+		if err != nil || st != http.StatusBadRequest {
 			cleanup()
-			t.Fatalf("MCP parse error call failed: status=%d err=%v", st, err)
+			t.Fatalf("MCP parse error call failed: want 400, got status=%d err=%v", st, err)
 		}
 
 		// Graceful shutdown flushes pending server spans and histograms cleanly (exit 0).
@@ -855,6 +857,60 @@ func TestBloodSelfTelemetryOracle(t *testing.T) {
 			if !seenMetrics[want] {
 				t.Errorf("expected metric %q in own DuckDB, got %+v", want, seenMetrics)
 			}
+		}
+	})
+
+	t.Run("loopback_https_tls13_enforces_root_verification_fail_closed", func(t *testing.T) {
+		var tlsConnAttempts atomic.Int64
+		var httpReqs atomic.Int64
+
+		tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpReqs.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		tlsSrv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				tlsConnAttempts.Add(1)
+			}
+		}
+		tlsSrv.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			MaxVersion: tls.VersionTLS13,
+		}
+		tlsSrv.StartTLS()
+		defer tlsSrv.Close()
+
+		dbPath := filepath.Join(outRoot, "tls13_loopback.duckdb")
+		removeDBFiles(dbPath)
+		cmd := exec.CommandContext(ctx, bloodBin,
+			"--db", dbPath,
+			"--listen", "127.0.0.1:0",
+			"--ddl-dir", ddlDir,
+			"--self-telemetry-endpoint", tlsSrv.URL,
+		)
+		baseURL, cleanup, err := startBloodProcess(cmd)
+		if err != nil {
+			t.Fatalf("start blood with loopback https endpoint %s: %v", tlsSrv.URL, err)
+		}
+		if err := waitForHTTP(ctx, baseURL+"/healthz", 15*time.Second); err != nil {
+			cleanup()
+			t.Fatalf("healthz under loopback https self-telemetry: %v", err)
+		}
+
+		client := &http.Client{Timeout: 10 * time.Second}
+		st, sid, _, err := postMCP(ctx, client, baseURL, "", "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+		if err != nil || st != http.StatusOK || sid == "" {
+			cleanup()
+			t.Fatalf("initialize failed under loopback https self-telemetry: status=%d sid=%q err=%v", st, sid, err)
+		}
+		// Clean shutdown triggers final flush -> Blood dials https://127.0.0.1:<port> over TLS 1.3 via tls.awslc.
+		cleanup()
+
+		if tlsConnAttempts.Load() < 1 {
+			t.Fatalf("expected Blood tls.awslc to dial loopback TLS 1.3 server %s at least once, got 0 attempts", tlsSrv.URL)
+		}
+		if httpReqs.Load() != 0 {
+			t.Fatalf("expected Blood tls.awslc to reject untrusted self-signed cert fail-closed (0 HTTP requests), got %d", httpReqs.Load())
 		}
 	})
 }

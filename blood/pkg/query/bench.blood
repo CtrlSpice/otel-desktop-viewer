@@ -1,0 +1,196 @@
+namespace query
+
+@derive(Copy, Eq, Show)
+pub struct QueryBenchStats {
+    pub iters: u64
+    pub rows_read: u64
+    pub elapsed_ns: u64
+    pub heap_allocs: u64
+    pub heap_bytes: u64
+    pub buffer_copies: u64
+    pub peak_rss_bytes: u64
+}
+
+priv fn bench_ddl_dir() -> str needs { std.sys.Fs } {
+    let p1 = "../desktopexporter/internal/store/queries/ddl"
+    let p2 = "../../../desktopexporter/internal/store/queries/ddl"
+    let e1 = std.sys.Fs.exists("${p1}/tables/_order") catch { std.sys.IoError { .. } => false }
+    if e1 { return p1 }
+    let e2 = std.sys.Fs.exists("${p2}/tables/_order") catch { std.sys.IoError { .. } => false }
+    if e2 { return p2 }
+    "desktopexporter/internal/store/queries/ddl"
+}
+
+priv fn make_bench_uuid(prefix: u64, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(prefix, 8u64, .Lower)
+    b.push_str("-0000-4000-8000-")
+    b.push_hex(n, 12u64, .Lower)
+    b.into_str_lossy()
+}
+
+priv fn seed_bench_eval_200(db_path: str, ddl: str) -> ids.EntityUuid needs { duckdb_sys.DuckDb, std.sys.Fs } fails { store.Error, duckdb_sys.DbError } {
+    let run_id = ids.EntityUuid.from_parts(0xaaaa_1000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    let s = store.Store.open(db_path, ddl)?
+    store.Store.close(move s)
+    let db = duckdb_sys.Database.open(db_path)?
+    defer duckdb_sys.Database.close(move db)
+    let conn = duckdb_sys.Connection.connect(db)?
+    defer duckdb_sys.Connection.disconnect(move conn)
+
+    let cases_sql = std.bytes.Bytes.new()
+    let results_sql = std.bytes.Bytes.new()
+    let grades_sql = std.bytes.Bytes.new()
+    cases_sql.push_byte('[')
+    results_sql.push_byte('[')
+    grades_sql.push_byte('[')
+    for i in 1u64..=200u64 {
+        let cid = make_bench_uuid(0xcccc_1000u64, i)
+        let rid = make_bench_uuid(0xdddd_1000u64, i)
+        let g1 = make_bench_uuid(0xeeee_1000u64, i * 2u64 - 1u64)
+        let g2 = make_bench_uuid(0xeeee_1000u64, i * 2u64)
+        if i > 1u64 {
+            cases_sql.push_byte(',')
+            results_sql.push_byte(',')
+            grades_sql.push_byte(',')
+        }
+        cases_sql.push_str("{'id':'${cid}'::uuid,'source_case_id':'case-${i}','ordinal':${i}::ubigint,'name':'case_${i}','input':{'q':'p'}::variant,'target':{'ok':true}::variant,'metadata':{}::variant}")
+        results_sql.push_str("{'id':'${rid}'::uuid,'case_id':'${cid}'::uuid,'source_result_id':'res-${i}','repeat_index':0::ubigint,'ordinal':${i}::ubigint,'status':'passed','error_message':'','output':{'a':'ok'}::variant,'observed_timestamp':1700000000000000000::ubigint,'start_time':1700000000000000000::ubigint,'end_time':1700000001000000000::ubigint,'duration':1000000000::ubigint,'input_tokens':100::ubigint,'output_tokens':50::ubigint,'total_tokens':150::ubigint,'cost':0.01,'cost_currency':'USD','trace_id':null::uuid,'span_id':null::ubigint,'extras':{}::variant}")
+        grades_sql.push_str("{'id':'${g1}'::uuid,'result_id':'${rid}'::uuid,'case_id':'${cid}'::uuid,'source_grade_id':'g1-${i}','name':'exact','grader':'unit','passed':true,'score':1.0,'explanation':'pass','trace_id':null::uuid,'span_id':null::ubigint,'observed_timestamp':1700000000000000000::ubigint,'extras':{}::variant},{'id':'${g2}'::uuid,'result_id':'${rid}'::uuid,'case_id':'${cid}'::uuid,'source_grade_id':'g2-${i}','name':'latency','grader':'perf','passed':true,'score':0.95,'explanation':'fast','trace_id':null::uuid,'span_id':null::ubigint,'observed_timestamp':1700000000000000000::ubigint,'extras':{}::variant}")
+    }
+    cases_sql.push_byte(']')
+    results_sql.push_byte(']')
+    grades_sql.push_byte(']')
+
+    let cases_s = cases_sql.into_str_lossy()
+    let results_s = results_sql.into_str_lossy()
+    let grades_s = grades_sql.into_str_lossy()
+    conn.exec("insert into eval_records (id, record_id, evaluation, name, source, model, observed_timestamp, duration, total_tokens, cost, cost_currency, cases, results, grades) values ('${run_id.to_uuid()}'::uuid, 'bbbb1000-0000-4000-8000-000000000001'::uuid, 'bench-suite', 'run-200', 'pytest', 'gemini', 1700000000000000000::ubigint, 5000000000::ubigint, 30000::ubigint, 2.0, 'USD', ${cases_s}, ${results_s}, ${grades_s})")?
+    run_id
+}
+
+priv fn seed_bench_service_map(db_path: str, ddl: str) needs { duckdb_sys.DuckDb, std.sys.Fs } fails { store.Error, duckdb_sys.DbError } {
+    let s = store.Store.open(db_path, ddl)?
+    store.Store.close(move s)
+    let db = duckdb_sys.Database.open(db_path)?
+    defer duckdb_sys.Database.close(move db)
+    let conn = duckdb_sys.Connection.connect(db)?
+    defer duckdb_sys.Connection.disconnect(move conn)
+
+    // Seed 10 services x 4 resources (40 resource rows) with 2,000 traces (4,000 spans) and 2,000 metric points.
+    conn.exec(
+        "insert into search_services (ref, name, namespace, name_kind, namespace_kind, name_preview, namespace_preview) select 'svc-' || i::varchar, 'service-' || i::varchar, 'prod', 'explicit', 'explicit', 'service-' || i::varchar, 'prod' from range(10) t(i)"
+    )?
+    conn.exec(
+        "insert into search_service_resources (resource_id, service_ref) select ('10000000-0000-4000-8000-' || lpad((s * 4 + r)::varchar, 12, '0'))::uuid, 'svc-' || s::varchar from range(10) ts(s), range(4) tr(r)"
+    )?
+    conn.exec(
+        "insert into spans (trace_id, trace_state, span_id, parent_span_id, flags, name, kind, start_time, end_time, resource, scope, attributes, dropped_attributes_count, dropped_events_count, dropped_links_count, status_code, status_message, service_name, events, links) select ('20000000-0000-4000-8000-' || lpad((t_idx)::varchar, 12, '0'))::uuid, '', (t_idx * 2 + 1)::ubigint, null::ubigint, 0::uinteger, 'root', 2, (1700000000000000000::ubigint + t_idx::ubigint * 1000::ubigint), (1700000000000000500::ubigint + t_idx::ubigint * 1000::ubigint), {'id': ('10000000-0000-4000-8000-' || lpad(((t_idx % 40))::varchar, 12, '0'))::uuid, 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0::uinteger, 'schema_url': ''}, {'name': 'bench', 'version': '1', 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0::uinteger, 'schema_url': ''}, '{}'::json::variant, 0::uinteger, 0::uinteger, 0::uinteger, case when t_idx % 20 = 0 then 2 else 1 end, '', 'service-' || ((t_idx % 40) // 4)::varchar, [], [] from range(2000) t(t_idx)"
+    )?
+    conn.exec(
+        "insert into spans (trace_id, trace_state, span_id, parent_span_id, flags, name, kind, start_time, end_time, resource, scope, attributes, dropped_attributes_count, dropped_events_count, dropped_links_count, status_code, status_message, service_name, events, links) select ('20000000-0000-4000-8000-' || lpad((t_idx)::varchar, 12, '0'))::uuid, '', (t_idx * 2 + 2)::ubigint, (t_idx * 2 + 1)::ubigint, 0::uinteger, 'child', 3, (1700000000000000100::ubigint + t_idx::ubigint * 1000::ubigint), (1700000000000000400::ubigint + t_idx::ubigint * 1000::ubigint), {'id': ('10000000-0000-4000-8000-' || lpad((((t_idx + 4) % 40))::varchar, 12, '0'))::uuid, 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0::uinteger, 'schema_url': ''}, {'name': 'bench', 'version': '1', 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0::uinteger, 'schema_url': ''}, '{}'::json::variant, 0::uinteger, 0::uinteger, 0::uinteger, 1, '', 'service-' || (((t_idx + 4) % 40) // 4)::varchar, [], [] from range(2000) t(t_idx)"
+    )?
+    conn.exec(
+        "insert into metric_points (id, record_id, point_ordinal, metric_id, resource_id, series_id, timestamp, start_time, flags, double_value, int_value, value_type, attributes, attribute_key, exemplar_count) select ('30000000-0000-4000-8000-' || lpad(m_idx::varchar, 12, '0'))::uuid, '40000000-0000-4000-8000-000000000001'::uuid, m_idx::uinteger, ('50000000-0000-4000-8000-' || lpad((m_idx % 200)::varchar, 12, '0'))::uuid, ('10000000-0000-4000-8000-' || lpad((m_idx % 40)::varchar, 12, '0'))::uuid, ('60000000-0000-4000-8000-' || lpad((m_idx % 200)::varchar, 12, '0'))::uuid, (1700000000000000000::ubigint + m_idx::ubigint * 1000::ubigint), 1700000000000000000::ubigint, 0::uinteger, 1.0, null::bigint, 'Double', '{}'::json::variant, '', 1::uinteger from range(2000) m(m_idx)"
+    )?
+}
+
+pub fn run_bench_get_eval_200(
+    warmup: u64
+    iters: u64
+) -> QueryBenchStats needs { duckdb_sys.DuckDb, metrics_math.TimeZone, std.sys.Env, std.sys.Fs } fails { Error } {
+    let tmp = std.r#test.TempDir.with_prefix("query-bench-eval-") catch { e => fail Error.storage("tmp: ${e}") }
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let db_path = "${tmp.path()}/eval200.duckdb"
+    let ddl = bench_ddl_dir()
+    let run_id = seed_bench_eval_200(db_path, ddl) catch {
+        store.Error { message, .. } => fail Error.storage("seed store: ${message}")
+        duckdb_sys.DbError { message, .. } => fail Error.storage("seed db: ${message}")
+    }
+    let coord = session.Coordinator.open_pinned(db_path, ddl) catch { e => fail Error.storage("open: ${e}") }
+    let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    let eng_ref = std.sync.Shared.share(shared)
+    let stats_res: Result<QueryBenchStats, Error> = provide { Engine.Live(eng_ref) } {
+        try {
+            for _ in 0u64..warmup {
+                let _ = Engine.get_eval(GetEvalRequest { run_ids: [run_id], limit: 200u64 })?
+            }
+            let a0 = std.perf.heap_allocs()
+            let b0 = std.perf.heap_bytes()
+            let c0 = std.perf.buffer_copies()
+            let t0 = std.perf.now_ns()
+            let rows: u64 = 0u64
+            for _ in 0u64..iters {
+                let detail = Engine.get_eval(GetEvalRequest { run_ids: [run_id], limit: 200u64 })?
+                for i in 0u64..detail.items.len() {
+                    rows += 1u64 + detail.items[i].grades.len()
+                }
+            }
+            QueryBenchStats {
+                iters: iters
+                rows_read: rows
+                elapsed_ns: std.perf.now_ns() - t0
+                heap_allocs: std.perf.heap_allocs() - a0
+                heap_bytes: std.perf.heap_bytes() - b0
+                buffer_copies: std.perf.buffer_copies() - c0
+                peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0u64
+            }
+        }
+    }
+    std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
+    std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+    session.Coordinator.close(move coord)
+    match stats_res {
+        .Ok(st) => st
+        .Err(e) => fail e
+    }
+}
+
+pub fn run_bench_service_map(
+    warmup: u64
+    iters: u64
+) -> QueryBenchStats needs { duckdb_sys.DuckDb, metrics_math.TimeZone, std.sys.Env, std.sys.Fs } fails { Error } {
+    let tmp = std.r#test.TempDir.with_prefix("query-bench-smap-") catch { e => fail Error.storage("tmp: ${e}") }
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let db_path = "${tmp.path()}/smap.duckdb"
+    let ddl = bench_ddl_dir()
+    seed_bench_service_map(db_path, ddl) catch {
+        store.Error { message, .. } => fail Error.storage("seed store: ${message}")
+        duckdb_sys.DbError { message, .. } => fail Error.storage("seed db: ${message}")
+    }
+    let coord = session.Coordinator.open_pinned(db_path, ddl) catch { e => fail Error.storage("open: ${e}") }
+    let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    let eng_ref = std.sync.Shared.share(shared)
+    let stats_res: Result<QueryBenchStats, Error> = provide { Engine.Live(eng_ref) } {
+        try {
+            for _ in 0u64..warmup {
+                let _ = Engine.service_map(ServiceMapQuery {})?
+            }
+            let a0 = std.perf.heap_allocs()
+            let b0 = std.perf.heap_bytes()
+            let c0 = std.perf.buffer_copies()
+            let t0 = std.perf.now_ns()
+            let rows: u64 = 0u64
+            for _ in 0u64..iters {
+                let sm = Engine.service_map(ServiceMapQuery {})?
+                rows += sm.services.len() + sm.edges.len()
+            }
+            QueryBenchStats {
+                iters: iters
+                rows_read: rows
+                elapsed_ns: std.perf.now_ns() - t0
+                heap_allocs: std.perf.heap_allocs() - a0
+                heap_bytes: std.perf.heap_bytes() - b0
+                buffer_copies: std.perf.buffer_copies() - c0
+                peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0u64
+            }
+        }
+    }
+    std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
+    std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+    session.Coordinator.close(move coord)
+    match stats_res {
+        .Ok(st) => st
+        .Err(e) => fail e
+    }
+}

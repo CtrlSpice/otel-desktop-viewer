@@ -1,0 +1,441 @@
+namespace cli_views
+
+// Pure caps:[] eval run/case/step view types and JSON encoders.
+
+@derive(Eq, Show)
+pub struct EvalGradeView {
+    pub run_id: str
+    pub result_id: Option<str>
+    pub case_id: Option<str>
+    pub name: str
+    pub grader: str
+    pub passed: Option<bool>
+    pub score: Option<f64>
+    pub explanation: str
+}
+
+@derive(Eq, Show)
+pub struct EvalRunSummaryView {
+    pub id: str
+    pub evaluation: str
+    pub name: str
+    pub model: str
+    pub agent: str
+    pub source: str
+    pub case_count: u64
+    pub result_count: u64
+    pub passed_count: u64
+    pub failed_count: u64
+    pub error_count: u64
+    pub pass_rate: Option<f64>
+    pub pass_at_1: Option<f64>
+    pub pass_pow_k: Option<f64>
+    pub pass_at_k: Option<f64>
+    pub repeat_scope: str
+    pub primary_metric_name: str
+    pub primary_metric_mean: Option<f64>
+    pub total_tokens: Option<u64>
+    pub total_cost: Option<f64>
+    pub cost_currency: str
+    pub duration_ns: Option<u64>
+    pub tagged_case_count: u64
+    pub local_tags: Vec<str>
+    pub local_note: str
+    pub summary_grades: Vec<EvalGradeView>
+}
+
+@derive(Eq, Show)
+pub struct EvalCaseRowView {
+    pub id: str
+    pub source_case_id: str
+    pub compare_key: str
+    pub ordinal: u64
+    pub name: str
+    pub has_error: bool
+    pub tool_call_count: u64
+    pub has_tool_error: bool
+    pub local_tags: Vec<str>
+    pub local_note: str
+    pub input_preview: str
+    pub input: OtelValue
+    pub target: OtelValue
+    pub metadata: OtelValue
+}
+
+@derive(Eq, Show)
+pub struct EvalResultRowView {
+    pub run_id: str
+    pub id: str
+    pub case_id: str
+    pub repeat_index: u64
+    pub status: str
+    pub has_error: bool
+    pub error_message: str
+    pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64>
+    pub output_tokens: Option<u64>
+    pub total_tokens: Option<u64>
+    pub cost: Option<f64>
+    pub cost_currency: str
+    pub trace_id: Option<str>
+    pub span_id: Option<str>
+    pub step_count: u64
+    pub output: OtelValue
+}
+
+@derive(Eq, Show)
+pub struct EvalStepRowView {
+    pub id: str
+    pub run_id: str
+    pub case_id: str
+    pub result_id: str
+    pub source_step_id: str
+    pub ordinal: u64
+    pub parent_step_id: Option<str>
+    pub kind: str
+    pub name: str
+    pub status: str
+    pub has_error: bool
+    pub error_message: str
+    pub trace_id: Option<str>
+    pub span_id: Option<str>
+    pub observed_timestamp_ns: Option<u64>
+    pub start_time_ns: Option<u64>
+    pub end_time_ns: Option<u64>
+    pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64>
+    pub output_tokens: Option<u64>
+    pub cache_tokens: Option<u64>
+    pub reasoning_tokens: Option<u64>
+    pub total_tokens: Option<u64>
+    pub cost: Option<f64>
+    pub cost_currency: str
+    pub input: OtelValue
+    pub output: OtelValue
+    pub extras: OtelValue
+}
+
+@derive(Eq, Show)
+pub struct EvalRunViewData {
+    pub run: EvalRunSummaryView
+    pub comparable_run_ids: Vec<str>
+    pub cases: Vec<EvalCaseRowView>
+    pub results: Vec<EvalResultRowView>
+    pub grades: Vec<EvalGradeView>
+    pub steps: Vec<EvalStepRowView>
+}
+
+@derive(Eq, Show)
+pub struct EvalCaseRunMatchView {
+    pub run_id: str
+    pub evaluation: str
+    pub name: str
+    pub model: str
+    pub case_found: bool
+    pub has_error: bool
+    pub tool_call_count: u64
+    pub has_tool_error: bool
+    pub duration_ns: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct EvalCaseViewData {
+    pub case_row: EvalCaseRowView
+    pub runs: Vec<EvalCaseRunMatchView>
+    pub results: Vec<EvalResultRowView>
+    pub grades: Vec<EvalGradeView>
+    pub steps: Vec<EvalStepRowView>
+}
+
+@derive(Eq, Show)
+pub struct EvalStepSummaryView {
+    pub run_id: str
+    pub run_name: str
+    pub model: str
+    pub case_id: str
+    pub result_id: str
+    pub step_id: str
+    pub ordinal: u64
+    pub kind: str
+    pub name: str
+    pub status: str
+    pub duration_ns: Option<u64>
+}
+
+@derive(Eq, Show)
+pub enum EvalStepView {
+    NotFound { step_id: str, run_id: Option<str> }
+    Ambiguous { step_id: str, match_count: u64, summaries: Vec<EvalStepSummaryView>, truncated: bool }
+    Found { step: EvalStepRowView }
+}
+
+priv fn push_str_array_json(mut b: std.bytes.Bytes, xs: [str]) {
+    b.push_byte('[')
+    for i in 0u64..xs.len {
+        if i > 0u64 { b.push_byte(',') }
+        std.json.push_str(mut b, xs[i])
+    }
+    b.push_byte(']')
+}
+
+priv fn format_str_list_cell(xs: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    push_str_array_json(mut b, xs)
+    b.into_str_lossy()
+}
+
+priv fn opt_u64_str(v: Option<u64>) -> str {
+    match v { .Some(n) => "${n}", .None => "NULL" }
+}
+
+priv fn opt_bool_str(v: Option<bool>) -> str {
+    match v { .Some(f) => if f { "true" } else { "false" }, .None => "NULL" }
+}
+
+priv fn push_eval_grade_json(mut b: std.bytes.Bytes, g: EvalGradeView) {
+    b.push_str("{\"runID\":")
+    std.json.push_str(mut b, g.run_id)
+    b.push_str(",\"resultID\":")
+    push_json_opt_str(mut b, g.result_id)
+    b.push_str(",\"caseID\":")
+    push_json_opt_str(mut b, g.case_id)
+    b.push_str(",\"name\":")
+    std.json.push_str(mut b, g.name)
+    b.push_str(",\"grader\":")
+    std.json.push_str(mut b, g.grader)
+    b.push_str(",\"passed\":")
+    push_json_opt_bool(mut b, g.passed)
+    b.push_str(",\"score\":")
+    push_json_opt_f64(mut b, g.score)
+    b.push_str(",\"explanation\":")
+    std.json.push_str(mut b, g.explanation)
+    b.push_byte('}')
+}
+
+priv fn push_eval_run_summary_json(mut b: std.bytes.Bytes, r: EvalRunSummaryView) {
+    b.push_str("{\"id\":")
+    std.json.push_str(mut b, r.id)
+    b.push_str(",\"evaluation\":")
+    std.json.push_str(mut b, r.evaluation)
+    b.push_str(",\"name\":")
+    std.json.push_str(mut b, r.name)
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, r.model)
+    b.push_str(",\"agent\":")
+    std.json.push_str(mut b, r.agent)
+    b.push_str(",\"source\":")
+    std.json.push_str(mut b, r.source)
+    b.push_str(",\"caseCount\":")
+    b.push_u64(r.case_count)
+    b.push_str(",\"resultCount\":")
+    b.push_u64(r.result_count)
+    b.push_str(",\"passedCount\":")
+    b.push_u64(r.passed_count)
+    b.push_str(",\"failedCount\":")
+    b.push_u64(r.failed_count)
+    b.push_str(",\"errorCount\":")
+    b.push_u64(r.error_count)
+    b.push_str(",\"passRate\":")
+    push_json_opt_f64(mut b, r.pass_rate)
+    b.push_str(",\"passAt1\":")
+    push_json_opt_f64(mut b, r.pass_at_1)
+    b.push_str(",\"passPowK\":")
+    push_json_opt_f64(mut b, r.pass_pow_k)
+    b.push_str(",\"passAtK\":")
+    push_json_opt_f64(mut b, r.pass_at_k)
+    b.push_str(",\"repeatScope\":")
+    std.json.push_str(mut b, r.repeat_scope)
+    b.push_str(",\"primaryMetricName\":")
+    std.json.push_str(mut b, r.primary_metric_name)
+    b.push_str(",\"primaryMetricMean\":")
+    push_json_opt_f64(mut b, r.primary_metric_mean)
+    b.push_str(",\"totalTokens\":")
+    push_json_opt_u64_num(mut b, r.total_tokens)
+    b.push_str(",\"totalCost\":")
+    push_json_opt_f64(mut b, r.total_cost)
+    b.push_str(",\"costCurrency\":")
+    std.json.push_str(mut b, r.cost_currency)
+    b.push_str(",\"duration\":")
+    push_json_opt_u64_str(mut b, r.duration_ns)
+    b.push_str(",\"taggedCaseCount\":")
+    b.push_u64(r.tagged_case_count)
+    b.push_str(",\"localTags\":")
+    push_str_array_json(mut b, r.local_tags.view_of())
+    b.push_str(",\"localNote\":")
+    std.json.push_str(mut b, r.local_note)
+    b.push_str(",\"summaryGrades\":[")
+    for i in 0u64..r.summary_grades.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_eval_grade_json(mut b, r.summary_grades[i])
+    }
+    b.push_str("]}")
+}
+
+priv fn push_eval_result_json(mut b: std.bytes.Bytes, r: EvalResultRowView) {
+    b.push_str("{\"runID\":")
+    std.json.push_str(mut b, r.run_id)
+    b.push_str(",\"id\":")
+    std.json.push_str(mut b, r.id)
+    b.push_str(",\"caseID\":")
+    std.json.push_str(mut b, r.case_id)
+    b.push_str(",\"repeatIndex\":")
+    b.push_u64(r.repeat_index)
+    b.push_str(",\"status\":")
+    std.json.push_str(mut b, r.status)
+    b.push_str(",\"hasError\":")
+    b.push_str(if r.has_error { "true" } else { "false" })
+    b.push_str(",\"errorMessage\":")
+    std.json.push_str(mut b, r.error_message)
+    b.push_str(",\"duration\":")
+    push_json_opt_u64_str(mut b, r.duration_ns)
+    b.push_str(",\"inputTokens\":")
+    push_json_opt_u64_num(mut b, r.input_tokens)
+    b.push_str(",\"outputTokens\":")
+    push_json_opt_u64_num(mut b, r.output_tokens)
+    b.push_str(",\"totalTokens\":")
+    push_json_opt_u64_num(mut b, r.total_tokens)
+    b.push_str(",\"cost\":")
+    push_json_opt_f64(mut b, r.cost)
+    b.push_str(",\"costCurrency\":")
+    std.json.push_str(mut b, r.cost_currency)
+    b.push_str(",\"traceId\":")
+    push_json_opt_str(mut b, r.trace_id)
+    b.push_str(",\"spanId\":")
+    push_json_opt_str(mut b, r.span_id)
+    b.push_str(",\"stepCount\":")
+    b.push_u64(r.step_count)
+    b.push_str(",\"output\":")
+    push_tagged_value_json(mut b, r.output)
+    b.push_byte('}')
+}
+
+priv fn push_eval_step_json(mut b: std.bytes.Bytes, st: EvalStepRowView) {
+    b.push_str("{\"id\":")
+    std.json.push_str(mut b, st.id)
+    b.push_str(",\"runID\":")
+    std.json.push_str(mut b, st.run_id)
+    b.push_str(",\"caseID\":")
+    std.json.push_str(mut b, st.case_id)
+    b.push_str(",\"resultID\":")
+    std.json.push_str(mut b, st.result_id)
+    b.push_str(",\"sourceStepID\":")
+    std.json.push_str(mut b, st.source_step_id)
+    b.push_str(",\"ordinal\":")
+    b.push_u64(st.ordinal)
+    b.push_str(",\"parentStepID\":")
+    push_json_opt_str(mut b, st.parent_step_id)
+    b.push_str(",\"kind\":")
+    std.json.push_str(mut b, st.kind)
+    b.push_str(",\"name\":")
+    std.json.push_str(mut b, st.name)
+    b.push_str(",\"status\":")
+    std.json.push_str(mut b, st.status)
+    b.push_str(",\"hasError\":")
+    b.push_str(if st.has_error { "true" } else { "false" })
+    b.push_str(",\"errorMessage\":")
+    std.json.push_str(mut b, st.error_message)
+    b.push_str(",\"traceId\":")
+    push_json_opt_str(mut b, st.trace_id)
+    b.push_str(",\"spanId\":")
+    push_json_opt_str(mut b, st.span_id)
+    b.push_str(",\"observedTimestamp\":")
+    push_json_opt_u64_str(mut b, st.observed_timestamp_ns)
+    b.push_str(",\"startTime\":")
+    push_json_opt_u64_str(mut b, st.start_time_ns)
+    b.push_str(",\"endTime\":")
+    push_json_opt_u64_str(mut b, st.end_time_ns)
+    b.push_str(",\"duration\":")
+    push_json_opt_u64_str(mut b, st.duration_ns)
+    b.push_str(",\"inputTokens\":")
+    push_json_opt_u64_num(mut b, st.input_tokens)
+    b.push_str(",\"outputTokens\":")
+    push_json_opt_u64_num(mut b, st.output_tokens)
+    b.push_str(",\"cacheTokens\":")
+    push_json_opt_u64_num(mut b, st.cache_tokens)
+    b.push_str(",\"reasoningTokens\":")
+    push_json_opt_u64_num(mut b, st.reasoning_tokens)
+    b.push_str(",\"totalTokens\":")
+    push_json_opt_u64_num(mut b, st.total_tokens)
+    b.push_str(",\"cost\":")
+    push_json_opt_f64(mut b, st.cost)
+    b.push_str(",\"costCurrency\":")
+    std.json.push_str(mut b, st.cost_currency)
+    b.push_str(",\"input\":")
+    push_tagged_value_json(mut b, st.input)
+    b.push_str(",\"output\":")
+    push_tagged_value_json(mut b, st.output)
+    b.push_str(",\"extras\":")
+    push_tagged_value_json(mut b, st.extras)
+    b.push_byte('}')
+}
+
+priv fn push_eval_run_view_json(mut b: std.bytes.Bytes, v: EvalRunViewData) {
+    b.push_str("{\"run\":")
+    push_eval_run_summary_json(mut b, v.run)
+    b.push_str(",\"comparableRunIDs\":")
+    push_str_array_json(mut b, v.comparable_run_ids.view_of())
+    b.push_str(",\"cases\":[")
+    for i in 0u64..v.cases.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let c = v.cases[i]
+        b.push_str("{\"id\":")
+        std.json.push_str(mut b, c.id)
+        b.push_str(",\"sourceCaseID\":")
+        std.json.push_str(mut b, c.source_case_id)
+        b.push_str(",\"compareKey\":")
+        std.json.push_str(mut b, c.compare_key)
+        b.push_str(",\"ordinal\":")
+        b.push_u64(c.ordinal)
+        b.push_str(",\"name\":")
+        std.json.push_str(mut b, c.name)
+        b.push_str(",\"hasError\":")
+        b.push_str(if c.has_error { "true" } else { "false" })
+        b.push_str(",\"toolCallCount\":")
+        b.push_u64(c.tool_call_count)
+        b.push_str(",\"hasToolError\":")
+        b.push_str(if c.has_tool_error { "true" } else { "false" })
+        b.push_str(",\"localTags\":")
+        push_str_array_json(mut b, c.local_tags.view_of())
+        b.push_str(",\"localNote\":")
+        std.json.push_str(mut b, c.local_note)
+        b.push_str(",\"inputPreview\":")
+        std.json.push_str(mut b, c.input_preview)
+        b.push_byte('}')
+    }
+    b.push_str("],\"results\":[")
+    for i in 0u64..v.results.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_eval_result_json(mut b, v.results[i])
+    }
+    b.push_str("],\"grades\":[")
+    for i in 0u64..v.grades.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_eval_grade_json(mut b, v.grades[i])
+    }
+    b.push_str("],\"steps\":[")
+    for i in 0u64..v.steps.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_eval_step_json(mut b, v.steps[i])
+    }
+    b.push_str("]}")
+}
+
+pub fn format_eval_views_json(views: [EvalRunViewData]) -> str {
+    let est: u64 = 128u64
+    for i in 0u64..views.len {
+        let v = views[i]
+        est += 1024u64 + v.cases.len() * 288u64 + v.results.len() * 448u64 + v.grades.len() * 256u64 + v.steps.len() * 320u64
+    }
+    let b = std.bytes.Bytes.with_capacity(est)
+    if views.len == 1u64 {
+        push_eval_run_view_json(mut b, views[0u64])
+    } else {
+        b.push_byte('[')
+        for i in 0u64..views.len {
+            if i > 0u64 { b.push_byte(',') }
+            push_eval_run_view_json(mut b, views[i])
+        }
+        b.push_byte(']')
+    }
+    b.into_str_lossy()
+}

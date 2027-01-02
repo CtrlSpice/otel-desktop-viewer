@@ -1,0 +1,518 @@
+namespace duckdb_sys
+
+// ============================================================================
+// UDF 4: otel_native_object_field (matches sqlfunctions/variant.go)
+// ============================================================================
+
+pub fn variant_object_field(meta: [u8], val: [u8], key: [u8]) -> Result<Vec<u8>, str> {
+    let vm: VariantMeta = match parse_variant_meta(meta) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let obj: ObjectLayout = match parse_object_layout(val, 0u64) {
+        .Ok(o) => o
+        .Err(_) => return .Err("native field access requires an object")
+    }
+    // Scan fields for exact key match (last matching entry wins if duplicates exist, or exact match).
+    let found_idx: Option<u64> = .None
+    for i in 0..obj.num_elements {
+        let id: u64 = match read_le_uint(val, obj.id_start + i * obj.id_size, obj.id_size) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let kslice: [u8] = match meta_key_slice(meta, vm, id) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        if bytes_eq(kslice, key) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fidx) = found_idx else {
+        return .Err("variant: object field not found")
+    }
+    let off: u64 = match read_le_uint(val, obj.offset_start + fidx * obj.offset_size, obj.offset_size) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let child_start: u64 = obj.data_start + off
+    let child_len: u64 = match variant_value_byte_len(val, child_start) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(meta.len + child_len)
+    out.push_bytes(meta)
+    out.push_bytes(val[child_start..(child_start + child_len)])
+    .Ok(move out)
+}
+
+// ============================================================================
+// UDF 5: otel_home_value_text (matches sqlfunctions/variant_home_text.go)
+// ============================================================================
+
+priv fn push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("  ")
+    }
+}
+
+priv fn push_home_value_text(
+    meta: [u8]
+    vm: VariantMeta
+    val: [u8]
+    pos: u64
+    depth: u64
+    top: bool
+    mut out: str
+) -> Result<(), str> {
+    if depth > VAR_MAX_DEPTH {
+        return .Err("variant: maximum nesting depth exceeded")
+    }
+    if pos >= val.len {
+        return .Err("variant: empty value")
+    }
+    let header: u8 = val[pos]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    if basic == VAR_BASIC_SHORT_STR {
+        let slen: u64 = vh.to_u64()
+        if 1u64 + slen > val.len - pos {
+            return .Err("variant: truncated short string")
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 1u64)..(pos + 1u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+        }
+        if top { out.push(s) } else { push_js_copy_quote(mut out, s) }
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_ARRAY {
+        let arr: ArrayLayout = match parse_array_layout(val, pos) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        if arr.num_elements == 0u64 {
+            out.push("[]")
+            return .Ok(())
+        }
+        out.push("[\n")
+        for i in 0..arr.num_elements {
+            if i > 0u64 {
+                out.push(",\n")
+            }
+            push_indent(mut out, depth + 1u64)
+            let off: u64 = match read_le_uint(val, arr.offset_start + i * arr.offset_size, arr.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match push_home_value_text(meta, vm, val, arr.data_start + off, depth + 1u64, false, mut out) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        out.push("\n")
+        push_indent(mut out, depth)
+        out.push("]")
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_OBJECT {
+        let obj: ObjectLayout = match parse_object_layout(val, pos) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        if obj.num_elements == 0u64 {
+            out.push("{}")
+            return .Ok(())
+        }
+        out.push("{\n")
+        for i in 0..obj.num_elements {
+            if i > 0u64 {
+                out.push(",\n")
+            }
+            push_indent(mut out, depth + 1u64)
+            let id: u64 = match read_le_uint(val, obj.id_start + i * obj.id_size, obj.id_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let key: str = match meta_key_str(meta, vm, id) {
+                .Ok(k) => k
+                .Err(e) => return .Err(e)
+            }
+            let off: u64 = match read_le_uint(val, obj.offset_start + i * obj.offset_size, obj.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            push_js_copy_quote(mut out, key)
+            out.push(": ")
+            match push_home_value_text(meta, vm, val, obj.data_start + off, depth + 1u64, false, mut out) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        out.push("\n")
+        push_indent(mut out, depth)
+        out.push("}")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_NULL {
+        out.push("null")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_TRUE {
+        out.push("true")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_FALSE {
+        out.push("false")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT8 {
+        let n: i64 = match read_le_i8(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT16 {
+        let n: i64 = match read_le_i16(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT32 {
+        let n: i64 = match read_le_i32(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT64 {
+        let n: i64 = match read_le_i64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        std.text.push_i64(mut out, n)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_DOUBLE {
+        let d: f64 = match read_le_f64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        push_es6_float(mut out, d, true)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_BINARY {
+        let blen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + blen > val.len - pos {
+            return .Err("variant: truncated binary")
+        }
+        let b64: str = ""
+        if blen > 0u64 {
+            let bs: [u8] = val[(pos + 5u64)..(pos + 5u64 + blen)]
+            std.enc.push_base64(mut b64, bs, bs.len, std.enc.Base64.Standard)
+        }
+        if top { out.push(b64) } else { push_js_copy_quote(mut out, b64) }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_STRING {
+        let slen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + slen > val.len - pos {
+            return .Err("variant: truncated string")
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 5u64)..(pos + 5u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+        }
+        if top { out.push(s) } else { push_js_copy_quote(mut out, s) }
+        return .Ok(())
+    }
+    .Err("unsupported Home value type")
+}
+
+pub fn variant_home_value_text(meta: [u8], val: [u8]) -> Result<str, str> {
+    let vm: VariantMeta = match parse_variant_meta(meta) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let out: str = ""
+    match push_home_value_text(meta, vm, val, 0u64, 0u64, true, mut out) {
+        .Ok(_) => .Ok(move out)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ============================================================================
+// UDF 6: otel_metric_sort_info (matches sqlfunctions/metric_sort_values.go)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct MetricSortInfo {
+    pub label: str
+    pub signature: str
+    pub kind: str
+    pub numeric_key: Option<Vec<u8>>
+}
+
+priv fn bit_len_u64(v: u64) -> u64 {
+    if v == 0u64 {
+        return 0u64
+    }
+    64u64 - std.u64.leading_zeros(v)
+}
+
+priv fn encode_numeric_sort_key(negative: bool, exponent: i64, significand: u64) -> Vec<u8> {
+    let key: Vec<u8> = Vec.filled<u8>(11u64, 0u8)
+    let exp_biased: u64 = (exponent + 1074i64).to_u64()
+    key.items.set(0, 3u8)
+    key.items.set(1, ((exp_biased >> 8u64) & 0xFFu64).to_u8())
+    key.items.set(2, (exp_biased & 0xFFu64).to_u8())
+    key.items.set(3, ((significand >> 56u64) & 0xFFu64).to_u8())
+    key.items.set(4, ((significand >> 48u64) & 0xFFu64).to_u8())
+    key.items.set(5, ((significand >> 40u64) & 0xFFu64).to_u8())
+    key.items.set(6, ((significand >> 32u64) & 0xFFu64).to_u8())
+    key.items.set(7, ((significand >> 24u64) & 0xFFu64).to_u8())
+    key.items.set(8, ((significand >> 16u64) & 0xFFu64).to_u8())
+    key.items.set(9, ((significand >> 8u64) & 0xFFu64).to_u8())
+    key.items.set(10, (significand & 0xFFu64).to_u8())
+    if negative {
+        key.items.set(0, 1u8)
+        for i in 1..11u64 {
+            key.items.set(i, key.items.get(i) ^ 0xFFu8)
+        }
+    }
+    key
+}
+
+pub fn metric_numeric_sort_key_i64(v: i64) -> Vec<u8> {
+    if v == 0i64 {
+        return [2u8]
+    }
+    let negative: bool = v < 0i64
+    let magnitude: u64 = if negative {
+        (0i64 - (v + 1i64)).to_u64() + 1u64
+    } else {
+        v.to_u64()
+    }
+    let exponent: i64 = bit_len_u64(magnitude).to_i64() - 1i64
+    let shift: u64 = (63i64 - exponent).to_u64()
+    let significand: u64 = magnitude << shift
+    encode_numeric_sort_key(negative, exponent, significand)
+}
+
+pub fn metric_numeric_sort_key_f64(v: f64) -> Vec<u8> {
+    let raw: u64 = std.f64.to_bits(v)
+    if is_nan_bits(raw) {
+        return [5u8]
+    }
+    if raw == NEG_INF_BITS {
+        return [0u8]
+    }
+    if raw == POS_INF_BITS {
+        return [4u8]
+    }
+    if (raw & ABS_BITS_MASK) == 0u64 {
+        return [2u8]
+    }
+    let negative: bool = (raw >> 63u64) != 0u64
+    let fraction: u64 = raw & ((1u64 << 52u64) - 1u64)
+    let encoded_exp: u64 = (raw >> 52u64) & 0x7FFu64
+    if encoded_exp == 0u64 {
+        let blen: u64 = bit_len_u64(fraction)
+        let exponent: i64 = blen.to_i64() - 1i64 - 1074i64
+        let significand: u64 = fraction << (64u64 - blen)
+        encode_numeric_sort_key(negative, exponent, significand)
+    } else {
+        let exponent: i64 = encoded_exp.to_i64() - 1023i64
+        let significand: u64 = (fraction | (1u64 << 52u64)) << 11u64
+        encode_numeric_sort_key(negative, exponent, significand)
+    }
+}
+
+priv struct MetricLabelParts {
+    label: str
+    signature: str
+    kind: str
+}
+
+priv fn compute_metric_label_parts(
+    meta: [u8]
+    vm: VariantMeta
+    val: [u8]
+    pos: u64
+    depth: u64
+) -> Result<MetricLabelParts, str> {
+    if depth > VAR_MAX_DEPTH {
+        return .Err("variant: maximum nesting depth exceeded")
+    }
+    if pos >= val.len {
+        return .Err("variant: empty value")
+    }
+    let header: u8 = val[pos]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    let kind: str = ""
+    let label: str = ""
+    let payload: str = ""
+
+    if basic == VAR_BASIC_SHORT_STR {
+        let slen: u64 = vh.to_u64()
+        if 1u64 + slen > val.len - pos {
+            return .Err("variant: truncated short string")
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 1u64)..(pos + 1u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+        }
+        kind = "string"
+        label = move s
+        push_js_copy_quote(mut payload, label)
+    } else if basic == VAR_BASIC_ARRAY {
+        let arr: ArrayLayout = match parse_array_layout(val, pos) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        kind = "array"
+        label.push("[")
+        payload.push("[")
+        for i in 0..arr.num_elements {
+            if i > 0u64 {
+                label.push(", ")
+                payload.push(",")
+            }
+            let off: u64 = match read_le_uint(val, arr.offset_start + i * arr.offset_size, arr.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let child: MetricLabelParts = match compute_metric_label_parts(meta, vm, val, arr.data_start + off, depth + 1u64) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            label.push(child.label)
+            push_js_copy_quote(mut payload, child.signature)
+        }
+        label.push("]")
+        payload.push("]")
+    } else if basic == VAR_BASIC_OBJECT {
+        let obj: ObjectLayout = match parse_object_layout(val, pos) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        let entries: Vec<ObjEntry> = match sorted_object_entries(meta, vm, val, obj) {
+            .Ok(es) => es
+            .Err(e) => return .Err(e)
+        }
+        kind = "map"
+        label.push("{")
+        payload.push("[")
+        for i in 0..entries.len() {
+            if i > 0u64 {
+                label.push(", ")
+                payload.push(",")
+            }
+            let e: ObjEntry = entries.items.get(i).clone()
+            let child: MetricLabelParts = match compute_metric_label_parts(meta, vm, val, e.val_pos, depth + 1u64) {
+                .Ok(c) => c
+                .Err(e2) => return .Err(e2)
+            }
+            label.push(e.key)
+            label.push(": ")
+            label.push(child.label)
+            payload.push("[")
+            push_js_copy_quote(mut payload, e.key)
+            payload.push(",")
+            push_js_copy_quote(mut payload, child.signature)
+            payload.push("]")
+        }
+        label.push("}")
+        payload.push("]")
+    } else if vh == VAR_PRIM_NULL {
+        kind = "empty"
+        label = "null"
+        payload = "null"
+    } else if vh == VAR_PRIM_TRUE {
+        kind = "bool"
+        label = "true"
+        payload = "true"
+    } else if vh == VAR_PRIM_FALSE {
+        kind = "bool"
+        label = "false"
+        payload = "false"
+    } else if vh == VAR_PRIM_INT8 || vh == VAR_PRIM_INT16 || vh == VAR_PRIM_INT32 || vh == VAR_PRIM_INT64 {
+        let n: i64 = if vh == VAR_PRIM_INT8 {
+            match read_le_i8(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT16 {
+            match read_le_i16(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT32 {
+            match read_le_i32(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            match read_le_i64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        kind = "int64"
+        std.text.push_i64(mut label, n)
+        push_js_copy_quote(mut payload, label)
+    } else if vh == VAR_PRIM_DOUBLE {
+        let d: f64 = match read_le_f64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        kind = "double"
+        push_es6_float(mut label, d, false)
+        push_js_copy_quote(mut payload, label)
+    } else if vh == VAR_PRIM_BINARY {
+        let blen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + blen > val.len - pos {
+            return .Err("variant: truncated binary")
+        }
+        kind = "bytes"
+        if blen > 0u64 {
+            let bs: [u8] = val[(pos + 5u64)..(pos + 5u64 + blen)]
+            std.enc.push_base64(mut label, bs, bs.len, std.enc.Base64.Standard)
+        }
+        push_js_copy_quote(mut payload, label)
+    } else if vh == VAR_PRIM_STRING {
+        let slen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + slen > val.len - pos {
+            return .Err("variant: truncated string")
+        }
+        let s = std.text.from_utf8_slice(val[(pos + 5u64)..(pos + 5u64 + slen)]) catch {
+            std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+        }
+        kind = "string"
+        label = move s
+        push_js_copy_quote(mut payload, label)
+    } else {
+        return .Err("non-OTel metric label type")
+    }
+
+    let sig: str = "["
+    push_js_copy_quote(mut sig, kind)
+    sig.push(",")
+    sig.push(payload)
+    sig.push("]")
+    .Ok(MetricLabelParts { label: move label, signature: move sig, kind: move kind })
+}
+
+pub fn variant_metric_sort_info(meta: [u8], val: [u8]) -> Result<MetricSortInfo, str> {
+    let vm: VariantMeta = match parse_variant_meta(meta) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let parts: MetricLabelParts = match compute_metric_label_parts(meta, vm, val, 0u64, 0u64) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let header: u8 = val[0]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    let numeric_key: Option<Vec<u8>> = if basic == VAR_BASIC_PRIMITIVE {
+        if vh == VAR_PRIM_INT8 {
+            match read_le_i8(val, 1u64) { .Ok(v) => .Some(metric_numeric_sort_key_i64(v)), .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT16 {
+            match read_le_i16(val, 1u64) { .Ok(v) => .Some(metric_numeric_sort_key_i64(v)), .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT32 {
+            match read_le_i32(val, 1u64) { .Ok(v) => .Some(metric_numeric_sort_key_i64(v)), .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT64 {
+            match read_le_i64(val, 1u64) { .Ok(v) => .Some(metric_numeric_sort_key_i64(v)), .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_DOUBLE {
+            match read_le_f64(val, 1u64) { .Ok(v) => .Some(metric_numeric_sort_key_f64(v)), .Err(e) => return .Err(e) }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let wrapped_sig: str = "["
+    push_js_copy_quote(mut wrapped_sig, parts.signature)
+    wrapped_sig.push("]")
+    .Ok(MetricSortInfo {
+        label: move parts.label
+        signature: move wrapped_sig
+        kind: move parts.kind
+        numeric_key: move numeric_key
+    })
+}

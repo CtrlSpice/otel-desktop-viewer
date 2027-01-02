@@ -1,0 +1,228 @@
+namespace cli_views
+
+// Pure caps:[] view models and JSON/human formatters for `services` and `services connections`.
+
+@derive(Copy, Eq, Show)
+pub struct LogSeverityCountsView {
+    pub trace: u64 = 0u64
+    pub debug: u64 = 0u64
+    pub info: u64 = 0u64
+    pub warn: u64 = 0u64
+    pub error: u64 = 0u64
+    pub fatal: u64 = 0u64
+    pub other: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ServiceSummaryView {
+    pub service_identity: str
+    pub service_namespace: str
+    pub service_name: str
+    pub service_name_kind: str
+    pub service_namespace_kind: str
+    pub trace_count: u64
+    pub span_count: u64
+    pub error_span_count: u64
+    pub log_count: u64
+    pub error_log_count: u64
+    pub log_severity_counts: LogSeverityCountsView
+    pub metric_count: u64
+    pub datapoint_count: u64
+    pub exemplar_count: u64
+    pub last_seen_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct ServicesView {
+    pub start_time_ns: Option<u64>
+    pub end_time_ns: Option<u64>
+    pub services: Vec<ServiceSummaryView>
+    pub truncated: bool
+}
+
+@derive(Eq, Show)
+pub struct ServiceConnectionEdgeView {
+    pub source: ServiceSummaryView
+    pub target: ServiceSummaryView
+    pub span_count: u64
+    pub trace_count: u64
+    pub error_span_count: u64
+}
+
+@derive(Eq, Show)
+pub struct ServiceConnectionsView {
+    pub start_time_ns: Option<u64>
+    pub end_time_ns: Option<u64>
+    pub connections: Vec<ServiceConnectionEdgeView>
+    pub truncated: bool
+    pub offset: u64
+    pub all_time: bool
+}
+
+priv fn push_service_summary_json(mut b: std.bytes.Bytes, s: ServiceSummaryView) {
+    b.push_str("{\"serviceIdentity\":")
+    std.json.push_str(mut b, s.service_identity)
+    b.push_str(",\"serviceNamespace\":")
+    std.json.push_str(mut b, s.service_namespace)
+    b.push_str(",\"serviceName\":")
+    std.json.push_str(mut b, s.service_name)
+    if !s.service_name_kind.is_empty() {
+        b.push_str(",\"serviceNameKind\":")
+        std.json.push_str(mut b, s.service_name_kind)
+    }
+    if !s.service_namespace_kind.is_empty() {
+        b.push_str(",\"serviceNamespaceKind\":")
+        std.json.push_str(mut b, s.service_namespace_kind)
+    }
+    b.push_str(",\"traceCount\":")
+    b.push_u64(s.trace_count)
+    b.push_str(",\"spanCount\":")
+    b.push_u64(s.span_count)
+    b.push_str(",\"errorSpanCount\":")
+    b.push_u64(s.error_span_count)
+    b.push_str(",\"logCount\":")
+    b.push_u64(s.log_count)
+    b.push_str(",\"errorLogCount\":")
+    b.push_u64(s.error_log_count)
+    b.push_str(",\"logSeverityCounts\":{\"trace\":")
+    b.push_u64(s.log_severity_counts.trace)
+    b.push_str(",\"debug\":")
+    b.push_u64(s.log_severity_counts.debug)
+    b.push_str(",\"info\":")
+    b.push_u64(s.log_severity_counts.info)
+    b.push_str(",\"warn\":")
+    b.push_u64(s.log_severity_counts.warn)
+    b.push_str(",\"error\":")
+    b.push_u64(s.log_severity_counts.error)
+    b.push_str(",\"fatal\":")
+    b.push_u64(s.log_severity_counts.fatal)
+    b.push_str(",\"other\":")
+    b.push_u64(s.log_severity_counts.other)
+    b.push_str("},\"metricCount\":")
+    b.push_u64(s.metric_count)
+    b.push_str(",\"dataPointCount\":")
+    b.push_u64(s.datapoint_count)
+    b.push_str(",\"exemplarCount\":")
+    b.push_u64(s.exemplar_count)
+    b.push_str(",\"lastSeen\":\"")
+    b.push_u64(s.last_seen_ns)
+    b.push_str("\"}")
+}
+
+pub fn format_services_json(v: ServicesView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.services.len() * 256u64 + 96u64)
+    b.push_str("{\"startTime\":")
+    push_json_opt_u64_str(mut b, v.start_time_ns)
+    b.push_str(",\"endTime\":")
+    push_json_opt_u64_str(mut b, v.end_time_ns)
+    b.push_str(",\"services\":[")
+    for i in 0u64..v.services.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_service_summary_json(mut b, v.services[i])
+    }
+    b.push_str("],\"truncated\":")
+    b.push_str(if v.truncated { "true" } else { "false" })
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+pub fn format_services_human(v: ServicesView) -> str {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.services.len())
+    for i in 0u64..v.services.len() {
+        let s = v.services[i]
+        rows.push([
+            s.service_identity.clone()
+            s.service_namespace.clone()
+            s.service_namespace_kind.clone()
+            s.service_name.clone()
+            s.service_name_kind.clone()
+            "${s.trace_count}"
+            "${s.span_count}"
+            "${s.error_span_count}"
+            "${s.log_count}"
+            "${s.error_log_count}"
+            "${s.metric_count}"
+            "${s.datapoint_count}"
+            "${s.exemplar_count}"
+            "${s.last_seen_ns}"
+        ])
+    }
+    format_table(
+        ["serviceIdentity", "serviceNamespace", "namespaceKind", "serviceName", "nameKind", "traceCount", "spanCount", "errorSpanCount", "logCount", "errorLogCount", "metricCount", "dataPointCount", "exemplarCount", "lastSeen"]
+        rows.view_of()
+        TableOptions { truncated: v.truncated }
+    )
+}
+
+pub fn format_service_connections_json(v: ServiceConnectionsView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.connections.len() * 512u64 + 96u64)
+    b.push_str("{\"startTime\":")
+    push_json_opt_u64_str(mut b, v.start_time_ns)
+    b.push_str(",\"endTime\":")
+    push_json_opt_u64_str(mut b, v.end_time_ns)
+    b.push_str(",\"connections\":[")
+    for i in 0u64..v.connections.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let e = v.connections[i]
+        b.push_str("{\"source\":")
+        push_service_summary_json(mut b, e.source)
+        b.push_str(",\"target\":")
+        push_service_summary_json(mut b, e.target)
+        b.push_str(",\"spanCount\":")
+        b.push_u64(e.span_count)
+        b.push_str(",\"traceCount\":")
+        b.push_u64(e.trace_count)
+        b.push_str(",\"errorSpanCount\":")
+        b.push_u64(e.error_span_count)
+        b.push_byte('}')
+    }
+    b.push_str("],\"truncated\":")
+    b.push_str(if v.truncated { "true" } else { "false" })
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+pub fn format_service_connections_human(v: ServiceConnectionsView) -> str {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.connections.len())
+    for i in 0u64..v.connections.len() {
+        let e = v.connections[i]
+        rows.push([
+            e.source.service_namespace.clone()
+            e.source.service_name.clone()
+            e.source.service_identity.clone()
+            e.target.service_namespace.clone()
+            e.target.service_name.clone()
+            e.target.service_identity.clone()
+            "${e.span_count}"
+            "${e.trace_count}"
+            "${e.error_span_count}"
+        ])
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(format_detail_table(
+        ["sourceNamespace", "sourceName", "sourceIdentity", "targetNamespace", "targetName", "targetIdentity", "spanCount", "traceCount", "errorSpanCount"]
+        rows.view_of()
+    ))
+    if v.truncated {
+        let next = v.offset + v.connections.len()
+        if next <= MAX_SERVICE_CONNECTIONS_OFFSET {
+            if v.all_time {
+                b.push_str("[next page: use --offset ${next} --all-time]\n")
+            } else {
+                b.push_str("[next page: use --offset ${next}")
+                if v.start_time_ns is .Some(st) {
+                    b.push_str(" --start ")
+                    push_unix_nano_utc(mut b, st)
+                }
+                if v.end_time_ns is .Some(en) {
+                    b.push_str(" --end ")
+                    push_unix_nano_utc(mut b, en)
+                }
+                b.push_str(" instead of relative time]\n")
+            }
+        } else {
+            b.push_str("[more connections available; narrow the time window to stay within the offset limit]\n")
+        }
+    }
+    b.into_str_lossy()
+}

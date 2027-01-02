@@ -1,0 +1,142 @@
+namespace cli_views
+
+// ============================================================================
+// Pure Numeric, Hex, String, and JSON Compaction Primitives
+// ============================================================================
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0u64 } else { a - b }
+}
+
+pub fn sat_add_one_u64(n: u64) -> u64 {
+    if n < std.u64.MAX { n + 1u64 } else { std.u64.MAX }
+}
+
+/// Zero-allocation ASCII case-insensitive string equality.
+pub fn eq_ignore_ascii_case(a: view str, b: view str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    for i in 0u64..ab.len {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates JSON and compacts it onto a single line (no raw `\r` or `\n`) so
+/// newline-delimited JSON-RPC stdio framing can never be corrupted.
+pub fn compact_json_single_line(raw: str) -> str fails { CliViewError } {
+    let _doc = std.json.Doc.parse(raw) catch {
+        e => fail CliViewError.invalid("invalid_json", "invalid JSON payload: ${e}")
+    }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let in_string = false
+    let escaped = false
+    for i in 0u64..b.len {
+        let c = b[i]
+        if in_string {
+            if c == '\r' || c == '\n' {
+                fail CliViewError.invalid("invalid_json", "unescaped newline in JSON string")
+            }
+            out.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+        } else {
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                continue
+            }
+            out.push_byte(c)
+            if c == '"' {
+                in_string = true
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Strict finite ASCII decimal float parser (`[+-]?digits[.digits][eE[+-]?digits]`).
+pub fn parse_f64_strict(s: str) -> f64 fails { CliViewError } {
+    if s.is_empty() || s.trim() != s {
+        fail CliViewError.invalid("invalid_float", "invalid float \"${s}\"")
+    }
+    let v = std.num.parse_f64(s) catch {
+        _ => fail CliViewError.invalid("invalid_float", "invalid float \"${s}\"")
+    }
+    if !std.f64.is_finite(v) {
+        fail CliViewError.invalid("invalid_float", "invalid non-finite float \"${s}\"")
+    }
+    v
+}
+
+priv fn parse_hex_u64_range(b: [u8], start: u64, count: u64) -> Option<u64> {
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let .Some(nib) = std.enc.hex_nibble(b[start + i]) else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn eq_bytes(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len != bb.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != bb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_from(s: str, start: u64) -> str {
+    if start >= s.len() {
+        return ""
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn split_char(s: str, delim: u8) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..b.len {
+        if b[i] == delim {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..b.len].clone())
+    out
+}
+
+priv fn parse_fixed_digits(b: [u8], start: u64, count: u64) -> u64 fails { CliViewError } {
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let c = b[start + i]
+        if c < '0' || c > '9' {
+            fail CliViewError.invalid("invalid_timestamp", "expected ASCII digit in timestamp")
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    acc
+}

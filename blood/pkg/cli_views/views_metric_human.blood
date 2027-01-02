@@ -1,0 +1,272 @@
+namespace cli_views
+
+// Pure caps:[] human & grouped metric view formatters (`metric`, `--aggregate`, `--by`).
+
+priv fn opt_f64_str(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => "${x}"
+        .None => "NULL"
+    }
+}
+
+priv fn push_peaks_table_into(mut b: std.bytes.Bytes, peaks: [PeakEntry]) {
+    if peaks.len == 0u64 {
+        return
+    }
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(peaks.len)
+    for i in 0u64..peaks.len {
+        let p = peaks[i]
+        rows.push([p.label.clone(), "${p.value}", "${p.bucket_start_ns}"])
+    }
+    b.push_str("\nPEAKS\n")
+    push_detail_table_into(mut b, ["metric", "value", "bucketStart"], rows.view_of())
+}
+
+priv fn push_scalar_buckets_section_into(mut b: std.bytes.Bytes, heading: str, buckets: [ScalarBucketView]) {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(buckets.len)
+    for i in 0u64..buckets.len {
+        let bk = buckets[i]
+        rows.push([
+            "${bk.bucket_start_ns}"
+            "${bk.sample_count}"
+            opt_f64_str(bk.sum)
+            opt_f64_str(bk.avg)
+            opt_f64_str(bk.increase)
+            opt_f64_str(bk.rate)
+            opt_f64_str(bk.slope)
+            if bk.has_reset { "true" } else { "false" }
+        ])
+    }
+    let peaks = compute_scalar_bucket_peaks(buckets)
+    b.push_str(heading)
+    push_detail_table_into(mut b, ["bucketStart", "sampleCount", "sum", "avg", "increase", "rate", "slope", "hasReset"], rows.view_of())
+    push_peaks_table_into(mut b, peaks.view_of())
+}
+
+priv fn push_histogram_buckets_section_into(mut b: std.bytes.Bytes, heading: str, buckets: [HistogramBucketView]) {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(buckets.len)
+    for i in 0u64..buckets.len {
+        let bk = buckets[i]
+        let qb = std.bytes.Bytes.new()
+        push_quantiles_map_json(mut qb, bk.quantiles.view_of())
+        rows.push([
+            "${bk.timestamp_ns}"
+            bk.count.to_decimal_str()
+            opt_f64_str(bk.sum)
+            opt_f64_str(bk.min)
+            opt_f64_str(bk.max)
+            qb.into_str_lossy()
+        ])
+    }
+    let peaks = compute_histogram_bucket_peaks(buckets)
+    b.push_str(heading)
+    push_detail_table_into(mut b, ["timestamp", "count", "sum", "min", "max", "quantiles"], rows.view_of())
+    push_peaks_table_into(mut b, peaks.view_of())
+}
+
+pub fn format_metric_view_human(v: MetricViewPayload) -> str {
+    let total_buckets = v.aggregate.len() + v.scalar_aggregate_all.len() + v.scalar_aggregate_selected.len()
+    for i in 0u64..v.timeseries.len() {
+        if i < MAX_METRIC_VIEW_SERIES_BUCKET_TABLES {
+            total_buckets += v.timeseries[i].views.len() + v.timeseries[i].histogram_buckets.len()
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(total_buckets * 128u64 + v.timeseries.len() * 192u64 + 1024u64)
+    b.push_str("METRIC\n")
+    push_detail_table_into(
+        mut b
+        ["metricRef", "name", "metricType", "unit", "datapointCount", "lastSeenNs"]
+        [[
+            v.metric_ref.clone()
+            v.name.clone()
+            v.metric_type.clone()
+            v.unit.clone()
+            "${v.datapoint_count}"
+            match v.last_seen_ns { .Some(t) => "${t}", .None => "NULL" }
+        ]]
+    )
+    if !v.aggregate.is_empty() {
+        push_histogram_buckets_section_into(mut b, "\nHISTOGRAM AGGREGATE\n", v.aggregate.view_of())
+    }
+    let scalar_pool = if v.selected_only { v.scalar_aggregate_selected.view_of() } else { v.scalar_aggregate_all.view_of() }
+    if scalar_pool.len > 0u64 {
+        push_scalar_buckets_section_into(mut b, "\nSCALAR AGGREGATE\n", scalar_pool)
+    }
+
+    let srows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.timeseries.len())
+    for i in 0u64..v.timeseries.len() {
+        let ts = v.timeseries[i]
+        let lb = std.bytes.Bytes.with_capacity(ts.label_previews.len() * 24u64 + 4u64)
+        lb.push_byte('[')
+        for li in 0u64..ts.label_previews.len() {
+            if li > 0u64 { lb.push_byte(',') }
+            std.json.push_str(mut lb, ts.label_previews[li])
+        }
+        lb.push_byte(']')
+        srows.push([
+            ts.series_ref.clone()
+            "${ts.datapoint_count}"
+            "${ts.stats.count}"
+            opt_f64_str(ts.stats.min)
+            opt_f64_str(ts.stats.avg)
+            opt_f64_str(ts.stats.max)
+            opt_f64_str(ts.stats.sum)
+            opt_f64_str(ts.rate_stats.min)
+            opt_f64_str(ts.rate_stats.avg)
+            opt_f64_str(ts.rate_stats.max)
+            lb.into_str_lossy()
+        ])
+    }
+    b.push_str("\nSERIES (")
+    b.push_u64(v.timeseries.len())
+    b.push_str(")\n")
+    push_detail_table_into(mut b, ["seriesRef", "datapoints", "count", "min", "avg", "max", "sum", "rateMin", "rateAvg", "rateMax", "labels"], srows.view_of())
+
+    let rendered: u64 = 0u64
+    let omitted: u64 = 0u64
+    for i in 0u64..v.timeseries.len() {
+        let ts = v.timeseries[i]
+        if !ts.views.is_empty() {
+            if rendered < MAX_METRIC_VIEW_SERIES_BUCKET_TABLES {
+                push_scalar_buckets_section_into(mut b, "\nSERIES VIEWS (${ts.series_ref})\n", ts.views.view_of())
+                rendered += 1u64
+            } else {
+                omitted += 1u64
+            }
+        } else if !ts.histogram_buckets.is_empty() && is_histogram_metric_type(v.metric_type) {
+            if rendered < MAX_METRIC_VIEW_SERIES_BUCKET_TABLES {
+                push_histogram_buckets_section_into(mut b, "\nSERIES BUCKETS (${ts.series_ref})\n", ts.histogram_buckets.view_of())
+                rendered += 1u64
+            } else {
+                omitted += 1u64
+            }
+        }
+    }
+    if omitted > 0u64 {
+        b.push_str("\n[")
+        b.push_u64(omitted)
+        b.push_str(" more per-series bucket tables omitted. Filter with --where, group with --by, or pass --series <ref>]\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_metric_aggregate_only_human(v: MetricViewPayload) -> str {
+    let b = std.bytes.Bytes.with_capacity((v.aggregate.len() + v.scalar_aggregate_all.len() + 2u64) * 128u64)
+    if !v.aggregate.is_empty() {
+        push_histogram_buckets_section_into(mut b, "HISTOGRAM AGGREGATE\n", v.aggregate.view_of())
+    }
+    let scalar_pool = if v.selected_only { v.scalar_aggregate_selected.view_of() } else { v.scalar_aggregate_all.view_of() }
+    if scalar_pool.len > 0u64 {
+        let prefix = if b.len() > 0u64 { "\nSCALAR AGGREGATE\n" } else { "SCALAR AGGREGATE\n" }
+        push_scalar_buckets_section_into(mut b, prefix, scalar_pool)
+    }
+    if b.len() == 0u64 {
+        return "AGGREGATE\n(empty)\n"
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_grouped_metric_json(v: GroupedMetricAggregatePayload) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.groups.len() * 256u64 + 128u64)
+    b.push_str("{\"metricRef\":")
+    std.json.push_str(mut b, v.metric_ref)
+    b.push_str(",\"groupBy\":[")
+    for i in 0u64..v.group_by.len() {
+        if i > 0u64 { b.push_byte(',') }
+        std.json.push_str(mut b, v.group_by[i])
+    }
+    b.push_str("],\"groups\":[")
+    for i in 0u64..v.groups.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let g = v.groups[i]
+        b.push_str("{\"group\":")
+        std.json.push_str(mut b, g.group_label)
+        b.push_str(",\"seriesCount\":")
+        b.push_u64(g.series_count)
+        b.push_str(",\"aggregate\":")
+        push_histogram_buckets_array_json(mut b, g.aggregate.view_of())
+        b.push_str(",\"scalarAggregate\":{\"selected\":")
+        push_scalar_buckets_array_json(mut b, g.scalar_aggregate.view_of())
+        b.push_str("}}")
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_grouped_metric_human(v: GroupedMetricAggregatePayload) -> str {
+    let h = std.bytes.Bytes.new()
+    h.push_str("GROUPED AGGREGATE (by ")
+    for i in 0u64..v.group_by.len() {
+        if i > 0u64 { h.push_str(", ") }
+        h.push_str(v.group_by[i])
+    }
+    h.push_str(")\n")
+    let heading = h.into_str_lossy()
+
+    let is_hist = is_histogram_metric_type(v.metric_type)
+    let cols: Vec<str> = ["group", "series"]
+    if v.multi_bucket {
+        cols.push("bucketStart")
+    }
+    if is_hist {
+        cols.push("count")
+        cols.push("sum")
+        cols.push("min")
+        cols.push("max")
+        for i in 0u64..v.quantiles.len() {
+            cols.push("q${v.quantiles[i]}")
+        }
+    } else {
+        cols.push("sampleCount")
+        cols.push("sum")
+        cols.push("avg")
+        cols.push("increase")
+        cols.push("rate")
+        cols.push("hasReset")
+    }
+
+    let rows: Vec<Vec<str>> = []
+    for i in 0u64..v.groups.len() {
+        let g = v.groups[i]
+        if is_hist {
+            for bi in 0u64..g.aggregate.len() {
+                let bk = g.aggregate[bi]
+                let row: Vec<str> = [g.group_label.clone(), "${g.series_count}"]
+                if v.multi_bucket { row.push("${bk.timestamp_ns}") }
+                row.push(bk.count.to_decimal_str())
+                row.push(opt_f64_str(bk.sum))
+                row.push(opt_f64_str(bk.min))
+                row.push(opt_f64_str(bk.max))
+                for qi in 0u64..v.quantiles.len() {
+                    let target_q = v.quantiles[qi]
+                    let found_v: Option<f64> = .None
+                    for k in 0u64..bk.quantiles.len() {
+                        if bk.quantiles[k].q == target_q {
+                            found_v = bk.quantiles[k].value
+                            break
+                        }
+                    }
+                    row.push(opt_f64_str(found_v))
+                }
+                rows.push(move row)
+            }
+        } else {
+            for bi in 0u64..g.scalar_aggregate.len() {
+                let bk = g.scalar_aggregate[bi]
+                let row: Vec<str> = [g.group_label.clone(), "${g.series_count}"]
+                if v.multi_bucket { row.push("${bk.bucket_start_ns}") }
+                row.push("${bk.sample_count}")
+                row.push(opt_f64_str(bk.sum))
+                row.push(opt_f64_str(bk.avg))
+                row.push(opt_f64_str(bk.increase))
+                row.push(opt_f64_str(bk.rate))
+                row.push(if bk.has_reset { "true" } else { "false" })
+                rows.push(move row)
+            }
+        }
+    }
+    if rows.is_empty() {
+        return "${heading}(empty)\n"
+    }
+    "${heading}${format_detail_table(cols.view_of(), rows.view_of())}"
+}

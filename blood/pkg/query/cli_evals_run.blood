@@ -1,0 +1,451 @@
+namespace query
+
+// Live columnar CLI eval detail queries (`eval <run-id...>`, `--case`, `--step`) and shared eval SQL helpers.
+
+priv fn eval_is_result_error_sql(alias: str) -> str {
+    "((${alias}.error_message is not null and trim(${alias}.error_message) <> '') or lower(coalesce(${alias}.status, '')) in ('error', 'errored', 'crashed', 'timeout'))"
+}
+
+priv fn eval_is_step_error_sql(alias: str) -> str {
+    "((${alias}.error_message is not null and trim(${alias}.error_message) <> '') or lower(coalesce(${alias}.status, '')) in ('error', 'errored', 'fail', 'failed'))"
+}
+
+priv fn eval_effective_passed_sql(res_alias: str, grade_alias: str) -> str {
+    "case when ${grade_alias}.passed is not null then ${grade_alias}.passed when lower(coalesce(${res_alias}.status, '')) in ('pass', 'passed') then true when lower(coalesce(${res_alias}.status, '')) in ('fail', 'failed') then false else null end"
+}
+
+priv fn sql_escape_like_literal(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == '\\' || c == '%' || c == '_' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+priv fn append_eval_query_filter(mut qb: SqlBuilder, datasets: [str], query_opt: Option<str>) {
+    let has_ds = datasets.len > 0u64
+    let q_trimmed = match query_opt {
+        .Some(raw) => raw.trim().clone()
+        .None => ""
+    }
+    let has_q = !q_trimmed.is_empty()
+    if !has_ds && !has_q {
+        qb.push("true")
+        return
+    }
+    if has_ds {
+        qb.push("e.evaluation in (")
+        for i in 0u64..datasets.len {
+            if i > 0u64 { qb.push(", ") }
+            qb.bind_str(datasets[i])
+        }
+        qb.push(")")
+    }
+    if has_q {
+        if has_ds { qb.push(" and ") }
+        let pat = "%${sql_escape_like_literal(q_trimmed)}%"
+        qb.push("(lower(coalesce(e.evaluation, '')) like lower(")
+        qb.bind_str(pat)
+        qb.push(") escape '\\' or lower(coalesce(e.name, '')) like lower(")
+        qb.bind_str(pat)
+        qb.push(") escape '\\' or lower(coalesce(e.model, '')) like lower(")
+        qb.bind_str(pat)
+        qb.push(") escape '\\' or lower(coalesce(e.agent, '')) like lower(")
+        qb.bind_str(pat)
+        qb.push(") escape '\\' or lower(coalesce(e.source, '')) like lower(")
+        qb.bind_str(pat)
+        qb.push(") escape '\\')")
+    }
+}
+
+priv fn push_eval_run_primary_cte(mut qb: SqlBuilder, run_uuid: str) {
+    qb.push(
+        "with latest_result_records as materialized (select record_id, received_order, r.id as result_id from (select record_id, received_order, unnest(results) as r from eval_records where id = "
+    )
+    qb.bind_uuid_str(run_uuid)
+    qb.push(
+        ") raw_results qualify row_number() over(partition by r.id order by received_order desc) = 1), ordered_result_grades as (select win.received_order, g_rows.ord as grade_ord, g_rows.g.result_id, coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name, g_rows.g.passed, g_rows.g.score from (select record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord from eval_records where id = "
+    )
+    qb.bind_uuid_str(run_uuid)
+    qb.push(
+        ") g_rows join latest_result_records win on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id), ordered_summary_grades as (select sg.ord as grade_ord, coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name, sg.g.passed, sg.g.score from (select unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from eval_experiments where id = "
+    )
+    qb.bind_uuid_str(run_uuid)
+    qb.push(
+        ") sg), primary_result_grader as (select arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name, coalesce(bool_or(passed is not null), false) as any_grade_passed_rule from ordered_result_grades), primary_summary_grader as (select arg_min(metric_name, grade_ord) as metric_name, arg_min(passed, grade_ord) as first_passed, arg_min(score, grade_ord) as first_score, coalesce(bool_or(passed is not null), false) as any_summary_passed_rule from ordered_summary_grades)"
+    )
+}
+
+@derive(Copy, Eq)
+priv struct CaseTally {
+    trials: u64 = 0u64
+    passed: u64 = 0u64
+    failed: u64 = 0u64
+    errors: u64 = 0u64
+}
+
+priv fn finite_opt_f64(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) if is_finite_f64(x) => .Some(x)
+        _ => .None
+    }
+}
+
+priv fn load_cli_eval_run_view(
+    conn: session.LeasedReadHandle
+    run_uuid: str
+) -> cli_views.EvalRunViewData needs { duckdb_sys.DuckDb } fails { Error } {
+    let eqb = SqlBuilder.new()
+    eqb.push(
+        "select id, evaluation, name, coalesce(model, ''), coalesce(agent, ''), source, duration::ubigint, total_tokens::ubigint, cost::double, coalesce(cost_currency, '') from eval_experiments where id = "
+    )
+    eqb.bind_uuid_str(run_uuid)
+    eqb.push(" limit 1")
+    let ers = eqb.query(conn)?
+    if ers.row_count() == 0u64 {
+        duckdb_sys.ResultSet.destroy(move ers)
+        fail Error.not_found("evaluation run ${run_uuid} was not found")
+    }
+    let exp_id = rs_uuid_str_or_empty(ers, 0u64, 0u64)
+    let eval_dataset = rs_str_or_empty(ers, 1u64, 0u64)
+    let exp_name = rs_str_or_empty(ers, 2u64, 0u64)
+    let exp_model = rs_str_or_empty(ers, 3u64, 0u64)
+    let exp_agent = rs_str_or_empty(ers, 4u64, 0u64)
+    let exp_source = rs_str_or_empty(ers, 5u64, 0u64)
+    let stored_dur = rs_opt_u64(ers, 6u64, 0u64)
+    let stored_tok = rs_opt_u64(ers, 7u64, 0u64)
+    let stored_cost = finite_opt_f64(rs_opt_f64(ers, 8u64, 0u64))
+    let stored_curr = rs_str_or_empty(ers, 9u64, 0u64)
+    duckdb_sys.ResultSet.destroy(move ers)
+
+    // Summary & result grades loaded in a single query partitioned by target_kind.
+    let gqb = SqlBuilder.new()
+    gqb.push(
+        "select target_kind, experiment_id, result_id, case_id, coalesce(name, ''), coalesce(grader, ''), passed, score, coalesce(explanation, '') from eval_grades where experiment_id = "
+    )
+    gqb.bind_uuid_str(run_uuid)
+    gqb.push(" and target_kind in ('experiment', 'result') order by target_kind asc, result_id asc nulls first, name asc")
+    let grs = gqb.query(conn)?
+    let summary_grades: Vec<cli_views.EvalGradeView> = []
+    let grades: Vec<cli_views.EvalGradeView> = []
+    for r in 0u64..grs.row_count() {
+        let tk = rs_str_or_empty(grs, 0u64, r)
+        let gv = cli_views.EvalGradeView {
+            run_id: rs_uuid_str_or_empty(grs, 1u64, r)
+            result_id: if tk == "result" { rs_uuid_str_opt(grs, 2u64, r) } else { .None }
+            case_id: if tk == "result" { rs_uuid_str_opt(grs, 3u64, r) } else { .None }
+            name: rs_str_or_empty(grs, 4u64, r)
+            grader: rs_str_or_empty(grs, 5u64, r)
+            passed: rs_opt_bool(grs, 6u64, r)
+            score: rs_opt_f64(grs, 7u64, r)
+            explanation: rs_str_or_empty(grs, 8u64, r)
+        }
+        if tk == "experiment" { summary_grades.push(move gv) } else { grades.push(move gv) }
+    }
+    duckdb_sys.ResultSet.destroy(move grs)
+
+    let tqb = SqlBuilder.new()
+    tqb.push("select tag from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key = ")
+    tqb.bind_str(run_uuid)
+    tqb.push(" order by tag asc")
+    let trs = tqb.query(conn)?
+    let local_tags: Vec<str> = Vec.with_capacity<str>(trs.row_count())
+    for r in 0u64..trs.row_count() { local_tags.push(rs_str_or_empty(trs, 0u64, r)) }
+    duckdb_sys.ResultSet.destroy(move trs)
+
+    let nqb = SqlBuilder.new()
+    nqb.push("select note from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key = ")
+    nqb.bind_str(run_uuid)
+    nqb.push(" limit 1")
+    let nrs = nqb.query(conn)?
+    let local_note = if nrs.row_count() == 0u64 { "" } else { rs_str_or_empty(nrs, 0u64, 0u64) }
+    duckdb_sys.ResultSet.destroy(move nrs)
+
+    let comp_qb = SqlBuilder.new()
+    comp_qb.push("select id from eval_experiments where evaluation = ")
+    comp_qb.bind_str(eval_dataset)
+    comp_qb.push(" and id <> ")
+    comp_qb.bind_uuid_str(run_uuid)
+    comp_qb.push(" order by id asc")
+    let comp_rs = comp_qb.query(conn)?
+    let comparable_run_ids: Vec<str> = Vec.with_capacity<str>(comp_rs.row_count())
+    for r in 0u64..comp_rs.row_count() { comparable_run_ids.push(rs_uuid_str_or_empty(comp_rs, 0u64, r)) }
+    duckdb_sys.ResultSet.destroy(move comp_rs)
+
+    // Primary grader selection (`arg_min(metric_name, struct_pack(r := received_order, o := grade_ord))`).
+    let pm_qb = SqlBuilder.new()
+    push_eval_run_primary_cte(mut pm_qb, run_uuid)
+    pm_qb.push(
+        " select coalesce((select metric_name from primary_result_grader), (select metric_name from primary_summary_grader), ''), coalesce((select any_grade_passed_rule from primary_result_grader), false), coalesce((select any_summary_passed_rule from primary_summary_grader), false), (select first_passed from primary_summary_grader), (select first_score from primary_summary_grader)"
+    )
+    let pm_rs = pm_qb.query(conn)?
+    let primary_metric_name = if pm_rs.row_count() == 0u64 { "" } else { rs_str_or_empty(pm_rs, 0u64, 0u64) }
+    let any_grade_passed_rule = if pm_rs.row_count() == 0u64 { false } else { rs_bool_or_false(pm_rs, 1u64, 0u64) }
+    let any_summary_passed_rule = if pm_rs.row_count() == 0u64 { false } else { rs_bool_or_false(pm_rs, 2u64, 0u64) }
+    let summary_first_passed: Option<bool> = if pm_rs.row_count() == 0u64 { .None } else { rs_opt_bool(pm_rs, 3u64, 0u64) }
+    let summary_first_score: Option<f64> = if pm_rs.row_count() == 0u64 { .None } else { finite_opt_f64(rs_opt_f64(pm_rs, 4u64, 0u64)) }
+    duckdb_sys.ResultSet.destroy(move pm_rs)
+
+    let rpg_qb = SqlBuilder.new()
+    push_eval_run_primary_cte(mut rpg_qb, run_uuid)
+    rpg_qb.push(
+        " select g.result_id, g.passed, g.score from ordered_result_grades g join primary_result_grader prg on prg.metric_name = g.metric_name qualify row_number() over(partition by g.result_id order by g.grade_ord asc) = 1"
+    )
+    let rpg_rs = rpg_qb.query(conn)?
+    let primary_grade_by_res = Map.new<str, (Option<bool>, Option<f64>)>()
+    for r in 0u64..rpg_rs.row_count() {
+        primary_grade_by_res.insert(rs_uuid_str_or_empty(rpg_rs, 0u64, r), (rs_opt_bool(rpg_rs, 1u64, r), rs_opt_f64(rpg_rs, 2u64, r)))
+    }
+    duckdb_sys.ResultSet.destroy(move rpg_rs)
+
+    let st_qb = SqlBuilder.new()
+    st_qb.push(
+        "select id, experiment_id, case_id, result_id, coalesce(source_step_id, ''), coalesce(ordinal, step_order)::ubigint, parent_step_id, coalesce(kind, ''), coalesce(name, ''), coalesce(status, ''), ${eval_is_step_error_sql("eval_step_rows")}, coalesce(error_message, ''), trace_id, span_id, observed_timestamp::ubigint, start_time::ubigint, end_time::ubigint, duration::ubigint, input_tokens::ubigint, output_tokens::ubigint, cache_tokens::ubigint, reasoning_tokens::ubigint, total_tokens::ubigint, cost::double, coalesce(cost_currency, '') from eval_step_rows where experiment_id = "
+    )
+    st_qb.bind_uuid_str(run_uuid)
+    st_qb.push(" order by step_order asc, id asc")
+    let st_rs = st_qb.query(conn)?
+    let steps: Vec<cli_views.EvalStepRowView> = Vec.with_capacity<cli_views.EvalStepRowView>(st_rs.row_count())
+    let res_step_counts = Map.new<str, u64>()
+    let case_tool_counts = Map.new<str, u64>()
+    let case_tool_err = Map.new<str, bool>()
+    for r in 0u64..st_rs.row_count() {
+        let cid = rs_uuid_str_or_empty(st_rs, 2u64, r)
+        let rid = rs_uuid_str_or_empty(st_rs, 3u64, r)
+        let kind = rs_str_or_empty(st_rs, 7u64, r)
+        let has_err = rs_bool_or_false(st_rs, 10u64, r)
+        res_step_counts.insert(rid.clone(), (res_step_counts.lookup(rid) ?? 0u64) + 1u64)
+        if cli_views.eq_ignore_ascii_case(kind.trim(), "tool") {
+            case_tool_counts.insert(cid.clone(), (case_tool_counts.lookup(cid) ?? 0u64) + 1u64)
+            if has_err { case_tool_err.insert(cid.clone(), true) }
+        }
+        steps.push(cli_views.EvalStepRowView {
+            id: rs_uuid_str_or_empty(st_rs, 0u64, r)
+            run_id: rs_uuid_str_or_empty(st_rs, 1u64, r)
+            case_id: move cid
+            result_id: move rid
+            source_step_id: rs_str_or_empty(st_rs, 4u64, r)
+            ordinal: st_rs.get_u64(5u64, r)
+            parent_step_id: rs_opt_str(st_rs, 6u64, r)
+            kind: move kind
+            name: rs_str_or_empty(st_rs, 8u64, r)
+            status: rs_str_or_empty(st_rs, 9u64, r)
+            has_error: has_err
+            error_message: rs_str_or_empty(st_rs, 11u64, r)
+            trace_id: rs_trace_hex_opt(st_rs, 12u64, r)
+            span_id: rs_span_hex_opt(st_rs, 13u64, r)
+            observed_timestamp_ns: rs_opt_u64(st_rs, 14u64, r)
+            start_time_ns: rs_opt_u64(st_rs, 15u64, r)
+            end_time_ns: rs_opt_u64(st_rs, 16u64, r)
+            duration_ns: rs_opt_u64(st_rs, 17u64, r)
+            input_tokens: rs_opt_u64(st_rs, 18u64, r)
+            output_tokens: rs_opt_u64(st_rs, 19u64, r)
+            cache_tokens: rs_opt_u64(st_rs, 20u64, r)
+            reasoning_tokens: rs_opt_u64(st_rs, 21u64, r)
+            total_tokens: rs_opt_u64(st_rs, 22u64, r)
+            cost: rs_opt_f64(st_rs, 23u64, r)
+            cost_currency: rs_str_or_empty(st_rs, 24u64, r)
+            input: .Empty
+            output: .Empty
+            extras: .Empty
+        })
+    }
+    duckdb_sys.ResultSet.destroy(move st_rs)
+
+    let rqb = SqlBuilder.new()
+    rqb.push(
+        "select r.experiment_id, r.id, r.case_id, coalesce(r.repeat_index, 0)::ubigint, coalesce(r.status, ''), ${eval_is_result_error_sql("r")}, coalesce(r.error_message, ''), r.duration::ubigint, r.input_tokens::ubigint, r.output_tokens::ubigint, (case when r.total_tokens is not null then r.total_tokens when r.input_tokens is not null or r.output_tokens is not null then coalesce(r.input_tokens, 0) + coalesce(r.output_tokens, 0) else null end)::ubigint, r.cost::double, coalesce(r.cost_currency, ''), r.trace_id, r.span_id, ${pv_col_sql("r.output")} from eval_results r where r.experiment_id = "
+    )
+    rqb.bind_uuid_str(run_uuid)
+    rqb.push(" order by r.ordinal asc nulls last, r.repeat_index asc nulls last, r.id asc")
+    let rrs = rqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move rrs)
+
+    let results: Vec<cli_views.EvalResultRowView> = Vec.with_capacity<cli_views.EvalResultRowView>(rrs.row_count())
+    let case_has_err = Map.new<str, bool>()
+    let sum_res_dur: u64 = 0u64
+    let any_res_dur = false
+    let sum_res_tok: u64 = 0u64
+    let any_res_tok = false
+    let sum_res_cost: f64 = 0.0
+    let any_res_cost = false
+    let res_currency: str = ""
+    let multi_currency = false
+    for r in 0u64..rrs.row_count() {
+        let rid = rs_uuid_str_or_empty(rrs, 1u64, r)
+        let cid = rs_uuid_str_or_empty(rrs, 2u64, r)
+        let has_err = rs_bool_or_false(rrs, 5u64, r)
+        if has_err { case_has_err.insert(cid.clone(), true) }
+        let sc = res_step_counts.lookup(rid) ?? 0u64
+        let dur = rs_opt_u64(rrs, 7u64, r)
+        if dur is .Some(d) { sum_res_dur = sat_add_u64(sum_res_dur, d); any_res_dur = true }
+        let tot = rs_opt_u64(rrs, 10u64, r)
+        if tot is .Some(t) { sum_res_tok = sat_add_u64(sum_res_tok, t); any_res_tok = true }
+        let c = finite_opt_f64(rs_opt_f64(rrs, 11u64, r))
+        let cc = rs_str_or_empty(rrs, 12u64, r)
+        if c is .Some(cv) {
+            sum_res_cost += cv
+            any_res_cost = true
+            if !cc.is_empty() {
+                if res_currency.is_empty() { res_currency = cc.clone() }
+                else if res_currency != cc { multi_currency = true }
+            }
+        }
+        results.push(cli_views.EvalResultRowView {
+            run_id: rs_uuid_str_or_empty(rrs, 0u64, r)
+            id: move rid
+            case_id: move cid
+            repeat_index: rrs.get_u64(3u64, r)
+            status: rs_str_or_empty(rrs, 4u64, r)
+            has_error: has_err
+            error_message: rs_str_or_empty(rrs, 6u64, r)
+            duration_ns: dur
+            input_tokens: rs_opt_u64(rrs, 8u64, r)
+            output_tokens: rs_opt_u64(rrs, 9u64, r)
+            total_tokens: tot
+            cost: c
+            cost_currency: move cc
+            trace_id: rs_trace_hex_opt(rrs, 13u64, r)
+            span_id: rs_span_hex_opt(rrs, 14u64, r)
+            step_count: sc
+            output: rs_otel_value(rrs, 15u64, r)?
+        })
+    }
+
+    let cqb = SqlBuilder.new()
+    cqb.push(
+        "select c.id, coalesce(c.source_case_id, ''), coalesce(nullif(trim(c.source_case_id), ''), c.id::varchar), coalesce(c.ordinal, 0)::ubigint, coalesce(c.name, ''), ${pv_col_sql("c.input")}, ${pv_col_sql("c.target")}, ${pv_col_sql("c.metadata")} from eval_cases c where c.experiment_id = "
+    )
+    cqb.bind_uuid_str(run_uuid)
+    cqb.push(" order by c.ordinal asc nulls last, c.id asc")
+    let crs = cqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move crs)
+
+    let cases: Vec<cli_views.EvalCaseRowView> = Vec.with_capacity<cli_views.EvalCaseRowView>(crs.row_count())
+    let case_idx = Map.new<str, u64>()
+    for r in 0u64..crs.row_count() {
+        let cid = rs_uuid_str_or_empty(crs, 0u64, r)
+        let inp = rs_otel_value(crs, 5u64, r)?
+        let has_err = case_has_err.contains(cid)
+        let tool_calls = case_tool_counts.lookup(cid) ?? 0u64
+        let has_tool_err = case_tool_err.contains(cid)
+        case_idx.insert(cid.clone(), cases.len())
+        cases.push(cli_views.EvalCaseRowView {
+            id: move cid
+            source_case_id: rs_str_or_empty(crs, 1u64, r)
+            compare_key: rs_str_or_empty(crs, 2u64, r)
+            ordinal: crs.get_u64(3u64, r)
+            name: rs_str_or_empty(crs, 4u64, r)
+            has_error: has_err
+            tool_call_count: tool_calls
+            has_tool_error: has_tool_err
+            local_tags: []
+            local_note: ""
+            input_preview: cli_views.otel_value_as_text(inp)
+            input: move inp
+            target: rs_otel_value(crs, 6u64, r)?
+            metadata: rs_otel_value(crs, 7u64, r)?
+        })
+    }
+
+    let passed_res: u64 = 0u64
+    let failed_res: u64 = 0u64
+    let error_res: u64 = 0u64
+    let any_result_pass_rule = false
+    let score_sum: f64 = 0.0
+    let score_cnt: u64 = 0u64
+    let case_tallies = Vec.filled<CaseTally>(cases.len(), CaseTally {})
+
+    for ri in 0u64..results.len() {
+        let rr = results[ri]
+        let (pg_passed, pg_score) = primary_grade_by_res.lookup(rr.id) ?? (.None, .None)
+        if pg_score is .Some(sc) && is_finite_f64(sc) { score_sum += sc; score_cnt += 1u64 }
+        let eff_pass: Option<bool> = match pg_passed {
+            .Some(b) => .Some(b)
+            .None => {
+                let st_low = cli_views.ascii_lower(rr.status.trim())
+                if st_low == "pass" || st_low == "passed" { .Some(true) }
+                else if st_low == "fail" || st_low == "failed" { .Some(false) }
+                else { .None }
+            }
+        }
+        if eff_pass.is_some() { any_result_pass_rule = true }
+        if rr.has_error { error_res += 1u64 }
+        else if eff_pass == .Some(true) { passed_res += 1u64 }
+        else if eff_pass == .Some(false) { failed_res += 1u64 }
+
+        if case_idx.lookup(rr.case_id) is .Some(ci) {
+            case_tallies[ci].trials += 1u64
+            if rr.has_error { case_tallies[ci].errors += 1u64 }
+            else if eff_pass == .Some(true) { case_tallies[ci].passed += 1u64 }
+            else if eff_pass == .Some(false) { case_tallies[ci].failed += 1u64 }
+        }
+    }
+
+    let has_pass_rule = if !cases.is_empty() { any_result_pass_rule || any_grade_passed_rule } else { any_summary_passed_rule }
+    let unrun_cases: u64 = 0u64
+    let eval_cases_cnt: u64 = 0u64
+    let passed_all_cases: u64 = 0u64
+    let passed_any_cases: u64 = 0u64
+    let pass_at_1_sum: f64 = 0.0
+    let min_rep: Option<u64> = .None
+    let max_rep: Option<u64> = .None
+    for ci in 0u64..cases.len() {
+        let tally = case_tallies[ci]
+        let tr = tally.trials
+        if tr == 0u64 { unrun_cases += 1u64; continue }
+        min_rep = match min_rep { .Some(m) => .Some(if tr < m { tr } else { m }), .None => .Some(tr) }
+        max_rep = match max_rep { .Some(m) => .Some(if tr > m { tr } else { m }), .None => .Some(tr) }
+        if tally.passed + tally.failed + tally.errors > 0u64 {
+            eval_cases_cnt += 1u64
+            pass_at_1_sum += tally.passed.to_f64() / tr.to_f64()
+        }
+        if tally.passed == tr && tally.errors == 0u64 { passed_all_cases += 1u64 }
+        if tally.passed >= 1u64 { passed_any_cases += 1u64 }
+    }
+
+    let repeat_scope = if cases.is_empty() && has_pass_rule { "summary" }
+        else if cases.is_empty() || results.is_empty() { "none" }
+        else if unrun_cases > 0u64 && (max_rep ?? 0u64) > 1u64 { "partial" }
+        else if min_rep == .Some(1u64) && max_rep == .Some(1u64) { "single" }
+        else if min_rep == max_rep && (min_rep ?? 0u64) > 1u64 { "uniform" }
+        else if min_rep != max_rep { "partial" }
+        else { "none" }
+
+    let summary_pass_val: f64 = if summary_first_passed == .Some(true) { 1.0 } else { 0.0 }
+    let pass_at_1: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 { .Some(pass_at_1_sum / eval_cases_cnt.to_f64()) } else if has_pass_rule && cases.is_empty() { .Some(summary_pass_val) } else { .None }
+    let pass_pow_k: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 { .Some(passed_all_cases.to_f64() / eval_cases_cnt.to_f64()) } else if has_pass_rule && cases.is_empty() { .Some(summary_pass_val) } else { .None }
+    let pass_at_k: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 { .Some(passed_any_cases.to_f64() / eval_cases_cnt.to_f64()) } else if has_pass_rule && cases.is_empty() { .Some(summary_pass_val) } else { .None }
+    let pass_rate: Option<f64> = if has_pass_rule && (passed_res + failed_res + error_res) > 0u64 { .Some(passed_res.to_f64() / (passed_res + failed_res + error_res).to_f64()) } else { .None }
+    let primary_metric_mean: Option<f64> = if score_cnt > 0u64 && is_finite_f64(score_sum) { .Some(score_sum / score_cnt.to_f64()) } else if cases.is_empty() { summary_first_score } else { .None }
+
+    let eff_dur: Option<u64> = match stored_dur { .Some(d) => .Some(d), .None => if any_res_dur { .Some(sum_res_dur) } else { .None } }
+    let eff_tok: Option<u64> = match stored_tok { .Some(t) => .Some(t), .None => if any_res_tok { .Some(sum_res_tok) } else { .None } }
+    let eff_cost: Option<f64> = match stored_cost { .Some(c) => .Some(c), .None => if any_res_cost && !multi_currency && is_finite_f64(sum_res_cost) { .Some(sum_res_cost) } else { .None } }
+    let eff_curr = if !stored_curr.is_empty() { move stored_curr } else if !multi_currency { move res_currency } else { "" }
+
+    cli_views.EvalRunViewData {
+        run: cli_views.EvalRunSummaryView {
+            id: move exp_id, evaluation: move eval_dataset, name: move exp_name
+            model: move exp_model, agent: move exp_agent, source: move exp_source
+            case_count: cases.len(), result_count: results.len()
+            passed_count: passed_res, failed_count: failed_res, error_count: error_res
+            pass_rate: pass_rate, pass_at_1: pass_at_1, pass_pow_k: pass_pow_k, pass_at_k: pass_at_k
+            repeat_scope: repeat_scope
+            primary_metric_name: move primary_metric_name, primary_metric_mean: primary_metric_mean
+            total_tokens: eff_tok, total_cost: eff_cost, cost_currency: move eff_curr, duration_ns: eff_dur
+            tagged_case_count: 0u64, local_tags: move local_tags, local_note: move local_note
+            summary_grades: move summary_grades
+        }
+        comparable_run_ids: move comparable_run_ids
+        cases: move cases
+        results: move results
+        grades: move grades
+        steps: move steps
+    }
+}

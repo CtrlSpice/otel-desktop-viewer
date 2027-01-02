@@ -1,0 +1,400 @@
+namespace query
+
+// Traces: search_traces & get_trace (reduced through proven cycle-free `signals.build_trace_tree`).
+
+priv fn live_search_traces(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: TraceSearchRequest
+) -> TraceSearchResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+    let qb = sb_new()
+    sb_push(
+        mut qb
+        "with matching_traces as (select distinct s.trace_id from spans s where 1 = 1"
+    )
+    if req.service_name is .Some(svc) && !svc.is_empty() {
+        sb_push(mut qb, " and s.service_name = ")
+        sb_bind_str(mut qb, svc)
+    }
+    if req.span_name is .Some(nm) && !nm.is_empty() {
+        sb_push(mut qb, " and s.name = ")
+        sb_bind_str(mut qb, nm)
+    }
+    if req.status is .Some(st) {
+        let code: i32 = match st {
+            .Unset => 0i32
+            .Ok => 1i32
+            .Error => 2i32
+        }
+        sb_push(mut qb, " and s.status_code = ")
+        sb_bind_i32(mut qb, code)
+    }
+    if req.start_time_ns is .Some(t0) {
+        sb_push(mut qb, " and s.end_time >= ")
+        sb_bind_u64(mut qb, t0)
+    }
+    if req.end_time_ns is .Some(t1) {
+        sb_push(mut qb, " and s.start_time <= ")
+        sb_bind_u64(mut qb, t1)
+    }
+    append_where_variant_predicates(
+        mut qb
+        req.where_clauses.view_of()
+        "s.attributes"
+        "s.resource.attributes"
+        "s.scope.attributes"
+    )
+    sb_push(
+        mut qb
+        "), agg as (select s.trace_id, coalesce(arg_min(s.service_name, (case when s.parent_span_id is null then 0 else 1 end, s.start_time, s.span_id)), '') as root_service, coalesce(arg_min(s.name, (case when s.parent_span_id is null then 0 else 1 end, s.start_time, s.span_id)), '') as root_span_name, min(s.start_time) as start_time, max(s.end_time) as end_time, count(*)::ubigint as span_count, count(*) filter (where s.status_code = 2)::ubigint as error_count from spans s join matching_traces mt on mt.trace_id = s.trace_id group by s.trace_id) select trace_id, root_service, root_span_name, start_time, end_time, span_count, error_count from agg where 1 = 1"
+    )
+    if req.min_duration_ns is .Some(min_dur) {
+        sb_push(mut qb, " and (case when end_time >= start_time then end_time - start_time else 0::ubigint end) >= ")
+        sb_bind_u64(mut qb, min_dur)
+    }
+    sb_push(mut qb, " order by start_time desc, trace_id asc limit ")
+    sb_push_u64_lit(mut qb, lim + 1u64)
+
+    let rs = sb_query(qb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let truncated = rs.row_count() > lim
+    let take_rows = if truncated { lim } else { rs.row_count() }
+    let traces: Vec<TraceSummary> = Vec.with_capacity<TraceSummary>(take_rows)
+
+    for r in 0u64..take_rows {
+        let .Some(tid) = rs_trace_id(rs, 0u64, r) else { continue }
+        let start_ts = ids.TimestampNs.from_u64(rs.get_u64(3u64, r))
+        let end_ts = ids.TimestampNs.from_u64(rs.get_u64(4u64, r))
+        let interval = signals.SpanInterval.new(start_ts, end_ts)
+        let err_count = rs.get_u64(6u64, r)
+
+        let err_svcs: Vec<str> = []
+        if err_count > 0u64 {
+            let eqb = sb_new()
+            sb_push(mut eqb, "select distinct service_name from spans where trace_id = ")
+            sb_bind_str(mut eqb, tid.to_uuid())
+            sb_push(mut eqb, "::uuid and status_code = 2 and service_name <> '' order by service_name asc")
+            let ers = sb_query(eqb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move ers)
+            for er in 0u64..ers.row_count() {
+                err_svcs.push(rs_str_or_empty(ers, 0u64, er))
+            }
+        }
+
+        traces.push(TraceSummary {
+            trace_id: tid
+            root_service: rs_str_or_empty(rs, 1u64, r)
+            root_span_name: rs_str_or_empty(rs, 2u64, r)
+            start_time: interval.start()
+            end_time: interval.end()
+            duration_ns: interval.duration_ns()
+            span_count: rs.get_u64(5u64, r)
+            error_count: err_count
+            error_services: move err_svcs
+        })
+    }
+
+    TraceSearchResult {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        traces: move traces
+        truncated: truncated
+    }
+}
+
+priv struct RawSpanRow {
+    span_id: ids.SpanId
+    parent_span_id: Option<ids.SpanId>
+    name: str
+    service_name: str
+    kind: i32
+    interval: signals.SpanInterval
+    status: signals.SpanStatus
+    flags: u32
+    trace_state: str
+    attributes: VariantBlob
+    dropped_attributes_count: u32
+    dropped_events_count: u32
+    dropped_links_count: u32
+    resource_attributes: VariantBlob
+    resource_dropped_attributes_count: u32
+    resource_schema_url: str
+    scope_name: str
+    scope_version: str
+    scope_attributes: VariantBlob
+    scope_dropped_attributes_count: u32
+    scope_schema_url: str
+    events: Vec<SpanEventRecord>
+    links: Vec<SpanLinkRecord>
+}
+
+priv fn compute_self_durations(tree: signals.TraceTree) -> Vec<u64> {
+    let n = tree.len()
+    let child_sum: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let nodes = tree.nodes()
+    for i in 0u64..n {
+        if nodes[i].parent_link() is signals.ParentLink.Attached { parent_ix } {
+            let pix = parent_ix.to_u64()
+            if pix < n {
+                let d = nodes[i].interval().duration_ns()
+                let cur = child_sum[pix]
+                if cur > std.u64.MAX - d {
+                    child_sum[pix] = std.u64.MAX
+                } else {
+                    child_sum[pix] = cur + d
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let total = nodes[i].interval().duration_ns()
+        let ch = child_sum[i]
+        out.push(if total >= ch { total - ch } else { 0u64 })
+    }
+    out
+}
+
+priv fn live_get_trace(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: GetTraceRequest
+) -> TraceDetail needs { duckdb_sys.DuckDb } fails { Error } {
+    let lim = clamp_limit(req.limit, 100u64, 1_000u64)
+    let target_trace_id: ids.TraceId = match req.trace_id {
+        .Some(tid) => tid
+        .None => {
+            let .Some(sid) = req.span_id else {
+                fail Error.invalid("traceId or spanId is required")
+            }
+            let rqb = sb_new()
+            sb_push(mut rqb, "select trace_id from spans where span_id = ")
+            sb_bind_u64(mut rqb, sid.to_u64())
+            sb_push(mut rqb, " limit 1")
+            let rrs = sb_query(rqb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move rrs)
+            if rrs.row_count() == 0u64 {
+                fail Error.not_found("span ${sid.to_hex()} not found")
+            }
+            let .Some(tid) = rs_trace_id(rrs, 0u64, 0u64) else {
+                fail Error.not_found("span ${sid.to_hex()} has invalid trace_id")
+            }
+            tid
+        }
+    }
+
+    let tid_uuid = target_trace_id.to_uuid()
+    let qb = sb_new()
+    sb_push(
+        mut qb
+        "select span_id, parent_span_id, name, service_name, kind, start_time, end_time, status_code, status_message, flags, trace_state, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(resource.attributes))::struct(metadata blob, value blob), scope.name, scope.version, coalesce(dropped_attributes_count, 0)::ubigint, coalesce(dropped_events_count, 0)::ubigint, coalesce(dropped_links_count, 0)::ubigint, coalesce(resource.dropped_attributes_count, 0)::ubigint, coalesce(resource.schema_url, ''), variant_to_parquet_variant(variant_normalize(scope.attributes))::struct(metadata blob, value blob), coalesce(scope.dropped_attributes_count, 0)::ubigint, coalesce(scope.schema_url, '') from spans where trace_id = "
+    )
+    sb_bind_str(mut qb, tid_uuid)
+    sb_push(mut qb, "::uuid order by start_time asc, span_id asc")
+
+    let rs = sb_query(qb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    if rs.row_count() == 0u64 {
+        fail Error.not_found("trace ${target_trace_id.to_hex()} not found")
+    }
+
+    let raw_rows: Vec<RawSpanRow> = Vec.with_capacity<RawSpanRow>(rs.row_count())
+    let inputs: Vec<signals.SpanNodeInput> = Vec.with_capacity<signals.SpanNodeInput>(rs.row_count())
+
+    for r in 0u64..rs.row_count() {
+        let .Some(sid) = rs_span_id(rs, 0u64, r) else { continue }
+        let pid = rs_span_id(rs, 1u64, r)
+        let st = ids.TimestampNs.from_u64(rs.get_u64(5u64, r))
+        let en = ids.TimestampNs.from_u64(rs.get_u64(6u64, r))
+        let interval = signals.SpanInterval.new(st, en)
+        let status_code = rs.get_i64(7u64, r).to_i32()
+        let status_msg = rs_str_or_empty(rs, 8u64, r)
+        let status = signals.SpanStatus.from_raw(status_code, status_msg)
+
+        inputs.push(signals.SpanNodeInput {
+            span_id: sid
+            parent_span_id: pid
+            interval: interval
+            status: status.clone()
+        })
+        raw_rows.push(RawSpanRow {
+            span_id: sid
+            parent_span_id: pid
+            name: rs_str_or_empty(rs, 2u64, r)
+            service_name: rs_str_or_empty(rs, 3u64, r)
+            kind: rs.get_i64(4u64, r).to_i32()
+            interval: interval
+            status: move status
+            flags: rs.get_u64(9u64, r).to_u32()
+            trace_state: rs_str_or_empty(rs, 10u64, r)
+            attributes: rs_variant_blob(rs, 11u64, r)
+            dropped_attributes_count: rs.get_u64(15u64, r).to_u32()
+            dropped_events_count: rs.get_u64(16u64, r).to_u32()
+            dropped_links_count: rs.get_u64(17u64, r).to_u32()
+            resource_attributes: rs_variant_blob(rs, 12u64, r)
+            resource_dropped_attributes_count: rs.get_u64(18u64, r).to_u32()
+            resource_schema_url: rs_str_or_empty(rs, 19u64, r)
+            scope_name: rs_str_or_empty(rs, 13u64, r)
+            scope_version: rs_str_or_empty(rs, 14u64, r)
+            scope_attributes: rs_variant_blob(rs, 20u64, r)
+            scope_dropped_attributes_count: rs.get_u64(21u64, r).to_u32()
+            scope_schema_url: rs_str_or_empty(rs, 22u64, r)
+            events: []
+            links: []
+        })
+    }
+
+    // Load events and links for this trace in two bulk columnar queries.
+    let eqb = sb_new()
+    sb_push(
+        mut eqb
+        "select span_id, name, timestamp, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), dropped_attributes_count from events where trace_id = "
+    )
+    sb_bind_str(mut eqb, tid_uuid)
+    sb_push(mut eqb, "::uuid order by ordinal asc, timestamp asc")
+    let ers = sb_query(eqb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move ers)
+    for r in 0u64..ers.row_count() {
+        let .Some(ev_sid) = rs_span_id(ers, 0u64, r) else { continue }
+        let ev = SpanEventRecord {
+            name: rs_str_or_empty(ers, 1u64, r)
+            timestamp: ids.TimestampNs.from_u64(ers.get_u64(2u64, r))
+            attributes: rs_variant_blob(ers, 3u64, r)
+            dropped_attributes_count: ers.get_u64(4u64, r).to_u32()
+        }
+        for i in 0u64..raw_rows.len() {
+            if raw_rows[i].span_id == ev_sid {
+                raw_rows[i].events.push(ev.clone())
+                break
+            }
+        }
+    }
+
+    let lqb = sb_new()
+    sb_push(
+        mut lqb
+        "select span_id, linked_trace_id, linked_span_id, trace_state, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), flags, coalesce(dropped_attributes_count, 0)::ubigint from links where trace_id = "
+    )
+    sb_bind_str(mut lqb, tid_uuid)
+    sb_push(mut lqb, "::uuid order by ordinal asc")
+    let lrs = sb_query(lqb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move lrs)
+    for r in 0u64..lrs.row_count() {
+        let .Some(lk_sid) = rs_span_id(lrs, 0u64, r) else { continue }
+        let lk = SpanLinkRecord {
+            linked_trace_id: rs_trace_id(lrs, 1u64, r)
+            linked_span_id: rs_span_id(lrs, 2u64, r)
+            trace_state: rs_str_or_empty(lrs, 3u64, r)
+            attributes: rs_variant_blob(lrs, 4u64, r)
+            dropped_attributes_count: lrs.get_u64(6u64, r).to_u32()
+            flags: lrs.get_u64(5u64, r).to_u32()
+        }
+        for i in 0u64..raw_rows.len() {
+            if raw_rows[i].span_id == lk_sid {
+                raw_rows[i].links.push(lk.clone())
+                break
+            }
+        }
+    }
+
+    // Reduce through proven cycle-free `signals.build_trace_tree`.
+    let tree = signals.build_trace_tree(inputs.view_of())
+    let self_durs = compute_self_durations(tree)
+    let tree_nodes = tree.nodes()
+    let total_spans = tree.len()
+    let truncated = total_spans > lim && req.span_id.is_none()
+
+    let out_spans: Vec<TraceSpanNode> = []
+    for i in 0u64..total_spans {
+        let tn = tree_nodes[i]
+        let ix = tn.input_ix().to_u64()
+        let raw = raw_rows[ix]
+        if req.span_id is .Some(focus_sid) {
+            if raw.span_id != focus_sid {
+                continue
+            }
+        } else if out_spans.len() >= lim {
+            break
+        }
+        let parent_sid_opt: Option<ids.SpanId> = match tn.parent_link() {
+            .Attached { parent_ix } => {
+                if parent_ix.to_u64() < total_spans {
+                    Option.Some(tree_nodes[parent_ix.to_u64()].span_id())
+                } else {
+                    Option.None
+                }
+            }
+            .MissingParent { parent_id } => Option.Some(parent_id)
+            .CycleCut { parent_id } => Option.Some(parent_id)
+            .Root => Option.None
+        }
+        out_spans.push(TraceSpanNode {
+            span_id: tn.span_id()
+            parent_span_id: parent_sid_opt
+            parent_link: tn.parent_link()
+            depth: tn.depth()
+            salvaged: tn.is_salvaged()
+            name: raw.name.clone()
+            service_name: raw.service_name.clone()
+            kind: raw.kind
+            interval: tn.interval()
+            self_duration_ns: self_durs[i]
+            status: raw.status.clone()
+            flags: raw.flags
+            trace_state: raw.trace_state.clone()
+            attributes: raw.attributes.clone()
+            dropped_attributes_count: raw.dropped_attributes_count
+            dropped_events_count: raw.dropped_events_count
+            dropped_links_count: raw.dropped_links_count
+            resource_attributes: raw.resource_attributes.clone()
+            resource_dropped_attributes_count: raw.resource_dropped_attributes_count
+            resource_schema_url: raw.resource_schema_url.clone()
+            scope_name: raw.scope_name.clone()
+            scope_version: raw.scope_version.clone()
+            scope_attributes: raw.scope_attributes.clone()
+            scope_dropped_attributes_count: raw.scope_dropped_attributes_count
+            scope_schema_url: raw.scope_schema_url.clone()
+            events: raw.events.clone()
+            links: raw.links.clone()
+        })
+    }
+
+    if req.span_id is .Some(focus_sid) && out_spans.is_empty() {
+        fail Error.not_found("span ${focus_sid.to_hex()} not found in trace ${target_trace_id.to_hex()}")
+    }
+
+    // Load linked logs for this trace (or focused span).
+    let log_req = LogSearchRequest {
+        trace_id: .Some(target_trace_id)
+        span_id: req.span_id
+        limit: 50u64
+    }
+    let linked_logs_res = live_search_logs(conn, epoch, commit_gen, log_req)?
+
+    let err_idx_vec: Vec<u32> = []
+    let err_slice = tree.error_indices()
+    for i in 0u64..err_slice.len {
+        err_idx_vec.push(err_slice[i])
+    }
+
+    TraceDetail {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        trace_id: target_trace_id
+        focused_span_id: req.span_id
+        trace_start: tree.trace_start()
+        trace_end: tree.trace_end()
+        total_spans: total_spans
+        error_count: tree.error_count()
+        error_indices: move err_idx_vec
+        salvaged_count: tree.salvaged_count()
+        cycle_cut_count: tree.cycle_cut_count()
+        spans: move out_spans
+        linked_logs: move linked_logs_res.logs
+        truncated: truncated
+    }
+}

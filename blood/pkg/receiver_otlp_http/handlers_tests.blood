@@ -1,0 +1,383 @@
+namespace receiver_otlp_http
+
+test "healthz returns 200 OK and maps SinkError cleanly" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        let ok_res = http.call_req(http.TestReq.get("/healthz"))
+        assert ok_res.status == 200u16
+        assert ok_res.content_type() == .Some("application/json")
+        assert ok_res.body_text()? == "{\"status\":\"ok\",\"schemaVersion\":30}"
+
+        fake_sink_set_mode(sink, FAKE_MODE_OVERLOADED, 3u64)
+        let ov_res = http.call_req(http.TestReq.get("/healthz"))
+        assert ov_res.status == 503u16
+        assert ov_res.header("retry-after") == .Some("3")
+
+        fake_sink_set_mode(sink, FAKE_MODE_SHUTTING_DOWN, 9u64)
+        let sd_res = http.call_req(http.TestReq.get("/healthz"))
+        assert sd_res.status == 503u16
+        assert sd_res.header("retry-after") == .Some("1")
+
+        fake_sink_set_mode(sink, FAKE_MODE_STORAGE_ERR, 0u64)
+        let st_res = http.call_req(http.TestReq.get("/healthz"))
+        assert st_res.status == 500u16
+    }
+}
+
+test "POST small JSON fixtures plain and gzip deliver exact batch counts to TelemetrySink" {
+    provide { std.sys.Host } {
+        let traces_raw = read_small_fixture("traces.json")?
+        let logs_raw = read_small_fixture("logs.json")?
+        let metrics_raw = read_small_fixture("metrics.json")?
+        let http_cfg = http.Config { max_body: 33_554_432u64 }
+
+        let sink = fake_sink_new(0u64)?
+        defer fake_sink_release(move sink)
+        provide {
+            HostGuard.Loopback
+            FakeSink(sink)
+            FakeHealth(sink, 30i64)
+            OtlpApp(ServerConfig {})
+        } {
+            let r1 = http.call_req(
+                http.TestReq.post("/v1/traces")
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .body_bytes(traces_raw.view_of()),
+                http_cfg,
+            )
+            assert r1.status == 200u16
+            assert r1.content_type() == .Some("application/json")
+            assert r1.body_text()? == "{}"
+
+            let r2 = http.call_req(
+                http.TestReq.post("/v1/logs")
+                    .header("Content-Type", "application/json")
+                    .body_bytes(logs_raw.view_of()),
+                http_cfg,
+            )
+            assert r2.status == 200u16
+            assert r2.body_text()? == "{}"
+
+            let r3 = http.call_req(
+                http.TestReq.post("/v1/metrics")
+                    .header("Content-Type", "application/json")
+                    .body_bytes(metrics_raw.view_of()),
+                http_cfg,
+            )
+            assert r3.status == 200u16
+            assert r3.body_text()? == "{}"
+
+            let traces_gz = std.compress.gzip.compress(traces_raw.view_of())
+            let logs_gz = std.compress.gzip.compress(logs_raw.view_of())
+            let metrics_gz = std.compress.gzip.compress(metrics_raw.view_of())
+            let traces_def = std.compress.deflate.deflate_zlib(traces_raw.view_of())
+            let logs_zs = std.compress.zstd.compress(logs_raw.view_of())
+
+            assert http.call_req(
+                http.TestReq.post("/v1/traces")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", " GZIP ")
+                    .body_bytes(traces_gz.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
+                http.TestReq.post("/v1/traces")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "deflate")
+                    .body_bytes(traces_def.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
+                http.TestReq.post("/v1/logs")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "gzip")
+                    .body_bytes(logs_gz.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
+                http.TestReq.post("/v1/logs")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "zstd")
+                    .body_bytes(logs_zs.view_of()),
+                http_cfg,
+            ).status == 200u16
+            assert http.call_req(
+                http.TestReq.post("/v1/metrics")
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "gzip")
+                    .body_bytes(metrics_gz.view_of()),
+                http_cfg,
+            ).status == 200u16
+        }
+        assert fake_sink_traces_calls(sink) == 3u64
+        assert fake_sink_logs_calls(sink) == 3u64
+        assert fake_sink_metrics_calls(sink) == 2u64
+        assert fake_sink_spans_seen(sink) == 144u64
+        assert fake_sink_logs_seen(sink) == 120u64
+        assert fake_sink_points_seen(sink) == 192u64
+    }
+}
+
+test "POST protobuf and gzipped protobuf return application/x-protobuf" {
+    let tr = make_proto_traces_batch(false)
+    let lg = make_proto_logs_batch()
+    let mt = make_proto_metrics_batch()
+    let tr_gz = std.compress.gzip.compress(tr.view_of())
+
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        let r1 = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/x-protobuf")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(tr_gz.view_of()),
+        )
+        assert r1.status == 200u16
+        assert r1.content_type() == .Some("application/x-protobuf")
+        assert r1.body.len() == 0u64
+
+        let r2 = http.call_req(
+            http.TestReq.post("/v1/logs")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(lg.view_of()),
+        )
+        assert r2.status == 200u16
+        assert r2.content_type() == .Some("application/x-protobuf")
+
+        let r3 = http.call_req(
+            http.TestReq.post("/v1/metrics")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(mt.view_of()),
+        )
+        assert r3.status == 200u16
+        assert r3.content_type() == .Some("application/x-protobuf")
+    }
+    assert fake_sink_spans_seen(sink) == 1u64
+    assert fake_sink_logs_seen(sink) == 1u64
+    assert fake_sink_points_seen(sink) == 1u64
+}
+
+test "partial success sums decode_rejected and sink report rejected in JSON and Protobuf" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    fake_sink_set_report_rejected(sink, 3u64)
+
+    let bad_json: str = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"ok\"},{\"traceId\":\"00000000000000000000000000000000\",\"spanId\":\"1112131415161719\",\"name\":\"zero-tid\"},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"0000000000000000\",\"name\":\"zero-sid\"}]}]}]}"
+    let bad_pb = make_proto_traces_batch(true)
+
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        let rj = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(bad_json),
+        )
+        assert rj.status == 200u16
+        assert rj.body_text()?.contains("\"rejectedSpans\":\"5\"")
+
+        let rp = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(bad_pb.view_of()),
+        )
+        assert rp.status == 200u16
+        assert rp.content_type() == .Some("application/x-protobuf")
+        assert decode_rejected_from_proto_resp(rp.body.view_of())? == 5i64
+    }
+    assert fake_sink_spans_seen(sink) == 2u64
+}
+
+test "SinkError maps Overloaded to 503 with Retry-After, ShuttingDown to 503, and Storage to 500" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    let valid_json: str = "{\"resourceSpans\":[]}"
+
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(ServerConfig {})
+    } {
+        fake_sink_set_mode(sink, FAKE_MODE_OVERLOADED, 1u64)
+        let r_ov = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(valid_json),
+        )
+        assert r_ov.status == 503u16
+        assert r_ov.header("retry-after") == .Some("1")
+        assert r_ov.body_text()?.contains("\"overloaded\"")
+
+        fake_sink_set_mode(sink, FAKE_MODE_SHUTTING_DOWN, 9u64)
+        let r_sd = http.call_req(
+            http.TestReq.post("/v1/logs")
+                .header("Content-Type", "application/json")
+                .body_text("{\"resourceLogs\":[]}"),
+        )
+        assert r_sd.status == 503u16
+        assert r_sd.header("retry-after") == .Some("1")
+        assert r_sd.body_text()?.contains("\"shutting_down\"")
+
+        fake_sink_set_mode(sink, FAKE_MODE_STORAGE_ERR, 0u64)
+        let r_st = http.call_req(
+            http.TestReq.post("/v1/metrics")
+                .header("Content-Type", "application/json")
+                .body_text("{\"resourceMetrics\":[]}"),
+        )
+        assert r_st.status == 500u16
+        assert r_st.body_text()?.contains("\"store_error\"")
+    }
+}
+
+test "profile mode emits JSONL with sink timings, coalesced_requests, and commit_seq" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    let cfg = ServerConfig { profile: true }
+    let traces_json: str = "{\"resourceSpans\":[]}"
+    let captured = provide {
+        std.sys.Stdio.Capture
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        let r = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(traces_json),
+        )
+        assert r.status == 200u16
+        std.sys.Stdio.CaptureControl.stderr_text()?
+    }
+    assert captured.contains("\"signal\":\"traces\"")
+    assert captured.contains("\"encoding\":\"json\"")
+    assert captured.contains("\"redact_ns\":11")
+    assert captured.contains("\"variant_encode_ns\":22")
+    assert captured.contains("\"signal_write_ns\":33")
+    assert captured.contains("\"search_plan_ns\":44")
+    assert captured.contains("\"search_write_ns\":55")
+    assert captured.contains("\"commit_ns\":66")
+    assert captured.contains("\"coalesced_requests\":2")
+    assert captured.contains("\"commit_seq\":9")
+}
+
+test "error responses cover 415, 413 raw and gzip bomb, 400 without reflection, 404, and 405" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    let cfg = ServerConfig {
+        max_body_bytes: 256u64
+        max_decompressed_bytes: 512u64
+        worker_count: 4u64
+        idle_ms: 10_000u64
+        profile: false
+    }
+    let http_cfg = http.Config { max_body: 65_536u64 }
+
+    let big_plain: Vec<u8> = []
+    for _ in 0..4096 {
+        big_plain.push('a')
+    }
+    let bomb_gz = std.compress.gzip.compress(big_plain.view_of())
+    assert bomb_gz.len() <= 256u64
+
+    let over_raw: Vec<u8> = []
+    for _ in 0..300 {
+        over_raw.push('x')
+    }
+    let bad_gz: [u8; 4] = [0x1f, 0x8b, 0x08, 0x00]
+    let bad_pb: [u8; 2] = [0x0a, 0xff]
+
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "text/plain")
+                .body_text("{}"),
+            http_cfg,
+        ).status == 415u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "br")
+                .body_text("{}"),
+            http_cfg,
+        ).status == 415u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_bytes(over_raw.view_of()),
+            http_cfg,
+        ).status == 413u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(bomb_gz.view_of()),
+            http_cfg,
+        ).status == 413u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text("{bad"),
+            http_cfg,
+        ).status == 400u16
+
+        let secret_enum_resp = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"kind\":\"sk-proj-secret12345678901234567890\"}]}]}]}"),
+            http_cfg,
+        )
+        assert secret_enum_resp.status == 400u16
+        let secret_enum_body: str = std.bytes.to_str(secret_enum_resp.body.view_of())?
+        assert !secret_enum_body.contains("sk-proj-")
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/x-protobuf")
+                .body_bytes(bad_pb),
+            http_cfg,
+        ).status == 400u16
+
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(bad_gz),
+            http_cfg,
+        ).status == 400u16
+
+        assert http.call_req(http.TestReq.get("/nope"), http_cfg).status == 404u16
+        assert http.call_req(http.TestReq.get("/v1/traces"), http_cfg).status == 405u16
+    }
+}
+

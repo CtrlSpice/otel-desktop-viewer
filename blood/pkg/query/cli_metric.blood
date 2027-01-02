@@ -1,0 +1,485 @@
+namespace query
+
+// Live columnar CLI `metric` query execution (metadata, single series, view, and `--by` grouped aggregate).
+
+@derive(Eq, Show)
+pub struct LoadedMetricMeta {
+    pub metric_ref: str
+    pub service_name: str
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub metric_type: str
+    pub temporality_code: i32
+    pub is_monotonic: bool
+    pub metadata: Vec<cli_views.OtelKv>
+    pub resource: cli_views.OtlpResourceRecord
+    pub scope: cli_views.OtlpScopeRecord
+}
+
+priv struct RawMetricPointRow {
+    metric_ref: str
+    series_ref: str
+    service_name: str
+    point_id: ids.EntityUuid
+    timestamp_ns: u64
+    start_time_ns: u64
+    scalar: metrics_math.ScalarValue
+    count: u64
+    sum: Option<f64>
+    min: Option<f64>
+    max: Option<f64>
+    bucket_counts: Vec<u64>
+    explicit_bounds: Vec<f64>
+    scale: i32
+    zero_count: u64
+    zero_threshold: f64
+    pos_offset: i32
+    pos_counts: Vec<u64>
+    neg_offset: i32
+    neg_counts: Vec<u64>
+}
+
+pub fn validate_metric_descriptors_uniform_type(
+    target_arg: str
+    descs: [LoadedMetricMeta]
+) fails { Error } {
+    if descs.len <= 1u64 {
+        return
+    }
+    let first_type = descs[0u64].metric_type
+    for i in 1u64..descs.len {
+        if descs[i].metric_type != first_type {
+            let b = std.bytes.Bytes.new()
+            b.push_str("metric '${target_arg}' has mixed metric types (${first_type} vs ${descs[i].metric_type}: ")
+            for j in 0u64..descs.len {
+                if j > 0u64 { b.push_str(", ") }
+                let d = descs[j]
+                if !d.service_name.is_empty() {
+                    b.push_str("${d.service_name}=")
+                }
+                b.push_str("${d.metric_ref} [${d.metric_type}]")
+            }
+            b.push_str("); pass --service <name> or a specific <metric-ref>")
+            fail Error.invalid(b.into_str_lossy())
+        }
+    }
+}
+
+priv fn load_cli_metric_descriptors(
+    conn: session.LeasedReadHandle
+    target_arg: str
+    service_opt: Option<str>
+) -> Vec<LoadedMetricMeta> needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = SqlBuilder.new()
+    qb.push(
+        "select id, coalesce(service_name, ''), name, coalesce(description, ''), coalesce(unit, ''), metric_type, coalesce(aggregation_temporality, 0)::bigint, coalesce(is_monotonic, false), ${pv_col_sql("metadata")}, resource.id, coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("resource.attributes")}, scope.id, coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("scope.attributes")} from metrics where "
+    )
+    match try { cli_views.DetailRef.parse(target_arg, "metric")? } {
+        .Ok(mref) => {
+            qb.push("id = ")
+            qb.bind_uuid_str(mref.uuid())
+        }
+        .Err(_) => {
+            qb.push("name = ")
+            qb.bind_str(target_arg)
+        }
+    }
+    if service_opt is .Some(svc) && !svc.is_empty() {
+        qb.push(" and service_name = ")
+        qb.bind_str(svc)
+    }
+    qb.push(" order by service_name asc, id asc")
+
+    let rs = qb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    let out: Vec<LoadedMetricMeta> = Vec.with_capacity<LoadedMetricMeta>(rs.row_count())
+    for r in 0u64..rs.row_count() {
+        out.push(LoadedMetricMeta {
+            metric_ref: rs_uuid_str_or_empty(rs, 0u64, r)
+            service_name: rs_str_or_empty(rs, 1u64, r)
+            name: rs_str_or_empty(rs, 2u64, r)
+            description: rs_str_or_empty(rs, 3u64, r)
+            unit: rs_str_or_empty(rs, 4u64, r)
+            metric_type: rs_str_or_empty(rs, 5u64, r)
+            temporality_code: rs.get_i64(6u64, r).to_i32()
+            is_monotonic: rs_bool_or_false(rs, 7u64, r)
+            metadata: rs_otel_attrs(rs, 8u64, r)?
+            resource: cli_views.OtlpResourceRecord {
+                id: rs_uuid_str_or_empty(rs, 9u64, r)
+                schema_url: rs_str_or_empty(rs, 10u64, r)
+                dropped_attributes_count: rs.get_u64(11u64, r).to_u32()
+                attributes: rs_otel_attrs(rs, 12u64, r)?
+            }
+            scope: cli_views.OtlpScopeRecord {
+                id: rs_uuid_str_or_empty(rs, 13u64, r)
+                name: rs_str_or_empty(rs, 14u64, r)
+                version: rs_str_or_empty(rs, 15u64, r)
+                schema_url: rs_str_or_empty(rs, 16u64, r)
+                dropped_attributes_count: rs.get_u64(17u64, r).to_u32()
+                attributes: rs_otel_attrs(rs, 18u64, r)?
+            }
+        })
+    }
+    out
+}
+
+/// Loads series catalogs for all matching metric descriptors in a single batched DuckDB query,
+/// preserving per-descriptor ordering (`descs` order, then `series_id asc`) and applying `--where`.
+priv fn load_cli_series_catalog_batch(
+    conn: session.LeasedReadHandle
+    descs: [LoadedMetricMeta]
+    win: cli_views.TimeWindow
+    where_specs: [cli_views.MetricWhereSpec]
+) -> (Vec<cli_views.MetricSeriesCatalogItem>, Vec<cli_views.MetricSeriesCatalogItem>) needs { duckdb_sys.DuckDb } fails { Error } {
+    if descs.len == 0u64 {
+        return ([], [])
+    }
+    let desc_idx = Map.new<str, u64>()
+    let per_desc: Vec<Vec<cli_views.MetricSeriesCatalogItem>> = Vec.with_capacity<Vec<cli_views.MetricSeriesCatalogItem>>(descs.len)
+    for di in 0u64..descs.len {
+        desc_idx.insert(descs[di].metric_ref.clone(), di)
+        per_desc.push([])
+    }
+
+    let tc = time_cond_sql("d.timestamp", win.start_ns(), win.end_ns())
+    let chunk_start: u64 = 0u64
+    while chunk_start < descs.len {
+        let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < descs.len { chunk_start + CLI_IN_BATCH_SIZE } else { descs.len }
+        let qb = SqlBuilder.new()
+        qb.push(
+            "select d.metric_id, d.series_id, count(*)::ubigint, min(d.timestamp)::ubigint, max(d.timestamp)::ubigint, ${pv_col_sql("first(d.attributes order by d.timestamp asc, d.id asc)")} from metric_points d where d.metric_id in ("
+        )
+        for di in chunk_start..chunk_end {
+            if di > chunk_start { qb.push(", ") }
+            qb.bind_uuid_str(descs[di].metric_ref)
+        }
+        qb.push(") and ${tc} group by d.metric_id, d.series_id order by d.series_id asc")
+
+        let rs = qb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let mid = rs_uuid_str_or_empty(rs, 0u64, r)
+            let .Some(di) = desc_idx.lookup(mid) else { continue }
+            let desc = descs[di]
+            per_desc[di].push(cli_views.MetricSeriesCatalogItem {
+                series_ref: rs_uuid_str_or_empty(rs, 1u64, r)
+                service_name: desc.service_name.clone()
+                datapoint_count: rs.get_u64(2u64, r)
+                first_timestamp_ns: rs_opt_u64(rs, 3u64, r)
+                last_timestamp_ns: rs_opt_u64(rs, 4u64, r)
+                attributes: rs_otel_attrs(rs, 5u64, r)?
+                resource_attrs: desc.resource.attributes.clone()
+            })
+        }
+        chunk_start = chunk_end
+    }
+
+    let all_series: Vec<cli_views.MetricSeriesCatalogItem> = []
+    let filtered_series: Vec<cli_views.MetricSeriesCatalogItem> = []
+    for di in 0u64..descs.len {
+        let desc = descs[di]
+        let cat = per_desc[di].view_of()
+        for ci in 0u64..cat.len {
+            all_series.push(cat[ci].clone())
+        }
+        let filt = cli_views.filter_metric_series(
+            cat
+            desc.resource.attributes.view_of()
+            desc.scope.attributes.view_of()
+            where_specs
+        )
+        for fi in 0u64..filt.len() {
+            filtered_series.push(filt[fi].clone())
+        }
+    }
+    (move all_series, move filtered_series)
+}
+
+priv fn load_cli_metric_points(
+    conn: session.LeasedReadHandle
+    descs: [LoadedMetricMeta]
+    win: cli_views.TimeWindow
+) -> Vec<RawMetricPointRow> needs { duckdb_sys.DuckDb } fails { Error } {
+    if descs.len == 0u64 { return [] }
+    let desc_svc = Map.new<str, str>()
+    for di in 0u64..descs.len {
+        desc_svc.insert(descs[di].metric_ref.clone(), descs[di].service_name.clone())
+    }
+    let tc = time_cond_sql("timestamp", win.start_ns(), win.end_ns())
+    let out: Vec<RawMetricPointRow> = []
+    let chunk_start: u64 = 0u64
+    while chunk_start < descs.len {
+        let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < descs.len { chunk_start + CLI_IN_BATCH_SIZE } else { descs.len }
+        let qb = SqlBuilder.new()
+        qb.push(
+            "select metric_id, series_id, id, coalesce(timestamp, 0)::ubigint, coalesce(start_time, 0)::ubigint, coalesce(value_type, ''), int_value, double_value, coalesce(count, 0)::ubigint, sum, min, max, bucket_counts, explicit_bounds, coalesce(scale, 0)::bigint, coalesce(zero_count, 0)::ubigint, coalesce(zero_threshold, 0.0)::double, coalesce(positive_bucket_offset, 0)::bigint, positive_bucket_counts, coalesce(negative_bucket_offset, 0)::bigint, negative_bucket_counts from metric_points where metric_id in ("
+        )
+        for di in chunk_start..chunk_end {
+            if di > chunk_start { qb.push(", ") }
+            qb.bind_uuid_str(descs[di].metric_ref)
+        }
+        qb.push(") and (${tc}) order by series_id asc, timestamp asc, id asc")
+
+        let rs = qb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let .Some(pid) = rs_entity_uuid(rs, 2u64, r) else { continue }
+            let mref = rs_uuid_str_or_empty(rs, 0u64, r)
+            let svc = desc_svc.lookup(mref) ?? ""
+            let scalar = scalar_value_from_cols(rs, 5u64, 6u64, 7u64, r)
+            out.push(RawMetricPointRow {
+                metric_ref: move mref
+                series_ref: rs_uuid_str_or_empty(rs, 1u64, r)
+                service_name: move svc
+                point_id: pid
+                timestamp_ns: rs.get_u64(3u64, r)
+                start_time_ns: rs.get_u64(4u64, r)
+                scalar: scalar
+                count: rs.get_u64(8u64, r)
+                sum: rs_opt_f64(rs, 9u64, r)
+                min: rs_opt_f64(rs, 10u64, r)
+                max: rs_opt_f64(rs, 11u64, r)
+                bucket_counts: rs.get_u64_list(12u64, r)
+                explicit_bounds: rs.get_f64_list(13u64, r)
+                scale: rs.get_i64(14u64, r).to_i32()
+                zero_count: rs.get_u64(15u64, r)
+                zero_threshold: rs.get_f64(16u64, r)
+                pos_offset: rs.get_i64(17u64, r).to_i32()
+                pos_counts: rs.get_u64_list(18u64, r)
+                neg_offset: rs.get_i64(19u64, r).to_i32()
+                neg_counts: rs.get_u64_list(20u64, r)
+            })
+        }
+        chunk_start = chunk_end
+    }
+    out
+}
+
+priv fn load_cli_metric_series_detail(
+    conn: session.LeasedReadHandle
+    target_arg: str
+    descs: [LoadedMetricMeta]
+    sref: cli_views.DetailRef
+    win: cli_views.TimeWindow
+    where_specs: [cli_views.MetricWhereSpec]
+) -> cli_views.MetricSeriesDetailView needs { duckdb_sys.DuckDb } fails { Error } {
+    // Chunked batched query to locate which descriptor owns this series_ref.
+    let owner_set = Map.new<str, bool>()
+    let chunk_start: u64 = 0u64
+    while chunk_start < descs.len {
+        let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < descs.len { chunk_start + CLI_IN_BATCH_SIZE } else { descs.len }
+        let oqb = SqlBuilder.new()
+        oqb.push("select distinct metric_id from metric_points where series_id = ")
+        oqb.bind_uuid_str(sref.uuid())
+        oqb.push(" and metric_id in (")
+        for di in chunk_start..chunk_end {
+            if di > chunk_start { oqb.push(", ") }
+            oqb.bind_uuid_str(descs[di].metric_ref)
+        }
+        oqb.push(")")
+        let ors = oqb.query(conn)?
+        for r in 0u64..ors.row_count() {
+            owner_set.insert(rs_uuid_str_or_empty(ors, 0u64, r), true)
+        }
+        duckdb_sys.ResultSet.destroy(move ors)
+        chunk_start = chunk_end
+    }
+
+    let matched_idx: Option<u64> = for di in 0u64..descs.len {
+        if owner_set.contains(descs[di].metric_ref) { break .Some(di) }
+    } else {
+        .None
+    }
+    let .Some(di) = matched_idx else {
+        fail Error.not_found("series ${sref.uuid()} was not found for metric '${target_arg}'")
+    }
+    let desc = descs[di]
+    let matched_dps = load_cli_otlp_datapoints(conn, desc.metric_ref, .Some(sref), .None, .Some(win))?
+
+    let attrs: Vec<cli_views.OtelKv> = if !matched_dps.is_empty() {
+        matched_dps[0u64].attributes.clone()
+    } else {
+        let aqb = SqlBuilder.new()
+        aqb.push("select ${pv_col_sql("attributes")} from metric_points where metric_id = ")
+        aqb.bind_uuid_str(desc.metric_ref)
+        aqb.push(" and series_id = ")
+        aqb.bind_uuid_str(sref.uuid())
+        aqb.push(" limit 1")
+        let ars = aqb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move ars)
+        if ars.row_count() == 0u64 { [] } else { rs_otel_attrs(ars, 0u64, 0u64)? }
+    }
+
+    if where_specs.len > 0u64 {
+        let probe_item = cli_views.MetricSeriesCatalogItem {
+            series_ref: sref.uuid()
+            service_name: desc.service_name.clone()
+            attributes: attrs.clone()
+            resource_attrs: desc.resource.attributes.clone()
+            datapoint_count: matched_dps.len()
+            first_timestamp_ns: .None
+            last_timestamp_ns: .None
+        }
+        let kept = cli_views.filter_metric_series(
+            [move probe_item]
+            desc.resource.attributes.view_of()
+            desc.scope.attributes.view_of()
+            where_specs
+        )
+        if kept.is_empty() {
+            fail Error.not_found("series ${sref.uuid()} did not match --where filter")
+        }
+    }
+
+    cli_views.MetricSeriesDetailView {
+        metric_ref: desc.metric_ref.clone()
+        name: desc.name.clone()
+        description: desc.description.clone()
+        unit: desc.unit.clone()
+        metric_type: desc.metric_type.clone()
+        aggregation_temporality_code: desc.temporality_code
+        is_monotonic: desc.is_monotonic
+        metadata: desc.metadata.clone()
+        resource: desc.resource.clone()
+        scope: desc.scope.clone()
+        series_ref: sref.uuid()
+        attributes: move attrs
+        datapoints: move matched_dps
+    }
+}
+
+priv fn live_cli_metric(
+    conn: session.LeasedReadHandle
+    req: CliMetricRequest
+) -> CliMetricResult needs { duckdb_sys.DuckDb, metrics_math.TimeZone } fails { Error } {
+    if req.step.is_some() && req.buckets.is_some() {
+        fail Error.invalid("--step and --buckets cannot be used together")
+    }
+    if req.buckets is .Some(b) && (b == 0u64 || b > cli_views.MAX_STEP_BUCKETS) {
+        fail Error.invalid("--buckets must be between 1 and ${cli_views.MAX_STEP_BUCKETS}")
+    }
+    if req.step.is_some() && (req.all_time || req.window.start_ns().is_none() || req.window.end_ns().is_none()) {
+        fail Error.invalid("--step requires a bounded window (--anchor, --since with --start/--end, or --start and --end)")
+    }
+    let descs = load_cli_metric_descriptors(conn, req.target, req.service)?
+    if descs.is_empty() {
+        fail Error.not_found("metric '${req.target}' was not found")
+    }
+
+    if req.series_ref is .Some(sref) {
+        let sview = load_cli_metric_series_detail(conn, req.target, descs.view_of(), sref, req.window, req.where_specs.view_of())?
+        return .SeriesDetail(move sview)
+    }
+
+    if req.metadata && descs.len() > 1u64 {
+        fail Error.invalid("metric '${req.target}' matches ${descs.len()} metrics; pass --service <name> or a specific <metric-ref> for --metadata")
+    }
+    validate_metric_descriptors_uniform_type(req.target, descs.view_of())?
+
+    let (all_series, filtered_series) = load_cli_series_catalog_batch(conn, descs.view_of(), req.window, req.where_specs.view_of())?
+
+    if req.metadata {
+        let d = descs[0u64]
+        return .Metadata(cli_views.MetricMetadataView {
+            metric_ref: d.metric_ref.clone()
+            name: d.name.clone()
+            description: d.description.clone()
+            unit: d.unit.clone()
+            metric_type: d.metric_type.clone()
+            aggregation_temporality_code: d.temporality_code
+            is_monotonic: d.is_monotonic
+            metadata: d.metadata.clone()
+            resource: d.resource.clone()
+            scope: d.scope.clone()
+            series: move filtered_series
+        })
+    }
+
+    let all_pts = load_cli_metric_points(conn, descs.view_of(), req.window)?
+    let target_buckets: u64 = match (req.step, req.buckets) {
+        (.Some(st), _) => {
+            let span_ns: u64 = match (req.window.start_ns(), req.window.end_ns()) {
+                (.Some(s), .Some(e)) if e > s => e - s
+                _ => {
+                    if all_pts.len() >= 2u64 {
+                        let lo = all_pts[0u64].timestamp_ns
+                        let hi = all_pts[0u64].timestamp_ns
+                        for pi in 1u64..all_pts.len() {
+                            if all_pts[pi].timestamp_ns < lo { lo = all_pts[pi].timestamp_ns }
+                            if all_pts[pi].timestamp_ns > hi { hi = all_pts[pi].timestamp_ns }
+                        }
+                        if hi > lo { hi - lo } else { 0u64 }
+                    } else {
+                        0u64
+                    }
+                }
+            }
+            cli_views.compute_step_buckets(span_ns, st.ns())
+        }
+        (.None, .Some(b)) => b
+        (.None, .None) => 1u64
+    }
+
+    let indexed_pts = index_metric_points(all_pts.view_of())
+
+    if !req.group_by.is_empty() {
+        let groups = cli_views.group_metric_series(
+            filtered_series.view_of()
+            descs[0u64].resource.attributes.view_of()
+            req.group_by.view_of()
+            cli_views.MAX_METRIC_GROUP_BY_GROUPS
+        ) catch { e => fail Error.invalid(e.message) }
+        let series_by_ref = Map.new<str, u64>()
+        for k in 0u64..filtered_series.len() {
+            series_by_ref.insert(filtered_series[k].series_ref.clone(), k)
+        }
+        let entries: Vec<cli_views.MetricGroupAggregateEntry> = Vec.with_capacity<cli_views.MetricGroupAggregateEntry>(groups.len())
+        for gi in 0u64..groups.len() {
+            let g = groups[gi]
+            let g_series: Vec<cli_views.MetricSeriesCatalogItem> = Vec.with_capacity<cli_views.MetricSeriesCatalogItem>(g.series_refs.len())
+            for r in 0u64..g.series_refs.len() {
+                if series_by_ref.lookup(g.series_refs[r]) is .Some(si) {
+                    g_series.push(filtered_series[si].clone())
+                }
+            }
+            let payload = build_cli_metric_view_payload(
+                descs.view_of()
+                g_series.view_of()
+                g_series.view_of()
+                indexed_pts
+                req.window
+                target_buckets
+                req.quantiles.view_of()
+                true
+            )?
+            entries.push(cli_views.MetricGroupAggregateEntry {
+                group_label: g.label.clone()
+                series_count: g.series_refs.len()
+                aggregate: move payload.aggregate
+                scalar_aggregate: move payload.scalar_aggregate_selected
+            })
+        }
+        return .Grouped(cli_views.GroupedMetricAggregatePayload {
+            metric_ref: descs[0u64].metric_ref.clone()
+            metric_type: descs[0u64].metric_type.clone()
+            group_by: req.group_by.clone()
+            quantiles: req.quantiles.clone()
+            multi_bucket: target_buckets > 1u64
+            groups: move entries
+        })
+    }
+
+    let selected_only = !req.where_specs.is_empty()
+    let payload = build_cli_metric_view_payload(
+        descs.view_of()
+        all_series.view_of()
+        filtered_series.view_of()
+        indexed_pts
+        req.window
+        target_buckets
+        req.quantiles.view_of()
+        selected_only
+    )?
+    .View(move payload)
+}

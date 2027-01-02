@@ -1,0 +1,203 @@
+namespace otel_blood_ingest
+
+// Hardened `.viewer-endpoint` sidecar registration, `SafeFs` (`O_NOFOLLOW` + `0600` + UID)
+// reading, canonical target path matching, and DB file sizing.
+
+priv const MAX_SIDECAR_FILE_BYTES: u64 = 4_096u64
+
+priv struct SidecarCandidate {
+    path: str
+    target: str
+}
+
+priv struct SidecarEndpoint {
+    url: str
+    nonce: str
+    target: str
+}
+
+priv struct ViewerEndpointRegistration {
+    db_path: str
+    sessions_dir: str
+    active_db: str
+    host_str: str
+    bound_port: u16
+}
+
+priv struct RegisteredSidecar {
+    path: str
+    nonce: str
+}
+
+/// Resolves `path` to its canonical OS path (folding symlinks, `.`, and `..` while keeping
+/// missing leaf components folded), falling back to lexical normalization if `resolve` fails.
+priv fn canonicalize_target_path(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    match try { std.sys.Fs.resolve(path)? } {
+        .Ok(resolved) => move resolved
+        .Err(_) => std.path.normalize(path)
+    }
+}
+
+priv fn push_unique_sidecar_candidate(
+    mut out: Vec<SidecarCandidate>
+    path: str
+    target: str
+) {
+    let seen = for i in 0u64..out.len() {
+        if out[i].path == path { break true }
+    } else {
+        false
+    }
+    if !seen {
+        out.push(SidecarCandidate { path: path.clone(), target: target.clone() })
+    }
+}
+
+priv fn sidecar_candidates_for(
+    db_path: str
+    sessions_dir: str
+    active_db: str
+) -> Vec<SidecarCandidate> needs { std.sys.Fs } {
+    let out: Vec<SidecarCandidate> = []
+    if !db_path.is_empty() {
+        let canon = canonicalize_target_path(db_path)
+        push_unique_sidecar_candidate(mut out, "${canon}.viewer-endpoint", canon)
+    }
+    if !sessions_dir.is_empty() {
+        let canon = canonicalize_target_path(sessions_dir)
+        push_unique_sidecar_candidate(mut out, "${canon}/.viewer-endpoint", canon)
+    }
+    if !active_db.is_empty() {
+        let canon = canonicalize_target_path(active_db)
+        push_unique_sidecar_candidate(mut out, "${canon}.viewer-endpoint", canon)
+    }
+    out
+}
+
+priv fn sidecar_random_hex(n_bytes: u64) -> Option<str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n_bytes) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let out: str = ""
+    for i in 0u64..raw.len() {
+        std.text.push_hex_u64(mut out, raw.items.get(i).to_u64(), 2u64)
+    }
+    .Some(move out)
+}
+
+/// Writes `payload` to `dst_path` safely through `safe_fs.SafeFs` (`O_NOFOLLOW`, `0600` temp file,
+/// `fchmod`, `fsync`, atomic `renameat`, and parent dir `fsync`), refusing existing non-regular targets.
+priv fn write_sidecar_atomic_0600(
+    dst_path: str
+    payload: str
+) -> bool needs { safe_fs.SafeFs, std.sys.Fs } {
+    let dst_st = try { std.sys.Fs.lstat(dst_path)? }
+    if dst_st is .Ok(st) && !(st.kind is .File) {
+        return false
+    }
+    let raw_bytes: [u8] = payload
+    let res = try { safe_fs.write_atomic_private(dst_path, raw_bytes)? }
+    res.is_ok()
+}
+
+/// Reads and validates a `.viewer-endpoint` sidecar through `safe_fs.SafeFs` (`O_NOFOLLOW`,
+/// `O_NONBLOCK`, `fstat` regular file, `0600` private permissions, effective UID match, and
+/// 4 KiB byte cap), requiring non-empty `url`, `nonce`, and `target`.
+priv fn read_sidecar_endpoint_file(path: str) -> Option<SidecarEndpoint> needs { safe_fs.SafeFs } {
+    let buf = safe_fs.read_private_regular_bounded(path, MAX_SIDECAR_FILE_BYTES) catch {
+        safe_fs.Error.InvalidPath { .. }
+        | safe_fs.Error.NotFound { .. }
+        | safe_fs.Error.NotDirectory { .. }
+        | safe_fs.Error.NotRegularFile { .. }
+        | safe_fs.Error.SymlinkRefused { .. }
+        | safe_fs.Error.TooLarge { .. }
+        | safe_fs.Error.PermissionDenied { .. }
+        | safe_fs.Error.AlreadyExists { .. }
+        | safe_fs.Error.Io { .. } => return .None
+    }
+    if buf.is_empty() { return .None }
+    let text = std.text.from_utf8_slice(buf.view_of()) catch { std.Malformed { .. } => return .None }
+    let doc = std.json.Doc.parse(text.trim()) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(url_node) = root.get("url") else { return .None }
+    let .Some(url) = url_node.as_str() else { return .None }
+    let .Some(nonce_node) = root.get("nonce") else { return .None }
+    let .Some(nonce) = nonce_node.as_str() else { return .None }
+    let .Some(target_node) = root.get("target") else { return .None }
+    let .Some(target) = target_node.as_str() else { return .None }
+    if url.trim().is_empty() || nonce.trim().is_empty() || target.trim().is_empty() { return .None }
+    .Some(SidecarEndpoint { url: move url, nonce: move nonce, target: move target })
+}
+
+priv fn format_sidecar_payload(url: str, nonce: str, pid: u64, target_key: str) -> str {
+    let pb = std.bytes.Bytes.new()
+    pb.push_str("{\"url\":")
+    std.json.push_str(mut pb, url)
+    pb.push_str(",\"nonce\":")
+    std.json.push_str(mut pb, nonce)
+    pb.push_str(",\"pid\":")
+    pb.push_u64(pid)
+    pb.push_str(",\"target\":")
+    std.json.push_str(mut pb, target_key)
+    pb.push_str("}\n")
+    pb.into_str_lossy()
+}
+
+priv fn register_viewer_endpoint(
+    reg: ViewerEndpointRegistration
+) -> (str, Vec<RegisteredSidecar>) needs { safe_fs.SafeFs, std.sys.Fs, std.sys.Random } {
+    let .Some(nonce) = sidecar_random_hex(16u64) else { return ("", []) }
+    let connect_host = if reg.host_str == "0.0.0.0" || reg.host_str.is_empty() {
+        "127.0.0.1"
+    } else if reg.host_str == "::" || reg.host_str == "[::]" {
+        "[::1]"
+    } else if reg.host_str.contains(":") && !reg.host_str.starts_with("[") {
+        "[${reg.host_str}]"
+    } else {
+        reg.host_str
+    }
+    let url = "http://${connect_host}:${reg.bound_port}"
+    let pid = std.os.current_pid().to_u64()
+
+    let candidates = sidecar_candidates_for(reg.db_path, reg.sessions_dir, reg.active_db)
+    let written: Vec<RegisteredSidecar> = []
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i]
+        let payload = format_sidecar_payload(url, nonce, pid, cand.target)
+        if write_sidecar_atomic_0600(cand.path, payload) {
+            written.push(RegisteredSidecar { path: cand.path.clone(), nonce: nonce.clone() })
+        }
+    }
+    (move nonce, move written)
+}
+
+priv fn remove_registered_sidecars(regs: Vec<RegisteredSidecar>) -> u64 needs { safe_fs.SafeFs } {
+    let removed: u64 = 0u64
+    for i in 0u64..regs.len() {
+        let reg = regs[i]
+        if read_sidecar_endpoint_file(reg.path) is .Some(sc) && sc.nonce == reg.nonce {
+            let res = try { safe_fs.remove_file_at(reg.path)? }
+            if res.is_ok() { removed += 1u64 }
+        }
+    }
+    removed
+}
+
+priv fn unregister_viewer_endpoint(regs: Vec<RegisteredSidecar>) needs { safe_fs.SafeFs } {
+    let _ = remove_registered_sidecars(regs)
+}
+
+priv fn stat_db_file_size_bytes(db_path: str) -> u64 needs { std.sys.Fs } {
+    if db_path.is_empty() { return 0u64 }
+    let main_sz: u64 = match try { std.sys.Fs.stat(db_path)? } {
+        .Ok(st) => st.len
+        .Err(std.sys.IoError { .. }) => 0u64
+    }
+    let wal_sz: u64 = match try { std.sys.Fs.stat("${db_path}.wal")? } {
+        .Ok(st) => st.len
+        .Err(std.sys.IoError { .. }) => 0u64
+    }
+    main_sz + wal_sz
+}

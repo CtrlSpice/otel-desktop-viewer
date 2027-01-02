@@ -1,0 +1,198 @@
+namespace receiver_otlp_http
+
+// ============================================================================
+// Lock-Free HostGuard Service & HTTP Host / Origin / CORS Middleware
+// ============================================================================
+
+/// Lock-free shareable handle wrapping a startup-constructed immutable `hostguard.HostMatcher`.
+///
+/// Clone with `HostGuardHandle.share` and release every handle with `HostGuardHandle.release`.
+pub struct HostGuardHandle {
+    priv inner: std.sync.Shared<hostguard.HostMatcher>
+}
+
+pub fn HostGuardHandle.new(move matcher: hostguard.HostMatcher) -> HostGuardHandle {
+    HostGuardHandle { inner: std.sync.Shared.new<hostguard.HostMatcher>(move matcher) }
+}
+
+pub fn HostGuardHandle.share(h: HostGuardHandle) -> HostGuardHandle {
+    HostGuardHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+pub fn HostGuardHandle.release(move h: HostGuardHandle) {
+    let HostGuardHandle { inner } = move h
+    std.sync.Shared.release(move inner)
+}
+
+/// Shareable Host / Origin / CORS security guard enforced across every HTTP route
+/// (`/v1/traces`, `/v1/logs`, `/v1/metrics`, `/mcp`, `/healthz`, `OPTIONS` preflight,
+/// and unknown routes) before CORS headers or route handlers run.
+///
+/// Defaults to `HostGuard.Loopback` (fail-closed loopback-only policy with zero heap
+/// allocations per request). Production servers provide `HostGuard.Live(handle)` built
+/// once at startup from `(bind_addr, allowed_hosts)`.
+pub shareable service HostGuard default HostGuard.Loopback {
+    fn allow_host(raw_host: str) -> bool
+    fn allow_cors_origin(origin: str) -> bool
+    fn allow_origin(origin: str, sec_fetch_site: str, request_host: str) -> bool
+}
+
+/// Default fail-closed loopback-only guard (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`).
+pub layer HostGuard.Loopback: HostGuard {
+    fn allow_host(raw_host: str) -> bool {
+        hostguard.is_loopback_host_header(raw_host)
+    }
+
+    fn allow_cors_origin(origin: str) -> bool {
+        hostguard.is_loopback_origin(origin)
+    }
+
+    fn allow_origin(origin: str, sec_fetch_site: str, request_host: str) -> bool {
+        hostguard.allow_loopback_origin(origin, sec_fetch_site, request_host)
+    }
+}
+
+/// Lock-free live `HostGuard` backed by a startup-constructed immutable `hostguard.HostMatcher`.
+pub layer HostGuard.Live(handle: HostGuardHandle): HostGuard {
+    fn allow_host(raw_host: str) -> bool {
+        std.sync.Shared.with(handle.inner) { m => m.matches_host(raw_host) }
+    }
+
+    fn allow_cors_origin(origin: str) -> bool {
+        std.sync.Shared.with(handle.inner) { m => m.allow_cors_origin(origin) }
+    }
+
+    fn allow_origin(origin: str, sec_fetch_site: str, request_host: str) -> bool {
+        std.sync.Shared.with(handle.inner) { m => m.allow_origin(origin, sec_fetch_site, request_host) }
+    }
+}
+
+priv fn disallowed_host_response() -> http.Response {
+    http.Response.text(403u16, hostguard.FORBIDDEN_HOST_BODY.clone())
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn forbidden_origin_response(is_mcp: bool) -> http.Response {
+    let body = if is_mcp { hostguard.FORBIDDEN_MCP_ORIGIN_BODY.clone() } else { hostguard.FORBIDDEN_ORIGIN_BODY.clone() }
+    http.Response.text(403u16, move body)
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Vary", "Origin")
+}
+
+priv fn is_http_method_cors_allowed(m: http.Method) -> bool {
+    match m {
+        http.Method.Get
+        | http.Method.Post
+        | http.Method.Put
+        | http.Method.Delete
+        | http.Method.Options => true
+        _ => false
+    }
+}
+
+priv fn is_json_content_type(ct: str) -> bool {
+    let bs: [u8] = ct
+    let semi: u64 = bs.len
+    for i in 0u64..bs.len {
+        if bs[i] == ';' { semi = i; break }
+    }
+    let media: [u8] = std.bytes.trim_ascii(bs[0u64..semi])
+    std.bytes.eq_ignore_ascii_case(media, 0u64, media.len, "application/json")
+        || std.bytes.eq_ignore_ascii_case(media, 0u64, media.len, "application/problem+json")
+}
+
+priv fn vary_value_has_origin(raw: str) -> bool {
+    let bs: [u8] = raw
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == ',' {
+            let tok: [u8] = std.bytes.trim_ascii(bs[start..i])
+            if (tok.len == 1u64 && tok[0u64] == '*')
+                || std.bytes.eq_ignore_ascii_case(tok, 0u64, tok.len, "origin")
+            {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ensure_vary_origin(move resp: http.Response) -> http.Response {
+    match resp.header("vary") {
+        .None => resp.with_header("Vary", "Origin")
+        .Some(existing) => {
+            if vary_value_has_origin(existing) { resp } else { resp.with_header("Vary", "${existing}, Origin") }
+        }
+    }
+}
+
+priv fn is_cors_preflight_request(req: http.Request) -> bool {
+    if !(req.method() is http.Method.Options) { return false }
+    match req.header("access-control-request-method") {
+        .Some(m) => {
+            let trimmed: [u8] = std.bytes.trim_ascii(m)
+            trimmed.len > 0u64
+        }
+        .None => false
+    }
+}
+
+priv fn handle_cors_preflight(req: http.Request) -> http.Response needs { HostGuard } {
+    let resp = http.Response.no_content()
+        .with_header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+    let .Some(origin) = req.header("origin") else { return resp }
+    if origin.is_empty() || !HostGuard.allow_cors_origin(origin) { return resp }
+    let .Some(req_method) = req.header("access-control-request-method") else { return resp }
+    let trimmed_method: [u8] = std.bytes.trim_ascii(req_method)
+    if !hostguard.is_cors_allowed_method(trimmed_method) { return resp }
+    let method_str = std.bytes.to_str(trimmed_method) catch {
+        std.Malformed { .. } => return resp
+    }
+    let out = resp
+        .with_header("Access-Control-Allow-Origin", origin)
+        .with_header("Access-Control-Allow-Methods", method_str)
+    if req.header("access-control-request-headers") is .Some(req_hdrs) && !req_hdrs.is_empty() {
+        out.with_header("Access-Control-Allow-Headers", req_hdrs)
+    } else {
+        out
+    }
+}
+
+priv fn apply_actual_cors_and_security_headers(
+    req: http.Request
+    move resp: http.Response
+) -> http.Response needs { HostGuard } {
+    let out = ensure_vary_origin(move resp)
+    if req.header("origin") is .Some(origin)
+        && !origin.is_empty()
+        && is_http_method_cors_allowed(req.method())
+        && HostGuard.allow_cors_origin(origin)
+    {
+        out = out.with_header("Access-Control-Allow-Origin", origin)
+    }
+    if (out.status >= 400u16 || is_json_content_type(out.content_type))
+        && out.header("x-content-type-options").is_none()
+    {
+        out = out.with_header("X-Content-Type-Options", "nosniff")
+    }
+    out
+}
+
+priv fn check_origin_guard(req: http.Request, raw_host: str) -> Option<http.Response> needs { HostGuard } {
+    let is_mcp = hostguard.is_mcp_clean_path(req.path())
+    let enforce = is_mcp || (!(req.method() is http.Method.Get) && !(req.method() is http.Method.Head))
+    if !enforce { return .None }
+    let origin = req.header("origin") ?? ""
+    let sfs = req.header("sec-fetch-site") ?? ""
+    if !HostGuard.allow_origin(origin, sfs, raw_host) {
+        return .Some(forbidden_origin_response(is_mcp))
+    }
+    .None
+}

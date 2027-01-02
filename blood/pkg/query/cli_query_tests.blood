@@ -1,0 +1,160 @@
+namespace query
+
+// Unit and integration tests for `query.Engine` CLI projections and batched DuckDB read paths.
+
+priv fn make_test_meta(metric_ref: str, service_name: str, name: str, metric_type: str) -> LoadedMetricMeta {
+    LoadedMetricMeta {
+        metric_ref: metric_ref.clone()
+        service_name: service_name.clone()
+        name: name.clone()
+        description: ""
+        unit: "ms"
+        metric_type: metric_type.clone()
+        temporality_code: 2i32
+        is_monotonic: true
+        metadata: []
+        resource: cli_views.OtlpResourceRecord { id: "", schema_url: "", dropped_attributes_count: 0u32, attributes: [] }
+        scope: cli_views.OtlpScopeRecord { id: "", name: "", version: "", schema_url: "", dropped_attributes_count: 0u32, attributes: [] }
+    }
+}
+
+test "validate_metric_descriptors_uniform_type rejects mixed types and accepts uniform descriptors" {
+    let m_sum = make_test_meta("11111111-1111-4111-8111-111111111111", "svc-a", "latency", "Sum")
+    let m_sum2 = make_test_meta("22222222-2222-4222-8222-222222222222", "svc-b", "latency", "Sum")
+    let m_hist = make_test_meta("33333333-3333-4333-8333-333333333333", "svc-c", "latency", "Histogram")
+
+    assert (try { validate_metric_descriptors_uniform_type("latency", [m_sum.clone(), m_sum2])? }).is_ok()
+    let mixed = try { validate_metric_descriptors_uniform_type("latency", [m_sum, m_hist])? }
+    assert mixed.is_err()
+    if mixed is .Err(e) {
+        assert e.message.contains("mixed metric types")
+        assert e.message.contains("--service")
+        assert e.message.contains("<metric-ref>")
+    }
+}
+
+test "resolve_overview_sort_sql maps canonical fields and rejects invalid sort specs" {
+    let def_sql = resolve_overview_sort_sql(.None)?
+    assert def_sql.contains("pass_pow_k asc")
+
+    let custom = resolve_overview_sort_sql(.Some("passAt1:desc"))?
+    assert custom.starts_with("pass_at_1 desc")
+
+    assert (try { resolve_overview_sort_sql(.Some("passAt1:sideways"))? }).is_err()
+    assert (try { resolve_overview_sort_sql(.Some("notAField:asc"))? }).is_err()
+}
+
+test "Engine.Live CLI projections and batched eval_grades run cleanly over seeded DuckDB" {
+    provide {
+        std.sys.Host
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+    } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-cli-query")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("cli-query.duckdb")?
+
+        let (coord, tid, root_sid, eval_run_id) = seed_full_multi_signal_coordinator(ddl, db_path)?
+        let shared = std.sync.Shared.new_mutex(coord)
+        defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.close(move c) }
+
+        provide { Engine.Live(shared) } {
+            let norm_tid = cli_views.NormalizedTraceId.parse(tid.to_hex())?
+            let norm_sid = cli_views.NormalizedSpanId.parse(root_sid.to_hex())?
+
+            let tr_view = Engine.cli_trace_overview(norm_tid)?
+            assert tr_view.trace_id == tid.to_hex()
+            assert tr_view.span_count >= 2u64
+            assert tr_view.log_count >= 1u64
+
+            let sp_view = Engine.cli_span_command(.Some(norm_tid), norm_sid, 25u64)?
+            assert sp_view is .Found { .. }
+
+            let exp_spans = Engine.cli_export_spans(.Some(norm_tid), .None)?
+            assert exp_spans.len() == tr_view.span_count
+            let otlp_json = cli_views.format_export_trace_otlp_json(exp_spans.view_of())
+            assert otlp_json.contains("\"resourceSpans\"")
+
+            let st = Engine.cli_stats(4096u64)?
+            assert st.size_bytes == 4096u64
+            assert st.trace_count == 1u64
+            assert st.eval_run_count == 1u64
+
+            let unbounded = cli_views.TimeWindow.Unbounded
+            let svcs = Engine.cli_services(CliServicesRequest { window: unbounded, limit: 25u64 })?
+            assert !svcs.services.is_empty()
+
+            let keys = Engine.cli_attr_keys(CliAttrKeysRequest {
+                signal: .Some(.Traces), owner_type: .None, service: .None, window: unbounded, limit: 25u64
+            })?
+            assert !keys.keys.is_empty()
+
+            let run_ref = cli_views.DetailRef.parse(eval_run_id.to_uuid(), "run")?
+            let eval_runs = Engine.cli_eval_runs([run_ref])?
+            assert eval_runs.len() == 1u64
+            assert eval_runs[0u64].run.evaluation == "swe-bench"
+            assert eval_runs[0u64].cases.len() == 1u64
+            assert eval_runs[0u64].grades.len() == 1u64
+
+            let eval_detail = Engine.get_eval(GetEvalRequest { run_ids: [eval_run_id], limit: 25u64 })?
+            assert eval_detail.items.len() == 1u64
+            assert eval_detail.items[0u64].grades.len() == 1u64
+
+            let ov = Engine.cli_eval_overview(CliEvalOverviewRequest {
+                datasets: [], query_text: .None, window: unbounded, min_runs: 1u64, sort: .None, limit: 25u64
+            })?
+            assert ov.summary.run_count == 1u64
+            assert ov.cases.len() == 1u64
+
+            let errs = Engine.cli_eval_errors(CliEvalErrorsRequest {
+                run_ids: [run_ref], datasets: [], query_text: .None, window: unbounded, limit: 25u64
+            })?
+            assert errs.total_failing_steps == 1u64
+
+            // Round 2 query-layer bounds validation: buckets > 1000, min_runs > i64::MAX,
+            // limit > MAX_CLI_LIMIT, and eval_errors > MAX_EVAL_ERRORS_RUN_IDS.
+            assert (try {
+                Engine.cli_metric(CliMetricRequest {
+                    target: "http.requests", window: unbounded, buckets: .Some(1001u64)
+                })?
+            }).is_err()
+            assert (try {
+                Engine.cli_metric(CliMetricRequest {
+                    target: "http.requests", window: unbounded, buckets: .Some(0u64)
+                })?
+            }).is_err()
+            assert (try {
+                Engine.cli_eval_overview(CliEvalOverviewRequest {
+                    datasets: [], query_text: .None, window: unbounded
+                    min_runs: std.i64.MAX.to_u64() + 1u64, sort: .None, limit: 25u64
+                })?
+            }).is_err()
+            assert (try {
+                Engine.cli_services(CliServicesRequest { window: unbounded, limit: cli_views.MAX_CLI_LIMIT + 1u64 })?
+            }).is_err()
+            let too_many_runs: Vec<cli_views.DetailRef> = Vec.filled<cli_views.DetailRef>(cli_views.MAX_EVAL_ERRORS_RUN_IDS + 1u64, run_ref)
+            assert (try {
+                Engine.cli_eval_errors(CliEvalErrorsRequest {
+                    run_ids: move too_many_runs, datasets: [], query_text: .None, window: unbounded, limit: 25u64
+                })?
+            }).is_err()
+        }
+    }
+}
+
+test "sat_add_u64 and non-finite f64 guards prevent overflow and NaN/Inf poisoning in eval rollups" {
+    assert sat_add_u64(std.u64.MAX - 5u64, 10u64) == std.u64.MAX
+    assert sat_add_u64(100u64, 250u64) == 350u64
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let pos_inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let neg_inf = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    assert !is_finite_f64(nan)
+    assert !is_finite_f64(pos_inf)
+    assert !is_finite_f64(neg_inf)
+    assert is_finite_f64(0.25)
+    assert finite_opt_f64(.Some(nan)).is_none()
+    assert finite_opt_f64(.Some(pos_inf)).is_none()
+    assert finite_opt_f64(.Some(neg_inf)).is_none()
+    assert finite_opt_f64(.Some(1.5)) == .Some(1.5)
+}

@@ -1,0 +1,375 @@
+namespace coalescer
+
+test "tiny item count exceeding max_queued_bytes returns overloaded=true with zero drift" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.new(1_000u64, 500u64, 2_048u64, 2_048u64, 50u64)?
+        let two_span_big = make_large_span_traces(
+            policy
+            "byte-ovl-svc"
+            test_trace_id(120, 1)?
+            [test_span_id(1)?, test_span_id(2)?]
+            600u64
+        )
+        let two_span_bytes = two_span_big.approx_bytes()
+        assert two_span_bytes > 1_000u64
+
+        let s = store.Store.open_memory(ddl)?
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            let held = acquire_permit_shared(client.permit_state, 1u64, 2_000u64, 50u64)?
+            assert client.queued_items() == 1u64
+            assert client.queued_bytes() == 2_000u64
+
+            let t0 = std.perf.now_ns()
+            let res = try { client.submit_traces(move two_span_big)? }
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            match res {
+                .Err(e) => {
+                    assert e.overloaded
+                    assert !e.shutting_down
+                }
+                .Ok(_) => {
+                    ItemPermit.release(move held)
+                    assert false
+                }
+            }
+            assert elapsed_ms >= 40u64
+            assert client.queued_items() == 1u64
+            assert client.queued_bytes() == 2_000u64
+
+            ItemPermit.release(move held)
+            assert client.queued_items() == 0u64
+            assert client.queued_bytes() == 0u64
+        }?
+        defer store.Store.close(move s2)
+        assert s2.table_counts()?.spans == 0u64
+    }
+}
+
+test "greedy try_recv splits burst by max_batch_bytes even when item count is tiny" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+
+        let sample = make_large_span_traces(
+            policy
+            "byte-split-svc"
+            test_trace_id(130, 0)?
+            [test_span_id(10)?]
+            2_048u64
+        )
+        let one_span_bytes = sample.approx_bytes()
+        // One large span fits comfortably; two large spans exceed max_batch_bytes.
+        let batch_byte_cap = one_span_bytes + (one_span_bytes / 2u64)
+        let queue_byte_cap = batch_byte_cap * 8u64
+
+        // First: deterministic drain_ready_msgs split proof with pre-queued WriteJobs.
+        let det_tr0 = make_large_span_traces(
+            policy
+            "det-split-svc"
+            test_trace_id(131, 0u64)?
+            [test_span_id(100u64)?]
+            2_048u64
+        )
+        let det_tr1 = make_large_span_traces(
+            policy
+            "det-split-svc"
+            test_trace_id(131, 1u64)?
+            [test_span_id(101u64)?]
+            2_048u64
+        )
+        let s_det = store.Store.open_memory(ddl)?
+        defer store.Store.close(move s_det)
+        let pool_det = PermitPool.new(10_000u64, queue_byte_cap)
+        let rx_ch = std.sync.Channel.unbounded<FlusherMsg>()
+        let rx_sink = rx_ch.sink()
+        let pending_batches: Vec<store.SignalBatch> = []
+        let pending_meta: Vec<PendingMeta> = Vec.new_linear()
+        let pending_items: u64 = 0u64
+        let pending_bytes: u64 = 0u64
+        let overflow: Vec<WriteJob> = Vec.new_linear()
+        let shutting_down: bool = false
+
+        let det_bsz0 = det_tr0.approx_bytes()
+        let det_bsz1 = det_tr1.approx_bytes()
+        let pm0 = match try { pool_det.acquire(1u64, det_bsz0, 50u64)? } {
+            .Ok(p) => p
+            .Err(e) => {
+                std.Vec.drain_with(move overflow) { move job =>
+                    let WriteJob { permit, reply, .. } = job
+                    ItemPermit.release(move permit)
+                    PendingReply.resolve(move reply, .Err(shutting_down_error()))
+                }
+                std.Vec.drain_with(move pending_meta) { move meta =>
+                    let PendingMeta { permit, reply } = meta
+                    ItemPermit.release(move permit)
+                    PendingReply.resolve(move reply, .Err(shutting_down_error()))
+                }
+                std.sync.Sink.release(move rx_sink)
+                close_msg_channel(move rx_ch)
+                PermitPool.close(move pool_det)
+                fail e
+            }
+        }
+        let (rep0, rch0) = PendingReply.new_pair()
+        let job0 = WriteJob.new(store.SignalBatch.Traces(move det_tr0), 1u64, det_bsz0, move pm0, move rep0)
+        match rx_sink.try_send(FlusherMsg.Submit { job: move job0 }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => consume_straggler(move item, overloaded_error())
+            .Err(.Closed { item }) => consume_straggler(move item, shutting_down_error())
+        }
+
+        let pm1 = match try { pool_det.acquire(1u64, det_bsz1, 50u64)? } {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sync.Channel.release(move rch0)
+                std.Vec.drain_with(move overflow) { move job =>
+                    let WriteJob { permit, reply, .. } = job
+                    ItemPermit.release(move permit)
+                    PendingReply.resolve(move reply, .Err(shutting_down_error()))
+                }
+                std.Vec.drain_with(move pending_meta) { move meta =>
+                    let PendingMeta { permit, reply } = meta
+                    ItemPermit.release(move permit)
+                    PendingReply.resolve(move reply, .Err(shutting_down_error()))
+                }
+                std.sync.Sink.release(move rx_sink)
+                close_msg_channel(move rx_ch)
+                PermitPool.close(move pool_det)
+                fail e
+            }
+        }
+        let (rep1, rch1) = PendingReply.new_pair()
+        let job1 = WriteJob.new(store.SignalBatch.Traces(move det_tr1), 1u64, det_bsz1, move pm1, move rep1)
+        match rx_sink.try_send(FlusherMsg.Submit { job: move job1 }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => consume_straggler(move item, overloaded_error())
+            .Err(.Closed { item }) => consume_straggler(move item, shutting_down_error())
+        }
+
+        drain_ready_msgs(
+            s_det
+            rx_ch
+            10_000u64
+            batch_byte_cap
+            mut shutting_down
+            mut pending_batches
+            mut pending_meta
+            mut pending_items
+            mut pending_bytes
+            mut overflow
+        )
+        let split_ok = pending_batches.len() == 1u64 && overflow.len() == 1u64 && pending_bytes <= batch_byte_cap
+        std.Vec.drain_with(move overflow) { move job =>
+            let WriteJob { permit, reply, .. } = job
+            ItemPermit.release(move permit)
+            PendingReply.resolve(move reply, .Err(shutting_down_error()))
+        }
+        std.Vec.drain_with(move pending_meta) { move meta =>
+            let PendingMeta { permit, reply } = meta
+            ItemPermit.release(move permit)
+            PendingReply.resolve(move reply, .Err(shutting_down_error()))
+        }
+        std.sync.Channel.release(move rch0)
+        std.sync.Channel.release(move rch1)
+        std.sync.Sink.release(move rx_sink)
+        close_msg_channel(move rx_ch)
+        let det_qi = pool_det.queued_items()
+        let det_qb = pool_det.queued_bytes()
+        PermitPool.close(move pool_det)
+        assert split_ok
+        assert det_qi == 0u64
+        assert det_qb == 0u64
+
+        // Second: live 6 concurrent large-span callers commit cleanly across >= 2 commits.
+        let cfg = QueueConfig.new(10_000u64, 10_000u64, queue_byte_cap, batch_byte_cap, 2_000u64)?
+        let b0 = make_large_span_traces(policy, "byte-split-svc", test_trace_id(132, 0)?, [test_span_id(1)?], 2_048u64)
+        let b1 = make_large_span_traces(policy, "byte-split-svc", test_trace_id(132, 1)?, [test_span_id(2)?], 2_048u64)
+        let b2 = make_large_span_traces(policy, "byte-split-svc", test_trace_id(132, 2)?, [test_span_id(3)?], 2_048u64)
+        let b3 = make_large_span_traces(policy, "byte-split-svc", test_trace_id(132, 3)?, [test_span_id(4)?], 2_048u64)
+        let b4 = make_large_span_traces(policy, "byte-split-svc", test_trace_id(132, 4)?, [test_span_id(5)?], 2_048u64)
+        let b5 = make_large_span_traces(policy, "byte-split-svc", test_trace_id(132, 5)?, [test_span_id(6)?], 2_048u64)
+
+        let s = store.Store.open_memory(ddl)?
+        let ((commits, coalesced), s2) = with_coalescer(move s, cfg) { client =>
+            let ch0 = make_worker_job(client, .Traces(move b0))
+            let ch1 = make_worker_job(client, .Traces(move b1))
+            let ch2 = make_worker_job(client, .Traces(move b2))
+            let ch3 = make_worker_job(client, .Traces(move b3))
+            let ch4 = make_worker_job(client, .Traces(move b4))
+            let ch5 = make_worker_job(client, .Traces(move b5))
+            defer close_worker_job(move ch0)
+            defer close_worker_job(move ch1)
+            defer close_worker_job(move ch2)
+            defer close_worker_job(move ch3)
+            defer close_worker_job(move ch4)
+            defer close_worker_job(move ch5)
+
+            let (r0, r1, r2, r3, r4, r5) = scope {
+                let f0 = fork { run_worker_job(ch0) }
+                let f1 = fork { run_worker_job(ch1) }
+                let f2 = fork { run_worker_job(ch2) }
+                let f3 = fork { run_worker_job(ch3) }
+                let f4 = fork { run_worker_job(ch4) }
+                let f5 = fork { run_worker_job(ch5) }
+                let j0 = std.tasks.Task.join_ok(move f0)
+                let j1 = std.tasks.Task.join_ok(move f1)
+                let j2 = std.tasks.Task.join_ok(move f2)
+                let j3 = std.tasks.Task.join_ok(move f3)
+                let j4 = std.tasks.Task.join_ok(move f4)
+                let j5 = std.tasks.Task.join_ok(move f5)
+                (j0?, j1?, j2?, j3?, j4?, j5?)
+            }
+            assert r0.accepted == 1 && r1.accepted == 1 && r2.accepted == 1
+            assert r3.accepted == 1 && r4.accepted == 1 && r5.accepted == 1
+            assert client.queued_items() == 0u64
+            assert client.queued_bytes() == 0u64
+            (client.commit_count(), client.coalesced_requests())
+        }?
+        defer store.Store.close(move s2)
+        std.sys.Stdio.eprintln("byte_split_6: commit_count=${commits} coalesced=${coalesced}")
+        assert coalesced == 6u64
+        assert commits >= 2u64
+        assert s2.table_counts()?.spans == 6u64
+    }
+}
+
+test "oversize single request above max_queued_bytes progresses on empty queue and blocks sibling" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let big = make_large_span_traces(
+            policy
+            "oversize-byte-svc"
+            test_trace_id(140, 1)?
+            [test_span_id(1)?]
+            2_048u64
+        )
+        let big_bytes = big.approx_bytes()
+        assert big_bytes > 512u64
+
+        // First: verify empty-queue oversize permit blocks a concurrent small sibling until released.
+        let pool = PermitPool.new(100u64, 512u64)
+        let pool_sib = share_permit_pool(pool)
+        defer PermitPool.close(move pool)
+
+        let oversize_p = match try { pool.acquire(1u64, big_bytes, 50u64)? } {
+            .Ok(h) => h
+            .Err(e) => {
+                release_permit_pool_ref(move pool_sib)
+                fail e
+            }
+        }
+        assert pool.queued_items() == 1u64
+        assert pool.queued_bytes() == big_bytes
+
+        let sib_in = std.sync.Channel.new<PermitPool>(1)
+        defer std.sync.Channel.close_drain(move sib_in) { move p => release_permit_pool_ref(move p) }
+        match sib_in.try_send(move pool_sib) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => release_permit_pool_ref(move item)
+            .Err(.Closed { item }) => release_permit_pool_ref(move item)
+        }
+        let sib_acquired = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move sib_acquired)
+        let wait_flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move wait_flag)
+
+        scope {
+            let fs = fork {
+                let ps = sib_in.recv() catch { _ => fail store.Error { message: "missing pool_sib" } }
+                defer release_permit_pool_ref(move ps)
+                let sp = ps.acquire(1u64, 64u64, 2_000u64)?
+                std.sync.Shared.with(sib_acquired) { a => a.store(true, .Release) }
+                ItemPermit.release(move sp)
+            }
+            let _ = wait_flag.wait_timeout(60_000_000u64)
+            assert !std.sync.Shared.with(sib_acquired) { a => a.load(.Acquire) }
+            ItemPermit.release(move oversize_p)
+            let jr = try { std.tasks.Task.join(move fs)? }
+            jr?
+        }
+        assert std.sync.Shared.with(sib_acquired) { a => a.load(.Acquire) }
+        assert pool.queued_items() == 0u64
+        assert pool.queued_bytes() == 0u64
+
+        // Second: end-to-end oversize batch commits through coalescer cleanly.
+        let cfg = QueueConfig.new(100u64, 50u64, 512u64, 256u64, 500u64)?
+        let s = store.Store.open_memory(ddl)?
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            let out = client.submit_traces(move big)?
+            assert out.accepted == 1u64
+            assert out.rejected == 0u64
+            assert client.queued_items() == 0u64
+            assert client.queued_bytes() == 0u64
+        }?
+        defer store.Store.close(move s2)
+        assert s2.table_counts()?.spans == 1u64
+    }
+}
+
+test "RejectionRing tracks duplicates, Summary metrics, and sink refusals in RAM and resets per epoch" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.PoolTasks } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let cfg = QueueConfig.default()
+        let tid = test_trace_id(210, 1)?
+        let sid = test_span_id(77)?
+        let s = store.Store.open_memory(ddl)?
+
+        let ((), s2) = with_coalescer(move s, cfg) { client =>
+            let shared_client = std.sync.Shared.new_mutex(Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            let probe_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => Client.release(move c) }
+
+            provide { TelemetrySinkLive(policy, sink_ref), HealthProbeLive(probe_ref) } {
+                let r1 = ingest.TelemetrySink.submit_traces(make_unredacted_traces("ring-svc", tid, [sid]))?
+                assert r1.accepted == 1u64 && r1.rejected == 0u64
+
+                // Second submit with same (tid, sid) is rejected as DuplicateSpan.
+                let r2 = ingest.TelemetrySink.submit_traces(make_unredacted_traces("ring-svc", tid, [sid]))?
+                assert r2.accepted == 0u64 && r2.rejected == 1u64
+
+                // Summary metric is rejected as UnsupportedSummary.
+                let sum_dp = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(100), 2, 5.0)
+                let summ = redaction.RawMetricBuilder.new("ring.sum", "s", "1").build_summary([sum_dp.build()])
+                let sm = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.empty())
+                sm.push_metric(summ)
+                let rm = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.empty())
+                rm.push_scope_metrics(sm.build())
+                let mb = redaction.MetricBatchBuilder.new()
+                mb.push_resource_metrics(rm.build())
+                let r3 = ingest.TelemetrySink.submit_metrics(mb.build())?
+                assert r3.accepted == 0u64 && r3.rejected == 1u64
+
+                // Receiver-side refusal recorded directly into RAM ring.
+                ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: .Logs })
+
+                let snap = ingest.HealthProbe.rejection_snapshot()?
+                assert snap.epoch == ingest.SessionEpoch.initial()
+                assert snap.total_rejected == 3u64
+                assert snap.counts.duplicate_span == 1u64
+                assert snap.counts.unsupported_summary == 1u64
+                assert snap.counts.budget_exceeded == 1u64
+                assert snap.recent.len() == 3u64
+                assert snap.recent.items.get(0) == ingest.RejectionSample.BudgetExceeded { signal: .Logs }
+                assert snap.recent.items.get(1) == ingest.RejectionSample.UnsupportedSummary
+                assert snap.recent.items.get(2) == ingest.RejectionSample.DuplicateSpan { trace_id: tid, span_id: sid }
+
+                // O(1) epoch reset clears counts and recent samples cleanly.
+                let next_ep = snap.epoch.next()
+                client.reset_rejections_for_epoch(next_ep)
+                let snap2 = ingest.HealthProbe.rejection_snapshot()?
+                assert snap2.epoch == next_ep
+                assert snap2.total_rejected == 0u64
+                assert snap2.recent.is_empty()
+            }
+        }?
+        defer store.Store.close(move s2)
+        assert s2.table_counts()?.spans == 1u64
+    }
+}

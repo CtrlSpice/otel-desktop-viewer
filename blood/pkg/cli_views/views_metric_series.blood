@@ -1,0 +1,285 @@
+namespace cli_views
+
+// Pure caps:[] raw single-series (`metric --series <ref>`) JSON and human formatters.
+
+priv fn push_detail_exemplars_json(mut b: std.bytes.Bytes, exs: [OtlpExemplarRecord]) {
+    b.push_byte('[')
+    for i in 0u64..exs.len {
+        if i > 0u64 { b.push_byte(',') }
+        let ex = exs[i]
+        b.push_str("{\"timestamp\":\"")
+        b.push_u64(ex.timestamp_ns)
+        b.push_str("\",\"traceId\":")
+        push_json_opt_str(mut b, ex.trace_id_hex)
+        b.push_str(",\"spanId\":")
+        push_json_opt_str(mut b, ex.span_id_hex)
+        match ex.value {
+            .Int(n) => {
+                b.push_str(",\"valueType\":\"Int\",\"intValue\":\"")
+                b.push_i64(n)
+                b.push_str("\",\"doubleValue\":null")
+            }
+            .Double { bits } => {
+                b.push_str(",\"valueType\":\"Double\",\"intValue\":null,\"doubleValue\":")
+                push_detail_double_json(mut b, bits)
+            }
+            .Empty => b.push_str(",\"valueType\":\"Empty\",\"intValue\":null,\"doubleValue\":null")
+        }
+        b.push_str(",\"filteredAttributes\":")
+        push_tagged_attrs_json(mut b, ex.filtered_attributes.view_of())
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+pub fn format_metric_series_detail_json(v: MetricSeriesDetailView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.datapoints.len() * 192u64 + 384u64)
+    b.push_byte('{')
+    push_metric_descriptor_fields_json(
+        mut b
+        v.metric_ref
+        v.name
+        v.metric_type
+        v.aggregation_temporality_code
+        v.is_monotonic
+        v.description
+        v.unit
+        v.metadata.view_of()
+        v.resource
+        v.scope
+    )
+    b.push_str(",\"seriesRef\":")
+    std.json.push_str(mut b, v.series_ref)
+    b.push_str(",\"attributes\":")
+    push_tagged_attrs_json(mut b, v.attributes.view_of())
+    b.push_str(",\"datapoints\":[")
+    for i in 0u64..v.datapoints.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let dp = v.datapoints[i]
+        b.push_str("{\"datapointRef\":")
+        std.json.push_str(mut b, dp.id)
+        b.push_str(",\"timestamp\":\"")
+        b.push_u64(dp.timestamp_ns)
+        b.push_str("\",\"startTime\":\"")
+        b.push_u64(dp.start_time_ns)
+        b.push_str("\",\"flags\":")
+        b.push_u64(dp.flags.to_u64())
+        if v.metric_type == "Gauge" || v.metric_type == "Sum" {
+            match dp.number_value {
+                .Int(n) => {
+                    b.push_str(",\"valueType\":\"Int\",\"intValue\":\"")
+                    b.push_i64(n)
+                    b.push_str("\",\"doubleValue\":null")
+                }
+                .Double { bits } => {
+                    b.push_str(",\"valueType\":\"Double\",\"intValue\":null,\"doubleValue\":")
+                    push_detail_double_json(mut b, bits)
+                }
+                .Empty => b.push_str(",\"valueType\":\"Empty\",\"intValue\":null,\"doubleValue\":null")
+            }
+        } else if v.metric_type == "Histogram" {
+            b.push_str(",\"count\":\"")
+            b.push_u64(dp.count)
+            b.push_byte('"')
+            if dp.sum_bits is .Some(sb) {
+                b.push_str(",\"sum\":")
+                push_detail_double_json(mut b, sb)
+            }
+            if dp.min_bits is .Some(mb) {
+                b.push_str(",\"min\":")
+                push_detail_double_json(mut b, mb)
+            }
+            if dp.max_bits is .Some(xb) {
+                b.push_str(",\"max\":")
+                push_detail_double_json(mut b, xb)
+            }
+            b.push_str(",\"bucketCounts\":[")
+            for k in 0u64..dp.bucket_counts.len() {
+                if k > 0u64 { b.push_byte(',') }
+                b.push_byte('"')
+                b.push_u64(dp.bucket_counts[k])
+                b.push_byte('"')
+            }
+            b.push_str("],\"explicitBounds\":[")
+            for k in 0u64..dp.explicit_bounds_bits.len() {
+                if k > 0u64 { b.push_byte(',') }
+                push_detail_double_json(mut b, dp.explicit_bounds_bits[k])
+            }
+            b.push_byte(']')
+        } else if v.metric_type == "ExponentialHistogram" {
+            b.push_str(",\"count\":\"")
+            b.push_u64(dp.count)
+            b.push_byte('"')
+            if dp.sum_bits is .Some(sb) {
+                b.push_str(",\"sum\":")
+                push_detail_double_json(mut b, sb)
+            }
+            if dp.min_bits is .Some(mb) {
+                b.push_str(",\"min\":")
+                push_detail_double_json(mut b, mb)
+            }
+            if dp.max_bits is .Some(xb) {
+                b.push_str(",\"max\":")
+                push_detail_double_json(mut b, xb)
+            }
+            b.push_str(",\"scale\":")
+            b.push_i64(dp.scale.to_i64())
+            b.push_str(",\"zeroCount\":\"")
+            b.push_u64(dp.zero_count)
+            b.push_str("\",\"zeroThreshold\":")
+            push_detail_double_json(mut b, dp.zero_threshold_bits)
+            b.push_str(",\"positive\":{\"offset\":")
+            b.push_i64(dp.positive_offset.to_i64())
+            b.push_str(",\"bucketCounts\":[")
+            for k in 0u64..dp.positive_counts.len() {
+                if k > 0u64 { b.push_byte(',') }
+                b.push_byte('"')
+                b.push_u64(dp.positive_counts[k])
+                b.push_byte('"')
+            }
+            b.push_str("]},\"negative\":{\"offset\":")
+            b.push_i64(dp.negative_offset.to_i64())
+            b.push_str(",\"bucketCounts\":[")
+            for k in 0u64..dp.negative_counts.len() {
+                if k > 0u64 { b.push_byte(',') }
+                b.push_byte('"')
+                b.push_u64(dp.negative_counts[k])
+                b.push_byte('"')
+            }
+            b.push_str("]}")
+        }
+        b.push_str(",\"exemplars\":")
+        push_detail_exemplars_json(mut b, dp.exemplars.view_of())
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+priv fn format_opt_double_bits_cell(bits_opt: Option<u64>) -> str {
+    match bits_opt {
+        .Some(bits) => {
+            let t = std.bytes.Bytes.new()
+            push_detail_double_json(mut t, bits)
+            t.into_str_lossy()
+        }
+        .None => "(absent)"
+    }
+}
+
+pub fn format_metric_series_detail_human(v: MetricSeriesDetailView) -> str {
+    let cols: Vec<str> = ["metricRef", "name", "description", "unit", "metricType"]
+    let vals: Vec<str> = [v.metric_ref.clone(), v.name.clone(), v.description.clone(), v.unit.clone(), v.metric_type.clone()]
+    if v.metric_type == "Sum" {
+        cols.push("aggregationTemporalityCode")
+        cols.push("isMonotonic")
+        vals.push("${v.aggregation_temporality_code}")
+        vals.push(if v.is_monotonic { "true" } else { "false" })
+    } else if v.metric_type == "Histogram" || v.metric_type == "ExponentialHistogram" {
+        cols.push("aggregationTemporalityCode")
+        vals.push("${v.aggregation_temporality_code}")
+    }
+    let dp_cols: Vec<str> = ["datapointRef", "timestamp", "startTime", "flags"]
+    if v.metric_type == "Gauge" || v.metric_type == "Sum" {
+        dp_cols.push("valueType")
+        dp_cols.push("intValue")
+        dp_cols.push("doubleValue")
+    } else if v.metric_type == "Histogram" {
+        dp_cols.push("count")
+        dp_cols.push("sum")
+        dp_cols.push("min")
+        dp_cols.push("max")
+        dp_cols.push("bucketCounts")
+        dp_cols.push("explicitBounds")
+    } else {
+        dp_cols.push("count")
+        dp_cols.push("sum")
+        dp_cols.push("min")
+        dp_cols.push("max")
+        dp_cols.push("scale")
+        dp_cols.push("zeroCount")
+        dp_cols.push("zeroThreshold")
+    }
+    dp_cols.push("exemplars")
+
+    let dp_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.datapoints.len())
+    for i in 0u64..v.datapoints.len() {
+        let dp = v.datapoints[i]
+        let row: Vec<str> = [dp.id.clone(), "${dp.timestamp_ns}", "${dp.start_time_ns}", "${dp.flags}"]
+        if v.metric_type == "Gauge" || v.metric_type == "Sum" {
+            match dp.number_value {
+                .Int(n) => {
+                    row.push("Int")
+                    row.push("${n}")
+                    row.push("NULL")
+                }
+                .Double { bits } => {
+                    let db = std.bytes.Bytes.new()
+                    push_detail_double_json(mut db, bits)
+                    row.push("Double")
+                    row.push("NULL")
+                    row.push(db.into_str_lossy())
+                }
+                .Empty => {
+                    row.push("Empty")
+                    row.push("NULL")
+                    row.push("NULL")
+                }
+            }
+        } else {
+            row.push("${dp.count}")
+            row.push(format_opt_double_bits_cell(dp.sum_bits))
+            row.push(format_opt_double_bits_cell(dp.min_bits))
+            row.push(format_opt_double_bits_cell(dp.max_bits))
+            if v.metric_type == "Histogram" {
+                let bc = std.bytes.Bytes.new()
+                bc.push_byte('[')
+                for k in 0u64..dp.bucket_counts.len() {
+                    if k > 0u64 { bc.push_byte(',') }
+                    bc.push_u64(dp.bucket_counts[k])
+                }
+                bc.push_byte(']')
+                let eb = std.bytes.Bytes.new()
+                eb.push_byte('[')
+                for k in 0u64..dp.explicit_bounds_bits.len() {
+                    if k > 0u64 { eb.push_byte(',') }
+                    push_detail_double_json(mut eb, dp.explicit_bounds_bits[k])
+                }
+                eb.push_byte(']')
+                row.push(bc.into_str_lossy())
+                row.push(eb.into_str_lossy())
+            } else {
+                row.push("${dp.scale}")
+                row.push("${dp.zero_count}")
+                let zt = std.bytes.Bytes.new()
+                push_detail_double_json(mut zt, dp.zero_threshold_bits)
+                row.push(zt.into_str_lossy())
+            }
+        }
+        let exb = std.bytes.Bytes.new()
+        push_detail_exemplars_json(mut exb, dp.exemplars.view_of())
+        row.push(exb.into_str_lossy())
+        dp_rows.push(move row)
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("METRIC\n")
+    b.push_str(format_detail_table(cols.view_of(), [move vals]))
+    b.push_str("\nMETADATA\n")
+    b.push_str(format_attrs_table(v.metadata.view_of()))
+    b.push_str("\nRESOURCE\n")
+    b.push_str(format_detail_table(["schemaUrl", "droppedAttributesCount"], [[v.resource.schema_url.clone(), "${v.resource.dropped_attributes_count}"]]))
+    b.push_str("\nRESOURCE ATTRIBUTES\n")
+    b.push_str(format_attrs_table(v.resource.attributes.view_of()))
+    b.push_str("\nSCOPE\n")
+    b.push_str(format_detail_table(["name", "version", "schemaUrl", "droppedAttributesCount"], [[v.scope.name.clone(), v.scope.version.clone(), v.scope.schema_url.clone(), "${v.scope.dropped_attributes_count}"]]))
+    b.push_str("\nSCOPE ATTRIBUTES\n")
+    b.push_str(format_attrs_table(v.scope.attributes.view_of()))
+    b.push_str("\nSERIES\n")
+    b.push_str(format_detail_table(["seriesRef"], [[v.series_ref.clone()]]))
+    b.push_str("\nDATAPOINT ATTRIBUTES\n")
+    b.push_str(format_attrs_table(v.attributes.view_of()))
+    b.push_str("\nDATAPOINTS (${v.datapoints.len()}; special doubles and negative zero use IEEE-754 bit strings)\n")
+    b.push_str(format_detail_table(dp_cols.view_of(), dp_rows.view_of()))
+    b.into_str_lossy()
+}

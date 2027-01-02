@@ -1,0 +1,105 @@
+namespace query
+
+// Typed request/response contracts for CLI read projections served by `query.Engine`.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CliLatestSignal {
+    All
+    Traces
+    Logs
+    Metrics
+    Evals
+}
+
+@derive(Copy, Eq, Show)
+pub struct CliServicesRequest {
+    pub window: cli_views.TimeWindow
+    pub limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+}
+
+@derive(Eq, Show)
+pub struct CliServiceConnectionsRequest {
+    pub service_ref: cli_views.ServiceIdentityRef
+    pub window: cli_views.TimeWindow
+    pub limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+    pub offset: u64 = 0u64
+    pub all_time: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CliAttrKeysRequest {
+    pub signal: Option<cli_views.SignalKind> = .None
+    pub owner_type: Option<cli_views.AttrOwnerKind> = .None
+    pub service: Option<str> = .None
+    pub window: cli_views.TimeWindow
+    pub limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+}
+
+@derive(Eq, Show)
+pub struct CliAttrValuesRequest {
+    pub key: str
+    pub signal: Option<cli_views.SignalKind> = .None
+    pub owner_type: Option<cli_views.AttrOwnerKind> = .None
+    pub service: Option<str> = .None
+    pub window: cli_views.TimeWindow
+    pub limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+}
+
+@derive(Eq, Show)
+pub struct CliExportMetricRequest {
+    pub metric_ref: cli_views.DetailRef
+    pub series_ref: Option<cli_views.DetailRef> = .None
+    pub datapoint_ref: Option<cli_views.DetailRef> = .None
+    pub include_datapoints: bool = true
+}
+
+@derive(Eq, Show)
+pub struct CliMetricRequest {
+    pub target: str
+    pub service: Option<str> = .None
+    pub series_ref: Option<cli_views.DetailRef> = .None
+    pub where_specs: Vec<cli_views.MetricWhereSpec> = []
+    pub group_by: Vec<str> = []
+    pub metadata: bool = false
+    pub quantiles: Vec<f64> = [0.5, 0.95, 0.99]
+    pub buckets: Option<u64> = .None
+    pub step: Option<cli_views.StepSpec> = .None
+    pub window: cli_views.TimeWindow
+    pub all_time: bool = false
+}
+
+@derive(Eq, Show)
+pub enum CliMetricResult {
+    Metadata(cli_views.MetricMetadataView)
+    SeriesDetail(cli_views.MetricSeriesDetailView)
+    View(cli_views.MetricViewPayload)
+    Grouped(cli_views.GroupedMetricAggregatePayload)
+}
+
+@derive(Eq, Show)
+pub struct CliEvalOverviewRequest {
+    pub datasets: Vec<str> = []
+    pub query_text: Option<str> = .None
+    pub window: cli_views.TimeWindow
+    pub min_runs: u64 = 1u64
+    pub sort: Option<str> = .None
+    pub limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+}
+
+@derive(Eq, Show)
+pub struct CliEvalCaseOutcomesRequest {
+    pub datasets: Vec<str> = []
+    pub query_text: Option<str> = .None
+    pub window: cli_views.TimeWindow
+    pub case_key: str
+    pub limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+}
+
+@derive(Eq, Show)
+pub struct CliEvalErrorsRequest {
+    pub run_ids: Vec<cli_views.DetailRef> = []
+    pub datasets: Vec<str> = []
+    pub query_text: Option<str> = .None
+    pub window: cli_views.TimeWindow
+    pub limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+}

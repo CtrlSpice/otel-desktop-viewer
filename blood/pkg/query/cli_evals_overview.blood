@@ -1,0 +1,439 @@
+namespace query
+
+// Live columnar CLI `evals overview`, `evals overview --case`, and `evals errors` projections.
+
+pub fn resolve_overview_sort_sql(sort_opt: Option<str>) -> str fails { Error } {
+    let tie = "canonical_case_key asc"
+    let .Some(raw) = sort_opt else {
+        return "pass_pow_k asc nulls last, pass_at_1 asc nulls last, (failed_trials + error_trials) desc, run_count desc, ${tie}"
+    }
+    let field = raw.trim()
+    let dir = "asc"
+    let b: [u8] = field
+    for i in 0u64..b.len {
+        if b[i] == ':' {
+            let fb = std.bytes.Bytes.new()
+            fb.push_bytes(b[0u64..i])
+            let db = std.bytes.Bytes.new()
+            db.push_bytes(b[(i + 1u64)..b.len])
+            field = fb.into_str_lossy().trim().clone()
+            let d = db.into_str_lossy().trim().clone()
+            if d == "asc" || d == "ASC" { dir = "asc" }
+            else if d == "desc" || d == "DESC" { dir = "desc" }
+            else { fail Error.invalid("invalid --sort direction '${d}' (expected asc or desc)") }
+            break
+        }
+    }
+    if field == "canonicalCaseKey" { return "canonical_case_key ${dir}" }
+    if field == "caseName" || field == "name" { return "lower(case_name) ${dir} nulls last, ${tie}" }
+    if field == "minOrdinal" || field == "ordinal" { return "min_ordinal ${dir} nulls last, ${tie}" }
+    if field == "runCount" { return "run_count ${dir}, pass_pow_k asc nulls last, ${tie}" }
+    if field == "evaluatedRunCount" { return "evaluated_run_count ${dir}, pass_pow_k asc nulls last, ${tie}" }
+    if field == "passedAllRuns" { return "passed_all_runs ${dir}, ${tie}" }
+    if field == "passedAnyRuns" { return "passed_any_runs ${dir}, ${tie}" }
+    if field == "failedAllRuns" { return "failed_all_runs ${dir}, ${tie}" }
+    if field == "errorRuns" || field == "errors" { return "error_runs ${dir}, pass_pow_k asc nulls last, ${tie}" }
+    if field == "failedTrials" || field == "failures" { return "(failed_trials + error_trials) ${dir}, pass_pow_k asc nulls last, ${tie}" }
+    if field == "passAt1" { return "pass_at_1 ${dir} nulls last, pass_pow_k asc nulls last, ${tie}" }
+    if field == "passPowK" { return "pass_pow_k ${dir} nulls last, pass_at_1 asc nulls last, ${tie}" }
+    if field == "passAtK" { return "pass_at_k ${dir} nulls last, pass_pow_k asc nulls last, ${tie}" }
+    if field == "meanScore" { return "mean_score ${dir} nulls last, ${tie}" }
+    if field == "meanCost" || field == "cost" { return "mean_cost ${dir} nulls last, ${tie}" }
+    if field == "meanDuration" || field == "duration" { return "mean_duration ${dir} nulls last, ${tie}" }
+    if field == "meanToolCalls" || field == "toolCalls" { return "mean_tool_calls ${dir} nulls last, ${tie}" }
+    fail Error.invalid("unsupported overview case sort field '${field}'")
+}
+
+priv fn push_eval_overview_cte(
+    mut qb: SqlBuilder
+    datasets: [str]
+    query_opt: Option<str>
+    win: cli_views.TimeWindow
+) {
+    let time_where = time_cond_sql("coalesce(te.start_time, rt.min_start_time, te.observed_timestamp)", win.start_ns(), win.end_ns())
+    let is_err = eval_is_result_error_sql("raw_r.r")
+    let eff_pass = eval_effective_passed_sql("raw_r.r", "rpg")
+    qb.push("with target_experiments as materialized (select e.id, e.evaluation, e.name, e.model, e.agent, e.observed_timestamp, e.start_time, e.duration, e.cost, e.cost_currency, e.summary_grades from eval_experiments e where ")
+    append_eval_query_filter(mut qb, datasets, query_opt)
+    qb.push(
+        "), latest_result_records as materialized (select experiment_id, record_id, received_order, r.id as result_id from (select id as experiment_id, record_id, received_order, unnest(results) as r from eval_records where id in (select id from target_experiments)) raw_results qualify row_number() over(partition by r.id order by received_order desc) = 1), ordered_result_grades as (select g_rows.experiment_id, win.received_order, g_rows.ord as grade_ord, g_rows.g.result_id, coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name, g_rows.g.passed, g_rows.g.score from (select id as experiment_id, record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord from eval_records where id in (select id from target_experiments)) g_rows join latest_result_records win on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id), ordered_summary_grades as (select sg.experiment_id, sg.ord as grade_ord, coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name, sg.g.passed, sg.g.score from (select id as experiment_id, unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from target_experiments) sg), primary_result_grader as (select experiment_id, arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name, coalesce(bool_or(passed is not null), false) as any_grade_passed_rule from ordered_result_grades group by experiment_id), primary_summary_grader as (select experiment_id, arg_min(metric_name, grade_ord) as metric_name, arg_min(passed, grade_ord) as first_passed, coalesce(bool_or(passed is not null), false) as any_summary_passed_rule from ordered_summary_grades group by experiment_id), result_primary_grades as (select g.experiment_id, g.result_id, g.passed, g.score from ordered_result_grades g join primary_result_grader prg on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name qualify row_number() over(partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1), exp_cases as materialized (select raw_c.experiment_id, raw_c.c.id as case_id, nullif(trim(raw_c.c.source_case_id), '') as source_case_id, coalesce(nullif(trim(raw_c.c.source_case_id), ''), raw_c.c.id::varchar) as canonical_case_key, nullif(trim(raw_c.c.name), '') as case_name, raw_c.c.ordinal as case_ordinal from (select id as experiment_id, received_order, unnest(cases) as c from eval_records where id in (select id from target_experiments)) raw_c qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1), exp_results as materialized (select raw_r.experiment_id, raw_r.r.id as result_id, raw_r.r.case_id, ${is_err} as is_error, ${eff_pass} as effective_passed, rpg.score as primary_score, raw_r.r.start_time, raw_r.r.duration, raw_r.r.cost, nullif(trim(raw_r.r.cost_currency), '') as cost_currency from (select id as experiment_id, received_order, unnest(results) as r from eval_records where id in (select id from target_experiments)) raw_r left join result_primary_grades rpg on rpg.experiment_id = raw_r.experiment_id and rpg.result_id = raw_r.r.id qualify row_number() over(partition by raw_r.r.id order by raw_r.received_order desc) = 1), result_totals as (select experiment_id, count(*)::bigint as result_count, count(*) filter (where effective_passed is null and not is_error)::bigint as ungraded_result_count, count(*) filter (where is_error)::bigint as error_result_count, coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule, min(start_time) as min_start_time, sum(duration) as sum_duration, sum(cost) as sum_cost, count(distinct cost_currency) as currency_count, case when count(distinct cost_currency) = 1 then min(cost_currency) else null end as single_currency from exp_results group by experiment_id), active_experiments as materialized (select te.* from target_experiments te left join result_totals rt on rt.experiment_id = te.id where ${time_where}), case_run_rollups as materialized (select c.experiment_id, c.canonical_case_key, any_value(c.source_case_id) filter (where c.source_case_id is not null) as source_case_id, any_value(c.case_name) filter (where c.case_name is not null) as case_name, min(c.case_ordinal) as case_ordinal, count(r.result_id)::bigint as trial_count, count(*) filter (where r.effective_passed is true and not r.is_error)::bigint as passed_trials, count(*) filter (where r.effective_passed is false and not r.is_error)::bigint as failed_trials, count(*) filter (where r.is_error)::bigint as error_trials, count(*) filter (where r.result_id is not null and r.effective_passed is null and not r.is_error)::bigint as ungraded_trials, avg(r.primary_score) as mean_score, sum(r.duration)::hugeint as total_duration, case when count(distinct r.cost_currency) <= 1 then sum(r.cost) else null::double end as total_cost, case when count(distinct r.cost_currency) = 1 then min(r.cost_currency) else null end as single_currency from exp_cases c left join exp_results r on r.experiment_id = c.experiment_id and r.case_id = c.case_id where c.experiment_id in (select id from active_experiments) group by c.experiment_id, c.canonical_case_key), run_case_totals as (select experiment_id, count(*)::bigint as case_count, count(*) filter (where trial_count = 0)::bigint as unrun_cases, count(*) filter (where trial_count > 0 and (passed_trials + failed_trials + error_trials) > 0)::bigint as evaluated_case_count, min(trial_count) filter (where trial_count > 0) as min_repeats, max(trial_count) filter (where trial_count > 0) as max_repeats, count(*) filter (where trial_count > 0 and passed_trials = trial_count and error_trials = 0)::bigint as passed_cases, count(*) filter (where trial_count > 0 and passed_trials >= 1)::bigint as passed_any_cases, avg(case when trial_count > 0 and (passed_trials + failed_trials + error_trials) > 0 then passed_trials::double / trial_count::double else null::double end) as pass_at_1_mean from case_run_rollups group by experiment_id), run_rollups as (select ae.id, ae.model, case when ae.duration is not null then ae.duration::hugeint else rt.sum_duration end as duration, case when ae.duration is not null then 'stored' when rt.sum_duration is not null then 'computed' else 'none' end as duration_source, case when ae.cost is not null then ae.cost when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as total_cost, coalesce(nullif(trim(ae.cost_currency), ''), rt.single_currency) as cost_currency, case when ae.cost is not null then 'stored' when coalesce(rt.currency_count, 0) <= 1 and rt.sum_cost is not null then 'computed' else 'none' end as cost_source, coalesce(rt.result_count, 0)::bigint as result_count, coalesce(rt.ungraded_result_count, 0)::bigint as ungraded_result_count, coalesce(rt.error_result_count, 0)::bigint as error_result_count, coalesce(ct.case_count, 0)::bigint as case_count, coalesce(ct.unrun_cases, 0)::bigint as unrun_cases, coalesce(ct.evaluated_case_count, 0)::bigint as evaluated_case_count, coalesce(ct.passed_cases, 0)::bigint as passed_cases, coalesce(ct.passed_any_cases, 0)::bigint as passed_any_cases, ct.min_repeats, ct.max_repeats, ct.pass_at_1_mean, case when coalesce(ct.case_count, 0) > 0 then coalesce(rt.any_result_pass_rule, false) or coalesce(prg.any_grade_passed_rule, false) else coalesce(psg.any_summary_passed_rule, false) end as has_pass_rule, psg.first_passed as summary_first_passed from active_experiments ae left join result_totals rt on rt.experiment_id = ae.id left join run_case_totals ct on ct.experiment_id = ae.id left join primary_result_grader prg on prg.experiment_id = ae.id left join primary_summary_grader psg on psg.experiment_id = ae.id), run_metrics as (select *, case when case_count = 0 and has_pass_rule then 'summary' when case_count = 0 or result_count = 0 then 'none' when unrun_cases > 0 and coalesce(max_repeats, 0) > 1 then 'partial' when min_repeats = 1 and max_repeats = 1 then 'single' when min_repeats = max_repeats and min_repeats > 1 then 'uniform' when min_repeats <> max_repeats then 'partial' else 'none' end as repeat_scope, case when has_pass_rule and evaluated_case_count > 0 then pass_at_1_mean when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_at_1, case when has_pass_rule and evaluated_case_count > 0 then passed_cases::double / evaluated_case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_pow_k, case when has_pass_rule and evaluated_case_count > 0 then passed_any_cases::double / evaluated_case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_at_k from run_rollups)"
+    )
+}
+
+priv const MAX_EVAL_ERRORS_SCAN_STEPS: u64 = 50_000u64
+
+priv fn live_cli_eval_overview(
+    conn: session.LeasedReadHandle
+    req: CliEvalOverviewRequest
+) -> cli_views.EvalDatasetOverviewView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.min_runs == 0u64 || req.min_runs > std.i64.MAX.to_u64() {
+        fail Error.invalid("--min-runs must be between 1 and ${std.i64.MAX}")
+    }
+    if req.limit == 0u64 || req.limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
+    let sort_sql = resolve_overview_sort_sql(req.sort)?
+
+    let sqb = SqlBuilder.new()
+    push_eval_overview_cte(mut sqb, req.datasets.view_of(), req.query_text, req.window)
+    sqb.push(
+        " select count(*)::ubigint, count(distinct nullif(trim(model), ''))::ubigint, (select count(distinct canonical_case_key)::ubigint from case_run_rollups), coalesce(sum(result_count), 0)::ubigint, avg(pass_at_1), avg(pass_pow_k), avg(pass_at_k), case when count(distinct nullif(trim(cost_currency), '')) filter (where total_cost is not null) <= 1 then median(total_cost) else null::double end, coalesce(case when count(distinct nullif(trim(cost_currency), '')) filter (where total_cost is not null) = 1 then min(nullif(trim(cost_currency), '')) filter (where total_cost is not null) else '' end, ''), round(median(duration::double))::ubigint, count(*) filter (where repeat_scope = 'partial')::ubigint, coalesce(sum(ungraded_result_count), 0)::ubigint, coalesce(sum(error_result_count), 0)::ubigint, count(*) filter (where cost_source = 'stored')::ubigint, count(*) filter (where cost_source = 'computed')::ubigint, count(*) filter (where duration_source = 'stored')::ubigint, count(*) filter (where duration_source = 'computed')::ubigint from run_metrics"
+    )
+    let srs = sqb.query(conn)?
+    let has_s = srs.row_count() > 0u64
+    let summary = cli_views.EvalOverviewSummaryView {
+        run_count: if has_s { srs.get_u64(0u64, 0u64) } else { 0u64 }
+        model_count: if has_s { srs.get_u64(1u64, 0u64) } else { 0u64 }
+        distinct_case_count: if has_s { srs.get_u64(2u64, 0u64) } else { 0u64 }
+        total_result_count: if has_s { srs.get_u64(3u64, 0u64) } else { 0u64 }
+        mean_pass_at_1: if has_s { rs_opt_f64(srs, 4u64, 0u64) } else { .None }
+        mean_pass_pow_k: if has_s { rs_opt_f64(srs, 5u64, 0u64) } else { .None }
+        mean_pass_at_k: if has_s { rs_opt_f64(srs, 6u64, 0u64) } else { .None }
+        median_run_cost: if has_s { rs_opt_f64(srs, 7u64, 0u64) } else { .None }
+        cost_currency: if has_s { rs_str_or_empty(srs, 8u64, 0u64) } else { "" }
+        median_run_duration_ns: if has_s { rs_opt_u64(srs, 9u64, 0u64) } else { .None }
+        partial_repeat_run_count: if has_s { srs.get_u64(10u64, 0u64) } else { 0u64 }
+        ungraded_result_count: if has_s { srs.get_u64(11u64, 0u64) } else { 0u64 }
+        error_result_count: if has_s { srs.get_u64(12u64, 0u64) } else { 0u64 }
+        stored_cost_run_count: if has_s { srs.get_u64(13u64, 0u64) } else { 0u64 }
+        computed_cost_run_count: if has_s { srs.get_u64(14u64, 0u64) } else { 0u64 }
+        stored_duration_run_count: if has_s { srs.get_u64(15u64, 0u64) } else { 0u64 }
+        computed_duration_run_count: if has_s { srs.get_u64(16u64, 0u64) } else { 0u64 }
+    }
+    duckdb_sys.ResultSet.destroy(move srs)
+
+    let cqb = SqlBuilder.new()
+    push_eval_overview_cte(mut cqb, req.datasets.view_of(), req.query_text, req.window)
+    cqb.push(
+        ", step_case_tools as (select s.experiment_id, ec.canonical_case_key, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::bigint as tool_call_count from eval_step_rows s join exp_cases ec on ec.experiment_id = s.experiment_id and ec.case_id = s.case_id where s.experiment_id in (select id from active_experiments) group by s.experiment_id, ec.canonical_case_key), hardest_cases as (select crr.canonical_case_key, coalesce(min(crr.case_name) filter (where crr.case_name is not null), min(crr.source_case_id) filter (where crr.source_case_id is not null), crr.canonical_case_key) as case_name, min(crr.case_ordinal) as min_ordinal, count(distinct crr.experiment_id)::ubigint as run_count, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0)::ubigint as evaluated_run_count, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials = crr.trial_count and crr.error_trials = 0)::ubigint as passed_all_runs, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials >= 1)::ubigint as passed_any_runs, count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials = 0 and (crr.failed_trials + crr.error_trials) > 0)::ubigint as failed_all_runs, count(distinct crr.experiment_id) filter (where crr.error_trials > 0)::ubigint as error_runs, sum(crr.failed_trials)::bigint as failed_trials, sum(crr.error_trials)::bigint as error_trials, avg(case when crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0 then crr.passed_trials::double / crr.trial_count::double else null::double end) as pass_at_1, case when count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0) > 0 then count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials = crr.trial_count and crr.error_trials = 0)::double / count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0)::double else null::double end as pass_pow_k, case when count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0) > 0 then count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and crr.passed_trials >= 1)::double / count(distinct crr.experiment_id) filter (where crr.trial_count > 0 and (crr.passed_trials + crr.failed_trials + crr.error_trials) > 0)::double else null::double end as pass_at_k, avg(crr.mean_score) as mean_score, case when count(distinct crr.single_currency) filter (where crr.total_cost is not null) <= 1 then avg(crr.total_cost) else null::double end as mean_cost, coalesce(case when count(distinct crr.single_currency) filter (where crr.total_cost is not null) = 1 then min(crr.single_currency) filter (where crr.total_cost is not null) else '' end, '') as cost_currency, round(avg(crr.total_duration::double))::ubigint as mean_duration, avg(case when crr.trial_count > 0 then coalesce(sct.tool_call_count, 0)::double else null::double end) as mean_tool_calls from case_run_rollups crr left join step_case_tools sct on sct.experiment_id = crr.experiment_id and sct.canonical_case_key = crr.canonical_case_key group by crr.canonical_case_key having count(distinct crr.experiment_id) >= "
+    )
+    cqb.push_u64_lit(req.min_runs)
+    cqb.push("::bigint) select canonical_case_key, case_name, run_count, evaluated_run_count, passed_all_runs, passed_any_runs, failed_all_runs, error_runs, pass_at_1, pass_pow_k, pass_at_k, mean_score, mean_cost, cost_currency, mean_duration, mean_tool_calls from hardest_cases order by ${sort_sql} limit ")
+    cqb.push_u64_lit(req.limit)
+
+    let crs = cqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move crs)
+    let cases: Vec<cli_views.EvalHardestCaseView> = Vec.with_capacity<cli_views.EvalHardestCaseView>(crs.row_count())
+    for r in 0u64..crs.row_count() {
+        cases.push(cli_views.EvalHardestCaseView {
+            canonical_case_key: rs_str_or_empty(crs, 0u64, r)
+            case_name: rs_str_or_empty(crs, 1u64, r)
+            run_count: crs.get_u64(2u64, r)
+            evaluated_run_count: crs.get_u64(3u64, r)
+            passed_all_runs: crs.get_u64(4u64, r)
+            passed_any_runs: crs.get_u64(5u64, r)
+            failed_all_runs: crs.get_u64(6u64, r)
+            error_runs: crs.get_u64(7u64, r)
+            pass_at_1: rs_opt_f64(crs, 8u64, r)
+            pass_pow_k: rs_opt_f64(crs, 9u64, r)
+            pass_at_k: rs_opt_f64(crs, 10u64, r)
+            mean_score: rs_opt_f64(crs, 11u64, r)
+            mean_cost: rs_opt_f64(crs, 12u64, r)
+            cost_currency: rs_str_or_empty(crs, 13u64, r)
+            mean_duration_ns: rs_opt_u64(crs, 14u64, r)
+            mean_tool_calls: rs_opt_f64(crs, 15u64, r)
+        })
+    }
+    cli_views.EvalDatasetOverviewView { summary: move summary, cases: move cases }
+}
+
+priv fn live_cli_eval_case_outcomes(
+    conn: session.LeasedReadHandle
+    req: CliEvalCaseOutcomesRequest
+) -> cli_views.EvalCaseOutcomesView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.limit == 0u64 || req.limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
+    let time_where = time_cond_sql("coalesce(te.start_time, rt.min_start_time, te.observed_timestamp)", req.window.start_ns(), req.window.end_ns())
+    let is_err = eval_is_result_error_sql("r")
+    let eff_pass = eval_effective_passed_sql("r", "rpg")
+
+    let qb = SqlBuilder.new()
+    qb.push("with target_experiments as materialized (select e.id, e.evaluation, e.name, e.model, e.agent, e.observed_timestamp, e.start_time from eval_experiments e where ")
+    append_eval_query_filter(mut qb, req.datasets.view_of(), req.query_text)
+    qb.push(
+        "), exp_cases as materialized (select raw_c.experiment_id, raw_c.c.id as case_id, nullif(trim(raw_c.c.source_case_id), '') as source_case_id, coalesce(nullif(trim(raw_c.c.source_case_id), ''), raw_c.c.id::varchar) as canonical_case_key, nullif(trim(raw_c.c.name), '') as case_name, raw_c.c.ordinal as case_ordinal, raw_c.c.input, raw_c.c.metadata from (select id as experiment_id, received_order, unnest(cases) as c from eval_records where id in (select id from target_experiments)) raw_c where coalesce(nullif(trim(raw_c.c.source_case_id), ''), raw_c.c.id::varchar) = "
+    )
+    qb.bind_str(req.case_key)
+    qb.push(
+        " qualify row_number() over(partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1), exp_results_all as materialized (select raw_r.experiment_id, raw_r.r.id as result_id, raw_r.r.case_id, raw_r.r.repeat_index, raw_r.r.ordinal, raw_r.r.status, raw_r.r.error_message, raw_r.r.start_time, raw_r.r.duration, raw_r.r.cost, nullif(trim(raw_r.r.cost_currency), '') as cost_currency from (select id as experiment_id, received_order, unnest(results) as r from eval_records where id in (select id from target_experiments)) raw_r qualify row_number() over(partition by raw_r.r.id order by raw_r.received_order desc) = 1), result_totals as (select experiment_id, min(start_time) as min_start_time from exp_results_all group by experiment_id), active_experiments as materialized (select te.* from target_experiments te left join result_totals rt on rt.experiment_id = te.id where ${time_where}), latest_result_records as materialized (select experiment_id, record_id, received_order, r.id as result_id from (select id as experiment_id, record_id, received_order, unnest(results) as r from eval_records where id in (select id from active_experiments)) raw_results qualify row_number() over(partition by r.id order by received_order desc) = 1), ordered_result_grades as (select g_rows.experiment_id, win.received_order, g_rows.ord as grade_ord, g_rows.g.result_id, coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name, g_rows.g.passed, g_rows.g.score from (select id as experiment_id, record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord from eval_records where id in (select id from active_experiments)) g_rows join latest_result_records win on win.record_id = g_rows.record_id and win.result_id = g_rows.g.result_id), primary_result_grader as (select experiment_id, arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name from ordered_result_grades group by experiment_id), result_primary_grades as (select g.experiment_id, g.result_id, g.passed, g.score from ordered_result_grades g join primary_result_grader prg on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name qualify row_number() over(partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1), matched_cases as materialized (select c.*, ae.name as run_name, ae.model, ae.agent, ae.observed_timestamp from exp_cases c join active_experiments ae on ae.id = c.experiment_id qualify row_number() over(partition by c.experiment_id order by c.case_ordinal asc nulls last, c.case_id::varchar asc) = 1), case_results as (select r.experiment_id, r.result_id, r.case_id, r.error_message, ${is_err} as is_error, ${eff_pass} as effective_passed, rpg.score as primary_score, r.duration, r.cost, r.cost_currency from exp_results_all r join matched_cases mc on mc.experiment_id = r.experiment_id and mc.case_id = r.case_id left join result_primary_grades rpg on rpg.experiment_id = r.experiment_id and rpg.result_id = r.result_id), tool_counts as (select s.experiment_id, s.case_id, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::ubigint as tool_calls from eval_step_rows s join matched_cases mc on mc.experiment_id = s.experiment_id and mc.case_id = s.case_id group by s.experiment_id, s.case_id) select mc.experiment_id, coalesce(mc.run_name, ''), coalesce(mc.model, ''), coalesce(mc.agent, ''), count(cr.result_id)::ubigint as trial_count, count(*) filter (where cr.effective_passed is true and not cr.is_error)::ubigint as passed_trials, count(*) filter (where cr.effective_passed is false and not cr.is_error)::ubigint as failed_trials, count(*) filter (where cr.is_error)::ubigint as error_trials, count(*) filter (where cr.result_id is not null and cr.effective_passed is null and not cr.is_error)::ubigint as ungraded_trials, case when count(cr.result_id) > 0 and (count(*) filter (where cr.effective_passed is not null or cr.is_error)) > 0 then (count(*) filter (where cr.effective_passed is true and not cr.is_error) = count(cr.result_id) and count(*) filter (where cr.is_error) = 0) else null::boolean end as passed_all, case when count(cr.result_id) > 0 and (count(*) filter (where cr.effective_passed is not null or cr.is_error)) > 0 then (count(*) filter (where cr.effective_passed is true and not cr.is_error) >= 1) else null::boolean end as passed_any, avg(cr.primary_score) as mean_score, case when count(distinct cr.cost_currency) <= 1 then sum(cr.cost) else null::double end as total_cost, coalesce(case when count(distinct cr.cost_currency) = 1 then min(cr.cost_currency) else '' end, ''), sum(cr.duration)::ubigint, coalesce(max(tc.tool_calls), 0)::ubigint, coalesce(min(cr.error_message) filter (where cr.error_message is not null and trim(cr.error_message) <> ''), ''), coalesce(mc.source_case_id, ''), coalesce(mc.case_name, mc.canonical_case_key), ${pv_col_sql("mc.input")}, ${pv_col_sql("mc.metadata")}, mc.observed_timestamp from matched_cases mc left join case_results cr on cr.experiment_id = mc.experiment_id and cr.case_id = mc.case_id left join tool_counts tc on tc.experiment_id = mc.experiment_id and tc.case_id = mc.case_id group by mc.experiment_id, mc.run_name, mc.model, mc.agent, mc.source_case_id, mc.case_name, mc.canonical_case_key, mc.input, mc.metadata, mc.observed_timestamp order by passed_all asc nulls last, passed_trials asc, mean_score asc nulls last, mc.observed_timestamp desc, mc.experiment_id asc limit "
+    )
+    qb.push_u64_lit(req.limit)
+
+    let rs = qb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    let outcomes: Vec<cli_views.EvalCaseOutcomeRowView> = Vec.with_capacity<cli_views.EvalCaseOutcomeRowView>(rs.row_count())
+    let source_case_id: str = ""
+    let case_name: str = req.case_key.clone()
+    let input_preview: str = ""
+    let metadata_opt: Option<cli_views.OtelValue> = .None
+
+    for r in 0u64..rs.row_count() {
+        if r == 0u64 {
+            source_case_id = rs_str_or_empty(rs, 17u64, 0u64)
+            case_name = rs_str_or_empty(rs, 18u64, 0u64)
+            let inp = rs_otel_value(rs, 19u64, 0u64)?
+            input_preview = cli_views.otel_value_as_text(inp)
+            let md = rs_otel_value(rs, 20u64, 0u64)?
+            if !(md is .Empty) { metadata_opt = .Some(move md) }
+        }
+        outcomes.push(cli_views.EvalCaseOutcomeRowView {
+            run_id: rs_uuid_str_or_empty(rs, 0u64, r)
+            run_name: rs_str_or_empty(rs, 1u64, r)
+            model: rs_str_or_empty(rs, 2u64, r)
+            agent: rs_str_or_empty(rs, 3u64, r)
+            trial_count: rs.get_u64(4u64, r)
+            passed_trials: rs.get_u64(5u64, r)
+            failed_trials: rs.get_u64(6u64, r)
+            error_trials: rs.get_u64(7u64, r)
+            ungraded_trials: rs.get_u64(8u64, r)
+            passed_all: rs_opt_bool(rs, 9u64, r)
+            passed_any: rs_opt_bool(rs, 10u64, r)
+            mean_score: rs_opt_f64(rs, 11u64, r)
+            cost: rs_opt_f64(rs, 12u64, r)
+            cost_currency: rs_str_or_empty(rs, 13u64, r)
+            duration_ns: rs_opt_u64(rs, 14u64, r)
+            tool_call_count: rs.get_u64(15u64, r)
+            first_error_message: rs_str_or_empty(rs, 16u64, r)
+        })
+    }
+
+    cli_views.EvalCaseOutcomesView {
+        canonical_case_key: req.case_key.clone()
+        source_case_id: move source_case_id
+        case_name: move case_name
+        input_preview: move input_preview
+        metadata: move metadata_opt
+        outcomes: move outcomes
+    }
+}
+
+priv fn push_unique_str_cli(mut xs: Vec<str>, s: str) {
+    let seen = for i in 0u64..xs.len() { if xs[i] == s { break true } } else { false }
+    if !seen { xs.push(s.clone()) }
+}
+
+priv struct ToolFacetAcc {
+    kind: str
+    name: str
+    step_count: u64
+    result_ids: Vec<str>
+    case_keys: Vec<str>
+    run_ids: Vec<str>
+    traced_count: u64
+    sample_trace_id: Option<str>
+    sample_span_id: Option<str>
+}
+
+priv struct PatternFacetAcc {
+    pattern_key: str
+    display_pattern: str
+    canonical_pattern: str
+    step_count: u64
+    result_ids: Vec<str>
+    case_keys: Vec<str>
+    run_ids: Vec<str>
+    traced_count: u64
+    sample_message: str
+}
+
+priv fn cmp_tool_facet(a: ToolFacetAcc, b: ToolFacetAcc) -> std.Ordering {
+    if a.step_count > b.step_count { return .Less }
+    if a.step_count < b.step_count { return .Greater }
+    if a.case_keys.len() > b.case_keys.len() { return .Less }
+    if a.case_keys.len() < b.case_keys.len() { return .Greater }
+    let c = std.Ord.cmp(a.name, b.name)
+    if c != .Equal { return c }
+    std.Ord.cmp(a.kind, b.kind)
+}
+
+priv fn cmp_pattern_facet(a: PatternFacetAcc, b: PatternFacetAcc) -> std.Ordering {
+    if a.step_count > b.step_count { return .Less }
+    if a.step_count < b.step_count { return .Greater }
+    if a.case_keys.len() > b.case_keys.len() { return .Less }
+    if a.case_keys.len() < b.case_keys.len() { return .Greater }
+    std.Ord.cmp(a.pattern_key, b.pattern_key)
+}
+
+priv fn live_cli_eval_errors(
+    conn: session.LeasedReadHandle
+    req: CliEvalErrorsRequest
+) -> cli_views.EvalErrorFacetsView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.run_ids.len() > cli_views.MAX_EVAL_ERRORS_RUN_IDS {
+        fail Error.invalid("too many run IDs (max ${cli_views.MAX_EVAL_ERRORS_RUN_IDS})")
+    }
+    if req.limit == 0u64 || req.limit > cli_views.MAX_EVAL_ERRORS_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_EVAL_ERRORS_LIMIT}")
+    }
+    if !req.run_ids.is_empty() {
+        let cqb = SqlBuilder.new()
+        cqb.push("select count(*)::ubigint from eval_experiments e where e.id in (")
+        for i in 0u64..req.run_ids.len() {
+            if i > 0u64 { cqb.push(", ") }
+            cqb.bind_uuid_str(req.run_ids[i].uuid())
+        }
+        cqb.push(")")
+        let crs = cqb.query(conn)?
+        let found_cnt = if crs.row_count() == 0u64 { 0u64 } else { crs.get_u64(0u64, 0u64) }
+        duckdb_sys.ResultSet.destroy(move crs)
+        if found_cnt != req.run_ids.len() {
+            fail Error.not_found("one or more requested evaluation run IDs were not found")
+        }
+    }
+
+    let time_where = time_cond_sql("coalesce(e.start_time, rt.min_start_time, e.observed_timestamp)", req.window.start_ns(), req.window.end_ns())
+    let step_err = eval_is_step_error_sql("s")
+    let qb = SqlBuilder.new()
+    qb.push("with rt as (select experiment_id, min(start_time) as min_start_time from eval_results group by experiment_id), target_exps as (select e.id from eval_experiments e left join rt on rt.experiment_id = e.id where ")
+    if req.run_ids.is_empty() {
+        qb.push("true")
+    } else {
+        qb.push("e.id in (")
+        for i in 0u64..req.run_ids.len() {
+            if i > 0u64 { qb.push(", ") }
+            qb.bind_uuid_str(req.run_ids[i].uuid())
+        }
+        qb.push(")")
+    }
+    qb.push(" and ")
+    append_eval_query_filter(mut qb, req.datasets.view_of(), req.query_text)
+    qb.push(
+        " and ${time_where}), case_keys as (select experiment_id, id as case_id, coalesce(nullif(trim(source_case_id), ''), id::varchar) as compare_key from eval_cases where experiment_id in (select id from target_exps)) select s.experiment_id, s.case_id, coalesce(ck.compare_key, s.case_id::varchar), s.result_id, s.id, coalesce(s.step_order, 0)::ubigint, coalesce(nullif(lower(trim(s.kind)), ''), 'unknown'), coalesce(nullif(trim(s.name), ''), nullif(lower(trim(s.kind)), ''), 'step'), coalesce(trim(s.status), ''), coalesce(trim(s.error_message), ''), s.trace_id, s.span_id from eval_step_rows s join target_exps te on te.id = s.experiment_id left join case_keys ck on ck.experiment_id = s.experiment_id and ck.case_id = s.case_id where ${step_err} order by s.experiment_id asc, s.step_order asc, s.id asc limit "
+    )
+    qb.push_u64_lit(MAX_EVAL_ERRORS_SCAN_STEPS)
+
+    let rs = qb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let include_matches = !req.run_ids.is_empty()
+    let affected_case_seen = Map.new<str, bool>()
+    let affected_case_count: u64 = 0u64
+    let tool_idx = Map.new<str, u64>()
+    let tools: Vec<ToolFacetAcc> = []
+    let pat_idx = Map.new<str, u64>()
+    let patterns: Vec<PatternFacetAcc> = []
+    let match_idx = Map.new<str, u64>()
+    let matches: Vec<cli_views.EvalErrorMatchView> = []
+
+    for r in 0u64..rs.row_count() {
+        let run_id = rs_uuid_str_or_empty(rs, 0u64, r)
+        let case_id = rs_uuid_str_or_empty(rs, 1u64, r)
+        let cmp_key = rs_str_or_empty(rs, 2u64, r)
+        let res_id = rs_uuid_str_or_empty(rs, 3u64, r)
+        let step_id = rs_uuid_str_or_empty(rs, 4u64, r)
+        let step_order = rs.get_u64(5u64, r)
+        let step_kind = rs_str_or_empty(rs, 6u64, r)
+        let step_name = rs_str_or_empty(rs, 7u64, r)
+        let status = rs_str_or_empty(rs, 8u64, r)
+        let err_msg = rs_str_or_empty(rs, 9u64, r)
+        let trace_id = rs_trace_hex_opt(rs, 10u64, r)
+        let span_id = rs_span_hex_opt(rs, 11u64, r)
+        let has_trace = trace_id.is_some()
+        let logical_case = if req.run_ids.len() == 1u64 { case_id.clone() } else { cmp_key.clone() }
+
+        if !affected_case_seen.contains(logical_case) {
+            affected_case_seen.insert(logical_case.clone(), true)
+            affected_case_count += 1u64
+        }
+
+        let norm = cli_views.normalize_eval_error_pattern(err_msg, status)
+        let t_key = "${step_kind.len()}:${step_kind}:${step_name}"
+        match tool_idx.lookup(t_key) {
+            .Some(ti) => {
+                tools[ti].step_count += 1u64
+                push_unique_str_cli(mut tools[ti].result_ids, res_id)
+                push_unique_str_cli(mut tools[ti].case_keys, logical_case)
+                push_unique_str_cli(mut tools[ti].run_ids, run_id)
+                if has_trace {
+                    tools[ti].traced_count += 1u64
+                    if tools[ti].sample_trace_id.is_none() {
+                        tools[ti].sample_trace_id = trace_id.clone()
+                        tools[ti].sample_span_id = span_id.clone()
+                    }
+                }
+            }
+            .None => {
+                tool_idx.insert(move t_key, tools.len())
+                tools.push(ToolFacetAcc {
+                    kind: step_kind.clone(), name: step_name.clone(), step_count: 1u64
+                    result_ids: [res_id.clone()], case_keys: [logical_case.clone()], run_ids: [run_id.clone()]
+                    traced_count: if has_trace { 1u64 } else { 0u64 }
+                    sample_trace_id: trace_id.clone(), sample_span_id: span_id.clone()
+                })
+            }
+        }
+
+        let sample_line = if err_msg.is_empty() { norm.display_pattern.clone() } else { err_msg.clone() }
+        match pat_idx.lookup(norm.pattern_key) {
+            .Some(pi) => {
+                patterns[pi].step_count += 1u64
+                push_unique_str_cli(mut patterns[pi].result_ids, res_id)
+                push_unique_str_cli(mut patterns[pi].case_keys, logical_case)
+                push_unique_str_cli(mut patterns[pi].run_ids, run_id)
+                if has_trace { patterns[pi].traced_count += 1u64 }
+            }
+            .None => {
+                pat_idx.insert(norm.pattern_key.clone(), patterns.len())
+                patterns.push(PatternFacetAcc {
+                    pattern_key: norm.pattern_key.clone(), display_pattern: norm.display_pattern.clone()
+                    canonical_pattern: norm.canonical_pattern.clone(), step_count: 1u64
+                    result_ids: [res_id.clone()], case_keys: [logical_case.clone()], run_ids: [run_id.clone()]
+                    traced_count: if has_trace { 1u64 } else { 0u64 }, sample_message: move sample_line
+                })
+            }
+        }
+
+        if include_matches {
+            let m_key = "${run_id.len()}:${run_id}:${res_id.len()}:${res_id}:${step_kind.len()}:${step_kind}:${step_name.len()}:${step_name}:${norm.pattern_key.len()}:${norm.pattern_key}"
+            match match_idx.lookup(m_key) {
+                .Some(mi) => { matches[mi].hit_count += 1u64 }
+                .None => {
+                    match_idx.insert(move m_key, matches.len())
+                    matches.push(cli_views.EvalErrorMatchView {
+                        run_id: move run_id, case_id: move case_id, compare_key: move cmp_key
+                        result_id: move res_id, step_kind: move step_kind, step_name: move step_name
+                        pattern_key: norm.pattern_key.clone(), hit_count: 1u64
+                        first_step_id: move step_id, first_step_order: step_order
+                        first_trace_id: move trace_id, first_span_id: move span_id
+                    })
+                }
+            }
+        }
+    }
+
+    if tools.len() > 1u64 { tools.sort_by(cmp_tool_facet) }
+    if patterns.len() > 1u64 { patterns.sort_by(cmp_pattern_facet) }
+
+    let t_take = if tools.len() > req.limit { req.limit } else { tools.len() }
+    let out_tools: Vec<cli_views.EvalToolFacetView> = Vec.with_capacity<cli_views.EvalToolFacetView>(t_take)
+    for i in 0u64..t_take {
+        let t = tools[i]
+        out_tools.push(cli_views.EvalToolFacetView {
+            kind: t.kind.clone(), name: t.name.clone(), step_count: t.step_count
+            result_count: t.result_ids.len(), case_count: t.case_keys.len(), run_count: t.run_ids.len()
+            traced_step_count: t.traced_count
+            sample_trace_id: t.sample_trace_id.clone(), sample_span_id: t.sample_span_id.clone()
+        })
+    }
+
+    let p_take = if patterns.len() > req.limit { req.limit } else { patterns.len() }
+    let out_patterns: Vec<cli_views.EvalErrorPatternView> = Vec.with_capacity<cli_views.EvalErrorPatternView>(p_take)
+    for i in 0u64..p_take {
+        let p = patterns[i]
+        out_patterns.push(cli_views.EvalErrorPatternView {
+            pattern_key: p.pattern_key.clone(), display_pattern: p.display_pattern.clone()
+            canonical_pattern: p.canonical_pattern.clone(), step_count: p.step_count
+            result_count: p.result_ids.len(), case_count: p.case_keys.len(), run_count: p.run_ids.len()
+            traced_step_count: p.traced_count, sample_message: p.sample_message.clone()
+        })
+    }
+
+    cli_views.EvalErrorFacetsView {
+        total_failing_steps: rs.row_count()
+        total_affected_cases: affected_case_count
+        tool_facets: move out_tools
+        error_patterns: move out_patterns
+        matches: move matches
+        include_matches: include_matches
+    }
+}

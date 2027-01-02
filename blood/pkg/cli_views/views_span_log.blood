@@ -1,0 +1,430 @@
+namespace cli_views
+
+// Pure caps:[] view models and JSON/human formatters for `span` and `log`.
+
+@derive(Eq, Show)
+pub struct SpanSummaryRow {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_span_id: Option<str>
+    pub service: str
+    pub name: str
+    pub start_time_ns: u64
+    pub duration_ns: i64
+}
+
+@derive(Eq, Show)
+pub struct SpanDetailView {
+    pub trace_id: str
+    pub trace_state: str
+    pub span_id: str
+    pub parent_span_id: Option<str>
+    pub flags: u32
+    pub name: str
+    pub kind_code: i32
+    pub start_time_ns: u64
+    pub end_time_ns: u64
+    pub attributes: Vec<OtelKv>
+    pub events: Vec<OtlpEventRecord>
+    pub links: Vec<OtlpLinkRecord>
+    pub resource: OtlpResourceRecord
+    pub scope: OtlpScopeRecord
+    pub dropped_attributes_count: u32
+    pub dropped_events_count: u32
+    pub dropped_links_count: u32
+    pub status_code: i32
+    pub status_message: str
+}
+
+@derive(Eq, Show)
+pub struct LogDetailView {
+    pub log_ref: str
+    pub timestamp_ns: u64
+    pub observed_timestamp_ns: u64
+    pub trace_id: Option<str>
+    pub span_id: Option<str>
+    pub severity_text: str
+    pub severity_number: i32
+    pub body: OtelValue
+    pub flags: u32
+    pub event_name: str
+    pub dropped_attributes_count: u32
+    pub attributes: Vec<OtelKv>
+    pub resource: OtlpResourceRecord
+    pub scope: OtlpScopeRecord
+}
+
+@derive(Eq, Show)
+pub enum SpanCommandView {
+    NotFound { span_id: str, trace_id: Option<str> }
+    Ambiguous { span_id: str, match_count: u64, summaries: Vec<SpanSummaryRow>, truncated: bool }
+    Found { trace_id: str, span: SpanDetailView, logs: Vec<LogDetailView> }
+}
+
+priv fn push_detail_resource_json(mut b: std.bytes.Bytes, r: OtlpResourceRecord, include_schema_url: bool) {
+    b.push_str("{\"attributes\":")
+    push_tagged_attrs_json(mut b, r.attributes.view_of())
+    b.push_str(",\"droppedAttributesCount\":")
+    b.push_u64(r.dropped_attributes_count.to_u64())
+    if include_schema_url {
+        b.push_str(",\"schemaUrl\":")
+        std.json.push_str(mut b, r.schema_url)
+    }
+    b.push_byte('}')
+}
+
+priv fn push_detail_scope_json(mut b: std.bytes.Bytes, s: OtlpScopeRecord, include_schema_url: bool) {
+    b.push_str("{\"name\":")
+    std.json.push_str(mut b, s.name)
+    b.push_str(",\"version\":")
+    std.json.push_str(mut b, s.version)
+    b.push_str(",\"attributes\":")
+    push_tagged_attrs_json(mut b, s.attributes.view_of())
+    b.push_str(",\"droppedAttributesCount\":")
+    b.push_u64(s.dropped_attributes_count.to_u64())
+    if include_schema_url {
+        b.push_str(",\"schemaUrl\":")
+        std.json.push_str(mut b, s.schema_url)
+    }
+    b.push_byte('}')
+}
+
+priv fn push_log_detail_obj(mut b: std.bytes.Bytes, lg: LogDetailView) {
+    b.push_str("{\"logRef\":")
+    std.json.push_str(mut b, lg.log_ref)
+    b.push_str(",\"timestamp\":\"")
+    b.push_u64(lg.timestamp_ns)
+    b.push_str("\",\"observedTimestamp\":\"")
+    b.push_u64(lg.observed_timestamp_ns)
+    b.push_str("\",\"traceId\":")
+    push_json_opt_str(mut b, lg.trace_id)
+    b.push_str(",\"spanId\":")
+    push_json_opt_str(mut b, lg.span_id)
+    b.push_str(",\"severityText\":")
+    std.json.push_str(mut b, lg.severity_text)
+    b.push_str(",\"severityNumber\":")
+    b.push_i64(lg.severity_number.to_i64())
+    b.push_str(",\"body\":")
+    push_tagged_value_json(mut b, lg.body)
+    b.push_str(",\"resource\":")
+    push_detail_resource_json(mut b, lg.resource, false)
+    b.push_str(",\"scope\":")
+    push_detail_scope_json(mut b, lg.scope, false)
+    b.push_str(",\"resourceSchemaUrl\":")
+    std.json.push_str(mut b, lg.resource.schema_url)
+    b.push_str(",\"scopeSchemaUrl\":")
+    std.json.push_str(mut b, lg.scope.schema_url)
+    b.push_str(",\"droppedAttributesCount\":")
+    b.push_u64(lg.dropped_attributes_count.to_u64())
+    b.push_str(",\"flags\":")
+    b.push_u64(lg.flags.to_u64())
+    b.push_str(",\"eventName\":")
+    std.json.push_str(mut b, lg.event_name)
+    b.push_str(",\"attributes\":")
+    push_tagged_attrs_json(mut b, lg.attributes.view_of())
+    b.push_byte('}')
+}
+
+pub fn format_span_command_json(v: SpanCommandView) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    match v {
+        .NotFound { span_id, trace_id } => {
+            b.push_str("{\"status\":\"notFound\",\"spanId\":")
+            std.json.push_str(mut b, span_id)
+            b.push_str(",\"traceId\":")
+            push_json_opt_str(mut b, trace_id)
+            b.push_byte('}')
+        }
+        .Ambiguous { span_id, match_count, summaries, truncated } => {
+            b.push_str("{\"status\":\"ambiguous\",\"spanId\":")
+            std.json.push_str(mut b, span_id)
+            b.push_str(",\"matchCount\":")
+            b.push_u64(match_count)
+            b.push_str(",\"summaries\":[")
+            for i in 0u64..summaries.len() {
+                if i > 0u64 { b.push_byte(',') }
+                let s = summaries[i]
+                b.push_str("{\"traceId\":")
+                std.json.push_str(mut b, s.trace_id)
+                b.push_str(",\"spanId\":")
+                std.json.push_str(mut b, s.span_id)
+                b.push_str(",\"parentSpanId\":")
+                push_json_opt_str(mut b, s.parent_span_id)
+                b.push_str(",\"service\":")
+                std.json.push_str(mut b, s.service)
+                b.push_str(",\"name\":")
+                std.json.push_str(mut b, s.name)
+                b.push_str(",\"startTime\":\"")
+                b.push_u64(s.start_time_ns)
+                b.push_str("\",\"durationNs\":\"")
+                b.push_i64(s.duration_ns)
+                b.push_str("\"}")
+            }
+            b.push_str("],\"truncated\":")
+            b.push_str(if truncated { "true" } else { "false" })
+            b.push_byte('}')
+        }
+        .Found { trace_id, span, logs } => {
+            b.push_str("{\"status\":\"found\",\"traceId\":")
+            std.json.push_str(mut b, trace_id)
+            b.push_str(",\"span\":{\"traceId\":")
+            std.json.push_str(mut b, span.trace_id)
+            b.push_str(",\"traceState\":")
+            std.json.push_str(mut b, span.trace_state)
+            b.push_str(",\"spanId\":")
+            std.json.push_str(mut b, span.span_id)
+            b.push_str(",\"parentSpanId\":")
+            push_json_opt_str(mut b, span.parent_span_id)
+            b.push_str(",\"flags\":")
+            b.push_u64(span.flags.to_u64())
+            b.push_str(",\"name\":")
+            std.json.push_str(mut b, span.name)
+            b.push_str(",\"kindCode\":")
+            b.push_i64(span.kind_code.to_i64())
+            b.push_str(",\"kind\":")
+            std.json.push_str(mut b, format_span_kind_label(span.kind_code))
+            b.push_str(",\"startTime\":\"")
+            b.push_u64(span.start_time_ns)
+            b.push_str("\",\"endTime\":\"")
+            b.push_u64(span.end_time_ns)
+            b.push_str("\",\"attributes\":")
+            push_tagged_attrs_json(mut b, span.attributes.view_of())
+            b.push_str(",\"events\":[")
+            for ei in 0u64..span.events.len() {
+                if ei > 0u64 { b.push_byte(',') }
+                let ev = span.events[ei]
+                b.push_str("{\"name\":")
+                std.json.push_str(mut b, ev.name)
+                b.push_str(",\"timestamp\":\"")
+                b.push_u64(ev.timestamp_ns)
+                b.push_str("\",\"droppedAttributesCount\":")
+                b.push_u64(ev.dropped_attributes_count.to_u64())
+                b.push_str(",\"attributes\":")
+                push_tagged_attrs_json(mut b, ev.attributes.view_of())
+                b.push_byte('}')
+            }
+            b.push_str("],\"links\":[")
+            for li in 0u64..span.links.len() {
+                if li > 0u64 { b.push_byte(',') }
+                let lk = span.links[li]
+                b.push_str("{\"traceId\":")
+                push_json_opt_str(mut b, lk.trace_id_hex)
+                b.push_str(",\"spanId\":")
+                push_json_opt_str(mut b, lk.span_id_hex)
+                b.push_str(",\"traceState\":")
+                std.json.push_str(mut b, lk.trace_state)
+                b.push_str(",\"droppedAttributesCount\":")
+                b.push_u64(lk.dropped_attributes_count.to_u64())
+                b.push_str(",\"flags\":")
+                b.push_u64(lk.flags.to_u64())
+                b.push_str(",\"attributes\":")
+                push_tagged_attrs_json(mut b, lk.attributes.view_of())
+                b.push_byte('}')
+            }
+            b.push_str("],\"resource\":")
+            push_detail_resource_json(mut b, span.resource, false)
+            b.push_str(",\"scope\":")
+            push_detail_scope_json(mut b, span.scope, false)
+            b.push_str(",\"resourceSchemaUrl\":")
+            std.json.push_str(mut b, span.resource.schema_url)
+            b.push_str(",\"scopeSchemaUrl\":")
+            std.json.push_str(mut b, span.scope.schema_url)
+            b.push_str(",\"droppedAttributesCount\":")
+            b.push_u64(span.dropped_attributes_count.to_u64())
+            b.push_str(",\"droppedEventsCount\":")
+            b.push_u64(span.dropped_events_count.to_u64())
+            b.push_str(",\"droppedLinksCount\":")
+            b.push_u64(span.dropped_links_count.to_u64())
+            b.push_str(",\"statusCodeValue\":")
+            b.push_i64(span.status_code.to_i64())
+            b.push_str(",\"statusCode\":")
+            std.json.push_str(mut b, format_span_status_label(span.status_code))
+            b.push_str(",\"statusMessage\":")
+            std.json.push_str(mut b, span.status_message)
+            b.push_str("},\"logs\":[")
+            for li in 0u64..logs.len() {
+                if li > 0u64 { b.push_byte(',') }
+                push_log_detail_obj(mut b, logs[li])
+            }
+            b.push_str("]}")
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_span_command_human(v: SpanCommandView) -> str {
+    match v {
+        .NotFound { span_id, trace_id } => match trace_id {
+            .None => "Span ${span_id} was not found.\n"
+            .Some(tid) => "Span ${span_id} was not found in trace ${tid}.\n"
+        }
+        .Ambiguous { span_id: _, match_count, summaries, truncated } => {
+            let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(summaries.len())
+            for i in 0u64..summaries.len() {
+                let s = summaries[i]
+                rows.push([
+                    s.trace_id.clone()
+                    s.span_id.clone()
+                    opt_str_or(s.parent_span_id, "NULL")
+                    s.service.clone()
+                    s.name.clone()
+                    "${s.start_time_ns}"
+                    "${s.duration_ns}"
+                ])
+            }
+            let tbl = format_table(
+                ["traceId", "spanId", "parentSpanId", "service", "name", "startTime", "durationNs"]
+                rows.view_of()
+                TableOptions { truncated: truncated }
+            )
+            "SPAN SUMMARIES (${match_count} matches)\n${tbl}"
+        }
+        .Found { trace_id: _, span, logs } => {
+            let svc = lookup_attr_text(span.resource.attributes.view_of(), "service.name") ?? ""
+            let span_tbl = format_detail_table(
+                ["traceId", "spanId", "parentSpanId", "service", "name", "traceState", "flags", "resourceSchemaUrl", "scopeSchemaUrl", "scopeName", "scopeVersion", "resourceDropped", "scopeDropped"]
+                [[
+                    span.trace_id.clone()
+                    span.span_id.clone()
+                    opt_str_or(span.parent_span_id, "NULL")
+                    move svc
+                    span.name.clone()
+                    span.trace_state.clone()
+                    "${span.flags}"
+                    span.resource.schema_url.clone()
+                    span.scope.schema_url.clone()
+                    span.scope.name.clone()
+                    span.scope.version.clone()
+                    "${span.resource.dropped_attributes_count}"
+                    "${span.scope.dropped_attributes_count}"
+                ]]
+            )
+            let dur = signed_ns_diff(span.end_time_ns, span.start_time_ns)
+            let timing_tbl = format_detail_table(
+                ["startTime", "endTime", "durationNs", "kindCode", "kind", "statusCodeValue", "status", "statusMessage", "droppedAttributes", "droppedEvents", "droppedLinks"]
+                [[
+                    "${span.start_time_ns}"
+                    "${span.end_time_ns}"
+                    "${dur}"
+                    "${span.kind_code}"
+                    format_span_kind_label(span.kind_code)
+                    "${span.status_code}"
+                    format_span_status_label(span.status_code)
+                    span.status_message.clone()
+                    "${span.dropped_attributes_count}"
+                    "${span.dropped_events_count}"
+                    "${span.dropped_links_count}"
+                ]]
+            )
+            let ev_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(span.events.len())
+            for i in 0u64..span.events.len() {
+                let ev = span.events[i]
+                ev_rows.push([
+                    "${ev.timestamp_ns}"
+                    ev.name.clone()
+                    "${ev.dropped_attributes_count}"
+                    format_compact_attrs(ev.attributes.view_of())
+                ])
+            }
+            let lk_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(span.links.len())
+            for i in 0u64..span.links.len() {
+                let lk = span.links[i]
+                lk_rows.push([
+                    opt_str_or(lk.trace_id_hex, "NULL")
+                    opt_str_or(lk.span_id_hex, "NULL")
+                    lk.trace_state.clone()
+                    "${lk.flags}"
+                    "${lk.dropped_attributes_count}"
+                    format_compact_attrs(lk.attributes.view_of())
+                ])
+            }
+            let lg_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(logs.len())
+            for i in 0u64..logs.len() {
+                let lg = logs[i]
+                let lg_svc = lookup_attr_text(lg.resource.attributes.view_of(), "service.name") ?? ""
+                lg_rows.push([
+                    lg.log_ref.clone()
+                    "${lg.timestamp_ns}"
+                    "${lg.observed_timestamp_ns}"
+                    opt_str_or(lg.trace_id, "")
+                    opt_str_or(lg.span_id, "NULL")
+                    lg.severity_text.clone()
+                    "${lg.severity_number}"
+                    move lg_svc
+                    lg.event_name.clone()
+                    lg.body.kind_label()
+                    format_tagged_display_value(lg.body)
+                    "${lg.flags}"
+                    "${lg.dropped_attributes_count}"
+                    lg.resource.schema_url.clone()
+                    lg.scope.schema_url.clone()
+                    lg.scope.name.clone()
+                    lg.scope.version.clone()
+                    "${lg.resource.dropped_attributes_count}"
+                    "${lg.scope.dropped_attributes_count}"
+                    format_compact_attrs(lg.attributes.view_of())
+                    format_compact_attrs(lg.resource.attributes.view_of())
+                    format_compact_attrs(lg.scope.attributes.view_of())
+                ])
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str("SPAN\n")
+            b.push_str(span_tbl)
+            b.push_str("\nTIMING AND STATUS\n")
+            b.push_str(timing_tbl)
+            b.push_str("\nRESOURCE ATTRIBUTES\n")
+            b.push_str(format_attrs_table(span.resource.attributes.view_of()))
+            b.push_str("\nSCOPE ATTRIBUTES\n")
+            b.push_str(format_attrs_table(span.scope.attributes.view_of()))
+            b.push_str("\nSPAN ATTRIBUTES\n")
+            b.push_str(format_attrs_table(span.attributes.view_of()))
+            b.push_str("\nEVENTS (${span.events.len()})\n")
+            b.push_str(format_detail_table(["timestamp", "name", "droppedAttributes", "attributes"], ev_rows.view_of()))
+            b.push_str("\nLINKS (${span.links.len()})\n")
+            b.push_str(format_detail_table(["traceId", "spanId", "traceState", "flags", "droppedAttributes", "attributes"], lk_rows.view_of()))
+            b.push_str("\nCORRELATED LOGS (${logs.len()})\n")
+            b.push_str(format_detail_table(
+                ["logRef", "timestamp", "observedTimestamp", "traceId", "spanId", "severityText", "severityNumber", "service", "eventName", "bodyKind", "body", "flags", "droppedAttributes", "resourceSchemaUrl", "scopeSchemaUrl", "scopeName", "scopeVersion", "resourceDropped", "scopeDropped", "attributes", "resourceAttributes", "scopeAttributes"]
+                lg_rows.view_of()
+            ))
+            b.into_str_lossy()
+        }
+    }
+}
+
+pub fn format_log_detail_json(lg: LogDetailView) -> str {
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    push_log_detail_obj(mut b, lg)
+    b.into_str_lossy()
+}
+
+pub fn format_log_detail_human(lg: LogDetailView) -> str {
+    let log_tbl = format_detail_table(
+        ["logRef", "timestamp", "observedTimestamp", "traceId", "spanId", "severityText", "severityNumber", "flags", "eventName", "droppedAttributesCount"]
+        [[
+            lg.log_ref.clone()
+            "${lg.timestamp_ns}"
+            "${lg.observed_timestamp_ns}"
+            opt_str_or(lg.trace_id, "NULL")
+            opt_str_or(lg.span_id, "NULL")
+            lg.severity_text.clone()
+            "${lg.severity_number}"
+            "${lg.flags}"
+            lg.event_name.clone()
+            "${lg.dropped_attributes_count}"
+        ]]
+    )
+    let body_tbl = format_detail_table(
+        ["kind", "value"]
+        [[lg.body.kind_label(), format_tagged_display_value(lg.body)]]
+    )
+    let res_tbl = format_detail_table(
+        ["schemaUrl", "droppedAttributesCount"]
+        [[lg.resource.schema_url.clone(), "${lg.resource.dropped_attributes_count}"]]
+    )
+    let sc_tbl = format_detail_table(
+        ["name", "version", "schemaUrl", "droppedAttributesCount"]
+        [[lg.scope.name.clone(), lg.scope.version.clone(), lg.scope.schema_url.clone(), "${lg.scope.dropped_attributes_count}"]]
+    )
+    "LOG\n${log_tbl}\nBODY\n${body_tbl}\nRESOURCE\n${res_tbl}\nRESOURCE ATTRIBUTES\n${format_attrs_table(lg.resource.attributes.view_of())}\nSCOPE\n${sc_tbl}\nSCOPE ATTRIBUTES\n${format_attrs_table(lg.scope.attributes.view_of())}\nLOG ATTRIBUTES\n${format_attrs_table(lg.attributes.view_of())}"
+}

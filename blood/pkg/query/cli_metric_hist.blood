@@ -1,0 +1,278 @@
+namespace query
+
+// Explicit and exponential histogram per-series bucket reduction for CLI `metric` views.
+
+priv struct ExplicitBucketAcc {
+    bucket_start_ns: i64
+    items: Vec<metrics_math.AlignedHistogram>
+}
+
+priv struct ExpBucketAcc {
+    bucket_start_ns: i64
+    items: Vec<metrics_math.DeltaExpBuckets>
+}
+
+priv struct FoldedExpBucketAcc {
+    bucket_start_ns: i64
+    items: Vec<metrics_math.ZeroFoldedExpBuckets>
+}
+
+priv fn cmp_explicit_bucket_acc(a: ExplicitBucketAcc, b: ExplicitBucketAcc) -> std.Ordering {
+    if a.bucket_start_ns < b.bucket_start_ns { .Less } else if a.bucket_start_ns > b.bucket_start_ns { .Greater } else { .Equal }
+}
+
+priv fn cmp_exp_bucket_acc(a: ExpBucketAcc, b: ExpBucketAcc) -> std.Ordering {
+    if a.bucket_start_ns < b.bucket_start_ns { .Less } else if a.bucket_start_ns > b.bucket_start_ns { .Greater } else { .Equal }
+}
+
+priv fn cmp_folded_exp_bucket_acc(a: FoldedExpBucketAcc, b: FoldedExpBucketAcc) -> std.Ordering {
+    if a.bucket_start_ns < b.bucket_start_ns { .Less } else if a.bucket_start_ns > b.bucket_start_ns { .Greater } else { .Equal }
+}
+
+priv fn build_cli_quantile_pairs(quantiles: [f64], vals: [Option<f64>]) -> Vec<cli_views.QuantilePair> {
+    let qps: Vec<cli_views.QuantilePair> = Vec.with_capacity<cli_views.QuantilePair>(quantiles.len)
+    for qi in 0u64..quantiles.len {
+        let qv: Option<f64> = if qi < vals.len { vals[qi] } else { .None }
+        qps.push(cli_views.QuantilePair { q: quantiles[qi], value: qv })
+    }
+    qps
+}
+
+priv fn aligned_hist_to_bucket_view(
+    bucket_start_ns: i64
+    m: metrics_math.AlignedHistogram
+    quantiles: [f64]
+) -> cli_views.HistogramBucketView {
+    let ext = m.extents()
+    let mn: Option<f64> = match ext { .Some(e) => .Some(e.min), .None => .None }
+    let mx: Option<f64> = match ext { .Some(e) => .Some(e.max), .None => .None }
+    let qvals = m.quantiles(quantiles)
+    cli_views.HistogramBucketView {
+        timestamp_ns: bucket_start_ns
+        count: m.count()
+        sum: m.sum()
+        min: mn
+        max: mx
+        quantiles: build_cli_quantile_pairs(quantiles, qvals.view_of())
+    }
+}
+
+priv fn folded_exp_to_bucket_view(
+    bucket_start_ns: i64
+    z: metrics_math.ZeroFoldedExpBuckets
+    quantiles: [f64]
+) -> cli_views.HistogramBucketView {
+    let ext = z.extents()
+    let mn: Option<f64> = match ext { .Some(e) => .Some(e.min), .None => .None }
+    let mx: Option<f64> = match ext { .Some(e) => .Some(e.max), .None => .None }
+    let qvals = z.quantiles(quantiles)
+    cli_views.HistogramBucketView {
+        timestamp_ns: bucket_start_ns
+        count: z.count()
+        sum: z.sum()
+        min: mn
+        max: mx
+        quantiles: build_cli_quantile_pairs(quantiles, qvals.view_of())
+    }
+}
+
+priv fn compute_cli_histogram_grid(
+    min_ts_opt: Option<u64>
+    max_ts_opt: Option<u64>
+    target_buckets: u64
+    win_start: Option<ids.TimestampNs>
+    win_end: Option<ids.TimestampNs>
+) -> Option<(u64, ids.TimestampNs)> {
+    let .Some(min_ts) = min_ts_opt else { return .None }
+    let .Some(max_ts) = max_ts_opt else { return .None }
+    if target_buckets == 0u64 {
+        return .None
+    }
+    let eff_start = match win_start { .Some(t) => t.as_u64(), .None => min_ts }
+    let eff_end = match win_end { .Some(t) => t.as_u64(), .None => max_ts }
+    if eff_end < eff_start {
+        return .None
+    }
+    let raw_span = eff_end - eff_start
+    let span_i: i64 = if raw_span >= (std.i64.MAX.to_u64() - 1u64) {
+        std.i64.MAX
+    } else {
+        (raw_span + 1u64).to_i64()
+    }
+    let .Some(width_ns) = metrics_math.bucket_width_ns(span_i, target_buckets.to_i64()) else {
+        return .None
+    }
+    .Some((width_ns, ids.TimestampNs.from_u64(min_ts)))
+}
+
+priv fn reduce_series_explicit_histogram(
+    temporality_code: i32
+    pts: [RawMetricPointRow]
+    width_ns: u64
+    target_buckets: u64
+    wmin: ids.TimestampNs
+    mut refused_buckets: Map<i64, bool>
+) -> Vec<(i64, metrics_math.AlignedHistogram)> needs { metrics_math.TimeZone } {
+    if pts.len == 0u64 { return [] }
+    let deltas: Vec<metrics_math.AlignedHistogram> = if temporality_code == 2i32 {
+        if pts.len < 2u64 { return [] }
+        let raw_h: Vec<metrics_math.RawHistogramPoint> = Vec.with_capacity<metrics_math.RawHistogramPoint>(pts.len)
+        for i in 0u64..pts.len {
+            let p = pts[i]
+            raw_h.push(metrics_math.RawHistogramPoint {
+                timestamp: ids.TimestampNs.from_u64(p.timestamp_ns)
+                start_time: ids.TimestampNs.from_u64(p.start_time_ns)
+                count: p.count
+                sum: p.sum
+                explicit_bounds: p.explicit_bounds.clone()
+                bucket_counts: p.bucket_counts.clone()
+            })
+        }
+        match try { metrics_math.AlignedHistogram.diff_cumulative(raw_h.view_of())? } {
+            .Ok(ds) => move ds
+            .Err(_) => {
+                for i in 1u64..pts.len {
+                    let bs = metrics_math.bucket_start_for_timestamp(
+                        ids.TimestampNs.from_u64(pts[i].timestamp_ns)
+                        width_ns
+                        target_buckets
+                        wmin
+                    )
+                    refused_buckets.insert(bs, true)
+                }
+                return []
+            }
+        }
+    } else if temporality_code == 1i32 {
+        let ds: Vec<metrics_math.AlignedHistogram> = Vec.with_capacity<metrics_math.AlignedHistogram>(pts.len)
+        for i in 0u64..pts.len {
+            let p = pts[i]
+            let raw = metrics_math.RawHistogramPoint {
+                timestamp: ids.TimestampNs.from_u64(p.timestamp_ns)
+                start_time: ids.TimestampNs.from_u64(p.start_time_ns)
+                count: p.count
+                sum: p.sum
+                explicit_bounds: p.explicit_bounds.clone()
+                bucket_counts: p.bucket_counts.clone()
+            }
+            if try { metrics_math.AlignedHistogram.from_single(raw)? } is .Ok(a) {
+                ds.push(move a)
+            }
+        }
+        move ds
+    } else {
+        return []
+    }
+
+    let acc_idx = Map.new<i64, u64>()
+    let accs: Vec<ExplicitBucketAcc> = []
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        let bstart = metrics_math.bucket_start_for_timestamp(d.timestamp(), width_ns, target_buckets, wmin)
+        match acc_idx.lookup(bstart) {
+            .Some(bi) => accs[bi].items.push(d.clone())
+            .None => {
+                acc_idx.insert(bstart, accs.len())
+                accs.push(ExplicitBucketAcc { bucket_start_ns: bstart, items: [d.clone()] })
+            }
+        }
+    }
+    if accs.len() > 1u64 {
+        accs.sort_by(cmp_explicit_bucket_acc)
+    }
+    let out: Vec<(i64, metrics_math.AlignedHistogram)> = Vec.with_capacity<(i64, metrics_math.AlignedHistogram)>(accs.len())
+    for bi in 0u64..accs.len() {
+        let acc = accs[bi]
+        match try { metrics_math.AlignedHistogram.merge_all(acc.items.view_of())? } {
+            .Ok(m) => out.push((acc.bucket_start_ns, move m))
+            .Err(_) => refused_buckets.insert(acc.bucket_start_ns, true)
+        }
+    }
+    out
+}
+
+priv fn reduce_series_exp_histogram(
+    temporality_code: i32
+    pts: [RawMetricPointRow]
+    width_ns: u64
+    target_buckets: u64
+    wmin: ids.TimestampNs
+) -> Vec<(i64, metrics_math.ZeroFoldedExpBuckets)> needs { metrics_math.TimeZone } {
+    if pts.len == 0u64 { return [] }
+    let deltas: Vec<metrics_math.DeltaExpBuckets> = if temporality_code == 2i32 {
+        if pts.len < 2u64 { return [] }
+        let raw_vec: Vec<metrics_math.RawExpBuckets> = Vec.with_capacity<metrics_math.RawExpBuckets>(pts.len)
+        for i in 0u64..pts.len {
+            let p = pts[i]
+            raw_vec.push(metrics_math.RawExpBuckets.new(
+                .Cumulative
+                ids.TimestampNs.from_u64(p.timestamp_ns)
+                ids.TimestampNs.from_u64(p.start_time_ns)
+                p.scale
+                p.count
+                p.sum
+                p.zero_count
+                p.zero_threshold
+                p.pos_offset
+                p.pos_counts.view_of()
+                p.neg_offset
+                p.neg_counts.view_of()
+            ))
+        }
+        match try { metrics_math.align_cumulative_scales(raw_vec.view_of())? } {
+            .Ok(aligned) => metrics_math.diff_cumulative(move aligned)
+            .Err(_) => return []
+        }
+    } else if temporality_code == 1i32 {
+        let ds: Vec<metrics_math.DeltaExpBuckets> = Vec.with_capacity<metrics_math.DeltaExpBuckets>(pts.len)
+        for i in 0u64..pts.len {
+            let p = pts[i]
+            let raw = metrics_math.RawExpBuckets.new(
+                .Delta
+                ids.TimestampNs.from_u64(p.timestamp_ns)
+                ids.TimestampNs.from_u64(p.start_time_ns)
+                p.scale
+                p.count
+                p.sum
+                p.zero_count
+                p.zero_threshold
+                p.pos_offset
+                p.pos_counts.view_of()
+                p.neg_offset
+                p.neg_counts.view_of()
+            )
+            if try { metrics_math.DeltaExpBuckets.from_raw_delta(raw)? } is .Ok(d) {
+                ds.push(move d)
+            }
+        }
+        move ds
+    } else {
+        return []
+    }
+
+    let acc_idx = Map.new<i64, u64>()
+    let accs: Vec<ExpBucketAcc> = []
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        let bstart = metrics_math.bucket_start_for_timestamp(d.timestamp(), width_ns, target_buckets, wmin)
+        match acc_idx.lookup(bstart) {
+            .Some(bi) => accs[bi].items.push(d.clone())
+            .None => {
+                acc_idx.insert(bstart, accs.len())
+                accs.push(ExpBucketAcc { bucket_start_ns: bstart, items: [d.clone()] })
+            }
+        }
+    }
+    if accs.len() > 1u64 {
+        accs.sort_by(cmp_exp_bucket_acc)
+    }
+    let out: Vec<(i64, metrics_math.ZeroFoldedExpBuckets)> = Vec.with_capacity<(i64, metrics_math.ZeroFoldedExpBuckets)>(accs.len())
+    for bi in 0u64..accs.len() {
+        let acc = accs[bi]
+        if try { metrics_math.sum_time_bucket(acc.items.view_of())? } is .Ok(merged) {
+            let folded = metrics_math.fold_zero_threshold(merged)
+            out.push((acc.bucket_start_ns, move folded))
+        }
+    }
+    out
+}

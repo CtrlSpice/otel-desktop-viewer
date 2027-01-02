@@ -12,6 +12,27 @@ priv fn acquire_lease_shared(
     }
 }
 
+priv fn open_read_tx(
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+) -> (session.LeasedReadHandle, session.Epoch, session.CommitGen) needs { duckdb_sys.DuckDb } fails { Error } {
+    let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
+    let ep = lease.epoch()
+    let gen = lease.commit_gen()
+    let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
+    match try { conn.begin_read_only_tx()? } {
+        .Ok(_) => (move conn, move ep, gen)
+        .Err(e) => {
+            session.LeasedReadHandle.close(move conn)
+            fail Error.storage(e.message)
+        }
+    }
+}
+
+priv fn finish_read_tx(move conn: session.LeasedReadHandle) needs { duckdb_sys.DuckDb } {
+    conn.end_read_only_tx()
+    session.LeasedReadHandle.close(move conn)
+}
+
 /// Live pure-columnar `Engine` layer backed by an epoch-fenced `session.Coordinator`.
 ///
 /// Every query atomically acquires a linear `session.ReadLease`, converts it into a
@@ -19,7 +40,7 @@ priv fn acquire_lease_shared(
 /// `ReadLease.release`), executes multi-statement signal queries inside a single
 /// `BEGIN TRANSACTION READ ONLY` MVCC snapshot (zero `to_json` in SQL), and reduces
 /// traces/logs/metrics through `pkg/signals` and `pkg/metrics_math`.
-// Blood v0.0.23 requires `shareable service` layer parameters to satisfy `Shareable + Portable`,
+// Blood v0.0.23+ requires `shareable service` layer parameters to satisfy `Shareable + Portable`,
 // which linear structs (`session.Coordinator`) only satisfy through `Shared<Mutex<...>>`.
 pub layer Engine.Live(
     coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
@@ -29,12 +50,8 @@ pub layer Engine.Live(
         defer session.ReadLease.release(move lease)
         let ver = lease.schema_version() catch { e => fail map_session_err(e) }
         SessionSnapshot {
-            epoch: lease.epoch()
-            commit_gen: lease.commit_gen()
-            schema_version: ver
-            db_path: move path
-            mode: mode
-            rejections: move rej
+            epoch: lease.epoch(), commit_gen: lease.commit_gen(), schema_version: ver
+            db_path: move path, mode: mode, rejections: move rej
         }
     }
 
@@ -50,13 +67,18 @@ pub layer Engine.Live(
             }
         }
         let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        match try { conn.begin_read_only_tx()? } {
+            .Ok(_) => {}
+            .Err(e) => {
+                session.LeasedReadHandle.close(move conn)
+                fail Error.storage(e.message)
+            }
+        }
+        defer finish_read_tx(move conn)
         live_discover_telemetry(conn, ep, gen, ver, rej, req)?
     }
 
-    fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error } {
         let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
         let ep = lease.epoch()
         let gen = lease.commit_gen()
@@ -64,83 +86,65 @@ pub layer Engine.Live(
         defer session.LeasedReadHandle.close(move conn)
         conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
         defer conn.end_read_only_tx()
+        live_overview_bubble(conn, ep, gen, req)?
+    }
+
+    fn service_map(req: ServiceMapQuery) -> ServiceMapResult fails { Error } {
+        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
+        let ep = lease.epoch()
+        let gen = lease.commit_gen()
+        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
+        defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
+        live_service_map(conn, ep, gen, req)?
+    }
+
+    fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_search_traces(conn, ep, gen, req)?
     }
 
     fn get_trace(req: GetTraceRequest) -> TraceDetail fails { Error } {
-        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
-        let ep = lease.epoch()
-        let gen = lease.commit_gen()
-        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_get_trace(conn, ep, gen, req)?
     }
 
     fn search_logs(req: LogSearchRequest) -> LogSearchResult fails { Error } {
-        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
-        let ep = lease.epoch()
-        let gen = lease.commit_gen()
-        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_search_logs(conn, ep, gen, req)?
     }
 
     fn get_log(log_id: ids.EntityUuid) -> LogDetail fails { Error } {
-        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
-        let ep = lease.epoch()
-        let gen = lease.commit_gen()
-        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_get_log(conn, ep, gen, log_id)?
     }
 
     fn search_metrics(req: MetricSearchRequest) -> MetricSearchResult fails { Error } {
-        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
-        let ep = lease.epoch()
-        let gen = lease.commit_gen()
-        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_search_metrics(conn, ep, gen, req)?
     }
 
     fn get_metric(req: GetMetricRequest) -> MetricDetail fails { Error } {
-        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
-        let ep = lease.epoch()
-        let gen = lease.commit_gen()
-        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_get_metric(conn, ep, gen, req)?
     }
 
     fn search_evals(req: EvalSearchRequest) -> EvalSearchResult fails { Error } {
-        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
-        let ep = lease.epoch()
-        let gen = lease.commit_gen()
-        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_search_evals(conn, ep, gen, req)?
     }
 
     fn get_eval(req: GetEvalRequest) -> EvalDetail fails { Error } {
-        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
-        let ep = lease.epoch()
-        let gen = lease.commit_gen()
-        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
-        defer session.LeasedReadHandle.close(move conn)
-        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
-        defer conn.end_read_only_tx()
+        let (conn, ep, gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
         live_get_eval(conn, ep, gen, req)?
     }
 
@@ -152,294 +156,129 @@ pub layer Engine.Live(
         defer session.LeasedReadHandle.close(move conn)
         live_query_telemetry(conn, ep, gen, sql, limit)?
     }
-}
 
-// ============================================================================
-// Pure In-Memory Engine.Fixture Layer (zero DuckDB/Fs/Net for fast tests)
-// ============================================================================
-
-/// Mutable in-memory fixture backing `Engine.Fixture` for deterministic MCP/CLI tests.
-pub struct FixtureData {
-    pub snapshot: SessionSnapshot
-    pub discover: DiscoverResult
-    pub traces: Vec<TraceSummary>
-    pub trace_details: Vec<TraceDetail>
-    pub logs: Vec<LogSummary>
-    pub log_details: Vec<LogDetail>
-    pub severity_histogram: SeverityHistogram
-    pub metrics: Vec<MetricSummary>
-    pub metric_details: Vec<MetricDetail>
-    pub eval_runs: Vec<EvalRunSummary>
-    pub eval_error_facets: Vec<EvalErrorFacet>
-    pub eval_tags: Vec<EvalTagRecord>
-    pub eval_details: Vec<EvalDetail>
-    pub sql_result: SqlQueryResult
-}
-
-pub fn FixtureData.empty(epoch: session.Epoch, commit_gen: session.CommitGen) -> FixtureData {
-    let rej = ingest.RejectionRing.new(ingest.SessionEpoch.initial()).snapshot()
-    FixtureData {
-        snapshot: SessionSnapshot {
-            epoch: epoch.clone()
-            commit_gen: commit_gen
-            schema_version: store.SCHEMA_VERSION
-            db_path: ":fixture:"
-            mode: session.CatalogMode.Managed
-            rejections: rej.clone()
-        }
-        discover: DiscoverResult {
-            epoch: epoch.clone()
-            commit_gen: commit_gen
-            schema_version: store.SCHEMA_VERSION
-            counts: SignalCounts {}
-            time_bounds: SignalTimeBounds {}
-            services: []
-            connections: []
-            top_attribute_keys: []
-            attribute_values: []
-            top_metric_names: []
-            rejections: move rej
-        }
-        traces: []
-        trace_details: []
-        logs: []
-        log_details: []
-        severity_histogram: SeverityHistogram {}
-        metrics: []
-        metric_details: []
-        eval_runs: []
-        eval_error_facets: []
-        eval_tags: []
-        eval_details: []
-        sql_result: SqlQueryResult {
-            epoch: epoch.clone()
-            commit_gen: commit_gen
-            columns: []
-            rows: []
-            truncated: false
-        }
-    }
-}
-
-pub layer Engine.Fixture(
-    state: std.sync.Shared<std.sync.Mutex<FixtureData>>
-): Engine {
-    fn epoch_state() -> SessionSnapshot fails { Error } {
-        std.sync.Shared.with_mutex(state) { mut f => f.snapshot.clone() }
+    fn cli_latest_timestamp(signal: CliLatestSignal) -> Option<u64> fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_latest_timestamp(conn, signal)?
     }
 
-    fn discover_telemetry(_req: DiscoverRequest) -> DiscoverResult fails { Error } {
-        std.sync.Shared.with_mutex(state) { mut f =>
-            let d = f.discover.clone()
-            DiscoverResult {
-                epoch: f.snapshot.epoch.clone()
-                commit_gen: f.snapshot.commit_gen
-                ..d
-            }
-        }
+    fn cli_trace_overview(trace_id: cli_views.NormalizedTraceId) -> cli_views.TraceOverviewView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_trace_overview(conn, trace_id)?
     }
 
-    fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {
-        std.sync.Shared.with_mutex(state) { mut f =>
-            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
-            let out: Vec<TraceSummary> = []
-            let truncated = for i in 0u64..f.traces.len() {
-                let t = f.traces[i]
-                if req.service_name is .Some(svc) && !svc.is_empty() && t.root_service != svc {
-                    continue
-                }
-                if req.span_name is .Some(nm) && !nm.is_empty() && t.root_span_name != nm {
-                    continue
-                }
-                if out.len() >= lim {
-                    break true
-                }
-                out.push(t.clone())
-            } else {
-                false
-            }
-            TraceSearchResult {
-                epoch: f.snapshot.epoch.clone()
-                commit_gen: f.snapshot.commit_gen
-                traces: move out
-                truncated: truncated
-            }
-        }
+    fn cli_span_command(
+        trace_id: Option<cli_views.NormalizedTraceId>
+        span_id: cli_views.NormalizedSpanId
+        limit: u64
+    ) -> cli_views.SpanCommandView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_span_command(conn, trace_id, span_id, limit)?
     }
 
-    fn get_trace(req: GetTraceRequest) -> TraceDetail fails { Error } {
-        let res: Result<TraceDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
-            for i in 0u64..f.trace_details.len() {
-                let td = f.trace_details[i]
-                let match_tid = match req.trace_id {
-                    .Some(tid) => td.trace_id == tid
-                    .None => true
-                }
-                if match_tid {
-                    let copied = td.clone()
-                    return Result.Ok(TraceDetail {
-                        epoch: f.snapshot.epoch.clone()
-                        commit_gen: f.snapshot.commit_gen
-                        ..copied
-                    })
-                }
-            }
-            Result.Err(Error.not_found("trace not found in fixture"))
-        }
-        match res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+    fn cli_log_detail(log_ref: cli_views.DetailRef) -> cli_views.LogDetailView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_log_detail(conn, log_ref)?
     }
 
-    fn search_logs(req: LogSearchRequest) -> LogSearchResult fails { Error } {
-        std.sync.Shared.with_mutex(state) { mut f =>
-            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
-            let out: Vec<LogSummary> = []
-            let truncated = false
-            if !req.count_only {
-                for i in 0u64..f.logs.len() {
-                    let l = f.logs[i]
-                    if req.service_name is .Some(svc) && !svc.is_empty() && l.service_name != svc {
-                        continue
-                    }
-                    if out.len() >= lim {
-                        truncated = true
-                        break
-                    }
-                    out.push(l.clone())
-                }
-            }
-            LogSearchResult {
-                epoch: f.snapshot.epoch.clone()
-                commit_gen: f.snapshot.commit_gen
-                total_matching: f.severity_histogram.total()
-                severity_histogram: f.severity_histogram
-                logs: move out
-                truncated: truncated
-            }
-        }
+    fn cli_stats(db_size_bytes: u64) -> cli_views.StatsView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_stats(conn, db_size_bytes)?
     }
 
-    fn get_log(log_id: ids.EntityUuid) -> LogDetail fails { Error } {
-        let res: Result<LogDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
-            for i in 0u64..f.log_details.len() {
-                if f.log_details[i].log_id == log_id {
-                    let copied = f.log_details[i].clone()
-                    return Result.Ok(LogDetail {
-                        epoch: f.snapshot.epoch.clone()
-                        commit_gen: f.snapshot.commit_gen
-                        ..copied
-                    })
-                }
-            }
-            Result.Err(Error.not_found("log not found in fixture"))
-        }
-        match res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+    fn cli_services(req: CliServicesRequest) -> cli_views.ServicesView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_services(conn, req)?
     }
 
-    fn search_metrics(req: MetricSearchRequest) -> MetricSearchResult fails { Error } {
-        std.sync.Shared.with_mutex(state) { mut f =>
-            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
-            let out: Vec<MetricSummary> = []
-            let truncated = for i in 0u64..f.metrics.len() {
-                let m = f.metrics[i]
-                if req.name is .Some(nm) && !nm.is_empty() && m.name != nm {
-                    continue
-                }
-                if req.service_name is .Some(svc) && !svc.is_empty() && m.service_name != svc {
-                    continue
-                }
-                if out.len() >= lim {
-                    break true
-                }
-                out.push(m.clone())
-            } else {
-                false
-            }
-            MetricSearchResult {
-                epoch: f.snapshot.epoch.clone()
-                commit_gen: f.snapshot.commit_gen
-                metrics: move out
-                truncated: truncated
-            }
-        }
+    fn cli_service_connections(req: CliServiceConnectionsRequest) -> cli_views.ServiceConnectionsView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_service_connections(conn, req)?
     }
 
-    fn get_metric(req: GetMetricRequest) -> MetricDetail fails { Error } {
-        let res: Result<MetricDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
-            for i in 0u64..f.metric_details.len() {
-                let md = f.metric_details[i]
-                let match_name = match req.name {
-                    .Some(nm) => md.name == nm
-                    .None => true
-                }
-                if match_name {
-                    let copied = md.clone()
-                    return Result.Ok(MetricDetail {
-                        epoch: f.snapshot.epoch.clone()
-                        commit_gen: f.snapshot.commit_gen
-                        ..copied
-                    })
-                }
-            }
-            Result.Err(Error.not_found("metric not found in fixture"))
-        }
-        match res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+    fn cli_attr_keys(req: CliAttrKeysRequest) -> cli_views.AttrKeysView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_attr_keys(conn, req)?
     }
 
-    fn search_evals(req: EvalSearchRequest) -> EvalSearchResult fails { Error } {
-        std.sync.Shared.with_mutex(state) { mut f =>
-            EvalSearchResult {
-                epoch: f.snapshot.epoch.clone()
-                commit_gen: f.snapshot.commit_gen
-                kind: req.kind
-                runs: f.eval_runs.clone()
-                error_facets: f.eval_error_facets.clone()
-                tags: f.eval_tags.clone()
-                truncated: false
-            }
-        }
+    fn cli_attr_values(req: CliAttrValuesRequest) -> cli_views.AttrValuesView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_attr_values(conn, req)?
     }
 
-    fn get_eval(_req: GetEvalRequest) -> EvalDetail fails { Error } {
-        let res: Result<EvalDetail, Error> = std.sync.Shared.with_mutex(state) { mut f =>
-            if !f.eval_details.is_empty() {
-                let copied = f.eval_details[0u64].clone()
-                return Result.Ok(EvalDetail {
-                    epoch: f.snapshot.epoch.clone()
-                    commit_gen: f.snapshot.commit_gen
-                    ..copied
-                })
-            }
-            Result.Err(Error.not_found("eval not found in fixture"))
-        }
-        match res {
-            .Ok(v) => v
-            .Err(e) => fail e
-        }
+    fn cli_export_spans(
+        trace_id: Option<cli_views.NormalizedTraceId>
+        span_id: Option<cli_views.NormalizedSpanId>
+    ) -> Vec<cli_views.OtlpSpanRecord> fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_export_spans(conn, trace_id, span_id)?
     }
 
-    fn query_telemetry(sql: str, limit: u64) -> SqlQueryResult fails { Error } {
-        if limit == 0u64 || limit > MAX_QUERY_LIMIT {
-            fail Error.invalid("limit must be between 1 and ${MAX_QUERY_LIMIT}")
-        }
-        if sql.trim().is_empty() {
-            fail Error.read_only("SQL must be non-empty")
-        }
-        std.sync.Shared.with_mutex(state) { mut f =>
-            let copied = f.sql_result.clone()
-            SqlQueryResult {
-                epoch: f.snapshot.epoch.clone()
-                commit_gen: f.snapshot.commit_gen
-                ..copied
-            }
-        }
+    fn cli_export_log(log_ref: cli_views.DetailRef) -> cli_views.OtlpLogRecord fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_export_log(conn, log_ref)?
+    }
+
+    fn cli_export_metrics(req: CliExportMetricRequest) -> Vec<cli_views.OtlpMetricRecord> fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_export_metrics(conn, req)?
+    }
+
+    fn cli_metric(req: CliMetricRequest) -> CliMetricResult fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_metric(conn, req)?
+    }
+
+    fn cli_eval_runs(run_ids: Vec<cli_views.DetailRef>) -> Vec<cli_views.EvalRunViewData> fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_eval_runs(conn, run_ids.view_of())?
+    }
+
+    fn cli_eval_case(run_ids: Vec<cli_views.DetailRef>, case_query: str) -> cli_views.EvalCaseViewData fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_eval_case(conn, run_ids.view_of(), case_query)?
+    }
+
+    fn cli_eval_step(
+        step_ref: cli_views.DetailRef
+        run_id: Option<cli_views.DetailRef>
+        limit: u64
+    ) -> cli_views.EvalStepView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_eval_step(conn, step_ref, run_id, limit)?
+    }
+
+    fn cli_eval_overview(req: CliEvalOverviewRequest) -> cli_views.EvalDatasetOverviewView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_eval_overview(conn, req)?
+    }
+
+    fn cli_eval_case_outcomes(req: CliEvalCaseOutcomesRequest) -> cli_views.EvalCaseOutcomesView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_eval_case_outcomes(conn, req)?
+    }
+
+    fn cli_eval_errors(req: CliEvalErrorsRequest) -> cli_views.EvalErrorFacetsView fails { Error } {
+        let (conn, _ep, _gen) = open_read_tx(coord)?
+        defer finish_read_tx(move conn)
+        live_cli_eval_errors(conn, req)?
     }
 }

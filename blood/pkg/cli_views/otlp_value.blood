@@ -1,0 +1,454 @@
+namespace cli_views
+
+// OTel AnyValue / Tagged Detail Value AST + JSON & display writers (pure caps:[]).
+
+priv const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000u64
+priv const MAX_SAFE_JS_UINT: u64 = 9_007_199_254_740_991u64
+
+/// Lossless OpenTelemetry `AnyValue` domain type preserving exact received types
+/// and IEEE-754 bit patterns (including `-0.0`, `NaN`, `+Infinity`, `-Infinity`).
+@derive(Eq, Show)
+pub enum OtelValue {
+    Empty
+    Str(str)
+    Bool(bool)
+    Int64(i64)
+    Double { bits: u64 }
+    Bytes(Vec<u8>)
+    Array(Vec<OtelValue>)
+    KvList(Vec<OtelKv>)
+}
+
+@derive(Eq, Show)
+pub struct OtelKv {
+    pub key: str
+    pub value: OtelValue
+}
+
+pub fn OtelValue.double_from_f64(v: f64) -> OtelValue {
+    .Double { bits: std.f64.to_bits(v) }
+}
+
+pub fn OtelValue.kind_label(v: OtelValue) -> str {
+    match v {
+        .Empty => "empty"
+        .Str(_) => "string"
+        .Bool(_) => "bool"
+        .Int64(_) => "int64"
+        .Double { .. } => "double"
+        .Bytes(_) => "bytes"
+        .Array(_) => "array"
+        .KvList(_) => "map"
+    }
+}
+
+/// Converts a double's exact IEEE-754 bits to Go `double_wire_json` representation:
+/// finite non-negative-zero values encode as JSON numbers, while `-0.0`, `NaN`, and `±Inf`
+/// encode as `"0x<16-hex>"` strings so precision and sign are never lost.
+pub fn push_detail_double_json(mut b: std.bytes.Bytes, bits: u64) {
+    let d = std.f64.from_bits(bits)
+    if std.f64.is_nan(d) || std.f64.is_infinite(d) || bits == NEG_ZERO_BITS {
+        b.push_str("\"0x")
+        b.push_hex(bits, 16u64, .Lower)
+        b.push_byte('"')
+    } else {
+        push_clean_f64(mut b, d)
+    }
+}
+
+/// Encodes a double for standard OTLP ProtoJSON (`otlp_double_json.sql`):
+/// `NaN`, `Infinity`, `-Infinity` as quoted names, `-0.0` as `-0`, finite doubles as numbers.
+pub fn push_otlp_double_json(mut b: std.bytes.Bytes, bits: u64) {
+    let d = std.f64.from_bits(bits)
+    if std.f64.is_nan(d) {
+        b.push_str("\"NaN\"")
+    } else if std.f64.is_infinite(d) {
+        if d < 0.0 {
+            b.push_str("\"-Infinity\"")
+        } else {
+            b.push_str("\"Infinity\"")
+        }
+    } else if bits == NEG_ZERO_BITS {
+        b.push_str("-0")
+    } else {
+        push_clean_f64(mut b, d)
+    }
+}
+
+pub fn push_clean_f64(mut b: std.bytes.Bytes, d: f64) {
+    if std.f64.is_nan(d) {
+        b.push_str("\"NaN\"")
+    } else if std.f64.is_infinite(d) {
+        if d < 0.0 {
+            b.push_str("\"-Infinity\"")
+        } else {
+            b.push_str("\"Infinity\"")
+        }
+    } else {
+        b.push_str("${d}")
+    }
+}
+
+/// Decodes an 8-byte IEEE-754 big-endian hex string (`"0x..."` or 16 hex chars) into `u64` bits.
+pub fn parse_double_bits_hex(raw: str) -> Option<u64> {
+    let b: [u8] = raw
+    let off: u64 = if b.len >= 2u64 && b[0u64] == '0' && (b[1u64] == 'x' || b[1u64] == 'X') { 2u64 } else { 0u64 }
+    if b.len - off != 16u64 {
+        return .None
+    }
+    parse_hex_u64_range(b, off, 16u64)
+}
+
+/// Decodes `"0x<hex>"` or plain hex string into raw bytes.
+pub fn decode_hex_blob(raw: str) -> Result<Vec<u8>, CliViewError> {
+    let b: [u8] = raw
+    let off: u64 = if b.len >= 2u64 && b[0u64] == '0' && (b[1u64] == 'x' || b[1u64] == 'X') { 2u64 } else { 0u64 }
+    let hex_len = b.len - off
+    if (hex_len & 1u64) != 0u64 {
+        return .Err(CliViewError.invalid("invalid_hex_blob", "odd-length hex blob"))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(hex_len / 2u64)
+    let i: u64 = off
+    while i < b.len {
+        let .Some(hi) = std.enc.hex_nibble(b[i]) else {
+            return .Err(CliViewError.invalid("invalid_hex_blob", "invalid hex digit"))
+        }
+        let .Some(lo) = std.enc.hex_nibble(b[i + 1u64]) else {
+            return .Err(CliViewError.invalid("invalid_hex_blob", "invalid hex digit"))
+        }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Ok(move out)
+}
+
+priv fn push_base64_str(mut b: std.bytes.Bytes, bs: [u8]) {
+    let s: str = ""
+    std.enc.push_base64(mut s, bs, bs.len, std.enc.Base64.Standard)
+    b.push_str(s)
+}
+
+/// Extracts string text of `OtelValue` matching Go `pcommon.Value.AsString` / `otel_value_text`.
+pub fn otel_value_as_text(v: OtelValue) -> str {
+    if v is .Str(s) {
+        return s.clone()
+    }
+    if v is .Empty {
+        return ""
+    }
+    let b = std.bytes.Bytes.new()
+    push_otel_value_text(mut b, v)
+    b.into_str_lossy()
+}
+
+priv fn push_otel_value_text(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => {}
+        .Str(s) => b.push_str(s)
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" })
+        .Int64(n) => b.push_i64(n)
+        .Double { bits } => {
+            let d = std.f64.from_bits(bits)
+            if std.f64.is_nan(d) {
+                b.push_str("NaN")
+            } else if std.f64.is_infinite(d) {
+                b.push_str(if d < 0.0 { "-Inf" } else { "+Inf" })
+            } else if bits == NEG_ZERO_BITS {
+                b.push_str("-0")
+            } else {
+                b.push_str("${d}")
+            }
+        }
+        .Bytes(bs) => push_base64_str(mut b, bs.view_of())
+        .Array(_) | .KvList(_) => push_otel_value_plain_json(mut b, v)
+    }
+}
+
+priv fn push_otel_value_plain_json(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => b.push_str("null")
+        .Str(s) => std.json.push_str(mut b, s)
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" })
+        .Int64(n) => b.push_i64(n)
+        .Double { bits } => push_otlp_double_json(mut b, bits)
+        .Bytes(bs) => {
+            b.push_byte('"')
+            push_base64_str(mut b, bs.view_of())
+            b.push_byte('"')
+        }
+        .Array(items) => {
+            b.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_otel_value_plain_json(mut b, items[i])
+            }
+            b.push_byte(']')
+        }
+        .KvList(kvs) => {
+            b.push_byte('{')
+            for i in 0u64..kvs.len() {
+                if i > 0u64 { b.push_byte(',') }
+                std.json.push_str(mut b, kvs[i].key)
+                b.push_byte(':')
+                push_otel_value_plain_json(mut b, kvs[i].value)
+            }
+            b.push_byte('}')
+        }
+    }
+}
+
+/// Encodes `OtelValue` as Go's tagged detail JSON `{"kind":"...","value":...}`.
+pub fn push_tagged_value_json(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => b.push_str("{\"kind\":\"empty\",\"value\":null}")
+        .Str(s) => {
+            b.push_str("{\"kind\":\"string\",\"value\":")
+            std.json.push_str(mut b, s)
+            b.push_byte('}')
+        }
+        .Bool(flag) => {
+            b.push_str("{\"kind\":\"bool\",\"value\":")
+            b.push_str(if flag { "true" } else { "false" })
+            b.push_byte('}')
+        }
+        .Int64(n) => {
+            b.push_str("{\"kind\":\"int64\",\"value\":\"")
+            b.push_i64(n)
+            b.push_str("\"}")
+        }
+        .Double { bits } => {
+            b.push_str("{\"kind\":\"double\",\"value\":")
+            push_detail_double_json(mut b, bits)
+            b.push_byte('}')
+        }
+        .Bytes(bs) => {
+            b.push_str("{\"kind\":\"bytes\",\"value\":\"")
+            push_base64_str(mut b, bs.view_of())
+            b.push_str("\"}")
+        }
+        .Array(items) => {
+            b.push_str("{\"kind\":\"array\",\"value\":[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_tagged_value_json(mut b, items[i])
+            }
+            b.push_str("]}")
+        }
+        .KvList(kvs) => {
+            b.push_str("{\"kind\":\"map\",\"value\":")
+            push_tagged_attrs_json(mut b, kvs.view_of())
+            b.push_byte('}')
+        }
+    }
+}
+
+pub fn format_tagged_value_json(v: OtelValue) -> str {
+    let b = std.bytes.Bytes.new()
+    push_tagged_value_json(mut b, v)
+    b.into_str_lossy()
+}
+
+pub fn push_tagged_attrs_json(mut b: std.bytes.Bytes, attrs: [OtelKv]) {
+    b.push_byte('[')
+    for i in 0u64..attrs.len {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"key\":")
+        std.json.push_str(mut b, attrs[i].key)
+        b.push_str(",\"value\":")
+        push_tagged_value_json(mut b, attrs[i].value)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+priv fn push_tagged_display_value(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => b.push_str("null")
+        .Str(s) => b.push_str(s)
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" })
+        .Int64(n) => b.push_i64(n)
+        .Double { bits } => {
+            let d = std.f64.from_bits(bits)
+            if std.f64.is_nan(d) || std.f64.is_infinite(d) || bits == NEG_ZERO_BITS {
+                b.push_str("0x")
+                b.push_hex(bits, 16u64, .Lower)
+            } else {
+                b.push_str("${d}")
+            }
+        }
+        .Bytes(bs) => push_base64_str(mut b, bs.view_of())
+        .Array(items) => {
+            b.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_tagged_value_json(mut b, items[i])
+            }
+            b.push_byte(']')
+        }
+        .KvList(kvs) => push_tagged_attrs_json(mut b, kvs.view_of())
+    }
+}
+
+/// Formats the display payload of a tagged value matching Go's `compactTaggedValue` / `formatQueryValue`.
+pub fn format_tagged_display_value(v: OtelValue) -> str {
+    if v is .Str(s) {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    push_tagged_display_value(mut b, v)
+    b.into_str_lossy()
+}
+
+pub fn format_attrs_table(attrs: [OtelKv]) -> str {
+    let rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(attrs.len)
+    for i in 0u64..attrs.len {
+        let kv = attrs[i]
+        rows.push([kv.key.clone(), kv.value.kind_label(), format_tagged_display_value(kv.value)])
+    }
+    format_detail_table(["key", "kind", "value"], rows.view_of())
+}
+
+pub fn format_compact_attrs(attrs: [OtelKv]) -> str {
+    let b = std.bytes.Bytes.with_capacity(attrs.len * 24u64 + 2u64)
+    b.push_byte('[')
+    for i in 0u64..attrs.len {
+        if i > 0u64 { b.push_str(", ") }
+        let kv = attrs[i]
+        b.push_str(kv.key)
+        b.push_str(" (")
+        b.push_str(kv.value.kind_label())
+        b.push_str(")=")
+        push_tagged_display_value(mut b, kv.value)
+    }
+    b.push_byte(']')
+    b.into_str_lossy()
+}
+
+pub fn lookup_attr_text(attrs: [OtelKv], key: view str) -> Option<str> {
+    for i in 0u64..attrs.len {
+        if attrs[i].key == key {
+            return .Some(format_tagged_display_value(attrs[i].value))
+        }
+    }
+    .None
+}
+
+/// Fast-path attribute value matcher avoiding intermediate heap allocation for string/bool/empty attributes.
+priv fn lookup_attr_eq(attrs: [OtelKv], key: view str, expected: view str) -> bool {
+    for i in 0u64..attrs.len {
+        if attrs[i].key == key {
+            return match attrs[i].value {
+                .Str(s) => s == expected
+                .Bool(flag) => (if flag { "true" } else { "false" }) == expected
+                .Empty => expected == "null"
+                other => format_tagged_display_value(other) == expected
+            }
+        }
+    }
+    false
+}
+
+/// Encodes `OtelValue` as standard OTLP/HTTP JSON `AnyValue`.
+pub fn push_otlp_any_value_json(mut b: std.bytes.Bytes, v: OtelValue) {
+    match v {
+        .Empty => b.push_str("{}")
+        .Str(s) => {
+            b.push_str("{\"stringValue\":")
+            std.json.push_str(mut b, s)
+            b.push_byte('}')
+        }
+        .Bool(flag) => {
+            b.push_str("{\"boolValue\":")
+            b.push_str(if flag { "true" } else { "false" })
+            b.push_byte('}')
+        }
+        .Int64(n) => {
+            b.push_str("{\"intValue\":\"")
+            b.push_i64(n)
+            b.push_str("\"}")
+        }
+        .Double { bits } => {
+            b.push_str("{\"doubleValue\":")
+            push_otlp_double_json(mut b, bits)
+            b.push_byte('}')
+        }
+        .Bytes(bs) => {
+            b.push_str("{\"bytesValue\":\"")
+            push_base64_str(mut b, bs.view_of())
+            b.push_str("\"}")
+        }
+        .Array(items) => {
+            b.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { b.push_byte(',') }
+                push_otlp_any_value_json(mut b, items[i])
+            }
+            b.push_str("]}}")
+        }
+        .KvList(kvs) => {
+            b.push_str("{\"kvlistValue\":{\"values\":")
+            push_otlp_attrs_json(mut b, kvs.view_of())
+            b.push_str("}}")
+        }
+    }
+}
+
+pub fn push_otlp_attrs_json(mut b: std.bytes.Bytes, attrs: [OtelKv]) {
+    b.push_byte('[')
+    for i in 0u64..attrs.len {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"key\":")
+        std.json.push_str(mut b, attrs[i].key)
+        b.push_str(",\"value\":")
+        push_otlp_any_value_json(mut b, attrs[i].value)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+pub fn push_json_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut b, s)
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_u64_str(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => {
+            b.push_byte('"')
+            b.push_u64(n)
+            b.push_byte('"')
+        }
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_u64_num(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => {
+            if n <= MAX_SAFE_JS_UINT {
+                b.push_u64(n)
+            } else {
+                b.push_byte('"')
+                b.push_u64(n)
+                b.push_byte('"')
+            }
+        }
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_f64(mut b: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .Some(x) => push_clean_f64(mut b, x)
+        .None => b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(flag) => b.push_str(if flag { "true" } else { "false" })
+        .None => b.push_str("null")
+    }
+}

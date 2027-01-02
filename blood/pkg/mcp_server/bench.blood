@@ -1,0 +1,57 @@
+namespace mcp_server
+
+pub fn bench_ir_validate_7block(mut b: std.perf.Bencher) -> u64 {
+    let spec_json = "{\"version\":1,\"title\":\"Checkout latency regression\",\"mode\":\"tabs\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"title\":\"Baseline\",\"note\":\"Normal duration\",\"ref\":{\"traceId\":\"00000000-0000-0000-0000-000000000001\"}},{\"kind\":\"trace_waterfall\",\"title\":\"Slow\",\"ref\":{\"traceId\":\"00000000000000000000000000000002\",\"includeLogs\":true},\"overlay\":{\"focusSpanId\":\"0000000000000001\",\"highlightSpanIds\":[\"0000000000000002\"],\"fields\":[\"error.type\",\"server.address\"]}},{\"kind\":\"metric_chart\",\"title\":\"Latency\",\"ref\":{\"metricRef\":\"11111111222233334444555555555555\",\"startTime\":\"2026-10-02T08:00:00Z\",\"endTime\":\"2026-10-02T09:00:00Z\"},\"overlay\":{\"view\":\"heatmap\"}},{\"kind\":\"overview_bubble\",\"title\":\"Home\",\"ref\":{\"signal\":\"home\",\"serviceName\":\"gateway\"}},{\"kind\":\"service_map\",\"title\":\"Deps\",\"ref\":{\"maxNodes\":8},\"overlay\":{\"focusService\":\"gateway\",\"orientation\":\"lr\"}},{\"kind\":\"eval_pareto\",\"title\":\"Pareto\",\"ref\":{\"datasets\":[\"orca-bench\"],\"limit\":50},\"overlay\":{\"yMetric\":\"passPowK\",\"xMetric\":\"cost\",\"xScaleMode\":\"linear\",\"baseRunId\":\"33333333-3333-3333-3333-333333333331\"}},{\"kind\":\"eval_run_tree\",\"title\":\"Diff\",\"ref\":{\"baseRunId\":\"33333333-3333-3333-3333-333333333331\",\"compareRunIds\":[\"33333333-3333-3333-3333-333333333332\"]},\"overlay\":{\"outcomes\":[\"regressed\"],\"focusCaseId\":\"case-shared\"}},{\"kind\":\"eval_step_chart\",\"title\":\"Steps\",\"ref\":{\"runIds\":[\"33333333-3333-3333-3333-333333333331\"],\"caseId\":\"case-shared\"},\"overlay\":{\"metric\":\"tokens\",\"activeStepIndex\":0}}]}"
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { decode_and_validate_spec(spec_json)? }) is .Ok(spec) {
+            acc = acc.wrapping_add(spec.block_count())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_ir_scalar_checks(mut b: std.perf.Bencher) -> u64 {
+    let tid: [u8] = "01020304-0506-0708-090a-0b0c0d0e0f10"
+    let sid: [u8] = "1112131415161718"
+    let ts_rfc: [u8] = "2026-10-02T09:15:30.123456789Z"
+    let ts_ns: [u8] = "1700000000000000001"
+    let acc: u64 = 0u64
+    while b.step() {
+        if is_valid_hex_id_bytes(tid, 32u64) && is_valid_hex_id_bytes(sid, 16u64) {
+            acc = acc.wrapping_add(1u64)
+        }
+        if parse_timestamp_bound_bytes(ts_rfc) is .Ok(.Some(ns)) {
+            acc = acc.wrapping_add(ns & 1u64)
+        }
+        if parse_timestamp_bound_bytes(ts_ns) is .Ok(.Some(ns)) {
+            acc = acc.wrapping_add(ns & 1u64)
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_cached_fs_resource_read(mut b: std.perf.Bencher) -> u64 {
+    let html_path = "/assets/mcp-app.html"
+    let payload_buf = std.bytes.Bytes.with_capacity(262_144u64)
+    payload_buf.push_str("<!doctype html><html><body>")
+    for _ in 0u64..4_096u64 {
+        payload_buf.push_str("<div class=\"otel-row\">telemetry canvas payload chunk 0123456789</div>")
+    }
+    payload_buf.push_str("</body></html>")
+    let html_str = payload_buf.into_str_lossy()
+    let paths = ResourcePaths.new(html_path, "", "")
+    let cache = ResourceCacheHandle.new(paths)
+    defer ResourceCacheHandle.release(move cache)
+    let seeded = format_resource_read_result(APP_RESOURCE_URI, MCP_APPS_MIME_TYPE, html_str)
+    std.sync.Shared.with_mutex(cache.inner) { mut st =>
+        st.app_html_json = .Some(move seeded)
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        if try_cached_resource_json(cache, ResourceId.AppHtml) is .Some(json_s) {
+            acc = acc.wrapping_add(json_s.len())
+        }
+    }
+    acc.black_box()
+}

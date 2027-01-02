@@ -1,109 +1,9 @@
 namespace receiver_otlp_http
 
-/// Runtime configuration for the modular OTLP/HTTP + MCP reactor server.
-@derive(Eq, Show)
-pub struct ServerConfig {
-    pub max_body_bytes: u64 = 33_554_432u64
-    pub max_mcp_body_bytes: u64 = 4_194_304u64
-    pub max_decompressed_bytes: u64 = 67_108_864u64
-    pub worker_count: u64 = 16u64
-    pub max_conns: u64 = 1_024u64
-    pub idle_ms: u64 = 10_000u64
-    pub read_progress_ms: u64 = 5_000u64
-    pub write_ms: u64 = 15_000u64
-    pub drain_ms: u64 = 500u64
-    pub profile: bool = false
-    pub budget: redaction.IngestBudget = redaction.IngestBudget.default()
-}
+// ============================================================================
+// Non-Blocking `http.Reactor` + `http.WorkerPool` Server Entrypoints
+// ============================================================================
 
-/// Optional multiplexed `/mcp` Streamable HTTP endpoint wired onto the same non-blocking
-/// `http.Reactor` + `http.WorkerPool` as OTLP ingest. Defaults to disabled (`McpEndpoint.None`)
-/// so pure OTLP tests and callers remain decoupled from `pkg/query` and `pkg/mcp_server`.
-pub shareable service McpEndpoint default McpEndpoint.None {
-    fn enabled() -> bool
-    fn handle(req: http.Request) -> http.Response
-}
-
-pub layer McpEndpoint.None: McpEndpoint {
-    fn enabled() -> bool { false }
-    fn handle(_req: http.Request) -> http.Response {
-        http.Response.error_json(404u16, "not_found", "MCP endpoint is not enabled")
-    }
-}
-
-priv fn finish_ingest_submit(
-    tok: self_telemetry.SpanToken
-    move res: Result<ingest.SubmitReport, ingest.SinkError>
-) -> ingest.SubmitReport needs { self_telemetry.SelfTelemetry } fails { ingest.SinkError } {
-    match move res {
-        .Ok(rep) => {
-            self_telemetry.SelfTelemetry.end_ingest(tok, .None)
-            rep
-        }
-        .Err(e) => {
-            if tok.is_active() {
-                let msg = "${e}"
-                self_telemetry.SelfTelemetry.end_ingest(tok, .Some(msg))
-            }
-            fail e
-        }
-    }
-}
-
-/// Wrapping `ingest.TelemetrySink` middleware layer that instruments every OTLP batch write
-/// with canonical `desktopexporter.ingest` spans and `desktopexporter.ingest.duration` histograms.
-///
-/// Stack this directly after the base sink inside `provide { base_sink, InstrumentedTelemetrySink }`.
-/// Under `SelfTelemetry.Disabled` and `SelfTelemetry.SelfExport`, `mode().instruments_ingest()` is
-/// false so this layer skips item counting and allocates zero heap bytes.
-pub layer InstrumentedTelemetrySink: ingest.TelemetrySink needs {
-    ingest.TelemetrySink
-    self_telemetry.SelfTelemetry
-} {
-    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let tok = if self_telemetry.SelfTelemetry.mode().instruments_ingest() {
-            self_telemetry.SelfTelemetry.begin_ingest(.Traces, batch.item_count().to_i64())
-        } else {
-            self_telemetry.SpanToken.inactive()
-        }
-        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_traces(move batch)? })?
-    }
-
-    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let tok = if self_telemetry.SelfTelemetry.mode().instruments_ingest() {
-            self_telemetry.SelfTelemetry.begin_ingest(.Logs, batch.item_count().to_i64())
-        } else {
-            self_telemetry.SpanToken.inactive()
-        }
-        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_logs(move batch)? })?
-    }
-
-    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let tok = if self_telemetry.SelfTelemetry.mode().instruments_ingest() {
-            self_telemetry.SelfTelemetry.begin_ingest(.Metrics, batch.item_count().to_i64())
-        } else {
-            self_telemetry.SpanToken.inactive()
-        }
-        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_metrics(move batch)? })?
-    }
-
-    fn record_rejection(sample: ingest.RejectionSample) {
-        ingest.TelemetrySink.record_rejection(sample)
-    }
-
-    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
-        ingest.TelemetrySink.record_rejections(sample, count)
-    }
-}
-
-priv const ROUTE_HEALTHZ: u32 = 1u32
-priv const ROUTE_TRACES: u32 = 2u32
-priv const ROUTE_LOGS: u32 = 3u32
-priv const ROUTE_METRICS: u32 = 4u32
-priv const ROUTE_MCP_POST: u32 = 5u32
-priv const ROUTE_MCP_DELETE: u32 = 6u32
-
-priv const DECOMPRESS_STEP_BYTES: u64 = 65_536u64
 priv const IDLE_CONN_SCRATCH_CAP: u64 = 65_536u64
 priv const MIN_WORKERS: u64 = 1u64
 priv const MAX_WORKERS: u64 = 32u64
@@ -111,468 +11,12 @@ priv const REACTOR_TICK_MS: u64 = 25u64
 priv const DEFAULT_LINGER_MS: u64 = 2_000u64
 priv const DEFAULT_LINGER_MAX_BYTES: u64 = 65_536u64
 
-@derive(Copy, Eq)
-priv enum ContentEncoding {
-    Identity
-    Gzip
-}
-
-@derive(Copy, Eq)
-priv enum WireFormat {
-    Json
-    Protobuf
-}
-
-priv fn signal_name(kind: ingest.SignalKind) -> str {
-    match kind {
-        .Traces => "traces"
-        .Logs => "logs"
-        .Metrics => "metrics"
-    }
-}
-
-priv fn rejected_json_field(kind: ingest.SignalKind) -> str {
-    match kind {
-        .Traces => "rejectedSpans"
-        .Logs => "rejectedLogRecords"
-        .Metrics => "rejectedDataPoints"
-    }
-}
-
-priv fn encoding_name(fmt: WireFormat) -> str {
-    match fmt {
-        .Json => "json"
-        .Protobuf => "protobuf"
-    }
-}
-
 priv fn clamp_worker_count(requested: u64) -> u64 {
-    if requested < MIN_WORKERS {
-        MIN_WORKERS
-    } else if requested > MAX_WORKERS {
-        MAX_WORKERS
-    } else {
-        requested
-    }
-}
-
-priv fn json_response(status: u16, move body: str) -> http.Response {
-    http.Response.text(status, move body).with_content_type("application/json")
-}
-
-priv fn proto_response(status: u16, move body: Vec<u8>) -> http.Response {
-    http.Response.bytes(status, move body).with_content_type("application/x-protobuf")
-}
-
-priv fn sink_error_response(err: ingest.SinkError) -> http.Response {
-    match err {
-        ingest.SinkError.Overloaded { retry_after_secs } => {
-            let body = http.Response.error_json(503u16, "overloaded", "telemetry sink overloaded")
-            body.with_header("Retry-After", "${retry_after_secs}")
-        }
-        ingest.SinkError.ShuttingDown => {
-            let body = http.Response.error_json(503u16, "shutting_down", "telemetry sink shutting down")
-            body.with_header("Retry-After", "1")
-        }
-        ingest.SinkError.Storage { message } => {
-            http.Response.error_json(500u16, "store_error", message)
-        }
-    }
-}
-
-priv fn parse_content_encoding(raw: Option<str>) -> ContentEncoding fails { http.Response } {
-    let .Some(value) = raw else {
-        return .Identity
-    }
-    let trimmed: [u8] = std.bytes.trim_ascii(value)
-    if trimmed.len == 0 || std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "identity") {
-        return .Identity
-    }
-    if std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "gzip") {
-        return .Gzip
-    }
-    fail http.Response.error_json(415u16, "unsupported_content_encoding", "unsupported Content-Encoding header")
-}
-
-priv fn parse_content_type(raw: Option<str>) -> WireFormat fails { http.Response } {
-    let .Some(value) = raw else {
-        fail http.Response.error_json(415u16, "unsupported_media_type", "missing Content-Type header")
-    }
-    let bytes: [u8] = value
-    let end: u64 = bytes.len
-    for i in 0..bytes.len {
-        if bytes[i] == ';' {
-            end = i
-            break
-        }
-    }
-    let media: [u8] = std.bytes.trim_ascii(bytes[0..end])
-    if std.bytes.eq_ignore_ascii_case(media, 0, media.len, "application/json") {
-        return .Json
-    }
-    if std.bytes.eq_ignore_ascii_case(media, 0, media.len, "application/x-protobuf") {
-        return .Protobuf
-    }
-    fail http.Response.error_json(415u16, "unsupported_media_type", "unsupported Content-Type header")
-}
-
-priv fn gzip_error_response(err: std.compress.gzip.Error) -> http.Response {
-    match err {
-        std.compress.gzip.Error.OutputTooLarge => http.Response.error_json(
-            413u16,
-            "decompressed_body_too_large",
-            "decompressed request body exceeds configured limit",
-        )
-        std.compress.gzip.Error.BadMagic => http.Response.error_json(400u16, "invalid_gzip", "invalid gzip header")
-        std.compress.gzip.Error.Truncated => http.Response.error_json(400u16, "invalid_gzip", "truncated gzip stream")
-        std.compress.gzip.Error.ChecksumMismatch => http.Response.error_json(
-            400u16,
-            "invalid_gzip",
-            "gzip checksum mismatch",
-        )
-        std.compress.gzip.Error.Corrupt => http.Response.error_json(400u16, "invalid_gzip", "corrupt gzip stream")
-    }
-}
-
-priv fn decompress_gzip_bounded(input: [u8], max_out: u64) -> Vec<u8> fails { http.Response } {
-    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_out })
-    let out: Vec<u8> = []
-    let pos: u64 = 0
-    while pos < input.len {
-        let (consumed, emitted) = dec.push_bounded(input[pos..input.len], DECOMPRESS_STEP_BYTES, mut out) catch {
-            e => fail gzip_error_response(e)
-        }
-        if consumed == 0 && emitted == 0 && !dec.is_finished() {
-            fail http.Response.error_json(400u16, "invalid_gzip", "corrupt gzip stream")
-        }
-        pos += consumed
-        if dec.is_finished() && pos == input.len {
-            break
-        }
-        if consumed == 0 && dec.is_finished() {
-            break
-        }
-    }
-    let _tail = dec.finish(mut out) catch {
-        e => fail gzip_error_response(e)
-    }
-    out
-}
-
-priv fn partial_success_message(decode_rejected: u64, sink_rejected: u64) -> str {
-    let total = decode_rejected + sink_rejected
-    if total == 0 {
-        return ""
-    }
-    if decode_rejected > 0 && sink_rejected > 0 {
-        return "dropped ${decode_rejected} malformed records and ${sink_rejected} unsupported records"
-    }
-    if decode_rejected > 0 {
-        return "dropped ${decode_rejected} malformed records"
-    }
-    "dropped ${sink_rejected} unsupported records"
-}
-
-priv fn emit_profile_line(
-    kind: ingest.SignalKind,
-    fmt: WireFormat,
-    body_bytes: u64,
-    decompress_ns: u64,
-    decode_ns: u64,
-    report: ingest.SubmitReport,
-    total_rejected: u64,
-    total_ns: u64,
-) needs { std.sys.Stdio } {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"signal\":\"")
-    out.push_str(signal_name(kind))
-    out.push_str("\",\"encoding\":\"")
-    out.push_str(encoding_name(fmt))
-    out.push_str("\",\"body_bytes\":")
-    out.push_u64(body_bytes)
-    out.push_str(",\"decompress_ns\":")
-    out.push_u64(decompress_ns)
-    out.push_str(",\"decode_ns\":")
-    out.push_u64(decode_ns)
-    out.push_str(",\"redact_ns\":")
-    out.push_u64(report.redact_ns)
-    out.push_str(",\"variant_encode_ns\":")
-    out.push_u64(report.variant_encode_ns)
-    out.push_str(",\"signal_write_ns\":")
-    out.push_u64(report.signal_write_ns)
-    out.push_str(",\"search_plan_ns\":")
-    out.push_u64(report.search_plan_ns)
-    out.push_str(",\"search_write_ns\":")
-    out.push_u64(report.search_write_ns)
-    out.push_str(",\"commit_ns\":")
-    out.push_u64(report.commit_ns)
-    out.push_str(",\"total_ns\":")
-    out.push_u64(total_ns)
-    out.push_str(",\"accepted\":")
-    out.push_u64(report.accepted)
-    out.push_str(",\"rejected\":")
-    out.push_u64(total_rejected)
-    out.push_str(",\"coalesced_requests\":")
-    out.push_u64(report.coalesced_requests)
-    out.push_str(",\"commit_seq\":")
-    out.push_u64(report.commit_seq)
-    out.push_byte('}')
-    std.sys.Stdio.eprintln(out.into_str_lossy())
-}
-
-priv fn build_ingest_response(
-    kind: ingest.SignalKind,
-    fmt: WireFormat,
-    decode_rejected: u64,
-    sink_rejected: u64,
-) -> http.Response {
-    let total_rejected = decode_rejected + sink_rejected
-    let msg = partial_success_message(decode_rejected, sink_rejected)
-    match fmt {
-        .Json => {
-            let body = encode_partial_success_json(rejected_json_field(kind), total_rejected, msg)
-            json_response(200u16, move body)
-        }
-        .Protobuf => {
-            let body = encode_partial_success_proto(total_rejected, msg)
-            proto_response(200u16, move body)
-        }
-    }
-}
-
-priv fn decode_error_response(
-    kind: ingest.SignalKind,
-    err: DecodeError,
-) -> http.Response needs { ingest.TelemetrySink } {
-    match err.kind {
-        DecodeErrorKind.BudgetExceeded => {
-            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
-            http.Response.error_json(413u16, "budget_exceeded", err.message)
-        }
-        DecodeErrorKind.InvalidUtf8 => {
-            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.InvalidUtf8 { signal: kind })
-            http.Response.error_json(400u16, "invalid_utf8", err.message)
-        }
-        DecodeErrorKind.Malformed => {
-            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
-            http.Response.error_json(400u16, "decode_error", err.message)
-        }
-    }
-}
-
-priv linear enum DecodedPayload {
-    Traces(redaction.UnredactedTraces)
-    Logs(redaction.UnredactedLogs)
-    Metrics(redaction.UnredactedMetrics)
-}
-
-priv fn decode_payload(
-    kind: ingest.SignalKind,
-    payload: [u8],
-    fmt: WireFormat,
-    budget: redaction.IngestBudget,
-) -> (DecodedPayload, u64, u64) needs { ingest.TelemetrySink } fails { http.Response } {
-    let t_dec = std.perf.now_ns()
-    let (decoded, rejected): (DecodedPayload, u64) = match kind {
-        .Traces => {
-            let DecodedTraces { batch, rejected } = match fmt {
-                .Json => decode_traces_json_with_budget(payload, budget) catch {
-                    e => fail decode_error_response(kind, e)
-                }
-                .Protobuf => decode_traces_proto_with_budget(payload, budget) catch {
-                    e => fail decode_error_response(kind, e)
-                }
-            }
-            (.Traces(move batch), rejected)
-        }
-        .Logs => {
-            let DecodedLogs { batch, rejected } = match fmt {
-                .Json => decode_logs_json_with_budget(payload, budget) catch {
-                    e => fail decode_error_response(kind, e)
-                }
-                .Protobuf => decode_logs_proto_with_budget(payload, budget) catch {
-                    e => fail decode_error_response(kind, e)
-                }
-            }
-            (.Logs(move batch), rejected)
-        }
-        .Metrics => {
-            let DecodedMetrics { batch, rejected } = match fmt {
-                .Json => decode_metrics_json_with_budget(payload, budget) catch {
-                    e => fail decode_error_response(kind, e)
-                }
-                .Protobuf => decode_metrics_proto_with_budget(payload, budget) catch {
-                    e => fail decode_error_response(kind, e)
-                }
-            }
-            (.Metrics(move batch), rejected)
-        }
-    }
-    let decode_ns = std.perf.now_ns() - t_dec
-    (move decoded, rejected, decode_ns)
-}
-
-priv fn decompress_and_decode(
-    kind: ingest.SignalKind,
-    raw_body: [u8],
-    encoding: ContentEncoding,
-    fmt: WireFormat,
-    max_decompressed_bytes: u64,
-    budget: redaction.IngestBudget,
-) -> (DecodedPayload, u64, u64, u64) needs { ingest.TelemetrySink } fails { http.Response } {
-    match encoding {
-        .Identity => {
-            let (decoded, rejected, decode_ns) = decode_payload(kind, raw_body, fmt, budget)?
-            (move decoded, rejected, 0u64, decode_ns)
-        }
-        .Gzip => {
-            let t_decomp = std.perf.now_ns()
-            let decompressed = decompress_gzip_bounded(raw_body, max_decompressed_bytes) catch {
-                err_resp => {
-                    if err_resp.status == 413u16 {
-                        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
-                    } else {
-                        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
-                    }
-                    fail err_resp
-                }
-            }
-            let decompress_ns = std.perf.now_ns() - t_decomp
-            let (decoded, rejected, decode_ns) = decode_payload(kind, decompressed.view_of(), fmt, budget)?
-            // `decompressed` drops on return here, before `submit_decoded` blocks in `TelemetrySink`.
-            (move decoded, rejected, decompress_ns, decode_ns)
-        }
-    }
-}
-
-priv fn submit_decoded(
-    move decoded: DecodedPayload,
-) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { http.Response } {
-    match move decoded {
-        .Traces(batch) => ingest.TelemetrySink.submit_traces(move batch) catch {
-            e => fail sink_error_response(e)
-        }
-        .Logs(batch) => ingest.TelemetrySink.submit_logs(move batch) catch {
-            e => fail sink_error_response(e)
-        }
-        .Metrics(batch) => ingest.TelemetrySink.submit_metrics(move batch) catch {
-            e => fail sink_error_response(e)
-        }
-    }
-}
-
-priv fn handle_healthz() -> http.Response needs { ingest.HealthProbe } {
-    let ver = ingest.HealthProbe.schema_version() catch {
-        e => return sink_error_response(e)
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"status\":\"ok\",\"schemaVersion\":")
-    if ver < 0 {
-        out.push_byte('-')
-        out.push_u64((0i64 - ver).to_u64())
-    } else {
-        out.push_u64(ver.to_u64())
-    }
-    out.push_byte('}')
-    json_response(200u16, out.into_str_lossy())
-}
-
-priv fn handle_ingest(
-    req: http.Request,
-    kind: ingest.SignalKind,
-    config: ServerConfig,
-) -> http.Response needs { ingest.TelemetrySink, std.sys.Stdio } {
-    let t_start = std.perf.now_ns()
-    let raw_body: [u8] = req.body_bytes()
-    let body_bytes: u64 = raw_body.len
-    if body_bytes > config.max_body_bytes {
-        ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
-        return http.Response.error_json(413u16, "payload_too_large", "request body exceeds configured limit")
-    }
-
-    let encoding = parse_content_encoding(req.header("content-encoding")) catch {
-        err_resp => return err_resp
-    }
-    let fmt = parse_content_type(req.header("content-type")) catch {
-        err_resp => return err_resp
-    }
-
-    let (decoded, decode_rejected, decompress_ns, decode_ns) = decompress_and_decode(
-        kind,
-        raw_body,
-        encoding,
-        fmt,
-        config.max_decompressed_bytes,
-        config.budget,
-    ) catch {
-        err_resp => return err_resp
-    }
-
-    if decode_rejected > 0u64 {
-        ingest.TelemetrySink.record_rejections(ingest.RejectionSample.MalformedWire { signal: kind }, decode_rejected)
-    }
-
-    let report = submit_decoded(move decoded) catch {
-        err_resp => return err_resp
-    }
-
-    let total_rejected = decode_rejected + report.rejected
-    if config.profile {
-        let total_ns = std.perf.now_ns() - t_start
-        emit_profile_line(kind, fmt, body_bytes, decompress_ns, decode_ns, report, total_rejected, total_ns)
-    }
-    build_ingest_response(kind, fmt, decode_rejected, report.rejected)
-}
-
-priv fn dispatch_route(
-    req: http.Request,
-    config: ServerConfig,
-) -> http.Response needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, std.sys.Stdio } {
-    if http.unmatched_response(req) is .Some(ans) {
-        return ans
-    }
-    match req.route_id() {
-        ROUTE_HEALTHZ => handle_healthz()
-        ROUTE_TRACES => handle_ingest(req, ingest.SignalKind.Traces, config)
-        ROUTE_LOGS => handle_ingest(req, ingest.SignalKind.Logs, config)
-        ROUTE_METRICS => handle_ingest(req, ingest.SignalKind.Metrics, config)
-        ROUTE_MCP_POST | ROUTE_MCP_DELETE => McpEndpoint.handle(req)
-        _ => http.Response.error_json(404u16, "not_found", "route not found")
-    }
-}
-
-priv fn signal_for_route(route_id: u32) -> Option<ingest.SignalKind> {
-    match route_id {
-        ROUTE_TRACES => .Some(.Traces)
-        ROUTE_LOGS => .Some(.Logs)
-        ROUTE_METRICS => .Some(.Metrics)
-        _ => .None
-    }
-}
-
-priv fn parse_content_length_opt(raw: Option<str>) -> Option<u64> {
-    let .Some(s) = raw else {
-        return .None
-    }
-    let trimmed: [u8] = std.bytes.trim_ascii(s)
-    if trimmed.len == 0u64 {
-        return .None
-    }
-    let at: u64 = 0u64
-    let v = std.bytes.parse_u64(trimmed, 10u8, mut at) catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .None
-    }
-    if at != trimmed.len {
-        return .None
-    }
-    .Some(v)
+    if requested < MIN_WORKERS { MIN_WORKERS } else if requested > MAX_WORKERS { MAX_WORKERS } else { requested }
 }
 
 /// Modular OTLP/HTTP v1 receiver application layer (also supporting `/mcp` when enabled).
-///
-/// Decodes wire payloads directly into linear `redaction.Unredacted*` batches and submits
-/// them to `ingest.TelemetrySink` without touching `redaction.Policy`, `store`, or DuckDB.
-pub layer OtlpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, ingest.HealthProbe, std.sys.Stdio } {
+pub layer OtlpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, ingest.HealthProbe, HostGuard, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/healthz", ROUTE_HEALTHZ)?
         b.add(http.Method.Post, "/v1/traces", ROUTE_TRACES)?
@@ -587,12 +31,30 @@ pub layer OtlpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, 
     }
 }
 
+/// Modular OTLP/HTTP + Streamable HTTP `/mcp` application layer using first-party
+/// `mcp.http.register_routes` (`POST`, `GET`, and `DELETE` on `/mcp`).
+pub layer OtlpMcpApp(config: ServerConfig): http.App needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, HostGuard, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", ROUTE_HEALTHZ)?
+        b.add(http.Method.Post, "/v1/traces", ROUTE_TRACES)?
+        b.add(http.Method.Post, "/v1/logs", ROUTE_LOGS)?
+        b.add(http.Method.Post, "/v1/metrics", ROUTE_METRICS)?
+        if McpEndpoint.enabled() {
+            mcp.http.register_routes(mut b, "/mcp", ROUTE_MCP_POST, ROUTE_MCP_GET, ROUTE_MCP_DELETE)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_route(req, config)
+    }
+}
+
 /// Non-blocking `http.Exchange` layer driving Blood's event-driven `http.Reactor`.
 ///
 /// Every route runs under `BodyPlan.Worker` so slow headers, trickled bodies, and idle
 /// keep-alive sockets stay multiplexed in the reactor's `TimerWheel` without ever pinning
-/// a worker thread (clears Trap 6).
-priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, std.sys.Stdio } {
+/// a worker thread.
+priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, HostGuard, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let ingest_plan = http.BodyPlan.Worker { max_bytes: .Some(config.max_body_bytes) }
         let mcp_plan = http.BodyPlan.Worker { max_bytes: .Some(config.max_mcp_body_bytes) }
@@ -603,16 +65,35 @@ priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.Tele
         b.add_with_plan(http.Method.Post, "/v1/metrics", ROUTE_METRICS, ingest_plan)?
         if McpEndpoint.enabled() {
             b.add_with_plan(http.Method.Post, "/mcp", ROUTE_MCP_POST, mcp_plan)?
+            b.add_with_plan(http.Method.Get, "/mcp", ROUTE_MCP_GET, empty_plan)?
             b.add_with_plan(http.Method.Delete, "/mcp", ROUTE_MCP_DELETE, empty_plan)?
         }
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // 1. Reject disallowed Host headers immediately before buffering any body or CORS.
+        let raw_host = req.header("host") ?? ""
+        if !HostGuard.allow_host(raw_host) {
+            return .Reply(disallowed_host_response())
+        }
+        // 2. Answer standalone CORS preflight OPTIONS immediately before buffering any body.
+        if is_cors_preflight_request(req) {
+            return .Reply(handle_cors_preflight(req))
+        }
+        // 3. Reject cross-origin requests on /mcp and non-GET/HEAD routes before buffering bodies.
+        if check_origin_guard(req, raw_host) is .Some(rejected) {
+            return .Reply(rejected)
+        }
         if signal_for_route(meta.route_id) is .Some(kind) {
             if parse_content_length_opt(req.header("content-length")) is .Some(cl) {
                 if cl > config.max_body_bytes {
                     ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
-                    return .Reply(http.Response.error_json(413u16, "payload_too_large", "request body exceeds configured limit"))
+                    return .Reply(
+                        apply_actual_cors_and_security_headers(
+                            req
+                            http.Response.error_json(413u16, "payload_too_large", "request body exceeds configured limit")
+                        )
+                    )
                 }
             }
         }
@@ -620,23 +101,19 @@ priv layer OtlpExchange(config: ServerConfig): http.Exchange needs { ingest.Tele
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        .Reply(dispatch_route(req, config))
+        .Reply(dispatch_verified_route(req, config))
     }
 }
 
-priv layer OtlpWorkerHandler(config: ServerConfig): http.WorkerHandler needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, std.sys.Stdio } {
+priv layer OtlpWorkerHandler(config: ServerConfig): http.WorkerHandler needs { ingest.TelemetrySink, ingest.HealthProbe, McpEndpoint, HostGuard, std.sys.Stdio } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        .Reply(dispatch_route(req, config))
+        .Reply(dispatch_verified_route(req, config))
     }
 }
 
 priv layer CancelTicker(stop: std.tasks.CancelToken): http.Ticker needs { std.tasks.Tasks } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
-        if stop.is_cancelled() {
-            .Stop
-        } else {
-            .Continue
-        }
+        if stop.is_cancelled() { .Stop } else { .Continue }
     }
 }
 
@@ -649,9 +126,7 @@ priv fn is_conn_idle_empty(conn: http.Conn) -> bool {
 }
 
 priv fn reset_oversized_idle_conn(mut conn: http.Conn) {
-    if !is_conn_idle_empty(conn) {
-        return
-    }
+    if !is_conn_idle_empty(conn) { return }
     if conn.rx.cap() > IDLE_CONN_SCRATCH_CAP {
         conn.rx = std.bytes.Bytes.new()
         conn.at = 0u64
@@ -671,12 +146,8 @@ priv enum AcceptAction {
 }
 
 priv fn classify_accept_error(e: std.sys.IoError) -> AcceptAction {
-    if e.kind is std.sys.IoKind.WouldBlock {
-        return .Done
-    }
-    if e.is_interrupted() {
-        return .RetryNow
-    }
+    if e.kind is std.sys.IoKind.WouldBlock { return .Done }
+    if e.is_interrupted() { return .RetryNow }
     match e.kind {
         std.sys.IoKind.Other { code } => {
             if code == std.os.ECONNABORTED || code == std.os.ECONNRESET || code == std.os.EPROTO {
@@ -694,26 +165,21 @@ priv fn classify_accept_error(e: std.sys.IoError) -> AcceptAction {
 priv fn effective_worker_count(requested: u64) -> u64 needs { std.tasks.Tasks } {
     let clamped = clamp_worker_count(requested)
     let pool_max = http.WorkerPool.max_workers()
-    if pool_max < MIN_WORKERS {
-        MIN_WORKERS
-    } else if clamped > pool_max {
-        pool_max
-    } else {
-        clamped
-    }
+    if pool_max < MIN_WORKERS { MIN_WORKERS } else if clamped > pool_max { pool_max } else { clamped }
 }
 
 /// Runs a non-blocking, event-driven HTTP/1.1 OTLP + MCP server on `listener` until `stop`
 /// is cancelled, multiplexing `/healthz`, `/v1/traces`, `/v1/logs`, `/v1/metrics`, and `/mcp`
 /// onto Blood's `http.Reactor` + `http.WorkerPool`. Does not close `listener`.
 pub fn serve_with_mcp(
-    listener: std.os.Fd,
-    stop: std.tasks.CancelToken,
-    config: ServerConfig,
+    listener: std.os.Fd
+    stop: std.tasks.CancelToken
+    config: ServerConfig
 ) needs {
     ingest.TelemetrySink
     ingest.HealthProbe
     McpEndpoint
+    HostGuard
     std.sys.Net
     std.sys.Poll
     std.sys.Clock
@@ -723,19 +189,23 @@ pub fn serve_with_mcp(
     std.sys.IoError
     http.RouteConflict
 } {
-    // Fail fast on route conflicts before spawning workers.
     let _preflight = provide { OtlpExchange(config) } {
         http.compile_exchange()?
     }
     std.sys.Net.set_nonblocking(listener, true)?
 
-    let max_chunked = if config.max_body_bytes > std.u64.MAX - 65_536u64 {
+    let effective_max_body = if config.max_mcp_body_bytes > config.max_body_bytes {
+        config.max_mcp_body_bytes
+    } else {
+        config.max_body_bytes
+    }
+    let max_chunked = if effective_max_body > std.u64.MAX - 65_536u64 {
         std.u64.MAX
     } else {
-        config.max_body_bytes + 65_536u64
+        effective_max_body + 65_536u64
     }
     let http_cfg = http.Config {
-        max_body: config.max_body_bytes
+        max_body: effective_max_body
         max_chunked_wire: max_chunked
         idle_ms: config.idle_ms
         read_progress_ms: config.read_progress_ms
@@ -754,10 +224,7 @@ pub fn serve_with_mcp(
     let workers = effective_worker_count(config.worker_count)
     let max_in_flight = if workers * 4u64 < 64u64 { 64u64 } else { workers * 4u64 }
     let worker_cfg = http.WorkerConfig {
-        offload: http.OffloadOptions {
-            max_in_flight: max_in_flight
-            retry_after_secs: .Some(1u64)
-        }
+        offload: http.OffloadOptions { max_in_flight: max_in_flight, retry_after_secs: .Some(1u64) }
         workers: workers
         max_response_bytes: http.DEFAULT_WORKER_MAX_RESPONSE_BYTES
     }
@@ -765,10 +232,7 @@ pub fn serve_with_mcp(
     let pool = http.WorkerPool.new(worker_cfg) catch {
         http.WorkerLimitExceeded { .. } => {
             let fallback_cfg = http.WorkerConfig {
-                offload: http.OffloadOptions {
-                    max_in_flight: max_in_flight
-                    retry_after_secs: .Some(1u64)
-                }
+                offload: http.OffloadOptions { max_in_flight: max_in_flight, retry_after_secs: .Some(1u64) }
                 workers: 1u64
                 max_response_bytes: http.DEFAULT_WORKER_MAX_RESPONSE_BYTES
             }
@@ -789,9 +253,7 @@ pub fn serve_with_mcp(
         http.WorkerLane.FromPool(pool_lane)
     } {
         scope {
-            let worker_task = fork {
-                http.WorkerPool.run(pool_run)
-            }
+            let worker_task = fork { http.WorkerPool.run(pool_run) }
             let r: Result<(), std.sys.IoError> = try {
                 http.serve_exchange_on(listener, serve_opts) catch {
                     std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
@@ -822,12 +284,13 @@ pub fn serve_with_mcp(
 /// Runs the non-blocking `http.Reactor` OTLP/HTTP v1 receiver on `listener` until `stop`
 /// is cancelled (with `/mcp` disabled via `McpEndpoint.None`). Does not close `listener`.
 pub fn serve(
-    listener: std.os.Fd,
-    stop: std.tasks.CancelToken,
-    config: ServerConfig,
+    listener: std.os.Fd
+    stop: std.tasks.CancelToken
+    config: ServerConfig
 ) needs {
     ingest.TelemetrySink
     ingest.HealthProbe
+    HostGuard
     std.sys.Net
     std.sys.Poll
     std.sys.Clock

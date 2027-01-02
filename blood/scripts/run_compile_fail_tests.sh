@@ -22,6 +22,12 @@ copy_pkg() {
 }
 
 copy_pkg "pkg/ids"
+if [ -d "$ROOT/pkg/decompress" ]; then
+  copy_pkg "pkg/decompress"
+fi
+if [ -d "$ROOT/pkg/safe_fs" ]; then
+  copy_pkg "pkg/safe_fs"
+fi
 if [ -d "$ROOT/pkg/hostguard" ]; then
   copy_pkg "pkg/hostguard"
 fi
@@ -91,21 +97,23 @@ fi
 if [ -d "$ROOT/pkg/shell_state" ]; then
   copy_pkg "pkg/shell_state"
 fi
+if [ -d "$ROOT/pkg/cli_views" ]; then
+  copy_pkg "pkg/cli_views"
+fi
 if [ -d "$ROOT/app/otel_blood_ingest" ]; then
   copy_pkg "app/otel_blood_ingest"
 fi
 
 cat > "$WS/workspace.blood" <<EOF
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
 $(printf "%b" "$MEMBERS")
         "probe"
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 EOF
@@ -376,6 +384,24 @@ fi
 if [ -f "$ROOT/scripts/compile_fail_slice_c1.sh" ]; then
   # shellcheck source=/dev/null
   source "$ROOT/scripts/compile_fail_slice_c1.sh"
+fi
+
+# cli_views compile-fail proofs (structured blood check --json + jq).
+if [ -f "$ROOT/scripts/compile_fail_cli_views.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_cli_views.sh"
+fi
+
+# HTTP HostGuard + MCP Edge Parity compile-fail proofs.
+if [ -f "$ROOT/scripts/compile_fail_edge_parity.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_edge_parity.sh"
+fi
+
+# Foundation compile-fail proofs for 5-signal linear envelopes, SafeFs, and decompress.
+if [ -f "$ROOT/scripts/compile_fail_foundation.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$ROOT/scripts/compile_fail_foundation.sh"
 fi
 
 echo "Compile-fail proof summary: $PASS passed, $FAIL failed"

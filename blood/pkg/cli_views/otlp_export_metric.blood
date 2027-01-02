@@ -1,0 +1,305 @@
+namespace cli_views
+
+// Pure caps:[] OTLP/HTTP JSON metric exporter with index-only grouping (zero record clones).
+
+priv fn push_otlp_exemplars_json(mut b: std.bytes.Bytes, exemplars: [OtlpExemplarRecord]) {
+    b.push_byte('[')
+    for i in 0u64..exemplars.len {
+        if i > 0u64 { b.push_byte(',') }
+        let ex = exemplars[i]
+        b.push_str("{\"filteredAttributes\":")
+        push_otlp_attrs_json(mut b, ex.filtered_attributes.view_of())
+        b.push_str(",\"timeUnixNano\":\"")
+        b.push_u64(ex.timestamp_ns)
+        b.push_byte('"')
+        match ex.value {
+            .Int(n) => {
+                b.push_str(",\"asInt\":\"")
+                b.push_i64(n)
+                b.push_byte('"')
+            }
+            .Double { bits } => {
+                b.push_str(",\"asDouble\":")
+                push_otlp_double_json(mut b, bits)
+            }
+            .Empty => {}
+        }
+        if ex.trace_id_hex is .Some(tid) {
+            b.push_str(",\"traceId\":")
+            std.json.push_str(mut b, tid)
+        }
+        if ex.span_id_hex is .Some(sid) {
+            b.push_str(",\"spanId\":")
+            std.json.push_str(mut b, sid)
+        }
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+priv fn push_otlp_datapoint_json(mut b: std.bytes.Bytes, metric_type: str, dp: OtlpMetricDatapointRecord) {
+    b.push_str("{\"attributes\":")
+    push_otlp_attrs_json(mut b, dp.attributes.view_of())
+    b.push_str(",\"startTimeUnixNano\":\"")
+    b.push_u64(dp.start_time_ns)
+    b.push_str("\",\"timeUnixNano\":\"")
+    b.push_u64(dp.timestamp_ns)
+    b.push_byte('"')
+    if metric_type == "Gauge" || metric_type == "Sum" {
+        match dp.number_value {
+            .Int(n) => {
+                b.push_str(",\"asInt\":\"")
+                b.push_i64(n)
+                b.push_byte('"')
+            }
+            .Double { bits } => {
+                b.push_str(",\"asDouble\":")
+                push_otlp_double_json(mut b, bits)
+            }
+            .Empty => {}
+        }
+    } else if metric_type == "Histogram" {
+        b.push_str(",\"count\":\"")
+        b.push_u64(dp.count)
+        b.push_str("\",\"bucketCounts\":[")
+        for i in 0u64..dp.bucket_counts.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_byte('"')
+            b.push_u64(dp.bucket_counts[i])
+            b.push_byte('"')
+        }
+        b.push_str("],\"explicitBounds\":[")
+        for i in 0u64..dp.explicit_bounds_bits.len() {
+            if i > 0u64 { b.push_byte(',') }
+            push_otlp_double_json(mut b, dp.explicit_bounds_bits[i])
+        }
+        b.push_byte(']')
+        if dp.sum_bits is .Some(sb) {
+            b.push_str(",\"sum\":")
+            push_otlp_double_json(mut b, sb)
+        }
+        if dp.min_bits is .Some(mb) {
+            b.push_str(",\"min\":")
+            push_otlp_double_json(mut b, mb)
+        }
+        if dp.max_bits is .Some(xb) {
+            b.push_str(",\"max\":")
+            push_otlp_double_json(mut b, xb)
+        }
+    } else if metric_type == "ExponentialHistogram" {
+        b.push_str(",\"count\":\"")
+        b.push_u64(dp.count)
+        b.push_str("\",\"scale\":")
+        b.push_i64(dp.scale.to_i64())
+        b.push_str(",\"zeroCount\":\"")
+        b.push_u64(dp.zero_count)
+        b.push_str("\",\"positive\":{\"offset\":")
+        b.push_i64(dp.positive_offset.to_i64())
+        b.push_str(",\"bucketCounts\":[")
+        for i in 0u64..dp.positive_counts.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_byte('"')
+            b.push_u64(dp.positive_counts[i])
+            b.push_byte('"')
+        }
+        b.push_str("]},\"negative\":{\"offset\":")
+        b.push_i64(dp.negative_offset.to_i64())
+        b.push_str(",\"bucketCounts\":[")
+        for i in 0u64..dp.negative_counts.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_byte('"')
+            b.push_u64(dp.negative_counts[i])
+            b.push_byte('"')
+        }
+        b.push_str("]},\"zeroThreshold\":")
+        push_otlp_double_json(mut b, dp.zero_threshold_bits)
+        if dp.sum_bits is .Some(sb) {
+            b.push_str(",\"sum\":")
+            push_otlp_double_json(mut b, sb)
+        }
+        if dp.min_bits is .Some(mb) {
+            b.push_str(",\"min\":")
+            push_otlp_double_json(mut b, mb)
+        }
+        if dp.max_bits is .Some(xb) {
+            b.push_str(",\"max\":")
+            push_otlp_double_json(mut b, xb)
+        }
+    }
+    b.push_str(",\"exemplars\":")
+    push_otlp_exemplars_json(mut b, dp.exemplars.view_of())
+    b.push_str(",\"flags\":")
+    b.push_u64(dp.flags.to_u64())
+    b.push_byte('}')
+}
+
+priv fn push_sorted_otlp_datapoints_json(
+    mut b: std.bytes.Bytes
+    metric_type: str
+    dps: [OtlpMetricDatapointRecord]
+    mut dp_idxs: Vec<u64>
+) {
+    dp_idxs.clear()
+    for di in 0u64..dps.len {
+        dp_idxs.push(di)
+    }
+    if dp_idxs.len() > 1u64 {
+        dp_idxs.sort_by { a, b_idx =>
+            let da = dps[a]
+            let db = dps[b_idx]
+            if da.timestamp_ns < db.timestamp_ns { .Less }
+            else if da.timestamp_ns > db.timestamp_ns { .Greater }
+            else { std.Ord.cmp(da.id, db.id) }
+        }
+    }
+    b.push_str("\"dataPoints\":[")
+    for k in 0u64..dp_idxs.len() {
+        if k > 0u64 { b.push_byte(',') }
+        push_otlp_datapoint_json(mut b, metric_type, dps[dp_idxs[k]])
+    }
+    b.push_byte(']')
+}
+
+/// Formats stored metric records into standard OTLP/HTTP JSON `{"resourceMetrics":[...]}`
+/// with zero metric-record or datapoint clones.
+pub fn format_export_metric_otlp_json(records: [OtlpMetricRecord]) -> str fails { CliViewError } {
+    let groups: Vec<ResourceIdxGroup> = []
+    let total_dps: u64 = 0u64
+    for i in 0u64..records.len {
+        let rec = records[i]
+        if rec.metric_type != "Gauge"
+            && rec.metric_type != "Sum"
+            && rec.metric_type != "Histogram"
+            && rec.metric_type != "ExponentialHistogram"
+        {
+            fail CliViewError.invalid("unsupported_metric_type", "unsupported stored Metric type: ${rec.metric_type}")
+        }
+        total_dps += rec.datapoints.len()
+        let r_idx: Option<u64> = .None
+        for ri in 0u64..groups.len() {
+            let rep = records[groups[ri].rep_idx]
+            if rep.resource.id == rec.resource.id && rep.resource.schema_url == rec.resource.schema_url {
+                r_idx = .Some(ri)
+                break
+            }
+        }
+        let rpos = match r_idx {
+            .Some(idx) => idx
+            .None => {
+                let idx = groups.len()
+                groups.push(ResourceIdxGroup { rep_idx: i, scopes: [] })
+                idx
+            }
+        }
+        let s_idx: Option<u64> = .None
+        for si in 0u64..groups[rpos].scopes.len() {
+            let srep = records[groups[rpos].scopes[si].rep_idx]
+            if srep.scope.id == rec.scope.id && srep.scope.schema_url == rec.scope.schema_url {
+                s_idx = .Some(si)
+                break
+            }
+        }
+        let spos = match s_idx {
+            .Some(idx) => idx
+            .None => {
+                let idx = groups[rpos].scopes.len()
+                groups[rpos].scopes.push(ScopeIdxGroup { rep_idx: i, item_idxs: [] })
+                idx
+            }
+        }
+        groups[rpos].scopes[spos].item_idxs.push(i)
+    }
+
+    if groups.len() > 1u64 {
+        groups.sort_by { a, b =>
+            let ra = records[a.rep_idx].resource
+            let rb = records[b.rep_idx].resource
+            let c = std.Ord.cmp(ra.id, rb.id)
+            if c != .Equal { c } else { std.Ord.cmp(ra.schema_url, rb.schema_url) }
+        }
+    }
+
+    let dp_idxs: Vec<u64> = []
+    let b = std.bytes.Bytes.with_capacity(records.len * 256u64 + total_dps * 192u64 + 128u64)
+    b.push_str("{\"resourceMetrics\":[")
+    for ri in 0u64..groups.len() {
+        if ri > 0u64 { b.push_byte(',') }
+        if groups[ri].scopes.len() > 1u64 {
+            groups[ri].scopes.sort_by { a, b =>
+                let sa = records[a.rep_idx].scope
+                let sb = records[b.rep_idx].scope
+                let c = std.Ord.cmp(sa.id, sb.id)
+                if c != .Equal { c } else { std.Ord.cmp(sa.schema_url, sb.schema_url) }
+            }
+        }
+        let res = records[groups[ri].rep_idx].resource
+        b.push_str("{\"resource\":")
+        push_otlp_resource_obj(mut b, res)
+        b.push_str(",\"scopeMetrics\":[")
+        for si in 0u64..groups[ri].scopes.len() {
+            if si > 0u64 { b.push_byte(',') }
+            let sc = records[groups[ri].scopes[si].rep_idx].scope
+            b.push_str("{\"scope\":")
+            push_otlp_scope_obj(mut b, sc)
+            b.push_str(",\"metrics\":[")
+            let idxs = groups[ri].scopes[si].item_idxs.view_of()
+            for mi in 0u64..idxs.len {
+                if mi > 0u64 { b.push_byte(',') }
+                let mr = records[idxs[mi]]
+                b.push_str("{\"name\":")
+                std.json.push_str(mut b, mr.name)
+                b.push_str(",\"description\":")
+                std.json.push_str(mut b, mr.description)
+                b.push_str(",\"unit\":")
+                std.json.push_str(mut b, mr.unit)
+                b.push_str(",\"metadata\":")
+                push_otlp_attrs_json(mut b, mr.metadata.view_of())
+                if mr.metric_type == "Gauge" {
+                    b.push_str(",\"gauge\":{")
+                    if mr.include_datapoints {
+                        push_sorted_otlp_datapoints_json(mut b, mr.metric_type, mr.datapoints.view_of(), mut dp_idxs)
+                    }
+                    b.push_byte('}')
+                } else if mr.metric_type == "Sum" {
+                    b.push_str(",\"sum\":{")
+                    if mr.include_datapoints {
+                        push_sorted_otlp_datapoints_json(mut b, mr.metric_type, mr.datapoints.view_of(), mut dp_idxs)
+                        b.push_byte(',')
+                    }
+                    b.push_str("\"aggregationTemporality\":")
+                    b.push_i64(mr.aggregation_temporality.to_i64())
+                    b.push_str(",\"isMonotonic\":")
+                    b.push_str(if mr.is_monotonic { "true" } else { "false" })
+                    b.push_byte('}')
+                } else if mr.metric_type == "Histogram" {
+                    b.push_str(",\"histogram\":{")
+                    if mr.include_datapoints {
+                        push_sorted_otlp_datapoints_json(mut b, mr.metric_type, mr.datapoints.view_of(), mut dp_idxs)
+                        b.push_byte(',')
+                    }
+                    b.push_str("\"aggregationTemporality\":")
+                    b.push_i64(mr.aggregation_temporality.to_i64())
+                    b.push_byte('}')
+                } else if mr.metric_type == "ExponentialHistogram" {
+                    b.push_str(",\"exponentialHistogram\":{")
+                    if mr.include_datapoints {
+                        push_sorted_otlp_datapoints_json(mut b, mr.metric_type, mr.datapoints.view_of(), mut dp_idxs)
+                        b.push_byte(',')
+                    }
+                    b.push_str("\"aggregationTemporality\":")
+                    b.push_i64(mr.aggregation_temporality.to_i64())
+                    b.push_byte('}')
+                }
+                b.push_byte('}')
+            }
+            b.push_str("],\"schemaUrl\":")
+            std.json.push_str(mut b, sc.schema_url)
+            b.push_byte('}')
+        }
+        b.push_str("],\"schemaUrl\":")
+        std.json.push_str(mut b, res.schema_url)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}

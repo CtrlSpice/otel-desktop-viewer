@@ -1,0 +1,439 @@
+namespace query
+
+// Live columnar CLI OTLP export projections (`export trace|span|log|metric`) without SQL hex/CSV roundtrips.
+
+priv fn live_cli_export_spans(
+    conn: session.LeasedReadHandle
+    tid_opt: Option<cli_views.NormalizedTraceId>
+    sid_opt: Option<cli_views.NormalizedSpanId>
+) -> Vec<cli_views.OtlpSpanRecord> needs { duckdb_sys.DuckDb } fails { Error } {
+    let resolved_tid = match (tid_opt, sid_opt) {
+        (.Some(t), _) => t
+        (.None, .Some(sid)) => {
+            let tqb = SqlBuilder.new()
+            tqb.push("select trace_id from spans where span_id = ")
+            tqb.bind_u64(sid.u64())
+            tqb.push(" limit 2")
+            let trs = tqb.query(conn)?
+            let rcnt = trs.row_count()
+            let first_hex: Option<str> = if rcnt == 0u64 { .None } else { rs_trace_hex_opt(trs, 0u64, 0u64) }
+            duckdb_sys.ResultSet.destroy(move trs)
+            if rcnt == 0u64 {
+                fail Error.not_found("span ${sid.hex()} was not found")
+            }
+            if rcnt > 1u64 {
+                fail Error.invalid("span ${sid.hex()} is ambiguous across multiple traces; pass 'export span <trace-id> <span-id>'")
+            }
+            let .Some(hex) = first_hex else {
+                fail Error.not_found("span ${sid.hex()} was not found")
+            }
+            cli_views.NormalizedTraceId.parse(hex) catch { e => fail Error.storage(e.message) }
+        }
+        (.None, .None) => fail Error.invalid("export spans requires a trace_id or span_id")
+    }
+
+    let tid_uuid = resolved_tid.uuid()
+    let sqb = SqlBuilder.new()
+    sqb.push(
+        "select trace_id, span_id, parent_span_id, coalesce(trace_state, ''), coalesce(name, ''), coalesce(kind, 0)::bigint, coalesce(start_time, 0)::ubigint, coalesce(end_time, 0)::ubigint, coalesce(dropped_attributes_count, 0)::ubigint, coalesce(dropped_events_count, 0)::ubigint, coalesce(dropped_links_count, 0)::ubigint, coalesce(status_code, 0)::bigint, coalesce(status_message, ''), coalesce(flags, 0)::ubigint, ${pv_col_sql("attributes")}, resource.id, coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("resource.attributes")}, scope.id, coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("scope.attributes")} from spans where trace_id = "
+    )
+    sqb.bind_uuid_str(tid_uuid)
+    if sid_opt is .Some(sid) {
+        sqb.push(" and span_id = ")
+        sqb.bind_u64(sid.u64())
+    }
+    sqb.push(" order by start_time asc, span_id asc")
+
+    let srs = sqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move srs)
+    if srs.row_count() == 0u64 {
+        if sid_opt is .Some(sid) {
+            if tid_opt.is_some() {
+                fail Error.not_found("span ${sid.hex()} was not found in trace ${resolved_tid.hex()}")
+            }
+            fail Error.not_found("span ${sid.hex()} was not found")
+        }
+        fail Error.not_found("trace ${resolved_tid.hex()} was not found")
+    }
+
+    let evqb = SqlBuilder.new()
+    evqb.push(
+        "select span_id, coalesce(e.timestamp, 0)::ubigint, coalesce(e.name, ''), coalesce(e.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("e.attributes")} from (select span_id, unnest(events) as e from spans where trace_id = "
+    )
+    evqb.bind_uuid_str(tid_uuid)
+    if sid_opt is .Some(sid) {
+        evqb.push(" and span_id = ")
+        evqb.bind_u64(sid.u64())
+    }
+    evqb.push(") t order by span_id asc, coalesce(e.ordinal, 0) asc")
+
+    let evrs = evqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move evrs)
+    let ev_idx = Map.new<str, u64>()
+    let ev_groups: Vec<Vec<cli_views.OtlpEventRecord>> = []
+    for r in 0u64..evrs.row_count() {
+        let sid_k = rs_span_hex_opt(evrs, 0u64, r) ?? ""
+        let ev_rec = cli_views.OtlpEventRecord {
+            timestamp_ns: evrs.get_u64(1u64, r)
+            name: rs_str_or_empty(evrs, 2u64, r)
+            dropped_attributes_count: evrs.get_u64(3u64, r).to_u32()
+            attributes: rs_otel_attrs(evrs, 4u64, r)?
+        }
+        match ev_idx.lookup(sid_k) {
+            .Some(gi) => ev_groups[gi].push(move ev_rec)
+            .None => {
+                ev_idx.insert(move sid_k, ev_groups.len())
+                ev_groups.push([move ev_rec])
+            }
+        }
+    }
+
+    let lkqb = SqlBuilder.new()
+    lkqb.push(
+        "select span_id, l.linked_trace_id, l.linked_span_id, coalesce(l.trace_state, ''), coalesce(l.dropped_attributes_count, 0)::ubigint, coalesce(l.flags, 0)::ubigint, ${pv_col_sql("l.attributes")} from (select span_id, unnest(links) as l from spans where trace_id = "
+    )
+    lkqb.bind_uuid_str(tid_uuid)
+    if sid_opt is .Some(sid) {
+        lkqb.push(" and span_id = ")
+        lkqb.bind_u64(sid.u64())
+    }
+    lkqb.push(") t order by span_id asc, coalesce(l.ordinal, 0) asc")
+
+    let lkrs = lkqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move lkrs)
+    let lk_idx = Map.new<str, u64>()
+    let lk_groups: Vec<Vec<cli_views.OtlpLinkRecord>> = []
+    for r in 0u64..lkrs.row_count() {
+        let sid_k = rs_span_hex_opt(lkrs, 0u64, r) ?? ""
+        let lk_rec = cli_views.OtlpLinkRecord {
+            trace_id_hex: rs_trace_hex_opt(lkrs, 1u64, r)
+            span_id_hex: rs_span_hex_opt(lkrs, 2u64, r)
+            trace_state: rs_str_or_empty(lkrs, 3u64, r)
+            dropped_attributes_count: lkrs.get_u64(4u64, r).to_u32()
+            flags: lkrs.get_u64(5u64, r).to_u32()
+            attributes: rs_otel_attrs(lkrs, 6u64, r)?
+        }
+        match lk_idx.lookup(sid_k) {
+            .Some(gi) => lk_groups[gi].push(move lk_rec)
+            .None => {
+                lk_idx.insert(move sid_k, lk_groups.len())
+                lk_groups.push([move lk_rec])
+            }
+        }
+    }
+
+    let out: Vec<cli_views.OtlpSpanRecord> = Vec.with_capacity<cli_views.OtlpSpanRecord>(srs.row_count())
+    for r in 0u64..srs.row_count() {
+        let sid_hex = rs_span_hex_opt(srs, 1u64, r) ?? ""
+        let evs: Vec<cli_views.OtlpEventRecord> = match ev_idx.lookup(sid_hex) {
+            .Some(gi) => std.mem.replace(mut ev_groups[gi], [])
+            .None => []
+        }
+        let lks: Vec<cli_views.OtlpLinkRecord> = match lk_idx.lookup(sid_hex) {
+            .Some(gi) => std.mem.replace(mut lk_groups[gi], [])
+            .None => []
+        }
+        out.push(cli_views.OtlpSpanRecord {
+            trace_id_hex: rs_trace_hex_opt(srs, 0u64, r) ?? resolved_tid.hex()
+            span_id_hex: move sid_hex
+            parent_span_id_hex: rs_span_hex_opt(srs, 2u64, r)
+            trace_state: rs_str_or_empty(srs, 3u64, r)
+            name: rs_str_or_empty(srs, 4u64, r)
+            kind: srs.get_i64(5u64, r).to_i32()
+            start_time_ns: srs.get_u64(6u64, r)
+            end_time_ns: srs.get_u64(7u64, r)
+            dropped_attributes_count: srs.get_u64(8u64, r).to_u32()
+            dropped_events_count: srs.get_u64(9u64, r).to_u32()
+            dropped_links_count: srs.get_u64(10u64, r).to_u32()
+            status_code: srs.get_i64(11u64, r).to_i32()
+            status_message: rs_str_or_empty(srs, 12u64, r)
+            flags: srs.get_u64(13u64, r).to_u32()
+            attributes: rs_otel_attrs(srs, 14u64, r)?
+            events: move evs
+            links: move lks
+            resource: cli_views.OtlpResourceRecord {
+                id: rs_uuid_str_or_empty(srs, 15u64, r)
+                schema_url: rs_str_or_empty(srs, 16u64, r)
+                dropped_attributes_count: srs.get_u64(17u64, r).to_u32()
+                attributes: rs_otel_attrs(srs, 18u64, r)?
+            }
+            scope: cli_views.OtlpScopeRecord {
+                id: rs_uuid_str_or_empty(srs, 19u64, r)
+                name: rs_str_or_empty(srs, 20u64, r)
+                version: rs_str_or_empty(srs, 21u64, r)
+                schema_url: rs_str_or_empty(srs, 22u64, r)
+                dropped_attributes_count: srs.get_u64(23u64, r).to_u32()
+                attributes: rs_otel_attrs(srs, 24u64, r)?
+            }
+        })
+    }
+    out
+}
+
+priv fn live_cli_export_log(
+    conn: session.LeasedReadHandle
+    log_ref: cli_views.DetailRef
+) -> cli_views.OtlpLogRecord needs { duckdb_sys.DuckDb } fails { Error } {
+    let lg = live_cli_log_detail(conn, log_ref)?
+    cli_views.OtlpLogRecord {
+        timestamp_ns: lg.timestamp_ns
+        observed_timestamp_ns: lg.observed_timestamp_ns
+        severity_number: lg.severity_number
+        severity_text: move lg.severity_text
+        body: move lg.body
+        attributes: move lg.attributes
+        dropped_attributes_count: lg.dropped_attributes_count
+        flags: lg.flags
+        event_name: move lg.event_name
+        trace_id_hex: move lg.trace_id
+        span_id_hex: move lg.span_id
+        resource: move lg.resource
+        scope: move lg.scope
+    }
+}
+
+priv fn load_cli_otlp_datapoints(
+    conn: session.LeasedReadHandle
+    metric_uuid: str
+    series_opt: Option<cli_views.DetailRef>
+    dp_opt: Option<cli_views.DetailRef>
+    win_opt: Option<cli_views.TimeWindow>
+) -> Vec<cli_views.OtlpMetricDatapointRecord> needs { duckdb_sys.DuckDb } fails { Error } {
+    let exqb = SqlBuilder.new()
+    exqb.push(
+        "select metric_datapoint_id, coalesce(timestamp, 0)::ubigint, int_value, double_value, trace_id, span_id, ${pv_col_sql("attributes")} from exemplars where metric_id = "
+    )
+    exqb.bind_uuid_str(metric_uuid)
+    if dp_opt is .Some(dr) {
+        exqb.push(" and metric_datapoint_id = ")
+        exqb.bind_uuid_str(dr.uuid())
+    }
+    exqb.push(" order by metric_datapoint_id asc, exemplar_ordinal asc")
+
+    let exrs = exqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move exrs)
+    let ex_idx = Map.new<str, u64>()
+    let ex_groups: Vec<Vec<cli_views.OtlpExemplarRecord>> = []
+    for r in 0u64..exrs.row_count() {
+        let dp_k = rs_uuid_str_or_empty(exrs, 0u64, r)
+        let val: cli_views.OtlpNumberValue = if rs_opt_i64(exrs, 2u64, r) is .Some(iv) {
+            .Int(iv)
+        } else if rs_opt_f64_bits(exrs, 3u64, r) is .Some(bits) {
+            .Double { bits }
+        } else {
+            .Empty
+        }
+        let ex_rec = cli_views.OtlpExemplarRecord {
+            timestamp_ns: exrs.get_u64(1u64, r)
+            value: val
+            trace_id_hex: rs_trace_hex_opt(exrs, 4u64, r)
+            span_id_hex: rs_span_hex_opt(exrs, 5u64, r)
+            filtered_attributes: rs_otel_attrs(exrs, 6u64, r)?
+        }
+        match ex_idx.lookup(dp_k) {
+            .Some(gi) => ex_groups[gi].push(move ex_rec)
+            .None => {
+                ex_idx.insert(move dp_k, ex_groups.len())
+                ex_groups.push([move ex_rec])
+            }
+        }
+    }
+
+    let dqb = SqlBuilder.new()
+    dqb.push(
+        "select id, record_id, coalesce(timestamp, 0)::ubigint, coalesce(start_time, 0)::ubigint, coalesce(flags, 0)::ubigint, coalesce(value_type, ''), int_value, double_value, coalesce(count, 0)::ubigint, sum, min, max, bucket_counts, explicit_bounds, coalesce(scale, 0)::bigint, coalesce(zero_count, 0)::ubigint, coalesce(zero_threshold, 0.0)::double, coalesce(positive_bucket_offset, 0)::bigint, positive_bucket_counts, coalesce(negative_bucket_offset, 0)::bigint, negative_bucket_counts, ${pv_col_sql("attributes")} from metric_points where metric_id = "
+    )
+    dqb.bind_uuid_str(metric_uuid)
+    if series_opt is .Some(sr) {
+        dqb.push(" and series_id = ")
+        dqb.bind_uuid_str(sr.uuid())
+    }
+    if dp_opt is .Some(dr) {
+        dqb.push(" and id = ")
+        dqb.bind_uuid_str(dr.uuid())
+    }
+    if win_opt is .Some(win) {
+        let tc = time_cond_sql("timestamp", win.start_ns(), win.end_ns())
+        dqb.push(" and (${tc})")
+    }
+    dqb.push(" order by timestamp asc, id asc")
+
+    let drs = dqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move drs)
+    let out: Vec<cli_views.OtlpMetricDatapointRecord> = Vec.with_capacity<cli_views.OtlpMetricDatapointRecord>(drs.row_count())
+    for r in 0u64..drs.row_count() {
+        let dp_id = rs_uuid_str_or_empty(drs, 0u64, r)
+        let vt = rs_str_or_empty(drs, 5u64, r)
+        let num_val: cli_views.OtlpNumberValue = if vt == "Int" {
+            match rs_opt_i64(drs, 6u64, r) { .Some(n) => .Int(n), .None => .Empty }
+        } else if vt == "Double" {
+            match rs_opt_f64_bits(drs, 7u64, r) { .Some(bits) => .Double { bits }, .None => .Empty }
+        } else if rs_opt_i64(drs, 6u64, r) is .Some(n) {
+            .Int(n)
+        } else if rs_opt_f64_bits(drs, 7u64, r) is .Some(bits) {
+            .Double { bits }
+        } else {
+            .Empty
+        }
+        let exs: Vec<cli_views.OtlpExemplarRecord> = match ex_idx.lookup(dp_id) {
+            .Some(gi) => std.mem.replace(mut ex_groups[gi], [])
+            .None => []
+        }
+        out.push(cli_views.OtlpMetricDatapointRecord {
+            id: move dp_id
+            record_id: rs_uuid_str_or_empty(drs, 1u64, r)
+            timestamp_ns: drs.get_u64(2u64, r)
+            start_time_ns: drs.get_u64(3u64, r)
+            flags: drs.get_u64(4u64, r).to_u32()
+            number_value: num_val
+            count: drs.get_u64(8u64, r)
+            sum_bits: rs_opt_f64_bits(drs, 9u64, r)
+            min_bits: rs_opt_f64_bits(drs, 10u64, r)
+            max_bits: rs_opt_f64_bits(drs, 11u64, r)
+            bucket_counts: drs.get_u64_list(12u64, r)
+            explicit_bounds_bits: rs_f64_bits_list(drs, 13u64, r)
+            scale: drs.get_i64(14u64, r).to_i32()
+            zero_count: drs.get_u64(15u64, r)
+            zero_threshold_bits: std.f64.to_bits(drs.get_f64(16u64, r))
+            positive_offset: drs.get_i64(17u64, r).to_i32()
+            positive_counts: drs.get_u64_list(18u64, r)
+            negative_offset: drs.get_i64(19u64, r).to_i32()
+            negative_counts: drs.get_u64_list(20u64, r)
+            attributes: rs_otel_attrs(drs, 21u64, r)?
+            exemplars: move exs
+        })
+    }
+    out
+}
+
+priv struct OrderedMetricExportRow {
+    received_order: u64
+    record: cli_views.OtlpMetricRecord
+}
+
+priv fn cmp_ordered_metric_export(a: OrderedMetricExportRow, b: OrderedMetricExportRow) -> std.Ordering {
+    if a.received_order < b.received_order { return .Less }
+    if a.received_order > b.received_order { return .Greater }
+    std.Ord.cmp(a.record.record_id, b.record.record_id)
+}
+
+priv fn append_cli_export_metric_rows(
+    rs: duckdb_sys.ResultSet
+    include_datapoints: bool
+    dp_by_rec_idx: Map<str, u64>
+    mut dp_by_rec_groups: Vec<Vec<cli_views.OtlpMetricDatapointRecord>>
+    mut out: Vec<OrderedMetricExportRow>
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    for r in 0u64..rs.row_count() {
+        let rec_id = rs_uuid_str_or_empty(rs, 0u64, r)
+        let rec_dps: Vec<cli_views.OtlpMetricDatapointRecord> = if include_datapoints {
+            match dp_by_rec_idx.lookup(rec_id) {
+                .Some(gi) => std.mem.replace(mut dp_by_rec_groups[gi], [])
+                .None => []
+            }
+        } else {
+            []
+        }
+        out.push(OrderedMetricExportRow {
+            received_order: rs.get_u64(18u64, r)
+            record: cli_views.OtlpMetricRecord {
+                record_id: move rec_id
+                name: rs_str_or_empty(rs, 1u64, r)
+                description: rs_str_or_empty(rs, 2u64, r)
+                unit: rs_str_or_empty(rs, 3u64, r)
+                metric_type: rs_str_or_empty(rs, 4u64, r)
+                aggregation_temporality: rs.get_i64(5u64, r).to_i32()
+                is_monotonic: rs_bool_or_false(rs, 6u64, r)
+                metadata: rs_otel_attrs(rs, 7u64, r)?
+                resource: cli_views.OtlpResourceRecord {
+                    id: rs_uuid_str_or_empty(rs, 8u64, r)
+                    schema_url: rs_str_or_empty(rs, 9u64, r)
+                    dropped_attributes_count: rs.get_u64(10u64, r).to_u32()
+                    attributes: rs_otel_attrs(rs, 11u64, r)?
+                }
+                scope: cli_views.OtlpScopeRecord {
+                    id: rs_uuid_str_or_empty(rs, 12u64, r)
+                    name: rs_str_or_empty(rs, 13u64, r)
+                    version: rs_str_or_empty(rs, 14u64, r)
+                    schema_url: rs_str_or_empty(rs, 15u64, r)
+                    dropped_attributes_count: rs.get_u64(16u64, r).to_u32()
+                    attributes: rs_otel_attrs(rs, 17u64, r)?
+                }
+                datapoints: move rec_dps
+                include_datapoints: include_datapoints
+            }
+        })
+    }
+}
+
+priv fn live_cli_export_metrics(
+    conn: session.LeasedReadHandle
+    req: CliExportMetricRequest
+) -> Vec<cli_views.OtlpMetricRecord> needs { duckdb_sys.DuckDb } fails { Error } {
+    let m_uuid = req.metric_ref.uuid()
+    let dps: Vec<cli_views.OtlpMetricDatapointRecord> = if req.include_datapoints {
+        load_cli_otlp_datapoints(conn, m_uuid, req.series_ref, req.datapoint_ref, .None)?
+    } else {
+        []
+    }
+
+    let select_prefix = "select record_id, name, coalesce(description, ''), coalesce(unit, ''), metric_type, coalesce(aggregation_temporality, 0)::bigint, coalesce(is_monotonic, false), ${pv_col_sql("metadata")}, resource.id, coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("resource.attributes")}, scope.id, coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("scope.attributes")}, coalesce(received_order, 0)::ubigint from metric_records where id = "
+    let dp_by_rec_idx = Map.new<str, u64>()
+    let dp_by_rec_groups: Vec<Vec<cli_views.OtlpMetricDatapointRecord>> = []
+    let collected: Vec<OrderedMetricExportRow> = []
+
+    if !req.include_datapoints || dps.is_empty() {
+        if req.include_datapoints && (req.series_ref.is_some() || req.datapoint_ref.is_some()) {
+            fail Error.not_found("metric ${m_uuid} was not found")
+        }
+        let rqb = SqlBuilder.new()
+        rqb.push(select_prefix)
+        rqb.bind_uuid_str(m_uuid)
+        rqb.push(" order by received_order desc limit 1")
+        let rrs = rqb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rrs)
+        append_cli_export_metric_rows(rrs, req.include_datapoints, dp_by_rec_idx, mut dp_by_rec_groups, mut collected)?
+    } else {
+        let rec_ids: Vec<str> = []
+        for i in 0u64..dps.len() {
+            let rid = dps[i].record_id
+            match dp_by_rec_idx.lookup(rid) {
+                .Some(gi) => dp_by_rec_groups[gi].push(dps[i].clone())
+                .None => {
+                    dp_by_rec_idx.insert(rid.clone(), dp_by_rec_groups.len())
+                    rec_ids.push(rid.clone())
+                    dp_by_rec_groups.push([dps[i].clone()])
+                }
+            }
+        }
+        let chunk_start: u64 = 0u64
+        while chunk_start < rec_ids.len() {
+            let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < rec_ids.len() { chunk_start + CLI_IN_BATCH_SIZE } else { rec_ids.len() }
+            let rqb = SqlBuilder.new()
+            rqb.push(select_prefix)
+            rqb.bind_uuid_str(m_uuid)
+            rqb.push(" and record_id in (")
+            for i in chunk_start..chunk_end {
+                if i > chunk_start { rqb.push(", ") }
+                rqb.bind_uuid_str(rec_ids[i])
+            }
+            rqb.push(") order by received_order asc, record_id asc")
+            let rrs = rqb.query(conn)?
+            defer duckdb_sys.ResultSet.destroy(move rrs)
+            append_cli_export_metric_rows(rrs, req.include_datapoints, dp_by_rec_idx, mut dp_by_rec_groups, mut collected)?
+            chunk_start = chunk_end
+        }
+    }
+
+    if collected.is_empty() {
+        fail Error.not_found("metric ${m_uuid} was not found")
+    }
+    if collected.len() > 1u64 {
+        collected.sort_by(cmp_ordered_metric_export)
+    }
+    let out: Vec<cli_views.OtlpMetricRecord> = Vec.with_capacity<cli_views.OtlpMetricRecord>(collected.len())
+    for i in 0u64..collected.len() {
+        out.push(collected[i].record.clone())
+    }
+    out
+}

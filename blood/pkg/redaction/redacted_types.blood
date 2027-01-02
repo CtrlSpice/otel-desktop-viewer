@@ -1,0 +1,343 @@
+namespace redaction
+
+// --- Unforgeable sealed redacted types (priv fields only, zero public constructors) ---
+
+pub struct RedactedText {
+    priv text: str
+}
+
+pub fn RedactedText.as_str(t: RedactedText) -> view str { t.text }
+pub fn RedactedText.to_str(t: RedactedText) -> str { t.text.clone() }
+
+impl std.Show for RedactedText {
+    fn show(_t: RedactedText, mut s: str) {
+        s.push("[redacted-text]")
+    }
+}
+
+priv enum ValueRepr {
+    Empty
+    Bool(bool)
+    Int(i64)
+    Double(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    Array(Vec<RedactedValue>)
+    Map(RedactedMap)
+}
+
+pub struct RedactedValue {
+    priv inner: ValueRepr
+}
+
+impl std.Show for RedactedValue {
+    fn show(_v: RedactedValue, mut s: str) {
+        s.push("[redacted-value]")
+    }
+}
+
+priv struct RedactedEntry {
+    key: str
+    value: RedactedValue
+}
+
+pub struct RedactedMap {
+    priv entries: Vec<RedactedEntry>
+}
+
+impl std.Show for RedactedMap {
+    fn show(_m: RedactedMap, mut s: str) {
+        s.push("[redacted-map]")
+    }
+}
+
+pub fn RedactedValue.kind(v: RedactedValue) -> ValueKind {
+    match v.inner {
+        ValueRepr.Empty => ValueKind.Empty
+        ValueRepr.Bool(_) => ValueKind.Bool
+        ValueRepr.Int(_) => ValueKind.Int
+        ValueRepr.Double(_) => ValueKind.Double
+        ValueRepr.Str(_) => ValueKind.Str
+        ValueRepr.Bytes(_) => ValueKind.Bytes
+        ValueRepr.Array(_) => ValueKind.Array
+        ValueRepr.Map(_) => ValueKind.Map
+    }
+}
+
+pub fn RedactedValue.as_bool(v: RedactedValue) -> Option<bool> {
+    if v.inner is ValueRepr.Bool(b) { .Some(b) } else { .None }
+}
+
+pub fn RedactedValue.as_int(v: RedactedValue) -> Option<i64> {
+    if v.inner is ValueRepr.Int(i) { .Some(i) } else { .None }
+}
+
+pub fn RedactedValue.as_double(v: RedactedValue) -> Option<f64> {
+    if v.inner is ValueRepr.Double(f) { .Some(f) } else { .None }
+}
+
+pub fn RedactedValue.as_str(v: RedactedValue) -> Option<view str> {
+    if v.inner is ValueRepr.Str(s) {
+        Option<view str>.Some { value: s }
+    } else {
+        Option<view str>.None
+    }
+}
+
+pub fn RedactedValue.as_bytes(v: RedactedValue) -> Option<[u8]> {
+    if v.inner is ValueRepr.Bytes(b) {
+        .Some(b.view_of())
+    } else {
+        .None
+    }
+}
+
+pub fn RedactedValue.array_len(v: RedactedValue) -> u64 {
+    if v.inner is ValueRepr.Array(items) { items.len() } else { 0 }
+}
+
+pub fn RedactedValue.array_at(v: RedactedValue, i: u64) -> Option<view RedactedValue> {
+    if v.inner is ValueRepr.Array(items) {
+        items.get_view(i)
+    } else {
+        Option<view RedactedValue>.None
+    }
+}
+
+pub fn RedactedValue.as_map(v: RedactedValue) -> Option<view RedactedMap> {
+    if v.inner is ValueRepr.Map(m) {
+        Option<view RedactedMap>.Some { value: m }
+    } else {
+        Option<view RedactedMap>.None
+    }
+}
+
+pub fn RedactedMap.len(m: RedactedMap) -> u64 { m.entries.len() }
+pub fn RedactedMap.is_empty(m: RedactedMap) -> bool { m.entries.is_empty() }
+
+pub fn RedactedMap.key_at(m: RedactedMap, i: u64) -> view str {
+    let e: view RedactedEntry = m.entries.items.get(i)
+    e.key
+}
+
+pub fn RedactedMap.value_at(m: RedactedMap, i: u64) -> view RedactedValue {
+    let e: view RedactedEntry = m.entries.items.get(i)
+    e.value
+}
+
+// Returns the last string value matching key, mirroring Go's util.LastValue.
+pub fn RedactedMap.last_str(m: RedactedMap, key: str) -> Option<view str> {
+    let i: u64 = m.entries.len()
+    while i > 0 {
+        i -= 1
+        let e: view RedactedEntry = m.entries.items.get(i)
+        if e.key == key {
+            if e.value.inner is ValueRepr.Str(s) {
+                return Option<view str>.Some { value: s }
+            }
+            return Option<view str>.None
+        }
+    }
+    Option<view str>.None
+}
+
+// --- Sealed Traces ---
+
+pub struct RedactedResource {
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+}
+
+pub fn RedactedResource.attributes(r: RedactedResource) -> view RedactedMap { r.attributes }
+pub fn RedactedResource.dropped_attributes_count(r: RedactedResource) -> u32 { r.dropped_attributes_count }
+
+pub struct RedactedScope {
+    priv name: str
+    priv version: str
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+}
+
+pub fn RedactedScope.name(s: RedactedScope) -> view str { s.name }
+pub fn RedactedScope.version(s: RedactedScope) -> view str { s.version }
+pub fn RedactedScope.attributes(s: RedactedScope) -> view RedactedMap { s.attributes }
+pub fn RedactedScope.dropped_attributes_count(s: RedactedScope) -> u32 { s.dropped_attributes_count }
+
+pub struct RedactedEvent {
+    priv name: str
+    priv time_unix_nano: ids.TimestampNs
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+}
+
+pub fn RedactedEvent.name(e: RedactedEvent) -> view str { e.name }
+pub fn RedactedEvent.time_unix_nano(e: RedactedEvent) -> ids.TimestampNs { e.time_unix_nano }
+pub fn RedactedEvent.attributes(e: RedactedEvent) -> view RedactedMap { e.attributes }
+pub fn RedactedEvent.dropped_attributes_count(e: RedactedEvent) -> u32 { e.dropped_attributes_count }
+
+pub struct RedactedLink {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+    priv flags: u32
+}
+
+pub fn RedactedLink.trace_id(l: RedactedLink) -> Option<ids.TraceId> { l.trace_id }
+pub fn RedactedLink.span_id(l: RedactedLink) -> Option<ids.SpanId> { l.span_id }
+pub fn RedactedLink.trace_state(l: RedactedLink) -> view str { l.trace_state }
+pub fn RedactedLink.attributes(l: RedactedLink) -> view RedactedMap { l.attributes }
+pub fn RedactedLink.dropped_attributes_count(l: RedactedLink) -> u32 { l.dropped_attributes_count }
+pub fn RedactedLink.flags(l: RedactedLink) -> u32 { l.flags }
+
+pub struct RedactedSpan {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv parent_span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv name: str
+    priv kind: i32
+    priv start_time_unix_nano: ids.TimestampNs
+    priv end_time_unix_nano: ids.TimestampNs
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+    priv events: Vec<RedactedEvent>
+    priv dropped_events_count: u32
+    priv links: Vec<RedactedLink>
+    priv dropped_links_count: u32
+    priv status_code: i32
+    priv status_message: str
+    priv flags: u32
+}
+
+pub fn RedactedSpan.trace_id(s: RedactedSpan) -> Option<ids.TraceId> { s.trace_id }
+pub fn RedactedSpan.span_id(s: RedactedSpan) -> Option<ids.SpanId> { s.span_id }
+pub fn RedactedSpan.parent_span_id(s: RedactedSpan) -> Option<ids.SpanId> { s.parent_span_id }
+pub fn RedactedSpan.trace_state(s: RedactedSpan) -> view str { s.trace_state }
+pub fn RedactedSpan.name(s: RedactedSpan) -> view str { s.name }
+pub fn RedactedSpan.kind(s: RedactedSpan) -> i32 { s.kind }
+pub fn RedactedSpan.start_time_unix_nano(s: RedactedSpan) -> ids.TimestampNs { s.start_time_unix_nano }
+pub fn RedactedSpan.end_time_unix_nano(s: RedactedSpan) -> ids.TimestampNs { s.end_time_unix_nano }
+pub fn RedactedSpan.attributes(s: RedactedSpan) -> view RedactedMap { s.attributes }
+pub fn RedactedSpan.dropped_attributes_count(s: RedactedSpan) -> u32 { s.dropped_attributes_count }
+pub fn RedactedSpan.events_len(s: RedactedSpan) -> u64 { s.events.len() }
+pub fn RedactedSpan.event_at(s: RedactedSpan, i: u64) -> Option<view RedactedEvent> { s.events.get_view(i) }
+pub fn RedactedSpan.dropped_events_count(s: RedactedSpan) -> u32 { s.dropped_events_count }
+pub fn RedactedSpan.links_len(s: RedactedSpan) -> u64 { s.links.len() }
+pub fn RedactedSpan.link_at(s: RedactedSpan, i: u64) -> Option<view RedactedLink> { s.links.get_view(i) }
+pub fn RedactedSpan.dropped_links_count(s: RedactedSpan) -> u32 { s.dropped_links_count }
+pub fn RedactedSpan.status_code(s: RedactedSpan) -> i32 { s.status_code }
+pub fn RedactedSpan.status_message(s: RedactedSpan) -> view str { s.status_message }
+pub fn RedactedSpan.flags(s: RedactedSpan) -> u32 { s.flags }
+
+pub struct RedactedScopeSpans {
+    priv scope: RedactedScope
+    priv spans: Vec<RedactedSpan>
+    priv schema_url: str
+}
+
+pub fn RedactedScopeSpans.scope(ss: RedactedScopeSpans) -> view RedactedScope { ss.scope }
+pub fn RedactedScopeSpans.spans_len(ss: RedactedScopeSpans) -> u64 { ss.spans.len() }
+pub fn RedactedScopeSpans.span_at(ss: RedactedScopeSpans, i: u64) -> Option<view RedactedSpan> { ss.spans.get_view(i) }
+pub fn RedactedScopeSpans.schema_url(ss: RedactedScopeSpans) -> view str { ss.schema_url }
+
+pub struct RedactedResourceSpans {
+    priv resource: RedactedResource
+    priv scope_spans: Vec<RedactedScopeSpans>
+    priv schema_url: str
+}
+
+pub fn RedactedResourceSpans.resource(rs: RedactedResourceSpans) -> view RedactedResource { rs.resource }
+pub fn RedactedResourceSpans.scope_spans_len(rs: RedactedResourceSpans) -> u64 { rs.scope_spans.len() }
+pub fn RedactedResourceSpans.scope_spans_at(
+    rs: RedactedResourceSpans,
+    i: u64,
+) -> Option<view RedactedScopeSpans> { rs.scope_spans.get_view(i) }
+pub fn RedactedResourceSpans.schema_url(rs: RedactedResourceSpans) -> view str { rs.schema_url }
+
+pub struct RedactedTraces {
+    priv resource_spans: Vec<RedactedResourceSpans>
+}
+
+pub fn RedactedTraces.resource_spans_len(t: RedactedTraces) -> u64 { t.resource_spans.len() }
+pub fn RedactedTraces.resource_spans_at(
+    t: RedactedTraces,
+    i: u64,
+) -> Option<view RedactedResourceSpans> { t.resource_spans.get_view(i) }
+
+impl std.Show for RedactedTraces {
+    fn show(_t: RedactedTraces, mut s: str) {
+        s.push("[redacted-traces]")
+    }
+}
+
+// --- Sealed Logs ---
+
+pub struct RedactedLogRecord {
+    priv time_unix_nano: ids.TimestampNs
+    priv observed_time_unix_nano: ids.TimestampNs
+    priv severity_number: i32
+    priv severity_text: str
+    priv body: RedactedValue
+    priv attributes: RedactedMap
+    priv dropped_attributes_count: u32
+    priv flags: u32
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv event_name: str
+}
+
+pub fn RedactedLogRecord.time_unix_nano(r: RedactedLogRecord) -> ids.TimestampNs { r.time_unix_nano }
+pub fn RedactedLogRecord.observed_time_unix_nano(r: RedactedLogRecord) -> ids.TimestampNs { r.observed_time_unix_nano }
+pub fn RedactedLogRecord.severity_number(r: RedactedLogRecord) -> i32 { r.severity_number }
+pub fn RedactedLogRecord.severity_text(r: RedactedLogRecord) -> view str { r.severity_text }
+pub fn RedactedLogRecord.body(r: RedactedLogRecord) -> view RedactedValue { r.body }
+pub fn RedactedLogRecord.attributes(r: RedactedLogRecord) -> view RedactedMap { r.attributes }
+pub fn RedactedLogRecord.dropped_attributes_count(r: RedactedLogRecord) -> u32 { r.dropped_attributes_count }
+pub fn RedactedLogRecord.flags(r: RedactedLogRecord) -> u32 { r.flags }
+pub fn RedactedLogRecord.trace_id(r: RedactedLogRecord) -> Option<ids.TraceId> { r.trace_id }
+pub fn RedactedLogRecord.span_id(r: RedactedLogRecord) -> Option<ids.SpanId> { r.span_id }
+pub fn RedactedLogRecord.event_name(r: RedactedLogRecord) -> view str { r.event_name }
+
+pub struct RedactedScopeLogs {
+    priv scope: RedactedScope
+    priv log_records: Vec<RedactedLogRecord>
+    priv schema_url: str
+}
+
+pub fn RedactedScopeLogs.scope(sl: RedactedScopeLogs) -> view RedactedScope { sl.scope }
+pub fn RedactedScopeLogs.log_records_len(sl: RedactedScopeLogs) -> u64 { sl.log_records.len() }
+pub fn RedactedScopeLogs.log_record_at(sl: RedactedScopeLogs, i: u64) -> Option<view RedactedLogRecord> {
+    sl.log_records.get_view(i)
+}
+pub fn RedactedScopeLogs.schema_url(sl: RedactedScopeLogs) -> view str { sl.schema_url }
+
+pub struct RedactedResourceLogs {
+    priv resource: RedactedResource
+    priv scope_logs: Vec<RedactedScopeLogs>
+    priv schema_url: str
+}
+
+pub fn RedactedResourceLogs.resource(rl: RedactedResourceLogs) -> view RedactedResource { rl.resource }
+pub fn RedactedResourceLogs.scope_logs_len(rl: RedactedResourceLogs) -> u64 { rl.scope_logs.len() }
+pub fn RedactedResourceLogs.scope_logs_at(rl: RedactedResourceLogs, i: u64) -> Option<view RedactedScopeLogs> {
+    rl.scope_logs.get_view(i)
+}
+pub fn RedactedResourceLogs.schema_url(rl: RedactedResourceLogs) -> view str { rl.schema_url }
+
+pub struct RedactedLogs {
+    priv resource_logs: Vec<RedactedResourceLogs>
+}
+
+pub fn RedactedLogs.resource_logs_len(l: RedactedLogs) -> u64 { l.resource_logs.len() }
+pub fn RedactedLogs.resource_logs_at(l: RedactedLogs, i: u64) -> Option<view RedactedResourceLogs> {
+    l.resource_logs.get_view(i)
+}
+
+impl std.Show for RedactedLogs {
+    fn show(_l: RedactedLogs, mut s: str) {
+        s.push("[redacted-logs]")
+    }
+}
+

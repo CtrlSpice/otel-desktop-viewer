@@ -1,0 +1,434 @@
+namespace cli_views
+
+// ============================================================================
+// Pure Time Window, Duration, Anchor, and RFC3339 Math
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AnchorSpec {
+    Now { offset_ns: u64 }
+    Latest { offset_ns: u64 }
+}
+
+pub fn AnchorSpec.is_latest(a: AnchorSpec) -> bool {
+    match a {
+        .Latest { .. } => true
+        .Now { .. } => false
+    }
+}
+
+pub fn AnchorSpec.offset_ns(a: AnchorSpec) -> u64 {
+    match a {
+        .Now { offset_ns } => offset_ns
+        .Latest { offset_ns } => offset_ns
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimeWindow {
+    AllTime
+    Unbounded
+    Bounded { start_ns: Option<u64>, end_ns: Option<u64> }
+}
+
+pub fn TimeWindow.start_ns(w: TimeWindow) -> Option<u64> {
+    match w {
+        .Bounded { start_ns, .. } => start_ns
+        .AllTime | .Unbounded => .None
+    }
+}
+
+pub fn TimeWindow.end_ns(w: TimeWindow) -> Option<u64> {
+    match w {
+        .Bounded { end_ns, .. } => end_ns
+        .AllTime | .Unbounded => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct WindowInput {
+    pub since_raw: Option<str> = .None
+    pub anchor_raw: Option<str> = .None
+    pub start_raw: Option<str> = .None
+    pub end_raw: Option<str> = .None
+    pub all_time: bool = false
+    pub default_unbounded: bool = false
+}
+
+/// Parses a Go-style positive duration string (`ns`, `us`, `µs`, `ms`, `s`, `m`, `h`, compound like `1h30m`).
+pub fn parse_duration_ns(raw: str) -> u64 fails { CliViewError } {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len == 0u64 {
+        fail CliViewError.invalid("invalid_duration", "invalid duration \"${raw}\"")
+    }
+    if b[0] == '-' || b[0] == '+' {
+        fail CliViewError.invalid("invalid_duration", "duration must be positive: \"${raw}\"")
+    }
+    let pos: u64 = 0u64
+    let total_ns: u64 = 0u64
+    let any_part = false
+    while pos < b.len {
+        let int_part: u64 = 0u64
+        let has_digits = false
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+            has_digits = true
+            let d = (b[pos] - '0').to_u64()
+            if int_part > (std.u64.MAX - d) / 10u64 {
+                fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+            }
+            int_part = int_part * 10u64 + d
+            pos += 1u64
+        }
+        let frac_num: u64 = 0u64
+        let frac_scale: u64 = 1u64
+        if pos < b.len && b[pos] == '.' {
+            pos += 1u64
+            while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+                has_digits = true
+                if frac_scale < 1_000_000_000u64 {
+                    frac_num = frac_num * 10u64 + (b[pos] - '0').to_u64()
+                    frac_scale *= 10u64
+                }
+                pos += 1u64
+            }
+        }
+        if !has_digits || pos >= b.len {
+            fail CliViewError.invalid("invalid_duration", "invalid duration \"${raw}\"")
+        }
+        let unit_start = pos
+        while pos < b.len && !(b[pos] >= '0' && b[pos] <= '9') && b[pos] != '.' {
+            pos += 1u64
+        }
+        let unit_b = b[unit_start..pos]
+        let unit_ns: u64 = if eq_bytes(unit_b, "ns") {
+            1u64
+        } else if eq_bytes(unit_b, "us") || eq_bytes(unit_b, "µs") || eq_bytes(unit_b, "μs") {
+            1_000u64
+        } else if eq_bytes(unit_b, "ms") {
+            1_000_000u64
+        } else if eq_bytes(unit_b, "s") {
+            1_000_000_000u64
+        } else if eq_bytes(unit_b, "m") {
+            60_000_000_000u64
+        } else if eq_bytes(unit_b, "h") {
+            3_600_000_000_000u64
+        } else {
+            fail CliViewError.invalid("invalid_duration", "unknown duration unit in \"${raw}\"")
+        }
+        if int_part > std.u64.MAX / unit_ns {
+            fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+        }
+        let base_ns = int_part * unit_ns
+        let frac_ns = if unit_ns >= frac_scale {
+            frac_num * (unit_ns / frac_scale)
+        } else {
+            frac_num / (frac_scale / unit_ns)
+        }
+        if frac_ns > std.u64.MAX - base_ns {
+            fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+        }
+        let part_ns = base_ns + frac_ns
+        if total_ns > std.u64.MAX - part_ns {
+            fail CliViewError.invalid("invalid_duration", "duration overflow: \"${raw}\"")
+        }
+        total_ns += part_ns
+        any_part = true
+    }
+    if !any_part {
+        fail CliViewError.invalid("invalid_duration", "invalid duration \"${raw}\"")
+    }
+    total_ns
+}
+
+/// Parses `--anchor` (`now`, `latest`, `now-<dur>`, `latest-<dur>`).
+pub fn parse_anchor(raw: str) -> AnchorSpec fails { CliViewError } {
+    if raw == "now" {
+        return .Now { offset_ns: 0u64 }
+    }
+    if raw == "latest" {
+        return .Latest { offset_ns: 0u64 }
+    }
+    if raw.starts_with("now-") {
+        let off = slice_from(raw, 4u64)
+        if off.is_empty() || off.trim() != off {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example now-1h")
+        }
+        let ns = parse_duration_ns(off) catch {
+            _ => fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example now-1h")
+        }
+        if ns == 0u64 {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example now-1h")
+        }
+        return .Now { offset_ns: ns }
+    }
+    if raw.starts_with("latest-") {
+        let off = slice_from(raw, 7u64)
+        if off.is_empty() || off.trim() != off {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example latest-1h")
+        }
+        let ns = parse_duration_ns(off) catch {
+            _ => fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example latest-1h")
+        }
+        if ns == 0u64 {
+            fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": offset must be a positive duration, for example latest-1h")
+        }
+        return .Latest { offset_ns: ns }
+    }
+    fail CliViewError.invalid("invalid_anchor", "invalid --anchor \"${raw}\": use now, latest, now-<duration>, or latest-<duration>. Try: --anchor latest --since 1h")
+}
+
+/// Parses an RFC3339 / RFC3339Nano timestamp (`YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn](Z|+HH:MM|-HH:MM)`)
+/// into exact unsigned Unix nanoseconds.
+pub fn parse_rfc3339_ns(raw: str) -> u64 fails { CliViewError } {
+    let b: [u8] = raw
+    if b.len < 20u64 {
+        fail CliViewError.invalid("invalid_timestamp", "invalid timestamp \"${raw}\": use RFC3339, for example 2026-10-02T09:30:00Z")
+    }
+    if b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != 't' && b[10] != ' ') || b[13] != ':' || b[16] != ':' {
+        fail CliViewError.invalid("invalid_timestamp", "invalid timestamp \"${raw}\": use RFC3339, for example 2026-10-02T09:30:00Z")
+    }
+    let year = parse_fixed_digits(b, 0u64, 4u64)?
+    let month = parse_fixed_digits(b, 5u64, 2u64)?
+    let day = parse_fixed_digits(b, 8u64, 2u64)?
+    let hour = parse_fixed_digits(b, 11u64, 2u64)?
+    let minute = parse_fixed_digits(b, 14u64, 2u64)?
+    let second = parse_fixed_digits(b, 17u64, 2u64)?
+    if month < 1u64 || month > 12u64 || day < 1u64 || day > days_in_month(year, month) || hour > 23u64 || minute > 59u64 || second > 59u64 {
+        fail CliViewError.invalid("invalid_timestamp", "invalid date/time field in \"${raw}\"")
+    }
+    let pos: u64 = 19u64
+    let frac_ns: u64 = 0u64
+    if pos < b.len && b[pos] == '.' {
+        pos += 1u64
+        let digits: u64 = 0u64
+        let mult: u64 = 100_000_000u64
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+            if digits < 9u64 {
+                frac_ns += (b[pos] - '0').to_u64() * mult
+                mult /= 10u64
+            }
+            digits += 1u64
+            pos += 1u64
+        }
+        if digits == 0u64 {
+            fail CliViewError.invalid("invalid_timestamp", "invalid fractional seconds in \"${raw}\"")
+        }
+    }
+    if pos >= b.len {
+        fail CliViewError.invalid("invalid_timestamp", "missing timezone in \"${raw}\"")
+    }
+    let tz_offset_secs: i64 = if (b[pos] == 'Z' || b[pos] == 'z') && pos + 1u64 == b.len {
+        0i64
+    } else if (b[pos] == '+' || b[pos] == '-') && pos + 6u64 == b.len && b[pos + 3u64] == ':' {
+        let sign: i64 = if b[pos] == '+' { 1i64 } else { -1i64 }
+        let tzh = parse_fixed_digits(b, pos + 1u64, 2u64)?
+        let tzm = parse_fixed_digits(b, pos + 4u64, 2u64)?
+        if tzh > 23u64 || tzm > 59u64 {
+            fail CliViewError.invalid("invalid_timestamp", "invalid timezone offset in \"${raw}\"")
+        }
+        sign * ((tzh * 3600u64 + tzm * 60u64).to_i64())
+    } else {
+        fail CliViewError.invalid("invalid_timestamp", "invalid timezone in \"${raw}\"")
+    }
+    let days = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    let secs = days * 86_400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64() - tz_offset_secs
+    if secs < 0i64 {
+        fail CliViewError.invalid("invalid_timestamp", "timestamp \"${raw}\" is before Unix epoch")
+    }
+    let secs_u = secs.to_u64()
+    if secs_u > (std.u64.MAX - frac_ns) / 1_000_000_000u64 {
+        fail CliViewError.invalid("invalid_timestamp", "timestamp \"${raw}\" exceeds u64 nanosecond range")
+    }
+    secs_u * 1_000_000_000u64 + frac_ns
+}
+
+/// Pushes a 2-digit or 4-digit decimal number with leading zeros without heap allocation.
+priv fn push_2digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte('0' + ((v / 10u64) % 10u64).to_u8())
+    out.push_byte('0' + (v % 10u64).to_u8())
+}
+
+priv fn push_4digits(mut out: std.bytes.Bytes, v: u64) {
+    if v >= 10_000u64 {
+        out.push_u64(v)
+        return
+    }
+    out.push_byte('0' + ((v / 1000u64) % 10u64).to_u8())
+    out.push_byte('0' + ((v / 100u64) % 10u64).to_u8())
+    out.push_byte('0' + ((v / 10u64) % 10u64).to_u8())
+    out.push_byte('0' + (v % 10u64).to_u8())
+}
+
+/// Appends canonical RFC3339Nano UTC into an existing `Bytes` buffer with zero intermediate allocs.
+pub fn push_unix_nano_utc(mut out: std.bytes.Bytes, ns: u64) {
+    let total_secs = ns / 1_000_000_000u64
+    let rem_ns = ns % 1_000_000_000u64
+    let days = (total_secs / 86_400u64).to_i64()
+    let day_secs = total_secs % 86_400u64
+    let hour = day_secs / 3600u64
+    let minute = (day_secs % 3600u64) / 60u64
+    let second = day_secs % 60u64
+    let (year, month, day) = civil_from_days(days)
+
+    push_4digits(mut out, year.to_u64())
+    out.push_byte('-')
+    push_2digits(mut out, month.to_u64())
+    out.push_byte('-')
+    push_2digits(mut out, day.to_u64())
+    out.push_byte('T')
+    push_2digits(mut out, hour)
+    out.push_byte(':')
+    push_2digits(mut out, minute)
+    out.push_byte(':')
+    push_2digits(mut out, second)
+    if rem_ns > 0u64 {
+        out.push_byte('.')
+        let rem = rem_ns
+        let div: u64 = 100_000_000u64
+        while rem > 0u64 && div > 0u64 {
+            out.push_byte('0' + (rem / div).to_u8())
+            rem = rem % div
+            div /= 10u64
+        }
+    }
+    out.push_byte('Z')
+}
+
+/// Formats unsigned Unix nanoseconds as canonical RFC3339Nano UTC (`YYYY-MM-DDTHH:MM:SS[.frac]Z`),
+/// matching Go's `time.Unix(...).UTC().Format(time.RFC3339Nano)`.
+pub fn format_unix_nano_utc(ns: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(30u64)
+    push_unix_nano_utc(mut out, ns)
+    out.into_str_lossy()
+}
+
+/// Validates and resolves CLI window flags against `now_ns` and optional `latest_stored_ns`.
+pub fn resolve_time_window(
+    input: WindowInput
+    now_ns: u64
+    latest_stored_ns: Option<u64>
+) -> TimeWindow fails { CliViewError } {
+    let has_since = input.since_raw.is_some()
+    let has_anchor = input.anchor_raw.is_some()
+    let has_start = input.start_raw.is_some()
+    let has_end = input.end_raw.is_some()
+
+    let anchor: AnchorSpec = match input.anchor_raw {
+        .Some(raw) => parse_anchor(raw)?
+        .None => AnchorSpec.Now { offset_ns: 0u64 }
+    }
+    let since_ns: Option<u64> = match input.since_raw {
+        .Some(raw) => {
+            let ns = parse_duration_ns(raw)?
+            if ns == 0u64 {
+                fail CliViewError.invalid("invalid_since", "--since must be greater than zero. Try: --since 1h")
+            }
+            .Some(ns)
+        }
+        .None => .None
+    }
+
+    if input.all_time && (has_since || has_anchor || has_start || has_end) {
+        fail CliViewError.invalid("invalid_window", "--all-time cannot be combined with --since, --anchor, --start, or --end. Try: --all-time")
+    }
+    if has_since && has_start && has_end {
+        fail CliViewError.invalid("invalid_window", "--since cannot be combined with both --start and --end. Try: --end 2026-10-02T09:00:00Z --since 1h")
+    }
+    if has_anchor && (has_start || has_end) {
+        fail CliViewError.invalid("invalid_window", "--anchor cannot be combined with --start or --end. Try: --anchor latest --since 1h")
+    }
+
+    if input.all_time {
+        return .AllTime
+    }
+
+    if has_start || has_end {
+        let start_opt: Option<u64> = match input.start_raw {
+            .Some(s) => .Some(parse_rfc3339_ns(s)?)
+            .None => .None
+        }
+        let end_opt: Option<u64> = match input.end_raw {
+            .Some(e) => .Some(parse_rfc3339_ns(e)?)
+            .None => .None
+        }
+        if since_ns is .Some(delta) {
+            if end_opt is .Some(end_v) {
+                start_opt = .Some(sat_sub_u64(end_v, delta))
+            } else if start_opt is .Some(start_v) {
+                if start_v > std.u64.MAX - delta {
+                    fail CliViewError.invalid("invalid_window", "--start plus --since exceeds the supported nanosecond timestamp range")
+                }
+                end_opt = .Some(start_v + delta)
+            }
+        }
+        if start_opt is .Some(sv) && end_opt is .Some(ev) && sv > ev {
+            fail CliViewError.invalid("invalid_window", "--start must not be after --end. Try: --start 2026-10-02T08:00:00Z --end 2026-10-02T09:00:00Z")
+        }
+        return .Bounded { start_ns: start_opt, end_ns: end_opt }
+    }
+
+    if input.default_unbounded && !has_since && !has_anchor {
+        return .Unbounded
+    }
+
+    let eff_since = since_ns ?? DEFAULT_TELEMETRY_SINCE_NS
+    let anchor_end = match anchor {
+        .Latest { .. } => latest_stored_ns ?? now_ns
+        .Now { .. } => now_ns
+    }
+    let end_v = sat_sub_u64(anchor_end, anchor.offset_ns())
+    let start_v = sat_sub_u64(end_v, eff_since)
+    .Bounded { start_ns: .Some(start_v), end_ns: .Some(end_v) }
+}
+
+/// Reports whether `input` requires querying stored latest timestamp before calling `resolve_time_window`.
+pub fn window_needs_latest_anchor(input: WindowInput) -> bool fails { CliViewError } {
+    if input.all_time || input.start_raw.is_some() || input.end_raw.is_some() {
+        return false
+    }
+    let .Some(raw_a) = input.anchor_raw else {
+        return false
+    }
+    let a = parse_anchor(raw_a)?
+    a.is_latest()
+}
+
+priv fn is_leap_year(y: u64) -> bool {
+    (y % 4u64 == 0u64 && y % 100u64 != 0u64) || (y % 400u64 == 0u64)
+}
+
+priv fn days_in_month(y: u64, m: u64) -> u64 {
+    match m {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => if is_leap_year(y) { 29u64 } else { 28u64 }
+        _ => 0u64
+    }
+}
+
+/// Howard Hinnant's proleptic Gregorian algorithm (days since 1970-01-01).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Inverse of `days_from_civil`: days since 1970-01-01 -> `(year, month, day)`.
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let final_y = if m <= 2i64 { y + 1i64 } else { y }
+    (final_y, m, d)
+}

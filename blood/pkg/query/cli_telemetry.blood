@@ -1,0 +1,449 @@
+namespace query
+
+// Live columnar CLI read projections for `trace`, `span`, `log`, `stats`, and latest-timestamp resolution.
+
+priv fn live_cli_latest_timestamp(
+    conn: session.LeasedReadHandle
+    signal: CliLatestSignal
+) -> Option<u64> needs { duckdb_sys.DuckDb } fails { Error } {
+    let sql = match signal {
+        .Traces => "select max(start_time)::ubigint from spans"
+        .Logs => "select max(coalesce(nullif(timestamp, 0), observed_timestamp))::ubigint from logs"
+        .Metrics => "select max(timestamp)::ubigint from metric_points"
+        .Evals => "select max(coalesce(e.start_time, r.min_st, e.observed_timestamp))::ubigint from eval_experiments e left join (select experiment_id, min(start_time) as min_st from eval_results group by experiment_id) r on r.experiment_id = e.id"
+        .All => "select greatest(coalesce((select max(start_time) from spans), 0::ubigint), coalesce((select max(coalesce(nullif(timestamp, 0), observed_timestamp)) from logs), 0::ubigint), coalesce((select max(timestamp) from metric_points), 0::ubigint))::ubigint"
+    }
+    let rs = conn.query(sql) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    if rs.row_count() == 0u64 {
+        return .None
+    }
+    let v = rs_opt_u64(rs, 0u64, 0u64)
+    if v == .Some(0u64) { .None } else { v }
+}
+
+priv fn live_cli_trace_overview(
+    conn: session.LeasedReadHandle
+    tid: cli_views.NormalizedTraceId
+) -> cli_views.TraceOverviewView needs { duckdb_sys.DuckDb } fails { Error } {
+    let tid_uuid = tid.uuid()
+    let sqb = SqlBuilder.new()
+    sqb.push(
+        "select span_id, parent_span_id, coalesce(service_name, ''), coalesce(name, ''), coalesce(status_code, 0)::bigint, coalesce(start_time, 0)::ubigint, coalesce(end_time, 0)::ubigint from spans where trace_id = "
+    )
+    sqb.bind_uuid_str(tid_uuid)
+    sqb.push(" order by start_time asc, span_id asc")
+
+    let srs = sqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move srs)
+    let scnt = srs.row_count()
+    if scnt == 0u64 {
+        fail Error.not_found("trace ${tid.hex()} was not found")
+    }
+
+    let min_start = srs.get_u64(5u64, 0u64)
+    let max_end = srs.get_u64(6u64, 0u64)
+    for r in 1u64..scnt {
+        let st = srs.get_u64(5u64, r)
+        let en = srs.get_u64(6u64, r)
+        if st < min_start { min_start = st }
+        if en > max_end { max_end = en }
+    }
+
+    let spans: Vec<cli_views.TraceOverviewSpan> = Vec.with_capacity<cli_views.TraceOverviewSpan>(scnt)
+    for r in 0u64..scnt {
+        let st = srs.get_u64(5u64, r)
+        let en = srs.get_u64(6u64, r)
+        spans.push(cli_views.TraceOverviewSpan {
+            span_id: rs_span_hex_opt(srs, 0u64, r) ?? ""
+            parent_span_id: rs_span_hex_opt(srs, 1u64, r)
+            service: rs_str_or_empty(srs, 2u64, r)
+            name: rs_str_or_empty(srs, 3u64, r)
+            status_code: cli_views.format_span_status_label(srs.get_i64(4u64, r).to_i32())
+            start_time_ns: st
+            end_time_ns: en
+            start_offset_ns: cli_views.signed_ns_diff(st, min_start)
+            duration_ns: cli_views.signed_ns_diff(en, st)
+            self_duration_ns: .None
+        })
+    }
+    cli_views.compute_trace_self_durations(mut spans)
+
+    let lqb = SqlBuilder.new()
+    lqb.push(
+        "select coalesce(nullif(timestamp, 0), observed_timestamp)::ubigint as eff_ts, span_id, coalesce(severity_text, ''), coalesce(severity_number, 0)::bigint, coalesce(service_name, ''), coalesce(event_name, ''), ${pv_col_sql("body")} from logs where trace_id = "
+    )
+    lqb.bind_uuid_str(tid_uuid)
+    lqb.push(" order by eff_ts asc, id asc")
+
+    let lrs = lqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move lrs)
+    let logs: Vec<cli_views.TraceOverviewLog> = Vec.with_capacity<cli_views.TraceOverviewLog>(lrs.row_count())
+    for r in 0u64..lrs.row_count() {
+        let body_val = rs_otel_value(lrs, 6u64, r)?
+        logs.push(cli_views.TraceOverviewLog {
+            timestamp_ns: lrs.get_u64(0u64, r)
+            span_id: rs_span_hex_opt(lrs, 1u64, r)
+            severity: cli_views.format_log_severity_label(rs_str_or_empty(lrs, 2u64, r), lrs.get_i64(3u64, r).to_i32())
+            service: rs_str_or_empty(lrs, 4u64, r)
+            event_name: rs_str_or_empty(lrs, 5u64, r)
+            body: cli_views.otel_value_as_text(body_val)
+        })
+    }
+
+    cli_views.TraceOverviewView {
+        trace_id: tid.hex()
+        span_count: spans.len()
+        log_count: logs.len()
+        start_time_ns: min_start
+        duration_ns: cli_views.signed_ns_diff(max_end, min_start)
+        spans: move spans
+        logs: move logs
+    }
+}
+
+priv fn load_cli_log_detail_rows_qb(
+    conn: session.LeasedReadHandle
+    qb: SqlBuilder
+) -> Vec<cli_views.LogDetailView> needs { duckdb_sys.DuckDb } fails { Error } {
+    let rs = qb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    let out: Vec<cli_views.LogDetailView> = Vec.with_capacity<cli_views.LogDetailView>(rs.row_count())
+    for r in 0u64..rs.row_count() {
+        out.push(cli_views.LogDetailView {
+            log_ref: rs_uuid_str_or_empty(rs, 0u64, r)
+            timestamp_ns: rs.get_u64(1u64, r)
+            observed_timestamp_ns: rs.get_u64(2u64, r)
+            trace_id: rs_trace_hex_opt(rs, 3u64, r)
+            span_id: rs_span_hex_opt(rs, 4u64, r)
+            severity_text: rs_str_or_empty(rs, 5u64, r)
+            severity_number: rs.get_i64(6u64, r).to_i32()
+            flags: rs.get_u64(7u64, r).to_u32()
+            event_name: rs_str_or_empty(rs, 8u64, r)
+            dropped_attributes_count: rs.get_u64(9u64, r).to_u32()
+            body: rs_otel_value(rs, 10u64, r)?
+            attributes: rs_otel_attrs(rs, 11u64, r)?
+            resource: cli_views.OtlpResourceRecord {
+                id: rs_uuid_str_or_empty(rs, 12u64, r)
+                schema_url: rs_str_or_empty(rs, 13u64, r)
+                dropped_attributes_count: rs.get_u64(14u64, r).to_u32()
+                attributes: rs_otel_attrs(rs, 15u64, r)?
+            }
+            scope: cli_views.OtlpScopeRecord {
+                id: rs_uuid_str_or_empty(rs, 16u64, r)
+                name: rs_str_or_empty(rs, 17u64, r)
+                version: rs_str_or_empty(rs, 18u64, r)
+                schema_url: rs_str_or_empty(rs, 19u64, r)
+                dropped_attributes_count: rs.get_u64(20u64, r).to_u32()
+                attributes: rs_otel_attrs(rs, 21u64, r)?
+            }
+        })
+    }
+    out
+}
+
+priv fn push_log_detail_select(mut qb: SqlBuilder) {
+    qb.push(
+        "select id, coalesce(timestamp, 0)::ubigint, coalesce(observed_timestamp, 0)::ubigint, trace_id, span_id, coalesce(severity_text, ''), coalesce(severity_number, 0)::bigint, coalesce(flags, 0)::ubigint, coalesce(event_name, ''), coalesce(dropped_attributes_count, 0)::ubigint, ${pv_col_sql("body")}, ${pv_col_sql("attributes")}, resource.id, coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("resource.attributes")}, scope.id, coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("scope.attributes")} from logs where "
+    )
+}
+
+priv fn load_cli_span_detail_for(
+    conn: session.LeasedReadHandle
+    tid: cli_views.NormalizedTraceId
+    sid: cli_views.NormalizedSpanId
+) -> Option<(cli_views.SpanDetailView, Vec<cli_views.LogDetailView>)> needs { duckdb_sys.DuckDb } fails { Error } {
+    let tid_uuid = tid.uuid()
+    let sid_u64 = sid.u64()
+
+    let sqb = SqlBuilder.new()
+    sqb.push(
+        "select trace_id, coalesce(trace_state, ''), span_id, parent_span_id, coalesce(flags, 0)::ubigint, coalesce(name, ''), coalesce(kind, 0)::bigint, coalesce(start_time, 0)::ubigint, coalesce(end_time, 0)::ubigint, coalesce(dropped_attributes_count, 0)::ubigint, coalesce(dropped_events_count, 0)::ubigint, coalesce(dropped_links_count, 0)::ubigint, coalesce(status_code, 0)::bigint, coalesce(status_message, ''), ${pv_col_sql("attributes")}, resource.id, coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("resource.attributes")}, scope.id, coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("scope.attributes")} from spans where trace_id = "
+    )
+    sqb.bind_uuid_str(tid_uuid)
+    sqb.push(" and span_id = ")
+    sqb.bind_u64(sid_u64)
+    sqb.push(" limit 1")
+
+    let srs = sqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move srs)
+    if srs.row_count() == 0u64 {
+        return .None
+    }
+
+    let evqb = SqlBuilder.new()
+    evqb.push(
+        "select coalesce(e.timestamp, 0)::ubigint, coalesce(e.name, ''), coalesce(e.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("e.attributes")} from (select unnest(events) as e from spans where trace_id = "
+    )
+    evqb.bind_uuid_str(tid_uuid)
+    evqb.push(" and span_id = ")
+    evqb.bind_u64(sid_u64)
+    evqb.push(") t order by coalesce(e.ordinal, 0) asc")
+
+    let evrs = evqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move evrs)
+    let events: Vec<cli_views.OtlpEventRecord> = Vec.with_capacity<cli_views.OtlpEventRecord>(evrs.row_count())
+    for r in 0u64..evrs.row_count() {
+        events.push(cli_views.OtlpEventRecord {
+            timestamp_ns: evrs.get_u64(0u64, r)
+            name: rs_str_or_empty(evrs, 1u64, r)
+            dropped_attributes_count: evrs.get_u64(2u64, r).to_u32()
+            attributes: rs_otel_attrs(evrs, 3u64, r)?
+        })
+    }
+
+    let lkqb = SqlBuilder.new()
+    lkqb.push(
+        "select l.linked_trace_id, l.linked_span_id, coalesce(l.trace_state, ''), coalesce(l.dropped_attributes_count, 0)::ubigint, coalesce(l.flags, 0)::ubigint, ${pv_col_sql("l.attributes")} from (select unnest(links) as l from spans where trace_id = "
+    )
+    lkqb.bind_uuid_str(tid_uuid)
+    lkqb.push(" and span_id = ")
+    lkqb.bind_u64(sid_u64)
+    lkqb.push(") t order by coalesce(l.ordinal, 0) asc")
+
+    let lkrs = lkqb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move lkrs)
+    let links: Vec<cli_views.OtlpLinkRecord> = Vec.with_capacity<cli_views.OtlpLinkRecord>(lkrs.row_count())
+    for r in 0u64..lkrs.row_count() {
+        links.push(cli_views.OtlpLinkRecord {
+            trace_id_hex: rs_trace_hex_opt(lkrs, 0u64, r)
+            span_id_hex: rs_span_hex_opt(lkrs, 1u64, r)
+            trace_state: rs_str_or_empty(lkrs, 2u64, r)
+            dropped_attributes_count: lkrs.get_u64(3u64, r).to_u32()
+            flags: lkrs.get_u64(4u64, r).to_u32()
+            attributes: rs_otel_attrs(lkrs, 5u64, r)?
+        })
+    }
+
+    let lqb = SqlBuilder.new()
+    push_log_detail_select(mut lqb)
+    lqb.push("trace_id = ")
+    lqb.bind_uuid_str(tid_uuid)
+    lqb.push(" and span_id = ")
+    lqb.bind_u64(sid_u64)
+    lqb.push(" order by coalesce(nullif(timestamp, 0), observed_timestamp) asc, id asc")
+    let logs = load_cli_log_detail_rows_qb(conn, lqb)?
+
+    let span_view = cli_views.SpanDetailView {
+        trace_id: rs_trace_hex_opt(srs, 0u64, 0u64) ?? tid.hex()
+        trace_state: rs_str_or_empty(srs, 1u64, 0u64)
+        span_id: rs_span_hex_opt(srs, 2u64, 0u64) ?? sid.hex()
+        parent_span_id: rs_span_hex_opt(srs, 3u64, 0u64)
+        flags: srs.get_u64(4u64, 0u64).to_u32()
+        name: rs_str_or_empty(srs, 5u64, 0u64)
+        kind_code: srs.get_i64(6u64, 0u64).to_i32()
+        start_time_ns: srs.get_u64(7u64, 0u64)
+        end_time_ns: srs.get_u64(8u64, 0u64)
+        dropped_attributes_count: srs.get_u64(9u64, 0u64).to_u32()
+        dropped_events_count: srs.get_u64(10u64, 0u64).to_u32()
+        dropped_links_count: srs.get_u64(11u64, 0u64).to_u32()
+        status_code: srs.get_i64(12u64, 0u64).to_i32()
+        status_message: rs_str_or_empty(srs, 13u64, 0u64)
+        attributes: rs_otel_attrs(srs, 14u64, 0u64)?
+        events: move events
+        links: move links
+        resource: cli_views.OtlpResourceRecord {
+            id: rs_uuid_str_or_empty(srs, 15u64, 0u64)
+            schema_url: rs_str_or_empty(srs, 16u64, 0u64)
+            dropped_attributes_count: srs.get_u64(17u64, 0u64).to_u32()
+            attributes: rs_otel_attrs(srs, 18u64, 0u64)?
+        }
+        scope: cli_views.OtlpScopeRecord {
+            id: rs_uuid_str_or_empty(srs, 19u64, 0u64)
+            name: rs_str_or_empty(srs, 20u64, 0u64)
+            version: rs_str_or_empty(srs, 21u64, 0u64)
+            schema_url: rs_str_or_empty(srs, 22u64, 0u64)
+            dropped_attributes_count: srs.get_u64(23u64, 0u64).to_u32()
+            attributes: rs_otel_attrs(srs, 24u64, 0u64)?
+        }
+    }
+    .Some((move span_view, move logs))
+}
+
+priv fn live_cli_span_command(
+    conn: session.LeasedReadHandle
+    tid_opt: Option<cli_views.NormalizedTraceId>
+    sid: cli_views.NormalizedSpanId
+    limit: u64
+) -> cli_views.SpanCommandView needs { duckdb_sys.DuckDb } fails { Error } {
+    if limit == 0u64 || limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
+    if tid_opt is .Some(tid) {
+        return match load_cli_span_detail_for(conn, tid, sid)? {
+            .Some((span, logs)) => .Found { trace_id: tid.hex(), span: move span, logs: move logs }
+            .None => .NotFound { span_id: sid.hex(), trace_id: .Some(tid.hex()) }
+        }
+    }
+
+    let sid_u64 = sid.u64()
+    let cqb = SqlBuilder.new()
+    cqb.push("select count(*)::ubigint from spans where span_id = ")
+    cqb.bind_u64(sid_u64)
+    let crs = cqb.query(conn)?
+    let match_count = if crs.row_count() == 0u64 { 0u64 } else { crs.get_u64(0u64, 0u64) }
+    duckdb_sys.ResultSet.destroy(move crs)
+
+    if match_count == 0u64 {
+        return .NotFound { span_id: sid.hex(), trace_id: .None }
+    }
+    if match_count == 1u64 {
+        let tqb = SqlBuilder.new()
+        tqb.push("select trace_id from spans where span_id = ")
+        tqb.bind_u64(sid_u64)
+        tqb.push(" limit 1")
+        let trs = tqb.query(conn)?
+        let raw_tid_opt: Option<str> = if trs.row_count() == 0u64 { .None } else { rs_trace_hex_opt(trs, 0u64, 0u64) }
+        duckdb_sys.ResultSet.destroy(move trs)
+        let .Some(raw_tid) = raw_tid_opt else {
+            return .NotFound { span_id: sid.hex(), trace_id: .None }
+        }
+        let tid = cli_views.NormalizedTraceId.parse(raw_tid) catch {
+            e => fail Error.storage(e.message)
+        }
+        return match load_cli_span_detail_for(conn, tid, sid)? {
+            .Some((span, logs)) => .Found { trace_id: tid.hex(), span: move span, logs: move logs }
+            .None => .NotFound { span_id: sid.hex(), trace_id: .None }
+        }
+    }
+
+    let sum_qb = SqlBuilder.new()
+    sum_qb.push(
+        "select trace_id, span_id, parent_span_id, coalesce(service_name, ''), coalesce(name, ''), coalesce(start_time, 0)::ubigint, coalesce(end_time, 0)::ubigint from spans where span_id = "
+    )
+    sum_qb.bind_u64(sid_u64)
+    sum_qb.push(" order by start_time desc, trace_id asc limit ")
+    sum_qb.push_u64_lit(cli_views.sat_add_one_u64(limit))
+
+    let srs = sum_qb.query(conn)?
+    defer duckdb_sys.ResultSet.destroy(move srs)
+    let truncated = srs.row_count() > limit
+    let take = if truncated { limit } else { srs.row_count() }
+    let summaries: Vec<cli_views.SpanSummaryRow> = Vec.with_capacity<cli_views.SpanSummaryRow>(take)
+    for r in 0u64..take {
+        let st = srs.get_u64(5u64, r)
+        let en = srs.get_u64(6u64, r)
+        summaries.push(cli_views.SpanSummaryRow {
+            trace_id: rs_trace_hex_opt(srs, 0u64, r) ?? ""
+            span_id: rs_span_hex_opt(srs, 1u64, r) ?? sid.hex()
+            parent_span_id: rs_span_hex_opt(srs, 2u64, r)
+            service: rs_str_or_empty(srs, 3u64, r)
+            name: rs_str_or_empty(srs, 4u64, r)
+            start_time_ns: st
+            duration_ns: cli_views.signed_ns_diff(en, st)
+        })
+    }
+    .Ambiguous {
+        span_id: sid.hex()
+        match_count: match_count
+        summaries: move summaries
+        truncated: truncated
+    }
+}
+
+priv fn live_cli_log_detail(
+    conn: session.LeasedReadHandle
+    log_ref: cli_views.DetailRef
+) -> cli_views.LogDetailView needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = SqlBuilder.new()
+    push_log_detail_select(mut qb)
+    qb.push("id = ")
+    qb.bind_uuid_str(log_ref.uuid())
+    qb.push(" limit 1")
+    let rows = load_cli_log_detail_rows_qb(conn, qb)?
+    if rows.is_empty() {
+        fail Error.not_found("log ${log_ref.uuid()} was not found")
+    }
+    rows[0u64].clone()
+}
+
+priv fn live_cli_stats(
+    conn: session.LeasedReadHandle
+    db_size_bytes: u64
+) -> cli_views.StatsView needs { duckdb_sys.DuckDb } fails { Error } {
+    let sp_rs = conn.query(
+        "select count(distinct trace_id)::ubigint, count(*)::ubigint, (select count(distinct service_name)::ubigint from spans where service_name <> ''), count(*) filter (where status_code = 2)::ubigint, max(start_time)::ubigint from spans"
+    ) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.ResultSet.destroy(move sp_rs)
+
+    let lg_rs = conn.query(
+        "select count(*)::ubigint, count(*) filter (where severity_number >= 17)::ubigint, max(coalesce(nullif(timestamp, 0), observed_timestamp))::ubigint from logs"
+    ) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.ResultSet.destroy(move lg_rs)
+
+    let mt_rs = conn.query(
+        "select (select count(distinct id)::ubigint from metric_records), count(*)::ubigint, max(timestamp)::ubigint from metric_points"
+    ) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.ResultSet.destroy(move mt_rs)
+
+    let ev_rs = conn.query(
+        "with exp_res as (select experiment_id, count(*)::ubigint as rc, count(*) filter (where (error_message is not null and trim(error_message) <> '') or lower(coalesce(status, '')) in ('error', 'errored', 'crashed', 'timeout'))::ubigint as ec, min(start_time) as min_st from eval_results group by experiment_id) select count(e.id)::ubigint, (select count(*)::ubigint from eval_cases), coalesce(sum(er.rc), 0)::ubigint, coalesce(sum(er.ec), 0)::ubigint, max(coalesce(e.start_time, er.min_st, e.observed_timestamp))::ubigint from eval_experiments e left join exp_res er on er.experiment_id = e.id"
+    ) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.ResultSet.destroy(move ev_rs)
+
+    let rej_rs = conn.query(
+        "select signal, kind, coalesce(occurrences, 0)::ubigint, first_seen::ubigint, last_seen::ubigint, array_to_string(list_transform(samples, lambda s: coalesce(s.\"traceID\", '') || ':' || coalesce(s.\"spanID\", '')), '|') from ingest_rejections order by last_seen desc"
+    ) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.ResultSet.destroy(move rej_rs)
+
+    let rejections: Vec<cli_views.StatsRejectionRow> = Vec.with_capacity<cli_views.StatsRejectionRow>(rej_rs.row_count())
+    for r in 0u64..rej_rs.row_count() {
+        let sample_str = rs_str_or_empty(rej_rs, 5u64, r)
+        let samples: Vec<cli_views.StatsRejectionSample> = []
+        if !sample_str.is_empty() {
+            let b: [u8] = sample_str
+            let start: u64 = 0u64
+            for pos in 0u64..=b.len {
+                if pos == b.len || b[pos] == '|' {
+                    if pos > start {
+                        let colon: Option<u64> = .None
+                        for j in start..pos {
+                            if b[j] == ':' { colon = .Some(j); break }
+                        }
+                        if colon is .Some(c) {
+                            let tb = std.bytes.Bytes.new()
+                            tb.push_bytes(b[start..c])
+                            let sb = std.bytes.Bytes.new()
+                            sb.push_bytes(b[(c + 1u64)..pos])
+                            samples.push(cli_views.StatsRejectionSample {
+                                trace_id: tb.into_str_lossy()
+                                span_id: sb.into_str_lossy()
+                            })
+                        }
+                    }
+                    start = pos + 1u64
+                }
+            }
+        }
+        rejections.push(cli_views.StatsRejectionRow {
+            signal: rs_str_or_empty(rej_rs, 0u64, r)
+            kind: rs_str_or_empty(rej_rs, 1u64, r)
+            occurrences: rej_rs.get_u64(2u64, r)
+            first_seen_ns: rs_opt_u64(rej_rs, 3u64, r)
+            last_seen_ns: rs_opt_u64(rej_rs, 4u64, r)
+            samples: move samples
+        })
+    }
+
+    cli_views.StatsView {
+        size_bytes: db_size_bytes
+        max_size_bytes: 0u64
+        trace_count: if sp_rs.row_count() == 0u64 { 0u64 } else { sp_rs.get_u64(0u64, 0u64) }
+        span_count: if sp_rs.row_count() == 0u64 { 0u64 } else { sp_rs.get_u64(1u64, 0u64) }
+        service_count: if sp_rs.row_count() == 0u64 { 0u64 } else { sp_rs.get_u64(2u64, 0u64) }
+        trace_error_count: if sp_rs.row_count() == 0u64 { 0u64 } else { sp_rs.get_u64(3u64, 0u64) }
+        trace_last_received_ns: if sp_rs.row_count() == 0u64 { .None } else { rs_opt_u64(sp_rs, 4u64, 0u64) }
+        log_count: if lg_rs.row_count() == 0u64 { 0u64 } else { lg_rs.get_u64(0u64, 0u64) }
+        log_error_count: if lg_rs.row_count() == 0u64 { 0u64 } else { lg_rs.get_u64(1u64, 0u64) }
+        log_last_received_ns: if lg_rs.row_count() == 0u64 { .None } else { rs_opt_u64(lg_rs, 2u64, 0u64) }
+        metric_count: if mt_rs.row_count() == 0u64 { 0u64 } else { mt_rs.get_u64(0u64, 0u64) }
+        datapoint_count: if mt_rs.row_count() == 0u64 { 0u64 } else { mt_rs.get_u64(1u64, 0u64) }
+        metric_last_received_ns: if mt_rs.row_count() == 0u64 { .None } else { rs_opt_u64(mt_rs, 2u64, 0u64) }
+        eval_run_count: if ev_rs.row_count() == 0u64 { 0u64 } else { ev_rs.get_u64(0u64, 0u64) }
+        eval_case_count: if ev_rs.row_count() == 0u64 { 0u64 } else { ev_rs.get_u64(1u64, 0u64) }
+        eval_result_count: if ev_rs.row_count() == 0u64 { 0u64 } else { ev_rs.get_u64(2u64, 0u64) }
+        eval_error_count: if ev_rs.row_count() == 0u64 { 0u64 } else { ev_rs.get_u64(3u64, 0u64) }
+        eval_last_received_ns: if ev_rs.row_count() == 0u64 { .None } else { rs_opt_u64(ev_rs, 4u64, 0u64) }
+        rejections: move rejections
+    }
+}

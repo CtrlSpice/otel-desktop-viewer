@@ -1,0 +1,198 @@
+namespace mcp_server
+
+// Regression tests for non-evicting invalid `initialize` POSTs, configurable
+// `max_mcp_body_bytes` enforcement, and exact stdio outbound `resp_bytes` telemetry.
+
+test "rejected initialize POSTs against a full session table evict zero live sessions" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let init_mcp = McpState.new(ServerConfig { max_sessions: 2u64 })?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    let state = std.sync.Shared.new_mutex(move init_mcp)
+    let state_ref = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move state_ref)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    let res: Option<()> = provide {
+        query.Engine.Fixture(f_ref)
+        std.sys.Clock.Fixed
+        std.sys.Random.Live
+        self_telemetry.SelfTelemetry.Disabled
+        ResourceStore.Unavailable
+        McpEndpointLive(state_ref)
+    } {
+        try {
+            let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+            let s1 = receiver_otlp_http.McpEndpoint.handle(
+                make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\n", init_body)?
+            ).header("Mcp-Session-Id").get()?
+            let s2 = receiver_otlp_http.McpEndpoint.handle(
+                make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\n", init_body)?
+            ).header("Mcp-Session-Id").get()?
+            assert std.sync.Shared.with_mutex(state) { mut st => st.session_count() } == 2u64
+
+            // Send max_sessions (2) 415 and max_sessions (2) 400 malformed `initialize` POSTs.
+            for _ in 0u64..2u64 {
+                let bad_ct = make_test_http_request("POST", "/mcp", "Content-Type: text/plain\r\n", init_body)?
+                assert receiver_otlp_http.McpEndpoint.handle(bad_ct).status == 415u16
+                let bad_id = make_test_http_request(
+                    "POST"
+                    "/mcp"
+                    "Content-Type: application/json\r\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":{\"bad\":1},\"method\":\"initialize\",\"params\":{}}"
+                )?
+                assert receiver_otlp_http.McpEndpoint.handle(bad_id).status == 400u16
+            }
+
+            // Both original live sessions must remain intact and answer 200 on ping!
+            assert std.sync.Shared.with_mutex(state) { mut st => st.session_count() } == 2u64
+            let ping1 = make_test_http_request(
+                "POST", "/mcp", "Content-Type: application/json\r\nMcp-Session-Id: ${s1}\r\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(ping1).status == 200u16
+            let ping2 = make_test_http_request(
+                "POST", "/mcp", "Content-Type: application/json\r\nMcp-Session-Id: ${s2}\r\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(ping2).status == 200u16
+        }
+    }
+    assert res.is_some()
+}
+
+test "McpEndpointLive enforces configured ServerConfig.max_mcp_body_bytes" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let init_mcp = McpState.new(ServerConfig { max_mcp_body_bytes: 256u64 })?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    let state = std.sync.Shared.new_mutex(move init_mcp)
+    let state_ref = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move state_ref)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    let res: Option<()> = provide {
+        query.Engine.Fixture(f_ref)
+        std.sys.Clock.Fixed
+        std.sys.Random.Live
+        self_telemetry.SelfTelemetry.Disabled
+        ResourceStore.Unavailable
+        McpEndpointLive(state_ref)
+    } {
+        try {
+            let small_ok = make_test_http_request(
+                "POST", "/mcp", "Content-Type: application/json\r\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(small_ok).status == 200u16
+
+            let pad = std.bytes.Bytes.new()
+            for _ in 0u64..280u64 { pad.push_byte('x') }
+            let big_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"pad\":\"${pad.into_str_lossy()}\"}}"
+            let big_req = make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\n", big_body)?
+            assert receiver_otlp_http.McpEndpoint.handle(big_req).status == 413u16
+        }
+    }
+    assert res.is_some()
+}
+
+test "serve_stdio records exact outbound payload byte length in SelfTelemetry RpcResponseBytes" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000i64))
+        let mem = self_telemetry.MemoryHandle.new(.Enabled)
+        let mem_ref = mem.share()
+        defer self_telemetry.MemoryHandle.release(move mem)
+        defer self_telemetry.MemoryHandle.release(move mem_ref)
+
+        let captured_out = provide {
+            std.sys.Stdio.Capture
+            query.Engine.Fixture(f_ref)
+            self_telemetry.SelfTelemetry.Memory(mem_ref)
+            ResourceStore.Unavailable
+        } {
+            std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            serve_stdio(ServerConfig {})?
+            std.sys.Stdio.CaptureControl.stdout_text()?
+        }
+        let expected_bytes = captured_out.trim().len().to_f64()
+        assert expected_bytes > 10.0
+
+        let snap = mem.snapshot()
+        let saw_bytes = false
+        for i in 0u64..snap.histograms.len() {
+            let h = snap.histograms[i]
+            if h.instrument == .RpcResponseBytes
+                && h.attr == (self_telemetry.SeriesAttr.Method { name: "ping" })
+            {
+                assert h.count == 1u64
+                assert h.sum == expected_bytes
+                saw_bytes = true
+            }
+        }
+        assert saw_bytes
+    }
+}
+
+test "has_active_http_session stays synchronized with HTTP_SESSION_TTL_NS and DELETE 404 prunes st.sessions" {
+    let seq = session.EpochSequence.new("default.duckdb")
+    let (data, _tid, _rsid, _log_id, _eval_id) = build_rich_fixture(seq)?
+    let init_mcp = McpState.new(ServerConfig { max_sessions: 4u64 })?
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    let state = std.sync.Shared.new_mutex(move init_mcp)
+    let state_ref = std.sync.Shared.share(state)
+    defer std.sync.Shared.release_mutex(move state_ref)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(1_000i64))
+        let t0 = std.sys.Clock.now()
+
+        let res: Option<()> = provide {
+            query.Engine.Fixture(f_ref)
+            self_telemetry.SelfTelemetry.Disabled
+            ResourceStore.Unavailable
+            McpEndpointLive(state_ref)
+        } {
+            try {
+                let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+                let s1 = receiver_otlp_http.McpEndpoint.handle(
+                    make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\n", init_body)?
+                ).header("Mcp-Session-Id").get()?
+                let s2 = receiver_otlp_http.McpEndpoint.handle(
+                    make_test_http_request("POST", "/mcp", "Content-Type: application/json\r\n", init_body)?
+                ).header("Mcp-Session-Id").get()?
+
+                // Mid-TTL probe on s1 must NOT extend s1's TTL beyond t0 + HTTP_SESSION_TTL_NS.
+                assert has_active_http_session(state_ref, s1, t0 + HTTP_SESSION_TTL_NS / 2u64)
+                assert has_active_http_session(state_ref, s1, t0 + HTTP_SESSION_TTL_NS - 1u64)
+                assert !has_active_http_session(state_ref, s1, t0 + HTTP_SESSION_TTL_NS)
+                assert std.sync.Shared.with_mutex(state) { mut st => st.session_count() } == 1u64
+
+                // Advance clock past TTL so inner server expires s2; DELETE /mcp returns 404 AND prunes st.sessions!
+                std.sys.Clock.Test.advance(std.time.seconds(1_800i64))
+                let del_expired = make_test_http_request("DELETE", "/mcp", "Mcp-Session-Id: ${s2}\r\n", "")?
+                assert receiver_otlp_http.McpEndpoint.handle(del_expired).status == 404u16
+                assert std.sync.Shared.with_mutex(state) { mut st => st.session_count() } == 0u64
+            }
+        }
+        assert res.is_some()
+    }
+}

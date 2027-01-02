@@ -57,6 +57,9 @@ pub fn is_canonical_rpc_metric_method(method: view str) -> bool {
         || method == "ping"
         || method == "tools/list"
         || method == "tools/call"
+        || method == "resources/list"
+        || method == "resources/read"
+        || method == "otel_viewer/cli"
         || method == "cli.status"
         || method == "cli.query"
         || method == "cli.traces"
@@ -121,15 +124,19 @@ pub fn TelemetryMode.label(mode: TelemetryMode) -> view str {
 @derive(Copy, Eq, Hash, Show)
 pub enum IngestSignal {
     Traces
-    Metrics
     Logs
+    Metrics
+    Profiles
+    Evals
 }
 
 pub fn IngestSignal.as_str(signal: IngestSignal) -> view str {
     match signal {
         .Traces => "traces"
-        .Metrics => "metrics"
         .Logs => "logs"
+        .Metrics => "metrics"
+        .Profiles => "profiles"
+        .Evals => "evals"
     }
 }
 

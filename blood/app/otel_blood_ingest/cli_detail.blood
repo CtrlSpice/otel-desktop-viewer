@@ -1,0 +1,456 @@
+namespace otel_blood_ingest
+
+// Thin CLI flag parsing, `query.Engine` dispatchers, and `trace`/`span`/`log`/`stats`/`skills`/`services`/`attributes` handlers.
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") {
+        return (arg.clone(), .None)
+    }
+    let b: [u8] = arg
+    for i in 2u64..b.len {
+        if b[i] == '=' {
+            let kb = std.bytes.Bytes.new()
+            kb.push_bytes(b[0u64..i])
+            let vb = std.bytes.Bytes.new()
+            vb.push_bytes(b[(i + 1u64)..b.len])
+            return (kb.into_str_lossy(), .Some(vb.into_str_lossy()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn take_flag_str(args: [str], mut i: u64, flag: str, inline_val: Option<str>) -> str fails { CliError } {
+    match inline_val {
+        .Some(v) => v.clone()
+        .None => next_flag_value(args, mut i, flag)?
+    }
+}
+
+priv fn take_flag_bool(inline_val: Option<str>, flag: str) -> bool fails { CliError } {
+    match inline_val {
+        .None => true
+        .Some(v) => {
+            if v == "true" || v == "1" || v == "TRUE" || v == "True" { true }
+            else if v == "false" || v == "0" || v == "FALSE" || v == "False" { false }
+            else { fail cli_err("invalid boolean for ${flag}: ${v}") }
+        }
+    }
+}
+
+priv fn parse_cli_limit(raw: str) -> u64 fails { CliError } {
+    let lim = parse_u64_strict(raw, "--limit")?
+    if lim == 0u64 || lim > cli_views.MAX_CLI_LIMIT {
+        fail cli_err("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
+    lim
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 { 0u64 } else { ts.ns.to_u64() }
+}
+
+priv struct CommonTargetFlags {
+    db_path: str = ""
+    sessions_dir: str = ""
+    ddl_dir: Option<str> = .None
+    endpoint_opt: Option<cli_views.ViewerEndpoint> = .None
+    format: cli_views.OutputFormat = .Human
+    help: bool = false
+}
+
+priv fn parse_format_help_flag(
+    mut common: CommonTargetFlags
+    args: [str]
+    mut i: u64
+    key: str
+    inline_val: Option<str>
+) -> bool fails { CliError } {
+    if key == "--json" {
+        let flag = take_flag_bool(inline_val, "--json")?
+        common.format = if flag { .Json } else { .Human }
+        return true
+    }
+    if key == "--format" {
+        let v = take_flag_str(args, mut i, "--format", inline_val)?
+        if v == "json" { common.format = .Json }
+        else if v == "human" || v == "table" { common.format = .Human }
+        else { fail cli_err("invalid --format '${v}' (expected json or human)") }
+        return true
+    }
+    if key == "--help" || key == "-h" {
+        common.help = true
+        return true
+    }
+    false
+}
+
+priv fn parse_window_flag(
+    mut win: cli_views.WindowInput
+    args: [str]
+    mut i: u64
+    key: str
+    inline_val: Option<str>
+) -> bool fails { CliError } {
+    if key == "--since" { win.since_raw = .Some(take_flag_str(args, mut i, "--since", inline_val)?); return true }
+    if key == "--anchor" { win.anchor_raw = .Some(take_flag_str(args, mut i, "--anchor", inline_val)?); return true }
+    if key == "--start" { win.start_raw = .Some(take_flag_str(args, mut i, "--start", inline_val)?); return true }
+    if key == "--end" { win.end_raw = .Some(take_flag_str(args, mut i, "--end", inline_val)?); return true }
+    if key == "--all-time" { win.all_time = take_flag_bool(inline_val, "--all-time")?; return true }
+    false
+}
+
+priv fn extract_target_flags(args: [str]) -> (CommonTargetFlags, Vec<str>) fails { CliError } {
+    let common = CommonTargetFlags {}
+    let rest: Vec<str> = Vec.with_capacity<str>(args.len)
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        let (k, iv) = split_flag_eq(a)
+        if k == "--db" {
+            common.db_path = take_flag_str(args, mut i, "--db", iv)?
+        } else if k == "--sessions-dir" {
+            common.sessions_dir = take_flag_str(args, mut i, "--sessions-dir", iv)?
+        } else if k == "--ddl-dir" {
+            common.ddl_dir = .Some(take_flag_str(args, mut i, "--ddl-dir", iv)?)
+        } else if k == "--endpoint" {
+            let raw = take_flag_str(args, mut i, "--endpoint", iv)?
+            let ep = cli_views.ViewerEndpoint.parse(raw) catch { e => fail cli_err(e.message) }
+            common.endpoint_opt = .Some(move ep)
+        } else {
+            if k == "--help" || k == "-h" { common.help = true }
+            rest.push(a.clone())
+        }
+        i += 1u64
+    }
+    (move common, move rest)
+}
+
+priv fn resolve_cli_window(
+    win: cli_views.WindowInput
+    signal: query.CliLatestSignal
+) -> cli_views.TimeWindow needs { query.Engine, std.sys.Clock } fails { CliError } {
+    let needs_latest = cli_views.window_needs_latest_anchor(win) catch { e => fail cli_err(e.message) }
+    let latest_opt: Option<u64> = if needs_latest {
+        query.Engine.cli_latest_timestamp(signal) catch { e => fail cli_err(e.message) }
+    } else {
+        .None
+    }
+    cli_views.resolve_time_window(win, wall_now_ns(), latest_opt) catch { e => fail cli_err(e.message) }
+}
+
+priv fn run_trace_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine } {
+    let common = CommonTargetFlags {}
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if k.starts_with("-") { fail cli_err("unknown flag for trace: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help { return (0u8, "Usage: otel-blood-ingest trace <trace-id> (--db <path> | --endpoint <url>) [--json]", "") }
+    if pos.len() != 1u64 { return (1u8, "", "error: trace requires exactly 1 argument: <trace-id>") }
+    let tid = cli_views.NormalizedTraceId.parse(pos[0u64]) catch { e => return (1u8, "", "error: ${e.message}") }
+    let view = query.Engine.cli_trace_overview(tid) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format {
+        .Json => cli_views.format_trace_overview_json(view)
+        .Human => cli_views.format_trace_overview_human(view)
+    }
+    (0u8, move out, "")
+}
+
+priv fn run_span_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine } {
+    let common = CommonTargetFlags {}
+    let limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if k == "--limit" { limit = parse_cli_limit(take_flag_str(args, mut i, "--limit", iv)?)? }
+            else if k.starts_with("-") { fail cli_err("unknown flag for span: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help { return (0u8, "Usage: otel-blood-ingest span (<span-id> | <trace-id> <span-id>) (--db <path> | --endpoint <url>) [--limit <n>] [--json]", "") }
+    if pos.len() != 1u64 && pos.len() != 2u64 { return (1u8, "", "error: span requires 1 or 2 arguments: <span-id> or <trace-id> <span-id>") }
+    let tid_opt: Option<cli_views.NormalizedTraceId> = if pos.len() == 2u64 {
+        .Some(cli_views.NormalizedTraceId.parse(pos[0u64]) catch { e => return (1u8, "", "error: ${e.message}") })
+    } else {
+        .None
+    }
+    let sid = cli_views.NormalizedSpanId.parse(if pos.len() == 2u64 { pos[1u64] } else { pos[0u64] }) catch { e => return (1u8, "", "error: ${e.message}") }
+    let view = query.Engine.cli_span_command(tid_opt, sid, limit) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format {
+        .Json => cli_views.format_span_command_json(view)
+        .Human => cli_views.format_span_command_human(view)
+    }
+    (0u8, move out, "")
+}
+
+priv fn run_log_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine } {
+    let common = CommonTargetFlags {}
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if k.starts_with("-") { fail cli_err("unknown flag for log: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help { return (0u8, "Usage: otel-blood-ingest log <log-ref> (--db <path> | --endpoint <url>) [--json]", "") }
+    if pos.len() != 1u64 { return (1u8, "", "error: log requires exactly 1 argument: <log-ref>") }
+    let lref = cli_views.DetailRef.parse(pos[0u64], "log") catch { e => return (1u8, "", "error: ${e.message}") }
+    let view = query.Engine.cli_log_detail(lref) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format {
+        .Json => cli_views.format_log_detail_json(view)
+        .Human => cli_views.format_log_detail_human(view)
+    }
+    (0u8, move out, "")
+}
+
+priv fn run_stats_on_engine(args: [str], db_size_bytes: u64) -> (u8, str, str) needs { query.Engine } {
+    let common = CommonTargetFlags {}
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else { fail cli_err("unknown argument for stats: ${args[i]}") }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help { return (0u8, "Usage: otel-blood-ingest stats (--db <path> | --endpoint <url>) [--json]", "") }
+    let view = query.Engine.cli_stats(db_size_bytes) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format {
+        .Json => cli_views.format_stats_json(view)
+        .Human => cli_views.format_stats_human(view)
+    }
+    (0u8, move out, "")
+}
+
+priv fn run_skills_cmd(args: [str]) -> (u8, str, str) {
+    for i in 0u64..args.len {
+        let a = args[i]
+        if a == "--help" || a == "-h" { return (0u8, "Usage: otel-blood-ingest skills", "") }
+        return (1u8, "", "error: skills accepts no arguments (got '${a}')")
+    }
+    (0u8, cli_views.render_cli_skill(), "")
+}
+
+priv fn run_services_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine, std.sys.Clock } {
+    let common = CommonTargetFlags {}
+    let win = cli_views.WindowInput {}
+    let limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+    let offset: u64 = 0u64
+    let has_offset = false
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if parse_window_flag(mut win, args, mut i, k, iv)? {}
+            else if k == "--limit" { limit = parse_cli_limit(take_flag_str(args, mut i, "--limit", iv)?)? }
+            else if k == "--offset" { offset = parse_u64_strict(take_flag_str(args, mut i, "--offset", iv)?, "--offset")?; has_offset = true }
+            else if k.starts_with("-") { fail cli_err("unknown flag for services: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        return (0u8, "Usage:\n  otel-blood-ingest services (--db <path> | --endpoint <url>) [--limit <n>] [--since <dur>] [--anchor <spec>] [--start <ts>] [--end <ts>] [--all-time] [--json]\n  otel-blood-ingest services connections <service-identity> (--db <path> | --endpoint <url>) [--limit <n>] [--offset <n>] [--since <dur>] [--anchor <spec>] [--start <ts>] [--end <ts>] [--all-time] [--json]", "")
+    }
+    if pos.is_empty() || pos[0u64] != "connections" {
+        if !pos.is_empty() { return (1u8, "", "error: unexpected argument '${pos[0u64]}' for services (did you mean 'services connections <service-identity>'?)") }
+        if has_offset { return (1u8, "", "error: --offset is only supported on 'services connections'") }
+        let resolved_win = resolve_cli_window(win, .All) catch { e => return (1u8, "", "error: ${e.message}") }
+        let view = query.Engine.cli_services(query.CliServicesRequest { window: resolved_win, limit: limit }) catch { e => return (1u8, "", "error: ${e.message}") }
+        let out = match common.format { .Json => cli_views.format_services_json(view), .Human => cli_views.format_services_human(view) }
+        return (0u8, move out, "")
+    }
+    if pos.len() != 2u64 { return (1u8, "", "error: services connections requires exactly 1 argument: <service-identity>") }
+    if limit > cli_views.MAX_SERVICE_CONNECTIONS_LIMIT { return (1u8, "", "error: --limit must be between 1 and ${cli_views.MAX_SERVICE_CONNECTIONS_LIMIT}") }
+    if offset > cli_views.MAX_SERVICE_CONNECTIONS_OFFSET { return (1u8, "", "error: --offset must be between 0 and ${cli_views.MAX_SERVICE_CONNECTIONS_OFFSET}") }
+    let svc_ref = cli_views.ServiceIdentityRef.parse(pos[1u64]) catch { e => return (1u8, "", "error: ${e.message}") }
+    let all_time = win.all_time
+    let resolved_win = resolve_cli_window(win, .Traces) catch { e => return (1u8, "", "error: ${e.message}") }
+    let view = query.Engine.cli_service_connections(query.CliServiceConnectionsRequest {
+        service_ref: move svc_ref, window: resolved_win, limit: limit, offset: offset, all_time: all_time
+    }) catch { e => return (1u8, "", "error: ${e.message}") }
+    let out = match common.format { .Json => cli_views.format_service_connections_json(view), .Human => cli_views.format_service_connections_human(view) }
+    (0u8, move out, "")
+}
+
+priv fn run_attributes_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine, std.sys.Clock } {
+    let common = CommonTargetFlags {}
+    let win = cli_views.WindowInput {}
+    let sig_raw: Option<str> = .None
+    let owner_raw: Option<str> = .None
+    let service_opt: Option<str> = .None
+    let limit: u64 = cli_views.DEFAULT_TELEMETRY_LIMIT
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let pr: Result<(), CliError> = try {
+        while i < args.len {
+            let (k, iv) = split_flag_eq(args[i])
+            if parse_format_help_flag(mut common, args, mut i, k, iv)? {}
+            else if parse_window_flag(mut win, args, mut i, k, iv)? {}
+            else if k == "--signal" { sig_raw = .Some(take_flag_str(args, mut i, "--signal", iv)?) }
+            else if k == "--owner-type" { owner_raw = .Some(take_flag_str(args, mut i, "--owner-type", iv)?) }
+            else if k == "--service" { service_opt = .Some(take_flag_str(args, mut i, "--service", iv)?) }
+            else if k == "--limit" { limit = parse_cli_limit(take_flag_str(args, mut i, "--limit", iv)?)? }
+            else if k.starts_with("-") { fail cli_err("unknown flag for attributes: ${k}") }
+            else { pos.push(args[i].clone()) }
+            i += 1u64
+        }
+    }
+    if pr is .Err(e) { return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        return (0u8, "Usage:\n  otel-blood-ingest attributes keys (--db <path> | --endpoint <url>) [--signal <traces|logs|metrics>] [--owner-type <type>] [--service <name>] [--limit <n>] [--since <dur>] [--anchor <spec>] [--start <ts>] [--end <ts>] [--all-time] [--json]\n  otel-blood-ingest attributes values <key> (--db <path> | --endpoint <url>) [--signal <traces|logs|metrics>] [--owner-type <type>] [--service <name>] [--limit <n>] [--since <dur>] [--anchor <spec>] [--start <ts>] [--end <ts>] [--all-time] [--json]", "")
+    }
+    if pos.is_empty() { return (1u8, "", "error: attributes requires a subcommand: 'keys' or 'values <key>'") }
+    let sig_opt: Option<cli_views.SignalKind> = match sig_raw {
+        .Some(raw) => .Some(cli_views.parse_attr_signal(raw) catch { e => return (1u8, "", "error: ${e.message}") })
+        .None => .None
+    }
+    let owner_opt: Option<cli_views.AttrOwnerKind> = match owner_raw {
+        .Some(raw) => .Some(cli_views.parse_attr_owner(raw) catch { e => return (1u8, "", "error: ${e.message}") })
+        .None => .None
+    }
+    cli_views.validate_signal_owner_combo(sig_opt, owner_opt) catch { e => return (1u8, "", "error: ${e.message}") }
+    let latest_sig: query.CliLatestSignal = match sig_opt {
+        .Some(.Traces) => .Traces
+        .Some(.Logs) => .Logs
+        .Some(.Metrics) => .Metrics
+        .None => .All
+    }
+    let resolved_win = resolve_cli_window(win, latest_sig) catch { e => return (1u8, "", "error: ${e.message}") }
+    if pos[0u64] == "keys" {
+        if pos.len() != 1u64 { return (1u8, "", "error: attributes keys takes no positional arguments") }
+        let view = query.Engine.cli_attr_keys(query.CliAttrKeysRequest {
+            signal: sig_opt, owner_type: owner_opt, service: move service_opt, window: resolved_win, limit: limit
+        }) catch { e => return (1u8, "", "error: ${e.message}") }
+        let out = match common.format { .Json => cli_views.format_attr_keys_json(view), .Human => cli_views.format_attr_keys_human(view) }
+        return (0u8, move out, "")
+    }
+    if pos[0u64] == "values" {
+        if pos.len() != 2u64 { return (1u8, "", "error: attributes values requires exactly 1 argument: <key>") }
+        let view = query.Engine.cli_attr_values(query.CliAttrValuesRequest {
+            key: pos[1u64].clone(), signal: sig_opt, owner_type: owner_opt, service: move service_opt, window: resolved_win, limit: limit
+        }) catch { e => return (1u8, "", "error: ${e.message}") }
+        let out = match common.format { .Json => cli_views.format_attr_values_json(view), .Human => cli_views.format_attr_values_human(view) }
+        return (0u8, move out, "")
+    }
+    (1u8, "", "error: unknown attributes subcommand '${pos[0u64]}' (expected 'keys' or 'values')")
+}
+
+priv fn is_detail_cli_subcommand(s: str) -> bool {
+    s == "trace" || s == "span" || s == "log" || s == "metric" || s == "eval"
+        || s == "attributes" || s == "services" || s == "stats" || s == "export" || s == "skills"
+}
+
+priv fn is_allowed_remote_cli_subcommand(s: str) -> bool {
+    s == "trace" || s == "span" || s == "log" || s == "metric" || s == "eval"
+        || s == "evals" || s == "attributes" || s == "services" || s == "stats" || s == "export"
+}
+
+priv fn args_have_forbidden_remote_flags(args: [str]) -> Option<str> {
+    for i in 0u64..args.len {
+        let (k, _) = split_flag_eq(args[i])
+        if k == "--db" || k == "--sessions-dir" || k == "--ddl-dir" || k == "--endpoint"
+            || k == "--delete" || k == "--all" || k == "--self-telemetry-endpoint"
+        {
+            return .Some(move k)
+        }
+    }
+    .None
+}
+
+priv fn evals_flag_takes_value(flag: str) -> bool {
+    flag == "--db" || flag == "--sessions-dir" || flag == "--ddl-dir" || flag == "--endpoint"
+        || flag == "--self-telemetry-endpoint" || flag == "--limit" || flag == "--offset"
+        || flag == "--since" || flag == "--anchor" || flag == "--start" || flag == "--end"
+        || flag == "--dataset" || flag == "--query" || flag == "--case" || flag == "--model"
+        || flag == "--sort" || flag == "--format" || flag == "--min-runs"
+}
+
+priv fn find_evals_subaction(args: [str]) -> Option<(str, u64)> {
+    let i: u64 = 0u64
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--" { return .None }
+        if arg.starts_with("-") {
+            let (k, iv) = split_flag_eq(arg)
+            if iv.is_none() && evals_flag_takes_value(k) { i += 2u64 } else { i += 1u64 }
+            continue
+        }
+        if arg == "overview" || arg == "errors" { return .Some((arg.clone(), i)) }
+        return .None
+    }
+    .None
+}
+
+priv fn is_evals_subaction(args: [str]) -> bool { find_evals_subaction(args).is_some() }
+
+priv fn run_detail_subcommand_on_engine(
+    subcmd: str
+    args: [str]
+    db_size_bytes: u64
+) -> (u8, str, str) needs { query.Engine, std.sys.Clock } {
+    if subcmd == "trace" { return run_trace_on_engine(args) }
+    if subcmd == "span" { return run_span_on_engine(args) }
+    if subcmd == "log" { return run_log_on_engine(args) }
+    if subcmd == "stats" { return run_stats_on_engine(args, db_size_bytes) }
+    if subcmd == "services" { return run_services_on_engine(args) }
+    if subcmd == "attributes" { return run_attributes_on_engine(args) }
+    if subcmd == "export" { return run_export_on_engine(args) }
+    if subcmd == "metric" { return run_metric_on_engine(args) }
+    if subcmd == "eval" { return run_eval_on_engine(args) }
+    if subcmd == "evals" {
+        if find_evals_subaction(args) is .Some((action, idx)) {
+            let rest: Vec<str> = []
+            for i in 0u64..args.len { if i != idx { rest.push(args[i].clone()) } }
+            if action == "overview" { return run_evals_overview_on_engine(rest.view_of()) }
+            if action == "errors" { return run_evals_errors_on_engine(rest.view_of()) }
+        }
+    }
+    (1u8, "", "error: unknown detail subcommand '${subcmd}'")
+}
+
+priv fn run_detail_subcommand(
+    subcmd: str
+    args: [str]
+) -> (u8, str, str) needs {
+    duckdb_sys.DuckDb, metrics_math.TimeZone, safe_fs.SafeFs, std.sys.Clock, std.sys.Dns, std.sys.Env,
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} {
+    if subcmd == "skills" { return run_skills_cmd(args) }
+    if subcmd == "eval" && args_contain_delete_flag(args) {
+        return run_eval_delete_local(args)
+    }
+    let (common, stripped) = extract_target_flags(args) catch { e => return (1u8, "", "error: ${e.message}") }
+    if common.help {
+        let seq = session.EpochSequence.new("help")
+        let fx = std.sync.Shared.new_mutex(query.FixtureData.empty(seq.epoch(), seq.commit_gen()))
+        defer std.sync.Shared.release_mutex(move fx)
+        return provide { query.Engine.Fixture(fx) } {
+            run_detail_subcommand_on_engine(subcmd, stripped.view_of(), 0u64)
+        }
+    }
+    run_detail_with_backend(common, subcmd, stripped.view_of())
+}

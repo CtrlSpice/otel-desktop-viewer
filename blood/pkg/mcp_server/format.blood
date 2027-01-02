@@ -1,6 +1,6 @@
 namespace mcp_server
 
-pub const PROTOCOL_VERSION: str = "2025-03-26"
+pub const PROTOCOL_VERSION: str = "2025-11-25"
 pub const SERVER_NAME: str = "otel-desktop-viewer"
 pub const SERVER_VERSION: str = "0.1.0-blood"
 pub const MAX_RESPONSE_BYTES: u64 = 65_536u64
@@ -11,42 +11,38 @@ priv const MAX_SAFE_JS_UINT: u64 = 9_007_199_254_740_991u64
 
 // ============================================================================
 // Outer-Edge JSON Writer (strict RFC 8259 UTF-8 escaping, exact 64/128-bit ints)
+// Free helpers keep sibling format files decoupled from file-scoped private methods.
 // ============================================================================
 
 priv struct JsonWriter {
     buf: std.bytes.Bytes
 }
 
-priv fn JsonWriter.new() -> JsonWriter {
+priv fn jw_new() -> JsonWriter {
     JsonWriter { buf: std.bytes.Bytes.new() }
 }
 
-priv fn JsonWriter.raw(mut w: JsonWriter, s: str) {
+priv fn jw_raw(mut w: JsonWriter, s: str) {
     w.buf.push_str(s)
 }
 
-priv fn JsonWriter.byte(mut w: JsonWriter, b: u8) {
+priv fn jw_byte(mut w: JsonWriter, b: u8) {
     w.buf.push_byte(b)
 }
 
-priv fn JsonWriter.str_val(mut w: JsonWriter, s: str) {
+priv fn jw_str(mut w: JsonWriter, s: str) {
     std.json.push_str(mut w.buf, s)
 }
 
-priv fn JsonWriter.key(mut w: JsonWriter, k: str) {
-    std.json.push_str(mut w.buf, k)
-    w.buf.push_byte(':')
-}
-
-priv fn JsonWriter.u64_val(mut w: JsonWriter, v: u64) {
+priv fn jw_u64(mut w: JsonWriter, v: u64) {
     w.buf.push_u64(v)
 }
 
-priv fn JsonWriter.i64_val(mut w: JsonWriter, v: i64) {
+priv fn jw_i64(mut w: JsonWriter, v: i64) {
     w.buf.push_i64(v)
 }
 
-priv fn JsonWriter.exact_u64_json(mut w: JsonWriter, v: u64) {
+priv fn jw_exact_u64(mut w: JsonWriter, v: u64) {
     if v <= MAX_SAFE_JS_UINT {
         w.buf.push_u64(v)
     } else {
@@ -56,7 +52,7 @@ priv fn JsonWriter.exact_u64_json(mut w: JsonWriter, v: u64) {
     }
 }
 
-priv fn JsonWriter.exact_i64_json(mut w: JsonWriter, v: i64) {
+priv fn jw_exact_i64(mut w: JsonWriter, v: i64) {
     if v >= MIN_SAFE_JS_INT && v <= MAX_SAFE_JS_INT {
         w.buf.push_i64(v)
     } else {
@@ -66,120 +62,134 @@ priv fn JsonWriter.exact_i64_json(mut w: JsonWriter, v: i64) {
     }
 }
 
-priv fn JsonWriter.bool_val(mut w: JsonWriter, v: bool) {
-    if v { w.buf.push_str("true") } else { w.buf.push_str("false") }
+priv fn jw_bool(mut w: JsonWriter, v: bool) {
+    w.buf.push_str(if v { "true" } else { "false" })
 }
 
-priv fn JsonWriter.f64_val(mut w: JsonWriter, v: f64) {
+priv fn jw_f64(mut w: JsonWriter, v: f64) {
     if std.f64.is_nan(v) {
         w.buf.push_str("\"NaN\"")
     } else if std.f64.is_infinite(v) {
-        if v < 0.0 {
-            w.buf.push_str("\"-Infinity\"")
-        } else {
-            w.buf.push_str("\"Infinity\"")
-        }
+        w.buf.push_str(if v < 0.0 { "\"-Infinity\"" } else { "\"Infinity\"" })
     } else {
         w.buf.push_str("${v}")
     }
 }
 
-priv fn JsonWriter.opt_str(mut w: JsonWriter, v: Option<str>) {
+priv fn jw_opt_str(mut w: JsonWriter, v: Option<str>) {
     match v {
-        .Some(s) => w.str_val(s)
-        .None => w.raw("null")
+        .Some(s) => jw_str(mut w, s)
+        .None => jw_raw(mut w, "null")
     }
 }
 
-priv fn JsonWriter.opt_u64(mut w: JsonWriter, v: Option<u64>) {
+priv fn jw_opt_u64(mut w: JsonWriter, v: Option<u64>) {
     match v {
-        .Some(x) => w.exact_u64_json(x)
-        .None => w.raw("null")
+        .Some(x) => jw_exact_u64(mut w, x)
+        .None => jw_raw(mut w, "null")
     }
 }
 
-priv fn JsonWriter.opt_f64(mut w: JsonWriter, v: Option<f64>) {
+priv fn jw_opt_i64(mut w: JsonWriter, v: Option<i64>) {
     match v {
-        .Some(x) => w.f64_val(x)
-        .None => w.raw("null")
+        .Some(x) => jw_exact_i64(mut w, x)
+        .None => jw_raw(mut w, "null")
     }
 }
 
-priv fn JsonWriter.opt_bool(mut w: JsonWriter, v: Option<bool>) {
+priv fn jw_opt_f64(mut w: JsonWriter, v: Option<f64>) {
     match v {
-        .Some(x) => w.bool_val(x)
-        .None => w.raw("null")
+        .Some(x) => jw_f64(mut w, x)
+        .None => jw_raw(mut w, "null")
+    }
+}
+
+priv fn jw_opt_bool(mut w: JsonWriter, v: Option<bool>) {
+    match v {
+        .Some(x) => jw_bool(mut w, x)
+        .None => jw_raw(mut w, "null")
     }
 }
 
 /// Formats nanosecond timestamps strictly as exact decimal strings at the JSON edge so
 /// IEEE-754 clients never lose nanosecond precision on 64-bit timestamps.
-priv fn JsonWriter.ts_ns_str(mut w: JsonWriter, ts: ids.TimestampNs) {
+priv fn jw_ts_ns(mut w: JsonWriter, ts: ids.TimestampNs) {
     w.buf.push_byte('"')
     w.buf.push_u64(ts.as_u64())
     w.buf.push_byte('"')
 }
 
-priv fn JsonWriter.opt_ts_ns_str(mut w: JsonWriter, ts: Option<ids.TimestampNs>) {
+priv fn jw_opt_ts_ns(mut w: JsonWriter, ts: Option<ids.TimestampNs>) {
     match ts {
-        .Some(t) => w.ts_ns_str(t)
-        .None => w.raw("null")
+        .Some(t) => jw_ts_ns(mut w, t)
+        .None => jw_raw(mut w, "null")
     }
 }
 
-priv fn JsonWriter.epoch_obj(mut w: JsonWriter, ep: session.Epoch, gen: session.CommitGen) {
-    w.raw("{\"id\":")
-    w.u64_val(ep.id())
-    w.raw(",\"dbName\":")
-    w.str_val(ep.db_name())
-    w.raw(",\"commitGen\":")
-    w.u64_val(gen.value())
-    w.byte('}')
+priv fn jw_opt_dur_ns_str(mut w: JsonWriter, d: Option<u64>) {
+    match d {
+        .Some(v) => {
+            w.buf.push_byte('"')
+            w.buf.push_u64(v)
+            w.buf.push_byte('"')
+        }
+        .None => jw_raw(mut w, "null")
+    }
 }
 
-priv fn JsonWriter.variant_edge(mut w: JsonWriter, vb: query.VariantBlob) {
+priv fn jw_epoch_obj(mut w: JsonWriter, ep: session.Epoch, gen: session.CommitGen) {
+    jw_raw(mut w, "{\"id\":")
+    jw_u64(mut w, ep.id())
+    jw_raw(mut w, ",\"dbName\":")
+    jw_str(mut w, ep.db_name())
+    jw_raw(mut w, ",\"commitGen\":")
+    jw_u64(mut w, gen.value())
+    jw_byte(mut w, '}')
+}
+
+priv fn jw_variant_edge(mut w: JsonWriter, vb: query.VariantBlob) {
     if vb.is_empty() {
-        w.raw("null")
+        jw_raw(mut w, "null")
     } else {
-        w.raw(vb.to_json_edge())
+        jw_raw(mut w, vb.to_json_edge())
     }
 }
 
-priv fn JsonWriter.blob_hex(mut w: JsonWriter, bytes: [u8]) {
-    w.raw("\"0x")
+priv fn jw_blob_hex(mut w: JsonWriter, bytes: [u8]) {
+    jw_raw(mut w, "\"0x")
     for i in 0u64..bytes.len {
         w.buf.push_hex(bytes[i].to_u64(), 2u64, .Lower)
     }
-    w.byte('"')
+    jw_byte(mut w, '"')
 }
 
-priv fn JsonWriter.scalar_val(mut w: JsonWriter, v: metrics_math.ScalarValue) {
+priv fn jw_scalar_val(mut w: JsonWriter, v: metrics_math.ScalarValue) {
     match v {
-        .Int(x) => w.exact_i64_json(x)
-        .Double(x) => w.f64_val(x)
-        .Empty => w.raw("null")
+        .Int(x) => jw_exact_i64(mut w, x)
+        .Double(x) => jw_f64(mut w, x)
+        .Empty => jw_raw(mut w, "null")
     }
 }
 
-priv fn JsonWriter.query_cell(mut w: JsonWriter, c: query.Cell) {
+priv fn jw_query_cell(mut w: JsonWriter, c: query.Cell) {
     match c {
-        .Null => w.raw("null")
-        .Bool(b) => w.bool_val(b)
-        .Int64(v) => w.exact_i64_json(v)
-        .UInt64(v) => w.exact_u64_json(v)
-        .Int128 { hi, lo } => w.str_val(query.format_i128_dec(hi, lo))
-        .UInt128 { hi, lo } => w.str_val(query.format_u128_dec(hi, lo))
-        .Float64(v) => w.f64_val(v)
-        .Decimal(s) => w.str_val(s)
-        .Text(s) => w.str_val(s)
-        .Blob(bs) => w.blob_hex(bs.view_of())
-        .Uuid(u) => w.str_val(u.to_uuid())
-        .Variant(vb) => w.variant_edge(vb)
-        .Formatted(s) => w.str_val(s)
+        .Null => jw_raw(mut w, "null")
+        .Bool(b) => jw_bool(mut w, b)
+        .Int64(v) => jw_exact_i64(mut w, v)
+        .UInt64(v) => jw_exact_u64(mut w, v)
+        .Int128 { hi, lo } => jw_str(mut w, query.format_i128_dec(hi, lo))
+        .UInt128 { hi, lo } => jw_str(mut w, query.format_u128_dec(hi, lo))
+        .Float64(v) => jw_f64(mut w, v)
+        .Decimal(s) => jw_str(mut w, s)
+        .Text(s) => jw_str(mut w, s)
+        .Blob(bs) => jw_blob_hex(mut w, bs.view_of())
+        .Uuid(u) => jw_str(mut w, u.to_uuid())
+        .Variant(vb) => jw_variant_edge(mut w, vb)
+        .Formatted(s) => jw_str(mut w, s)
     }
 }
 
-priv fn JsonWriter.finish(move w: JsonWriter) -> str {
+priv fn jw_finish(move w: JsonWriter) -> str {
     w.buf.into_str_lossy()
 }
 
@@ -254,1111 +264,12 @@ priv fn temporality_label(code: i32) -> str {
 priv fn time_bound_json(mut w: JsonWriter, b: Option<query.TimeBound>) {
     match b {
         .Some(tb) => {
-            w.raw("{\"minNs\":")
-            w.ts_ns_str(tb.min_ns)
-            w.raw(",\"maxNs\":")
-            w.ts_ns_str(tb.max_ns)
-            w.byte('}')
+            jw_raw(mut w, "{\"minNs\":")
+            jw_ts_ns(mut w, tb.min_ns)
+            jw_raw(mut w, ",\"maxNs\":")
+            jw_ts_ns(mut w, tb.max_ns)
+            jw_byte(mut w, '}')
         }
-        .None => w.raw("null")
+        .None => jw_raw(mut w, "null")
     }
-}
-
-// ============================================================================
-// Structured 4-Signal Outer-Edge Formatters (shared by MCP & CLI)
-// ============================================================================
-
-pub fn format_discover_json(r: query.DiscoverResult) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"schemaVersion\":")
-    w.i64_val(r.schema_version)
-    w.raw(",\"counts\":{\"traces\":")
-    w.u64_val(r.counts.traces)
-    w.raw(",\"spans\":")
-    w.u64_val(r.counts.spans)
-    w.raw(",\"logs\":")
-    w.u64_val(r.counts.logs)
-    w.raw(",\"metrics\":")
-    w.u64_val(r.counts.metrics)
-    w.raw(",\"metricSeries\":")
-    w.u64_val(r.counts.metric_series)
-    w.raw(",\"metricPoints\":")
-    w.u64_val(r.counts.metric_points)
-    w.raw(",\"evalRuns\":")
-    w.u64_val(r.counts.eval_runs)
-    w.raw(",\"evalCases\":")
-    w.u64_val(r.counts.eval_cases)
-    w.raw(",\"evalSteps\":")
-    w.u64_val(r.counts.eval_steps)
-    w.raw("},\"timeBounds\":{\"traces\":")
-    time_bound_json(mut w, r.time_bounds.traces)
-    w.raw(",\"logs\":")
-    time_bound_json(mut w, r.time_bounds.logs)
-    w.raw(",\"metrics\":")
-    time_bound_json(mut w, r.time_bounds.metrics)
-    w.raw(",\"evals\":")
-    time_bound_json(mut w, r.time_bounds.evals)
-    w.raw("},\"services\":[")
-    for i in 0u64..r.services.len() {
-        if i > 0u64 { w.byte(',') }
-        let s = r.services[i]
-        w.raw("{\"name\":")
-        w.str_val(s.name)
-        w.raw(",\"spans\":")
-        w.u64_val(s.span_count)
-        w.raw(",\"errorSpans\":")
-        w.u64_val(s.error_span_count)
-        w.raw(",\"logs\":")
-        w.u64_val(s.log_count)
-        w.raw(",\"metrics\":")
-        w.u64_val(s.metric_count)
-        w.byte('}')
-    }
-    w.raw("],\"connections\":[")
-    for i in 0u64..r.connections.len() {
-        if i > 0u64 { w.byte(',') }
-        let c = r.connections[i]
-        w.raw("{\"source\":")
-        w.str_val(c.source_service)
-        w.raw(",\"target\":")
-        w.str_val(c.target_service)
-        w.raw(",\"spans\":")
-        w.u64_val(c.span_count)
-        w.raw(",\"errors\":")
-        w.u64_val(c.error_count)
-        w.byte('}')
-    }
-    w.raw("],\"topAttributeKeys\":[")
-    for i in 0u64..r.top_attribute_keys.len() {
-        if i > 0u64 { w.byte(',') }
-        let k = r.top_attribute_keys[i]
-        w.raw("{\"key\":")
-        w.str_val(k.key)
-        w.raw(",\"scope\":")
-        w.str_val(k.scope)
-        w.raw(",\"ownerCount\":")
-        w.u64_val(k.owner_count)
-        w.byte('}')
-    }
-    w.raw("],\"attributeValues\":[")
-    for i in 0u64..r.attribute_values.len() {
-        if i > 0u64 { w.byte(',') }
-        w.str_val(r.attribute_values[i])
-    }
-    w.raw("],\"topMetrics\":[")
-    for i in 0u64..r.top_metric_names.len() {
-        if i > 0u64 { w.byte(',') }
-        let m = r.top_metric_names[i]
-        w.raw("{\"name\":")
-        w.str_val(m.name)
-        w.raw(",\"metricType\":")
-        w.str_val(m.metric_type)
-        w.raw(",\"unit\":")
-        w.str_val(m.unit)
-        w.raw(",\"serviceName\":")
-        w.str_val(m.service_name)
-        w.raw(",\"datapointCount\":")
-        w.u64_val(m.datapoint_count)
-        w.byte('}')
-    }
-    w.raw("],\"rejections\":{\"totalRejected\":")
-    w.u64_val(r.rejections.total_rejected)
-    w.raw(",\"duplicateSpan\":")
-    w.u64_val(r.rejections.counts.duplicate_span)
-    w.raw(",\"oversizedVariant\":")
-    w.u64_val(r.rejections.counts.oversized_variant)
-    w.raw(",\"unsupportedSummary\":")
-    w.u64_val(r.rejections.counts.unsupported_summary)
-    w.raw(",\"invalidUtf8\":")
-    w.u64_val(r.rejections.counts.invalid_utf8)
-    w.raw(",\"budgetExceeded\":")
-    w.u64_val(r.rejections.counts.budget_exceeded)
-    w.raw(",\"malformedWire\":")
-    w.u64_val(r.rejections.counts.malformed_wire)
-    w.raw("}}")
-    w.finish()
-}
-
-pub fn format_trace_search_json(r: query.TraceSearchResult) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"traces\":[")
-    for i in 0u64..r.traces.len() {
-        if i > 0u64 { w.byte(',') }
-        let t = r.traces[i]
-        w.raw("{\"traceId\":")
-        w.str_val(t.trace_id.to_hex())
-        w.raw(",\"rootService\":")
-        w.str_val(t.root_service)
-        w.raw(",\"rootSpanName\":")
-        w.str_val(t.root_span_name)
-        w.raw(",\"startTimeNs\":")
-        w.ts_ns_str(t.start_time)
-        w.raw(",\"endTimeNs\":")
-        w.ts_ns_str(t.end_time)
-        w.raw(",\"durationNs\":\"")
-        w.u64_val(t.duration_ns)
-        w.raw("\",\"spanCount\":")
-        w.u64_val(t.span_count)
-        w.raw(",\"errorCount\":")
-        w.u64_val(t.error_count)
-        w.raw(",\"errorServices\":[")
-        for j in 0u64..t.error_services.len() {
-            if j > 0u64 { w.byte(',') }
-            w.str_val(t.error_services[j])
-        }
-        w.raw("]}")
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-pub fn format_trace_detail_json(r: query.TraceDetail) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"traceId\":")
-    w.str_val(r.trace_id.to_hex())
-    w.raw(",\"focusedSpanId\":")
-    match r.focused_span_id {
-        .Some(sid) => w.str_val(sid.to_hex())
-        .None => w.raw("null")
-    }
-    w.raw(",\"startTimeNs\":")
-    w.opt_ts_ns_str(r.trace_start)
-    w.raw(",\"endTimeNs\":")
-    w.opt_ts_ns_str(r.trace_end)
-    w.raw(",\"totalSpans\":")
-    w.u64_val(r.total_spans)
-    w.raw(",\"errorCount\":")
-    w.u64_val(r.error_count)
-    w.raw(",\"salvagedCount\":")
-    w.u64_val(r.salvaged_count)
-    w.raw(",\"cycleCutCount\":")
-    w.u64_val(r.cycle_cut_count)
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"spans\":[")
-    for i in 0u64..r.spans.len() {
-        if i > 0u64 { w.byte(',') }
-        let sp = r.spans[i]
-        w.raw("{\"spanId\":")
-        w.str_val(sp.span_id.to_hex())
-        w.raw(",\"parentLink\":")
-        match sp.parent_link {
-            .Root => w.raw("{\"kind\":\"root\"}")
-            .Attached { parent_ix } => {
-                w.raw("{\"kind\":\"attached\",\"parentIndex\":")
-                w.u64_val(parent_ix.to_u64())
-                if sp.parent_span_id is .Some(psid) {
-                    w.raw(",\"parentSpanId\":")
-                    w.str_val(psid.to_hex())
-                }
-                w.byte('}')
-            }
-            .MissingParent { parent_id } => {
-                w.raw("{\"kind\":\"missing_parent\",\"parentSpanId\":")
-                w.str_val(parent_id.to_hex())
-                w.byte('}')
-            }
-            .CycleCut { parent_id } => {
-                w.raw("{\"kind\":\"cycle_cut\",\"parentSpanId\":")
-                w.str_val(parent_id.to_hex())
-                w.byte('}')
-            }
-        }
-        w.raw(",\"depth\":")
-        w.u64_val(sp.depth.to_u64())
-        w.raw(",\"salvaged\":")
-        w.bool_val(sp.salvaged)
-        w.raw(",\"name\":")
-        w.str_val(sp.name)
-        w.raw(",\"serviceName\":")
-        w.str_val(sp.service_name)
-        w.raw(",\"kind\":")
-        w.i64_val(sp.kind.to_i64())
-        w.raw(",\"startTimeNs\":")
-        w.ts_ns_str(sp.interval.start())
-        w.raw(",\"endTimeNs\":")
-        w.ts_ns_str(sp.interval.end())
-        w.raw(",\"durationNs\":\"")
-        w.u64_val(sp.interval.duration_ns())
-        w.raw("\",\"selfDurationNs\":\"")
-        w.u64_val(sp.self_duration_ns)
-        w.raw("\",\"status\":")
-        w.str_val(status_label(sp.status))
-        let smsg = status_message(sp.status)
-        if !smsg.is_empty() {
-            w.raw(",\"statusMessage\":")
-            w.str_val(smsg)
-        }
-        w.raw(",\"attributes\":")
-        w.variant_edge(sp.attributes)
-        w.raw(",\"resourceAttributes\":")
-        w.variant_edge(sp.resource_attributes)
-        w.raw(",\"scope\":{\"name\":")
-        w.str_val(sp.scope_name)
-        w.raw(",\"version\":")
-        w.str_val(sp.scope_version)
-        w.raw("},\"events\":[")
-        for ei in 0u64..sp.events.len() {
-            if ei > 0u64 { w.byte(',') }
-            let ev = sp.events[ei]
-            w.raw("{\"name\":")
-            w.str_val(ev.name)
-            w.raw(",\"timestampNs\":")
-            w.ts_ns_str(ev.timestamp)
-            w.raw(",\"attributes\":")
-            w.variant_edge(ev.attributes)
-            w.byte('}')
-        }
-        w.raw("],\"links\":[")
-        for li in 0u64..sp.links.len() {
-            if li > 0u64 { w.byte(',') }
-            let lk = sp.links[li]
-            w.raw("{\"traceId\":")
-            match lk.linked_trace_id {
-                .Some(tid) => w.str_val(tid.to_hex())
-                .None => w.raw("null")
-            }
-            w.raw(",\"spanId\":")
-            match lk.linked_span_id {
-                .Some(sid) => w.str_val(sid.to_hex())
-                .None => w.raw("null")
-            }
-            w.raw(",\"attributes\":")
-            w.variant_edge(lk.attributes)
-            w.byte('}')
-        }
-        w.raw("]}")
-    }
-    w.raw("],\"linkedLogs\":[")
-    for i in 0u64..r.linked_logs.len() {
-        if i > 0u64 { w.byte(',') }
-        write_log_summary_json(mut w, r.linked_logs[i])
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-priv fn write_log_summary_json(mut w: JsonWriter, lg: query.LogSummary) {
-    w.raw("{\"logId\":")
-    w.str_val(lg.log_id.to_uuid())
-    w.raw(",\"timestampNs\":")
-    w.ts_ns_str(lg.timestamp)
-    w.raw(",\"observedTimestampNs\":")
-    w.ts_ns_str(lg.observed_timestamp)
-    w.raw(",\"severity\":")
-    w.str_val(severity_label(lg.severity))
-    w.raw(",\"severityNumber\":")
-    w.u64_val(lg.severity.number().to_u64())
-    w.raw(",\"severityText\":")
-    w.str_val(lg.severity_text)
-    w.raw(",\"serviceName\":")
-    w.str_val(lg.service_name)
-    w.raw(",\"eventName\":")
-    w.str_val(lg.event_name)
-    w.raw(",\"traceId\":")
-    match lg.span_link {
-        .Some(sl) => w.str_val(sl.trace_id.to_hex())
-        .None => w.raw("null")
-    }
-    w.raw(",\"spanId\":")
-    match lg.span_link {
-        .Some(sl) => match sl.span_id {
-            .Some(sid) => w.str_val(sid.to_hex())
-            .None => w.raw("null")
-        }
-        .None => w.raw("null")
-    }
-    w.raw(",\"body\":")
-    w.variant_edge(lg.body)
-    w.raw(",\"bodyText\":")
-    w.str_val(lg.body.to_text_edge())
-    w.raw(",\"attributes\":")
-    w.variant_edge(lg.attributes)
-    w.byte('}')
-}
-
-pub fn format_log_search_json(r: query.LogSearchResult) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"totalMatching\":")
-    w.u64_val(r.total_matching)
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"severityHistogram\":{\"unspecified\":")
-    w.u64_val(r.severity_histogram.unspecified)
-    w.raw(",\"trace\":")
-    w.u64_val(r.severity_histogram.trace)
-    w.raw(",\"debug\":")
-    w.u64_val(r.severity_histogram.debug)
-    w.raw(",\"info\":")
-    w.u64_val(r.severity_histogram.info)
-    w.raw(",\"warn\":")
-    w.u64_val(r.severity_histogram.warn)
-    w.raw(",\"error\":")
-    w.u64_val(r.severity_histogram.error)
-    w.raw(",\"fatal\":")
-    w.u64_val(r.severity_histogram.fatal)
-    w.raw("},\"logs\":[")
-    for i in 0u64..r.logs.len() {
-        if i > 0u64 { w.byte(',') }
-        write_log_summary_json(mut w, r.logs[i])
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-pub fn format_log_detail_json(r: query.LogDetail) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"logId\":")
-    w.str_val(r.log_id.to_uuid())
-    w.raw(",\"timestampNs\":")
-    w.ts_ns_str(r.timestamp)
-    w.raw(",\"observedTimestampNs\":")
-    w.ts_ns_str(r.observed_timestamp)
-    w.raw(",\"severity\":")
-    w.str_val(severity_label(r.severity))
-    w.raw(",\"severityNumber\":")
-    w.u64_val(r.severity.number().to_u64())
-    w.raw(",\"severityText\":")
-    w.str_val(r.severity_text)
-    w.raw(",\"serviceName\":")
-    w.str_val(r.service_name)
-    w.raw(",\"eventName\":")
-    w.str_val(r.event_name)
-    w.raw(",\"flags\":")
-    w.u64_val(r.flags.to_u64())
-    w.raw(",\"droppedAttributesCount\":")
-    w.u64_val(r.dropped_attributes_count.to_u64())
-    w.raw(",\"traceId\":")
-    match r.span_link {
-        .Some(sl) => w.str_val(sl.trace_id.to_hex())
-        .None => w.raw("null")
-    }
-    w.raw(",\"spanId\":")
-    match r.span_link {
-        .Some(sl) => match sl.span_id {
-            .Some(sid) => w.str_val(sid.to_hex())
-            .None => w.raw("null")
-        }
-        .None => w.raw("null")
-    }
-    w.raw(",\"body\":")
-    w.variant_edge(r.body)
-    w.raw(",\"bodyText\":")
-    w.str_val(r.body.to_text_edge())
-    w.raw(",\"attributes\":")
-    w.variant_edge(r.attributes)
-    w.raw(",\"resourceAttributes\":")
-    w.variant_edge(r.resource_attributes)
-    w.raw(",\"scope\":{\"name\":")
-    w.str_val(r.scope_name)
-    w.raw(",\"version\":")
-    w.str_val(r.scope_version)
-    w.raw(",\"attributes\":")
-    w.variant_edge(r.scope_attributes)
-    w.raw("}}")
-    w.finish()
-}
-
-pub fn format_metric_search_json(r: query.MetricSearchResult) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"metrics\":[")
-    for i in 0u64..r.metrics.len() {
-        if i > 0u64 { w.byte(',') }
-        let m = r.metrics[i]
-        w.raw("{\"metricId\":")
-        w.str_val(m.metric_id.to_uuid())
-        w.raw(",\"name\":")
-        w.str_val(m.name)
-        w.raw(",\"description\":")
-        w.str_val(m.description)
-        w.raw(",\"unit\":")
-        w.str_val(m.unit)
-        w.raw(",\"serviceName\":")
-        w.str_val(m.service_name)
-        w.raw(",\"metricType\":")
-        w.str_val(m.metric_type_raw)
-        w.raw(",\"temporality\":")
-        w.str_val(temporality_label(m.temporality_code))
-        w.raw(",\"isMonotonic\":")
-        w.bool_val(m.is_monotonic)
-        w.raw(",\"seriesCount\":")
-        w.u64_val(m.series_count)
-        w.raw(",\"datapointCount\":")
-        w.u64_val(m.datapoint_count)
-        w.raw(",\"firstSeenNs\":")
-        w.opt_ts_ns_str(m.first_seen)
-        w.raw(",\"lastSeenNs\":")
-        w.opt_ts_ns_str(m.last_seen)
-        w.byte('}')
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-pub fn format_metric_detail_json(r: query.MetricDetail) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"name\":")
-    w.str_val(r.name)
-    w.raw(",\"description\":")
-    w.str_val(r.description)
-    w.raw(",\"unit\":")
-    w.str_val(r.unit)
-    w.raw(",\"metricType\":")
-    w.str_val(r.metric_type_raw)
-    w.raw(",\"temporality\":")
-    w.str_val(temporality_label(r.temporality_code))
-    w.raw(",\"isMonotonic\":")
-    w.bool_val(r.is_monotonic)
-    w.raw(",\"mode\":")
-    match r.mode {
-        .Summary => w.str_val("summary")
-        .Metadata => w.str_val("metadata")
-        .Datapoints => w.str_val("datapoints")
-    }
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"series\":[")
-    for i in 0u64..r.series.len() {
-        if i > 0u64 { w.byte(',') }
-        let s = r.series[i]
-        w.raw("{\"seriesId\":")
-        w.str_val(s.series_id.to_uuid())
-        w.raw(",\"metricId\":")
-        w.str_val(s.metric_id.to_uuid())
-        w.raw(",\"serviceName\":")
-        w.str_val(s.service_name)
-        w.raw(",\"attributeKey\":")
-        w.str_val(s.attribute_key)
-        w.raw(",\"attributes\":")
-        w.variant_edge(s.attributes)
-        w.raw(",\"datapointCount\":")
-        w.u64_val(s.datapoint_count)
-        w.raw(",\"latestTimestampNs\":")
-        w.opt_ts_ns_str(s.latest_timestamp)
-        w.raw(",\"latestScalar\":")
-        match s.latest_scalar {
-            .Some(sv) => w.scalar_val(sv)
-            .None => w.raw("null")
-        }
-        w.raw(",\"resetCount\":")
-        w.u64_val(s.reset_count)
-        if s.scalar_view is .Some(sv) {
-            w.raw(",\"scalarView\":{\"widthNs\":\"")
-            w.u64_val(sv.width_ns)
-            w.raw("\",\"bucketCount\":")
-            w.u64_val(sv.buckets.len())
-            if sv.rate_stats is .Some(rs) {
-                w.raw(",\"rateStats\":{\"min\":")
-                w.f64_val(rs.min)
-                w.raw(",\"max\":")
-                w.f64_val(rs.max)
-                w.raw(",\"avg\":")
-                w.f64_val(rs.avg)
-                w.byte('}')
-            }
-            w.raw(",\"buckets\":[")
-            for bi in 0u64..sv.buckets.len() {
-                if bi > 0u64 { w.byte(',') }
-                let b = sv.buckets[bi]
-                w.raw("{\"bucketStartNs\":\"")
-                w.i64_val(b.bucket_start_ns)
-                w.raw("\",\"sampleCount\":")
-                w.u64_val(b.sample_count)
-                w.raw(",\"sum\":")
-                w.opt_f64(b.sum)
-                w.raw(",\"avg\":")
-                w.opt_f64(b.avg)
-                w.raw(",\"increase\":")
-                w.opt_f64(b.increase)
-                w.raw(",\"rate\":")
-                w.opt_f64(b.rate)
-                w.raw(",\"hasReset\":")
-                w.bool_val(b.has_reset)
-                w.byte('}')
-            }
-            w.raw("]}")
-        }
-        if !s.gauge_buckets.is_empty() {
-            w.raw(",\"gaugeBuckets\":[")
-            for bi in 0u64..s.gauge_buckets.len() {
-                if bi > 0u64 { w.byte(',') }
-                let gb = s.gauge_buckets[bi]
-                w.raw("{\"bucketStartNs\":\"")
-                w.i64_val(gb.bucket_start_ns)
-                w.raw("\",\"sampleCount\":")
-                w.u64_val(gb.sample_count)
-                w.raw(",\"min\":")
-                w.f64_val(gb.min)
-                w.raw(",\"max\":")
-                w.f64_val(gb.max)
-                w.raw(",\"avg\":")
-                w.f64_val(gb.avg)
-                w.raw(",\"last\":")
-                w.f64_val(gb.last)
-                w.byte('}')
-            }
-            w.byte(']')
-        }
-        if s.histogram_count is .Some(hc) {
-            w.raw(",\"histogramCount\":")
-            w.str_val(query.format_u128_dec(hc.hi(), hc.lo()))
-            w.raw(",\"histogramSum\":")
-            w.opt_f64(s.histogram_sum)
-            if s.histogram_extents is .Some(ext) {
-                w.raw(",\"extents\":{\"min\":")
-                w.f64_val(ext.min)
-                w.raw(",\"max\":")
-                w.f64_val(ext.max)
-                w.byte('}')
-            }
-            w.raw(",\"quantiles\":[")
-            for qi in 0u64..s.quantiles.len() {
-                if qi > 0u64 { w.byte(',') }
-                let q = s.quantiles[qi]
-                w.raw("{\"q\":")
-                w.f64_val(q.q)
-                w.raw(",\"value\":")
-                w.opt_f64(q.value)
-                w.byte('}')
-            }
-            w.raw("],\"densityCells\":[")
-            for di in 0u64..s.density_cells.len() {
-                if di > 0u64 { w.byte(',') }
-                let dc = s.density_cells[di]
-                w.raw("{\"lo\":")
-                w.f64_val(dc.lo)
-                w.raw(",\"hi\":")
-                w.f64_val(dc.hi)
-                w.raw(",\"count\":")
-                w.str_val(query.format_u128_dec(dc.count.hi(), dc.count.lo()))
-                w.raw(",\"fraction\":")
-                w.f64_val(dc.fraction)
-                w.byte('}')
-            }
-            w.byte(']')
-        }
-        w.byte('}')
-    }
-    w.raw("],\"datapoints\":[")
-    for i in 0u64..r.datapoints.len() {
-        if i > 0u64 { w.byte(',') }
-        let dp = r.datapoints[i]
-        w.raw("{\"pointId\":")
-        w.str_val(dp.point_id.to_uuid())
-        w.raw(",\"seriesId\":")
-        w.str_val(dp.series_id.to_uuid())
-        w.raw(",\"timestampNs\":")
-        w.ts_ns_str(dp.timestamp)
-        w.raw(",\"startTimeNs\":")
-        w.ts_ns_str(dp.start_time)
-        w.raw(",\"value\":")
-        match dp.value_scalar {
-            .Some(sv) => w.scalar_val(sv)
-            .None => w.raw("null")
-        }
-        w.raw(",\"count\":")
-        w.opt_u64(dp.count)
-        w.raw(",\"sum\":")
-        w.opt_f64(dp.sum)
-        w.raw(",\"min\":")
-        w.opt_f64(dp.min)
-        w.raw(",\"max\":")
-        w.opt_f64(dp.max)
-        w.raw(",\"attributes\":")
-        w.variant_edge(dp.attributes)
-        w.byte('}')
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-priv fn write_eval_run_json(mut w: JsonWriter, run: query.EvalRunSummary) {
-    w.raw("{\"runId\":")
-    w.str_val(run.run_id.to_uuid())
-    w.raw(",\"evaluation\":")
-    w.str_val(run.evaluation)
-    w.raw(",\"name\":")
-    w.str_val(run.name)
-    w.raw(",\"source\":")
-    w.str_val(run.source)
-    w.raw(",\"model\":")
-    w.str_val(run.model)
-    w.raw(",\"agent\":")
-    w.str_val(run.agent)
-    w.raw(",\"promptVariant\":")
-    w.str_val(run.prompt_variant)
-    w.raw(",\"observedTimestampNs\":")
-    w.ts_ns_str(run.observed_timestamp)
-    w.raw(",\"durationNs\":")
-    match run.duration_ns {
-        .Some(d) => {
-            w.byte('"')
-            w.u64_val(d)
-            w.byte('"')
-        }
-        .None => w.raw("null")
-    }
-    w.raw(",\"totalTokens\":")
-    w.opt_u64(run.total_tokens)
-    w.raw(",\"cost\":")
-    w.opt_f64(run.cost)
-    w.raw(",\"costCurrency\":")
-    w.str_val(run.cost_currency)
-    w.raw(",\"caseCount\":")
-    w.u64_val(run.case_count)
-    w.raw(",\"passedCount\":")
-    w.u64_val(run.passed_count)
-    w.raw(",\"failedCount\":")
-    w.u64_val(run.failed_count)
-    w.raw(",\"avgScore\":")
-    w.opt_f64(run.avg_score)
-    w.byte('}')
-}
-
-pub fn format_eval_search_json(r: query.EvalSearchResult) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"kind\":")
-    match r.kind {
-        .Runs => w.str_val("runs")
-        .Overview => w.str_val("overview")
-        .Errors => w.str_val("errors")
-        .Tags => w.str_val("tags")
-    }
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"runs\":[")
-    for i in 0u64..r.runs.len() {
-        if i > 0u64 { w.byte(',') }
-        write_eval_run_json(mut w, r.runs[i])
-    }
-    w.raw("],\"errorFacets\":[")
-    for i in 0u64..r.error_facets.len() {
-        if i > 0u64 { w.byte(',') }
-        let ef = r.error_facets[i]
-        w.raw("{\"errorMessage\":")
-        w.str_val(ef.error_message)
-        w.raw(",\"stepKind\":")
-        w.str_val(ef.step_kind)
-        w.raw(",\"count\":")
-        w.u64_val(ef.count)
-        w.byte('}')
-    }
-    w.raw("],\"tags\":[")
-    for i in 0u64..r.tags.len() {
-        if i > 0u64 { w.byte(',') }
-        let tg = r.tags[i]
-        w.raw("{\"scopeKind\":")
-        w.str_val(tg.scope_kind)
-        w.raw(",\"evaluation\":")
-        w.str_val(tg.evaluation)
-        w.raw(",\"scopeKey\":")
-        w.str_val(tg.scope_key)
-        w.raw(",\"tag\":")
-        w.str_val(tg.tag)
-        w.byte('}')
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-pub fn format_eval_detail_json(r: query.EvalDetail) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"runs\":[")
-    for i in 0u64..r.runs.len() {
-        if i > 0u64 { w.byte(',') }
-        write_eval_run_json(mut w, r.runs[i])
-    }
-    w.raw("],\"items\":[")
-    for i in 0u64..r.items.len() {
-        if i > 0u64 { w.byte(',') }
-        let it = r.items[i]
-        w.raw("{\"runId\":")
-        w.str_val(it.run_id.to_uuid())
-        w.raw(",\"caseId\":")
-        w.str_val(it.case_id.to_uuid())
-        w.raw(",\"caseName\":")
-        w.str_val(it.case_name)
-        w.raw(",\"status\":")
-        w.str_val(it.status)
-        w.raw(",\"errorMessage\":")
-        w.str_val(it.error_message)
-        w.raw(",\"durationNs\":")
-        match it.duration_ns {
-            .Some(d) => {
-                w.byte('"')
-                w.u64_val(d)
-                w.byte('"')
-            }
-            .None => w.raw("null")
-        }
-        w.raw(",\"totalTokens\":")
-        w.opt_u64(it.total_tokens)
-        w.raw(",\"cost\":")
-        w.opt_f64(it.cost)
-        w.raw(",\"input\":")
-        w.variant_edge(it.input)
-        w.raw(",\"target\":")
-        w.variant_edge(it.target)
-        w.raw(",\"output\":")
-        w.variant_edge(it.output)
-        w.raw(",\"grades\":[")
-        for gi in 0u64..it.grades.len() {
-            if gi > 0u64 { w.byte(',') }
-            let g = it.grades[gi]
-            w.raw("{\"name\":")
-            w.str_val(g.name)
-            w.raw(",\"grader\":")
-            w.str_val(g.grader)
-            w.raw(",\"passed\":")
-            w.opt_bool(g.passed)
-            w.raw(",\"score\":")
-            w.opt_f64(g.score)
-            w.raw(",\"explanation\":")
-            w.str_val(g.explanation)
-            w.byte('}')
-        }
-        w.raw("]}")
-    }
-    w.raw("],\"steps\":[")
-    for i in 0u64..r.steps.len() {
-        if i > 0u64 { w.byte(',') }
-        let st = r.steps[i]
-        w.raw("{\"stepId\":")
-        w.str_val(st.step_id.to_uuid())
-        w.raw(",\"runId\":")
-        w.str_val(st.run_id.to_uuid())
-        w.raw(",\"caseId\":")
-        w.str_val(st.case_id.to_uuid())
-        w.raw(",\"stepOrder\":")
-        w.u64_val(st.step_order.to_u64())
-        w.raw(",\"kind\":")
-        w.str_val(st.kind)
-        w.raw(",\"name\":")
-        w.str_val(st.name)
-        w.raw(",\"status\":")
-        w.str_val(st.status)
-        w.raw(",\"errorMessage\":")
-        w.str_val(st.error_message)
-        w.raw(",\"durationNs\":")
-        match st.duration_ns {
-            .Some(d) => {
-                w.byte('"')
-                w.u64_val(d)
-                w.byte('"')
-            }
-            .None => w.raw("null")
-        }
-        w.raw(",\"totalTokens\":")
-        w.opt_u64(st.total_tokens)
-        w.raw(",\"cost\":")
-        w.opt_f64(st.cost)
-        w.raw(",\"input\":")
-        w.variant_edge(st.input)
-        w.raw(",\"output\":")
-        w.variant_edge(st.output)
-        w.raw(",\"extras\":")
-        w.variant_edge(st.extras)
-        w.byte('}')
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-pub fn format_sql_query_json(r: query.SqlQueryResult) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"epoch\":")
-    w.epoch_obj(r.epoch, r.commit_gen)
-    w.raw(",\"truncated\":")
-    w.bool_val(r.truncated)
-    w.raw(",\"rowCount\":")
-    w.u64_val(r.rows.len())
-    w.raw(",\"columns\":[")
-    for i in 0u64..r.columns.len() {
-        if i > 0u64 { w.byte(',') }
-        w.raw("{\"name\":")
-        w.str_val(r.columns[i].name)
-        w.raw(",\"type\":")
-        w.str_val(r.columns[i].type_name)
-        w.byte('}')
-    }
-    w.raw("],\"rows\":[")
-    for ri in 0u64..r.rows.len() {
-        if ri > 0u64 { w.byte(',') }
-        w.byte('[')
-        let row = r.rows[ri]
-        for ci in 0u64..row.len() {
-            if ci > 0u64 { w.byte(',') }
-            w.query_cell(row[ci])
-        }
-        w.byte(']')
-    }
-    w.raw("]}")
-    w.finish()
-}
-
-pub fn format_sql_query_table(r: query.SqlQueryResult) -> str {
-    let b = std.bytes.Bytes.new()
-    for i in 0u64..r.columns.len() {
-        if i > 0u64 { b.push_str(" | ") }
-        b.push_str(r.columns[i].name)
-    }
-    b.push_byte('\n')
-    for ri in 0u64..r.rows.len() {
-        let row = r.rows[ri]
-        for ci in 0u64..row.len() {
-            if ci > 0u64 { b.push_str(" | ") }
-            b.push_str(query_cell_text(row[ci]))
-        }
-        b.push_byte('\n')
-    }
-    if r.truncated {
-        b.push_str("(truncated at limit)\n")
-    }
-    b.into_str_lossy()
-}
-
-// ============================================================================
-// JSON-RPC 2.0 & MCP Envelope Encoders
-// ============================================================================
-
-priv fn jsonrpc_ok(id_raw: str, result_raw: str) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"jsonrpc\":\"2.0\",\"id\":")
-    w.raw(id_raw)
-    w.raw(",\"result\":")
-    w.raw(result_raw)
-    w.byte('}')
-    w.finish()
-}
-
-priv fn jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"jsonrpc\":\"2.0\",\"id\":")
-    w.raw(id_raw)
-    w.raw(",\"error\":{\"code\":")
-    w.i64_val(code)
-    w.raw(",\"message\":")
-    w.str_val(message)
-    w.raw("}}")
-    w.finish()
-}
-
-priv fn mcp_tool_result_json(
-    text: str
-    structured_raw: Option<str>
-    is_error: bool
-    cached_handle: Option<str>
-    switch_notice: Option<str>
-) -> str {
-    let final_text = match switch_notice {
-        .Some(notice) => "${notice}\n${text}"
-        .None => text.clone()
-    }
-    let w = JsonWriter.new()
-    w.raw("{\"content\":[{\"type\":\"text\",\"text\":")
-    w.str_val(final_text)
-    w.raw("}]")
-    if is_error {
-        w.raw(",\"isError\":true")
-    }
-    if structured_raw is .Some(sc) {
-        w.raw(",\"structuredContent\":")
-        w.raw(sc)
-    }
-    if cached_handle is .Some(h) {
-        w.raw(",\"_meta\":{\"cachedFrameHandle\":")
-        w.str_val(h)
-        if switch_notice is .Some(n) {
-            w.raw(",\"epochSwitchNotice\":")
-            w.str_val(n)
-        }
-        w.byte('}')
-    } else if switch_notice is .Some(n) {
-        w.raw(",\"_meta\":{\"epochSwitchNotice\":")
-        w.str_val(n)
-        w.byte('}')
-    }
-    w.byte('}')
-    w.finish()
-}
-
-priv fn format_initialize_result() -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"protocolVersion\":")
-    w.str_val(PROTOCOL_VERSION)
-    w.raw(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
-    w.str_val(SERVER_NAME)
-    w.raw(",\"version\":")
-    w.str_val(SERVER_VERSION)
-    w.raw("},\"instructions\":")
-    w.str_val(
-        "Read-only OpenTelemetry 4-signal observability server (traces, logs, metrics, evals). Start with discover_telemetry, drill down with search_*/get_*, and use query_telemetry for read-only DuckDB SQL. Cached frame handles are fenced by session epoch."
-    )
-    w.byte('}')
-    w.finish()
-}
-
-priv struct ToolDef {
-    name: str
-    title: str
-    description: str
-    schema_raw: str
-}
-
-priv fn push_tool_def(
-    mut w: JsonWriter
-    first: bool
-    def: ToolDef
-) {
-    if !first { w.byte(',') }
-    w.raw("{\"name\":")
-    w.str_val(def.name)
-    w.raw(",\"title\":")
-    w.str_val(def.title)
-    w.raw(",\"description\":")
-    w.str_val(def.description)
-    w.raw(",\"inputSchema\":")
-    w.raw(def.schema_raw)
-    w.raw(",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}")
-}
-
-priv fn format_tools_list_result() -> str {
-    let w = JsonWriter.new()
-    w.raw("{\"tools\":[")
-    push_tool_def(
-        mut w
-        true
-        ToolDef {
-            name: "discover_telemetry"
-            title: "Discover Telemetry"
-            description: "Orient on stored telemetry across traces, logs, metrics, and evals. Kinds: overview (default), services, connections, attributeKeys, attributeValues (needs attributeKey)."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"overview\",\"services\",\"connections\",\"attributeKeys\",\"attributeValues\"]},\"serviceName\":{\"type\":\"string\"},\"attributeKey\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "search_traces"
-            title: "Search Traces"
-            description: "Search trace summaries by serviceName, name, status (UNSET, OK, ERROR), minDurationNs, time bounds, and attribute where filters."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"serviceName\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"UNSET\",\"OK\",\"ERROR\"]},\"minDurationNs\":{\"type\":\"integer\",\"minimum\":0},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"where\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "get_trace"
-            title: "Get Trace"
-            description: "Get a trace reduced into a deterministic span tree (Root, Attached, MissingParent, CycleCut) with selfDurationNs and linked logs by traceId or spanId."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"traceId\":{\"type\":\"string\"},\"spanId\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500},\"cacheFrame\":{\"type\":\"boolean\"}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "search_logs"
-            title: "Search Logs"
-            description: "Search logs with 7-band severity histogram across serviceName, severityMin, severity, bodyContains, traceId, spanId, time bounds, where filters, and countOnly."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"serviceName\":{\"type\":\"string\"},\"severityMin\":{\"type\":\"string\"},\"severity\":{\"type\":\"string\"},\"bodyContains\":{\"type\":\"string\"},\"traceId\":{\"type\":\"string\"},\"spanId\":{\"type\":\"string\"},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"where\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"countOnly\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "get_log"
-            title: "Get Log"
-            description: "Get one complete log record with full body, attributes, resource, and scope by logRef or logId (UUID)."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"logRef\":{\"type\":\"string\"},\"logId\":{\"type\":\"string\"}},\"anyOf\":[{\"required\":[\"logRef\"]},{\"required\":[\"logId\"]}]}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "search_metrics"
-            title: "Search Metrics"
-            description: "Find stored metrics and metadata by serviceName, name, and time bounds."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"serviceName\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "get_metric"
-            title: "Get Metric"
-            description: "Reduce a metric across series using reset-safe counters, gauge stats, explicit histograms, and scale-aligned exponential histograms. Requires name, metricRef/metricId, or seriesRef/seriesId."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"metricRef\":{\"type\":\"string\"},\"metricId\":{\"type\":\"string\"},\"seriesRef\":{\"type\":\"string\"},\"seriesId\":{\"type\":\"string\"},\"serviceName\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"summary\",\"metadata\",\"datapoints\"]},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"buckets\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000},\"quantiles\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500},\"cacheFrame\":{\"type\":\"boolean\"}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "search_evals"
-            title: "Search Evals"
-            description: "Search evaluation runs, dataset overviews, step error facets, or tags. Kinds: runs (default), overview, errors, tags."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"runs\",\"overview\",\"errors\",\"tags\"]},\"datasets\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"runIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "get_eval"
-            title: "Get Eval"
-            description: "Inspect one or more evaluation runs, a case (caseId), or a step (stepId)."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"runIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"runId\":{\"type\":\"string\"},\"caseId\":{\"type\":\"string\"},\"stepId\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100}}}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "query_telemetry"
-            title: "Query Telemetry"
-            description: "Execute a bounded read-only DuckDB SQL query (SELECT, WITH, DESCRIBE, SHOW, SUMMARIZE, EXPLAIN; limit 1..500; external file access disabled)."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500},\"cacheFrame\":{\"type\":\"boolean\"}},\"required\":[\"sql\"]}"
-        }
-    )
-    push_tool_def(
-        mut w
-        false
-        ToolDef {
-            name: "fetch_cached_frame"
-            title: "Fetch Cached Frame"
-            description: "Fetch an epoch-fenced cached response frame by handle. Rejects stale handles after database switches or telemetry writes."
-            schema_raw: "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"}},\"required\":[\"handle\"]}"
-        }
-    )
-    w.raw("]}")
-    w.finish()
 }

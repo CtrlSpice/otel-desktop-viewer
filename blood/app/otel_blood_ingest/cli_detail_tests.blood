@@ -1,0 +1,368 @@
+namespace otel_blood_ingest
+
+// Unit tests for thin CLI flag extraction, remote CLI RPC allowlist/flag guards, and `CliMcpEndpoint`.
+
+priv fn make_test_cli_http_req(headers_raw: str, body: str) -> http.Request fails { http.Rejected } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /mcp HTTP/1.1\r\nHost: localhost\r\n${headers_raw}Content-Length: ${body.len()}\r\n\r\n")
+    let head_end = raw.len()
+    raw.push_str(body)
+    let head = http.parse_head(raw.view_of(), head_end)?
+    let wire = http.WireRequest {
+        head: move head
+        body: std.bytes.Span { off: head_end.to_u32(), len: body.len().to_u32() }
+    }
+    http.Request.from_wire(wire, move raw)
+}
+
+test "remote CLI RPC allowlist and forbidden-flag guard reject mutation and target flags" {
+    assert is_allowed_remote_cli_subcommand("trace")
+    assert is_allowed_remote_cli_subcommand("span")
+    assert is_allowed_remote_cli_subcommand("log")
+    assert is_allowed_remote_cli_subcommand("metric")
+    assert is_allowed_remote_cli_subcommand("eval")
+    assert is_allowed_remote_cli_subcommand("evals")
+    assert is_allowed_remote_cli_subcommand("attributes")
+    assert is_allowed_remote_cli_subcommand("services")
+    assert is_allowed_remote_cli_subcommand("stats")
+    assert is_allowed_remote_cli_subcommand("export")
+
+    assert !is_allowed_remote_cli_subcommand("db")
+    assert !is_allowed_remote_cli_subcommand("clear")
+    assert !is_allowed_remote_cli_subcommand("retention")
+    assert !is_allowed_remote_cli_subcommand("serve")
+    assert !is_allowed_remote_cli_subcommand("skills")
+
+    assert args_have_forbidden_remote_flags(["--json", "--all-time", "--limit", "10"]).is_none()
+    assert args_have_forbidden_remote_flags(["--db", "/tmp/a.duckdb"]) == .Some("--db")
+    assert args_have_forbidden_remote_flags(["--db=/tmp/a.duckdb"]) == .Some("--db")
+    assert args_have_forbidden_remote_flags(["--sessions-dir", "/tmp"]) == .Some("--sessions-dir")
+    assert args_have_forbidden_remote_flags(["--ddl-dir=/tmp/ddl"]) == .Some("--ddl-dir")
+    assert args_have_forbidden_remote_flags(["--endpoint=http://127.0.0.1:4318"]) == .Some("--endpoint")
+    assert args_have_forbidden_remote_flags(["--delete", "--all"]) == .Some("--delete")
+    assert args_have_forbidden_remote_flags(["--all"]) == .Some("--all")
+    assert args_have_forbidden_remote_flags(["--self-telemetry-endpoint", "http://127.0.0.1:4318"]) == .Some("--self-telemetry-endpoint")
+}
+
+test "extract_target_flags strips local target flags while preserving positional and subcommand args" {
+    let (c, stripped) = extract_target_flags([
+        "values",
+        "--db",
+        "/tmp/demo.duckdb",
+        "--ddl-dir=/tmp/ddl",
+        "http.method",
+        "--signal=traces",
+        "--json",
+    ])?
+    assert c.db_path == "/tmp/demo.duckdb"
+    assert c.ddl_dir == .Some("/tmp/ddl")
+    assert !c.help
+    assert stripped.len() == 4u64
+    assert stripped[0u64] == "values"
+    assert stripped[1u64] == "http.method"
+    assert stripped[2u64] == "--signal=traces"
+    assert stripped[3u64] == "--json"
+
+    let (c2, _) = extract_target_flags(["--endpoint=http://127.0.0.1:4318", "--help"])?
+    assert c2.endpoint_opt.is_some()
+    assert c2.help
+}
+
+test "CliMcpEndpoint enforces session/allowlist/flag guards and passes standard MCP traffic through" {
+    provide {
+        std.sys.Host
+        std.os.Libc
+        safe_fs.SafeFs.Live
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+        self_telemetry.SelfTelemetry.Disabled
+    } {
+        let ddl = e2e_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-cli-rpc-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("rpc.duckdb")?
+
+        let coord = session.Coordinator.open_pinned(db_path, ddl)?
+        let shared = std.sync.Shared.new_mutex(coord)
+        let query_ref = std.sync.Shared.share(shared)
+        let cli_ref = std.sync.Shared.share(shared)
+        defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.close(move c) }
+        defer std.sync.Shared.release_mutex_with(move query_ref) { move c => session.Coordinator.release(move c) }
+        defer std.sync.Shared.release_mutex_with(move cli_ref) { move c => session.Coordinator.release(move c) }
+
+        let mcp_state = std.sync.Shared.new_mutex(mcp_server.McpState.new(mcp_server.ServerConfig {})?)
+        let mcp_ref = std.sync.Shared.share(mcp_state)
+        defer std.sync.Shared.release_mutex(move mcp_state)
+        defer std.sync.Shared.release_mutex(move mcp_ref)
+
+        let resource_paths = mcp_server.resolve_resource_paths(ddl)
+        provide {
+            query.Engine.Live(query_ref)
+            mcp_server.ResourceStore.Fs(resource_paths)
+            CliMcpEndpoint(mcp_ref, cli_ref, "test-nonce-123")
+        } {
+            // 1. Standard MCP initialize passes straight through to `mcp_server.McpEndpointLive`.
+            let init_req = make_test_cli_http_req(
+                "Content-Type: application/json\r\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0.1\"}}}"
+            )?
+            let init_resp = receiver_otlp_http.McpEndpoint.handle(init_req)
+            assert init_resp.status == 200u16
+            let sid = init_resp.header("Mcp-Session-Id") ?? ""
+            assert !sid.is_empty()
+            assert init_resp.header(VIEWER_NONCE_HEADER) == .Some("test-nonce-123")
+
+            // 2. Missing Mcp-Session-Id on `otel_viewer/cli` -> HTTP 400.
+            let no_sid_req = make_test_cli_http_req(
+                "Content-Type: application/json\r\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"stats\",\"args\":[\"--json\"]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(no_sid_req).status == 400u16
+
+            // 2b. Unknown/forged Mcp-Session-Id on `otel_viewer/cli` -> HTTP 404.
+            let bogus_sid_req = make_test_cli_http_req(
+                "Content-Type: application/json\r\nMcp-Session-Id: forged-session-id\r\n"
+                "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"stats\",\"args\":[\"--json\"]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(bogus_sid_req).status == 404u16
+
+            // 3. Disallowed subcmd (`clear`) -> HTTP 400.
+            let sid_hdrs = "Content-Type: application/json\r\nMcp-Session-Id: ${sid}\r\n"
+            let bad_cmd_req = make_test_cli_http_req(
+                sid_hdrs
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"clear\",\"args\":[]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(bad_cmd_req).status == 400u16
+
+            // 4. Forbidden flag (`--delete`) -> HTTP 400.
+            let bad_flag_req = make_test_cli_http_req(
+                sid_hdrs
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"eval\",\"args\":[\"--delete\",\"--all\"]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(bad_flag_req).status == 400u16
+
+            // 5. Valid read-only `stats --json` -> HTTP 200 with code=0 and JSON stats stdout.
+            let ok_req = make_test_cli_http_req(
+                sid_hdrs
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"stats\",\"args\":[\"--json\"]}}"
+            )?
+            let ok_resp = receiver_otlp_http.McpEndpoint.handle(ok_req)
+            assert ok_resp.status == 200u16
+            let ok_body = std.bytes.to_str(ok_resp.body.as_bytes())?
+            assert ok_body.contains("\"code\":0")
+            assert ok_body.contains("\\\"traces\\\"")
+
+            // 6. After deleting the MCP session, reusing the deleted Mcp-Session-Id -> HTTP 404.
+            assert mcp_server.delete_http_session(mcp_ref, sid)
+            let deleted_req = make_test_cli_http_req(
+                sid_hdrs
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"stats\",\"args\":[\"--json\"]}}"
+            )?
+            assert receiver_otlp_http.McpEndpoint.handle(deleted_req).status == 404u16
+        }
+    }
+}
+
+priv layer TestNoopSink(policy: redaction.Policy): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _ = policy.redact_traces(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _ = policy.redact_logs(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _ = policy.redact_metrics(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _ = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _ = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
+}
+
+priv layer TestStaticHealth(ver: i64): ingest.HealthProbe {
+    fn schema_version() -> i64 fails { ingest.SinkError } { ver }
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        ingest.RejectionRing.new(ingest.SessionEpoch.initial()).snapshot()
+    }
+}
+
+test "HostGuard middleware rejects otel_viewer/cli with disallowed Host, Origin, or cross-site Sec-Fetch-Site" {
+    provide {
+        std.sys.Host
+        std.os.Libc
+        safe_fs.SafeFs.Live
+        duckdb_sys.DuckDbLive
+        metrics_math.TimeZone.Utc
+        self_telemetry.SelfTelemetry.Disabled
+    } {
+        let ddl = e2e_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-cli-hostguard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("hg.duckdb")?
+
+        let coord = session.Coordinator.open_pinned(db_path, ddl)?
+        let shared = std.sync.Shared.new_mutex(coord)
+        let query_ref = std.sync.Shared.share(shared)
+        let cli_ref = std.sync.Shared.share(shared)
+        defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.close(move c) }
+        defer std.sync.Shared.release_mutex_with(move query_ref) { move c => session.Coordinator.release(move c) }
+        defer std.sync.Shared.release_mutex_with(move cli_ref) { move c => session.Coordinator.release(move c) }
+
+        let mcp_state = std.sync.Shared.new_mutex(mcp_server.McpState.new(mcp_server.ServerConfig { max_sessions: 1u64 })?)
+        let mcp_ref = std.sync.Shared.share(mcp_state)
+        defer std.sync.Shared.release_mutex(move mcp_state)
+        defer std.sync.Shared.release_mutex(move mcp_ref)
+
+        let resource_paths = mcp_server.resolve_resource_paths(ddl)
+        let matcher = hostguard.HostMatcher.new("127.0.0.1:4318", hostguard.AllowedHosts.empty())
+        let guard_h = receiver_otlp_http.HostGuardHandle.new(move matcher)
+        let guard_ref = guard_h.share()
+        defer receiver_otlp_http.HostGuardHandle.release(move guard_h)
+        defer receiver_otlp_http.HostGuardHandle.release(move guard_ref)
+
+        let cli_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"otel_viewer/cli\",\"params\":{\"subcmd\":\"stats\",\"args\":[\"--json\"]}}"
+
+        provide {
+            query.Engine.Live(query_ref)
+            mcp_server.ResourceStore.Fs(resource_paths)
+            receiver_otlp_http.HostGuard.Live(guard_ref)
+            CliMcpEndpoint(mcp_ref, cli_ref, "nonce-hg")
+        } {
+            let cfg = receiver_otlp_http.ServerConfig {}
+            let policy = redaction.Policy.default()?
+            provide {
+                TestNoopSink(policy)
+                TestStaticHealth(30i64)
+                receiver_otlp_http.OtlpMcpApp(cfg)
+            } {
+                // Establish one live session (`max_sessions = 1`).
+                let init_resp = http.call_req(
+                    http.TestReq.post("/mcp")
+                        .header("Host", "127.0.0.1:4318")
+                        .header("Content-Type", "application/json")
+                        .body_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+                )
+                assert init_resp.status == 200u16
+                let sid = (init_resp.header("mcp-session-id") ?? "").to_owned()
+                assert !sid.is_empty()
+
+                // Malformed initialize (bad JSON) MUST NOT evict the live session!
+                let bad_init = http.call_req(
+                    http.TestReq.post("/mcp")
+                        .header("Host", "127.0.0.1:4318")
+                        .header("Content-Type", "application/json")
+                        .body_text("{not-json")
+                )
+                assert bad_init.status == 400u16
+                assert mcp_server.has_active_http_session(mcp_ref, sid, std.sys.Clock.now())
+
+                // Valid Host + valid session reaches otel_viewer/cli -> 200.
+                let ok_cli = http.call_req(
+                    http.TestReq.post("/mcp")
+                        .header("Host", "127.0.0.1:4318")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sid)
+                        .body_text(cli_body)
+                )
+                assert ok_cli.status == 200u16
+
+                // Evil Host -> 403 even with valid session ID.
+                let evil_host = http.call_req(
+                    http.TestReq.post("/mcp")
+                        .header("Host", "evil.example:4318")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sid)
+                        .body_text(cli_body)
+                )
+                assert evil_host.status == 403u16
+
+                // Evil Origin -> 403 even with valid Host & session ID.
+                let evil_origin = http.call_req(
+                    http.TestReq.post("/mcp")
+                        .header("Host", "127.0.0.1:4318")
+                        .header("Origin", "https://evil.example")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sid)
+                        .body_text(cli_body)
+                )
+                assert evil_origin.status == 403u16
+
+                // Cross-site Sec-Fetch-Site -> 403 even with valid Host & session ID.
+                let evil_sfs = http.call_req(
+                    http.TestReq.post("/mcp")
+                        .header("Host", "127.0.0.1:4318")
+                        .header("Sec-Fetch-Site", "cross-site")
+                        .header("Content-Type", "application/json")
+                        .header("Mcp-Session-Id", sid)
+                        .body_text(cli_body)
+                )
+                assert evil_sfs.status == 403u16
+            }
+        }
+    }
+}
+
+test "sidecar reader enforces 0600, 4 KiB cap, and required url/nonce/target fields" {
+    let mem = std.sync.Shared.new_mutex(safe_fs.MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+    provide { std.os.Libc, safe_fs.SafeFs.Memory(mem) } {
+        let good = format_sidecar_payload("http://127.0.0.1:4318", "n1", 42u64, "/tmp/a.duckdb")
+        let good_bytes: [u8] = good
+        safe_fs.write_atomic_private("/run/a.duckdb.viewer-endpoint", good_bytes)?
+        let parsed = read_sidecar_endpoint_file("/run/a.duckdb.viewer-endpoint")
+        assert parsed is .Some(sc) && sc.url == "http://127.0.0.1:4318" && sc.nonce == "n1" && sc.target == "/tmp/a.duckdb"
+
+        // Missing target -> rejected.
+        let no_target: [u8] = "{\"url\":\"http://127.0.0.1:4318\",\"nonce\":\"n1\"}\n"
+        safe_fs.write_atomic_private("/run/notarget.viewer-endpoint", no_target)?
+        assert read_sidecar_endpoint_file("/run/notarget.viewer-endpoint").is_none()
+
+        // Group-readable 0640 -> rejected.
+        std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_regular_with_mode("/run/loose.viewer-endpoint", std.bytes.of_str(good), 0o640u32)
+        }
+        assert read_sidecar_endpoint_file("/run/loose.viewer-endpoint").is_none()
+
+        // Oversized (> 4096 bytes) -> rejected.
+        let big = std.bytes.Bytes.with_capacity(4200u64)
+        big.push_str("{\"url\":\"http://127.0.0.1:4318\",\"nonce\":\"")
+        for _ in 0u64..4150u64 { big.push_byte('a') }
+        big.push_str("\",\"target\":\"/tmp/a.duckdb\"}\n")
+        safe_fs.write_atomic_private("/run/big.viewer-endpoint", big.view_of())?
+        assert read_sidecar_endpoint_file("/run/big.viewer-endpoint").is_none()
+    }
+}
+
+test "CLI bounds reject oversized limit, buckets > 1000, min-runs > i64::MAX, and conflicting --all-time --anchor latest" {
+    assert parse_cli_limit("1")? == 1u64
+    assert parse_cli_limit("10000")? == 10_000u64
+    assert (try { parse_cli_limit("0")? }).is_err()
+    assert (try { parse_cli_limit("10001")? }).is_err()
+
+    let seq = session.EpochSequence.new("bounds")
+    let fx = std.sync.Shared.new_mutex(query.FixtureData.empty(seq.epoch(), seq.commit_gen()))
+    defer std.sync.Shared.release_mutex(move fx)
+
+    provide { std.sys.Host, query.Engine.Fixture(fx) } {
+        let (c_b0, _, e_b0) = run_metric_on_engine(["http.req", "--buckets", "0"])
+        assert c_b0 == 1u8 && e_b0.contains("--buckets")
+        let (c_bhi, _, e_bhi) = run_metric_on_engine(["http.req", "--buckets", "1001"])
+        assert c_bhi == 1u8 && e_bhi.contains("1000")
+
+        let (c_mr, _, e_mr) = run_evals_overview_on_engine(["--min-runs", "9223372036854775808"])
+        assert c_mr == 1u8 && e_mr.contains("--min-runs")
+
+        // Conflicting --all-time --anchor latest fails cleanly via `window_needs_latest_anchor`.
+        let (c_win, _, e_win) = run_services_on_engine(["--all-time", "--anchor", "latest"])
+        assert c_win == 1u8 && e_win.contains("--all-time")
+    }
+}

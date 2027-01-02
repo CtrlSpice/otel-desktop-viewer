@@ -1,0 +1,4 @@
+namespace metrics_math
+
+pub fn DeltaExpBuckets.timestamp(d: DeltaExpBuckets) -> ids.TimestampNs { d.timestamp }
+pub fn DeltaExpBuckets.start_time(d: DeltaExpBuckets) -> ids.TimestampNs { d.start_time }

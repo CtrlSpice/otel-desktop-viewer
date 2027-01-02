@@ -1,0 +1,152 @@
+namespace cli_views
+
+// Pure caps:[] view models and JSON/human formatters for `stats`.
+
+@derive(Eq, Show)
+pub struct StatsRejectionSample {
+    pub trace_id: str
+    pub span_id: str
+}
+
+@derive(Eq, Show)
+pub struct StatsRejectionRow {
+    pub signal: str
+    pub kind: str
+    pub occurrences: u64
+    pub samples: Vec<StatsRejectionSample>
+    pub first_seen_ns: Option<u64>
+    pub last_seen_ns: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct StatsView {
+    pub size_bytes: u64
+    pub max_size_bytes: u64
+    pub trace_count: u64
+    pub span_count: u64
+    pub service_count: u64
+    pub trace_error_count: u64
+    pub trace_last_received_ns: Option<u64>
+    pub log_count: u64
+    pub log_error_count: u64
+    pub log_last_received_ns: Option<u64>
+    pub metric_count: u64
+    pub datapoint_count: u64
+    pub metric_last_received_ns: Option<u64>
+    pub eval_run_count: u64
+    pub eval_case_count: u64
+    pub eval_result_count: u64
+    pub eval_error_count: u64
+    pub eval_last_received_ns: Option<u64>
+    pub rejections: Vec<StatsRejectionRow>
+}
+
+pub fn format_stats_json(s: StatsView) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"storage\":{\"sizeBytes\":")
+    b.push_u64(s.size_bytes)
+    b.push_str(",\"maxSizeBytes\":")
+    b.push_u64(s.max_size_bytes)
+    b.push_str("},\"traces\":{\"traceCount\":")
+    b.push_u64(s.trace_count)
+    b.push_str(",\"spanCount\":")
+    b.push_u64(s.span_count)
+    b.push_str(",\"serviceCount\":")
+    b.push_u64(s.service_count)
+    b.push_str(",\"errorCount\":")
+    b.push_u64(s.trace_error_count)
+    b.push_str(",\"lastReceived\":")
+    push_json_opt_u64_str(mut b, s.trace_last_received_ns)
+    b.push_str("},\"logs\":{\"logCount\":")
+    b.push_u64(s.log_count)
+    b.push_str(",\"errorCount\":")
+    b.push_u64(s.log_error_count)
+    b.push_str(",\"lastReceived\":")
+    push_json_opt_u64_str(mut b, s.log_last_received_ns)
+    b.push_str("},\"metrics\":{\"metricCount\":")
+    b.push_u64(s.metric_count)
+    b.push_str(",\"dataPointCount\":")
+    b.push_u64(s.datapoint_count)
+    b.push_str(",\"lastReceived\":")
+    push_json_opt_u64_str(mut b, s.metric_last_received_ns)
+    b.push_str("},\"evals\":{\"runCount\":")
+    b.push_u64(s.eval_run_count)
+    b.push_str(",\"caseCount\":")
+    b.push_u64(s.eval_case_count)
+    b.push_str(",\"resultCount\":")
+    b.push_u64(s.eval_result_count)
+    b.push_str(",\"errorCount\":")
+    b.push_u64(s.eval_error_count)
+    b.push_str(",\"lastReceived\":")
+    push_json_opt_u64_str(mut b, s.eval_last_received_ns)
+    b.push_str("},\"rejections\":[")
+    for i in 0u64..s.rejections.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let r = s.rejections[i]
+        b.push_str("{\"signal\":")
+        std.json.push_str(mut b, r.signal)
+        b.push_str(",\"kind\":")
+        std.json.push_str(mut b, r.kind)
+        b.push_str(",\"occurrences\":")
+        b.push_u64(r.occurrences)
+        b.push_str(",\"samples\":[")
+        for si in 0u64..r.samples.len() {
+            if si > 0u64 { b.push_byte(',') }
+            b.push_str("{\"traceId\":")
+            std.json.push_str(mut b, r.samples[si].trace_id)
+            b.push_str(",\"spanId\":")
+            std.json.push_str(mut b, r.samples[si].span_id)
+            b.push_byte('}')
+        }
+        b.push_str("],\"firstSeen\":")
+        push_json_opt_u64_str(mut b, r.first_seen_ns)
+        b.push_str(",\"lastSeen\":")
+        push_json_opt_u64_str(mut b, r.last_seen_ns)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+priv fn stats_ts_pair(ts: Option<u64>) -> (str, str) {
+    match ts {
+        .Some(v) => ("${v}", format_unix_nano_utc(v))
+        .None => ("NULL", "NULL")
+    }
+}
+
+pub fn format_stats_human(s: StatsView) -> str {
+    let (tr_ns, tr_utc) = stats_ts_pair(s.trace_last_received_ns)
+    let (lg_ns, lg_utc) = stats_ts_pair(s.log_last_received_ns)
+    let (mt_ns, mt_utc) = stats_ts_pair(s.metric_last_received_ns)
+    let (ev_ns, ev_utc) = stats_ts_pair(s.eval_last_received_ns)
+
+    let rows: Vec<Vec<str>> = [
+        ["traces", "${s.trace_count}", "${s.span_count} spans, ${s.service_count} services", "${s.trace_error_count}", move tr_ns, move tr_utc]
+        ["logs", "${s.log_count}", "-", "${s.log_error_count}", move lg_ns, move lg_utc]
+        ["metrics", "${s.metric_count}", "${s.datapoint_count} datapoints", "-", move mt_ns, move mt_utc]
+        ["evals", "${s.eval_run_count}", "${s.eval_case_count} cases, ${s.eval_result_count} results", "${s.eval_error_count}", move ev_ns, move ev_utc]
+    ]
+    let b = std.bytes.Bytes.new()
+    b.push_str(format_detail_table(["signal", "records", "detail", "errorCount", "lastReceived", "lastReceivedUTC"], rows.view_of()))
+    b.push_byte('\n')
+    if s.max_size_bytes == 0u64 {
+        b.push_str("storage: ${s.size_bytes} bytes (retention disabled)\n")
+    } else {
+        b.push_str("storage: ${s.size_bytes} bytes (max ${s.max_size_bytes} bytes)\n")
+    }
+    if s.rejections.is_empty() {
+        b.push_str("rejections: none\n")
+    } else {
+        b.push_str("rejections: ${s.rejections.len()}\n")
+        let rrows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(s.rejections.len())
+        for i in 0u64..s.rejections.len() {
+            let r = s.rejections[i]
+            let (fs_ns, _fs_utc) = stats_ts_pair(r.first_seen_ns)
+            let (ls_ns, ls_utc) = stats_ts_pair(r.last_seen_ns)
+            rrows.push([r.signal.clone(), r.kind.clone(), "${r.occurrences}", move fs_ns, move ls_ns, move ls_utc])
+        }
+        b.push_str(format_detail_table(["signal", "kind", "occurrences", "firstSeen", "lastSeen", "lastSeenUTC"], rrows.view_of()))
+    }
+    b.into_str_lossy()
+}

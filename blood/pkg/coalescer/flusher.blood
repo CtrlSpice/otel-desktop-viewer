@@ -1,0 +1,383 @@
+namespace coalescer
+
+priv linear struct PendingMeta {
+    permit: ItemPermit
+    reply: PendingReply
+}
+
+priv fn push_job(
+    move job: WriteJob
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+    mut pending_bytes: u64
+) {
+    let WriteJob { batch, item_count, byte_count, permit, reply } = job
+    pending_batches.push(move batch)
+    pending_meta.push_linear(PendingMeta { permit: move permit, reply: move reply })
+    pending_items = saturating_add_u64(pending_items, item_count)
+    pending_bytes = saturating_add_u64(pending_bytes, byte_count)
+}
+
+priv fn flush_pending(
+    move sess: store.WriterSession
+    stats: FlusherStats
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+    mut pending_bytes: u64
+) -> store.WriterSession needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let n_reqs = pending_batches.len()
+    if n_reqs == 0 {
+        return move sess
+    }
+    let epoch = std.sync.Shared.with_mutex(stats.rejection_ring) { mut r => r.epoch() }
+    let batch_ring = ingest.RejectionRing.new(epoch)
+    let (next_sess, commit_res) = store.WriterSession.write_mixed_staged_with_ring(
+        move sess
+        pending_batches.view_of()
+        mut batch_ring
+    )
+    pending_batches.clear()
+    pending_items = 0
+    pending_bytes = 0
+
+    match commit_res {
+        .Ok(report) => {
+            if batch_ring.total_rejected() > 0u64 {
+                std.sync.Shared.with_mutex(stats.rejection_ring) { mut r =>
+                    if r.epoch() == epoch {
+                        r.merge_from(batch_ring)
+                    }
+                }
+            }
+            let seq = std.sync.Shared.with(stats.commit_count) { a => a.fetch_add(1, .AcqRel) } + 1
+            let _ = std.sync.Shared.with(stats.coalesced_requests) { a => a.fetch_add(n_reqs, .AcqRel) }
+            while pending_meta.len() > 0 {
+                let idx = pending_meta.len() - 1
+                let popped = try { pending_meta.pop_linear()? }
+                let meta = match popped {
+                    .Ok(m) => m
+                    .Err(std.NotFound { .. }) => break
+                }
+                let PendingMeta { permit, reply } = meta
+                ItemPermit.release(move permit)
+                let co = report.outcomes.items.get(idx)
+                PendingReply.resolve(
+                    move reply
+                    .Ok(CommitOutcome {
+                        accepted: co.accepted
+                        rejected: co.rejected
+                        timings: report.timings
+                        coalesced_requests: n_reqs
+                        commit_seq: seq
+                    })
+                )
+            }
+        }
+        .Err(err) => {
+            while pending_meta.len() > 0 {
+                let popped = try { pending_meta.pop_linear()? }
+                let meta = match popped {
+                    .Ok(m) => m
+                    .Err(std.NotFound { .. }) => break
+                }
+                let PendingMeta { permit, reply } = meta
+                ItemPermit.release(move permit)
+                PendingReply.resolve(
+                    move reply
+                    .Err(store.Error { message: err.message.clone(), overloaded: err.overloaded, shutting_down: err.shutting_down })
+                )
+            }
+        }
+    }
+    move next_sess
+}
+
+priv fn drain_ready_msgs(
+    s: store.Store
+    rx: std.sync.Channel<FlusherMsg>
+    max_batch_items: u64
+    max_batch_bytes: u64
+    mut shutting_down: bool
+    mut pending_batches: Vec<store.SignalBatch>
+    mut pending_meta: Vec<PendingMeta>
+    mut pending_items: u64
+    mut pending_bytes: u64
+    mut overflow: Vec<WriteJob>
+) needs { duckdb_sys.DuckDb } {
+    loop {
+        if overflow.len() > 0 {
+            break
+        }
+        match rx.try_recv() {
+            .Ok(.Submit { job }) => {
+                if !pending_batches.is_empty()
+                    && exceeds_batch_cap(
+                        pending_items
+                        pending_bytes
+                        job.item_count
+                        job.byte_count
+                        max_batch_items
+                        max_batch_bytes
+                    )
+                {
+                    overflow.push_linear(move job)
+                    break
+                }
+                push_job(move job, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+            }
+            .Ok(.Read { op }) => {
+                execute_read(s, move op)
+            }
+            .Ok(.Shutdown) => {
+                shutting_down = true
+            }
+            .Err(.Empty) => break
+            .Err(.Closed) => {
+                shutting_down = true
+                break
+            }
+        }
+    }
+}
+
+priv fn run_flusher(
+    s: store.Store
+    move sess: store.WriterSession
+    rx: std.sync.Channel<FlusherMsg>
+    move stats: FlusherStats
+    max_batch_items: u64
+    max_batch_bytes: u64
+) -> store.WriterSession needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let cur_sess = move sess
+    let shutting_down: bool = false
+    let pending_batches: Vec<store.SignalBatch> = []
+    let pending_meta: Vec<PendingMeta> = Vec.new_linear()
+    let pending_items: u64 = 0
+    let pending_bytes: u64 = 0
+    let overflow: Vec<WriteJob> = Vec.new_linear()
+
+    loop {
+        if pending_batches.is_empty() && overflow.len() > 0 {
+            match try { overflow.pop_linear()? } {
+                .Ok(ov) => push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+                .Err(_) => {}
+            }
+        }
+
+        while pending_batches.is_empty() {
+            if shutting_down {
+                break
+            }
+            let msg = rx.recv() catch {
+                std.sync.ChannelClosed { .. } => {
+                    shutting_down = true
+                    break
+                }
+            }
+            match msg {
+                .Submit { job } => {
+                    push_job(move job, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+                }
+                .Read { op } => {
+                    execute_read(s, move op)
+                }
+                .Shutdown => {
+                    shutting_down = true
+                }
+            }
+        }
+
+        if pending_batches.is_empty() && shutting_down {
+            break
+        }
+
+        drain_ready_msgs(
+            s
+            rx
+            max_batch_items
+            max_batch_bytes
+            mut shutting_down
+            mut pending_batches
+            mut pending_meta
+            mut pending_items
+            mut pending_bytes
+            mut overflow
+        )
+
+        cur_sess = flush_pending(
+            move cur_sess
+            stats
+            mut pending_batches
+            mut pending_meta
+            mut pending_items
+            mut pending_bytes
+        )
+    }
+
+    // Flush any remaining overflow jobs before returning.
+    while overflow.len() > 0 {
+        match try { overflow.pop_linear()? } {
+            .Ok(ov) => {
+                push_job(move ov, mut pending_batches, mut pending_meta, mut pending_items, mut pending_bytes)
+                cur_sess = flush_pending(
+                    move cur_sess
+                    stats
+                    mut pending_batches
+                    mut pending_meta
+                    mut pending_items
+                    mut pending_bytes
+                )
+            }
+            .Err(_) => break
+        }
+    }
+
+    std.Vec.drain_with(move overflow) { move job =>
+        let WriteJob { permit, reply, .. } = job
+        ItemPermit.release(move permit)
+        PendingReply.resolve(move reply, .Err(shutting_down_error()))
+    }
+    std.Vec.drain_with(move pending_meta) { move meta =>
+        let PendingMeta { permit, reply } = meta
+        ItemPermit.release(move permit)
+        PendingReply.resolve(move reply, .Err(shutting_down_error()))
+    }
+    release_flusher_stats(move stats)
+    move cur_sess
+}
+
+priv linear struct FlusherInit {
+    db: store.Store
+    sess: store.WriterSession
+}
+
+priv fn close_init_channel(move ch: std.sync.Channel<FlusherInit>) needs { duckdb_sys.DuckDb } {
+    std.sync.Channel.close_drain(move ch) { move init =>
+        let FlusherInit { db, sess } = init
+        store.WriterSession.close(move sess)
+        store.Store.close(move db)
+    }
+}
+
+priv fn close_store_channel(move ch: std.sync.Channel<store.Store>) needs { duckdb_sys.DuckDb } {
+    std.sync.Channel.close_drain(move ch) { move db =>
+        store.Store.close(move db)
+    }
+}
+
+priv fn close_msg_channel(move ch: std.sync.Channel<FlusherMsg>) {
+    std.sync.Channel.close_drain(move ch) { move msg =>
+        consume_straggler(move msg, shutting_down_error())
+    }
+}
+
+priv fn send_shutdown_quiet(sink: std.sync.Sink<FlusherMsg>) {
+    match sink.try_send(FlusherMsg.Shutdown) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => consume_straggler(move item, overloaded_error())
+        .Err(.Closed { item }) => consume_straggler(move item, shutting_down_error())
+    }
+}
+
+priv fn shutdown_and_join(
+    move client: Client
+    move flusher: std.tasks.Task<(), std.tasks.NoError>
+) needs { std.tasks.Tasks } {
+    std.sync.Shared.with(client.closed) { a => a.store(true, .Release) }
+    close_permit_state(client.permit_state)
+    send_shutdown_quiet(client.sink)
+    Client.release(move client)
+    std.tasks.Task.join_ok(move flusher)
+}
+
+@inline
+pub fn with_coalescer<R>(
+    move s: store.Store
+    config: QueueConfig
+    body: |Client| -> R from { body } fails E
+) -> (R, store.Store) needs { duckdb_sys.DuckDb, std.sys.Random, std.tasks.Tasks } fails { E, store.Error } {
+    // Open the writer session synchronously before spawning so open errors cannot deadlock callers.
+    let sess = match try { store.Store.open_writer(s)? } {
+        .Ok(opened) => opened
+        .Err(err) => {
+            store.Store.close(move s)
+            fail err
+        }
+    }
+
+    let ch = std.sync.Channel.unbounded<FlusherMsg>()
+    let sink = ch.sink()
+    let permit_state = std.sync.Shared.new_mutex(new_permit_state(config.max_queued_items, config.max_queued_bytes))
+    let commit_count = std.sync.Shared.new_atomic<u64>(0)
+    let coalesced_requests = std.sync.Shared.new_atomic<u64>(0)
+    let rejection_ring = std.sync.Shared.new_mutex(ingest.RejectionRing.new(ingest.SessionEpoch.initial()))
+    let closed = std.sync.Shared.new_atomic<bool>(false)
+
+    let client = Client {
+        sink: move sink
+        permit_state: std.sync.Shared.share(permit_state)
+        admit_timeout_ms: config.admit_timeout_ms
+        commit_count: std.sync.Shared.share(commit_count)
+        coalesced_requests: std.sync.Shared.share(coalesced_requests)
+        rejection_ring: std.sync.Shared.share(rejection_ring)
+        closed: move closed
+    }
+
+    let init_in = std.sync.Channel.new<FlusherInit>(1)
+    let s_out = std.sync.Channel.new<store.Store>(1)
+    match init_in.try_send(FlusherInit { db: move s, sess: move sess }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => {
+            let FlusherInit { db, sess } = item
+            store.WriterSession.close(move sess)
+            store.Store.close(move db)
+        }
+        .Err(.Closed { item }) => {
+            let FlusherInit { db, sess } = item
+            store.WriterSession.close(move sess)
+            store.Store.close(move db)
+        }
+    }
+
+    defer std.sync.Shared.release_mutex_with(move permit_state) { move st => release_permit_state(move st) }
+    defer std.sync.Shared.release_atomic(move commit_count)
+    defer std.sync.Shared.release_atomic(move coalesced_requests)
+    defer std.sync.Shared.release_mutex_with(move rejection_ring) { move _ => {} }
+    defer close_msg_channel(move ch)
+    defer close_init_channel(move init_in)
+    defer close_store_channel(move s_out)
+
+    let res = scope {
+        let flusher = fork {
+            let init_res = try { init_in.recv()? }
+            match init_res {
+                .Ok(init) => {
+                    let FlusherInit { db, sess } = init
+                    let stats = FlusherStats {
+                        commit_count: std.sync.Shared.share(commit_count)
+                        coalesced_requests: std.sync.Shared.share(coalesced_requests)
+                        rejection_ring: std.sync.Shared.share(rejection_ring)
+                    }
+                    let done_sess = run_flusher(db, move sess, ch, move stats, config.max_batch_items, config.max_batch_bytes)
+                    store.WriterSession.close(move done_sess)
+                    match s_out.try_send(move db) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) => store.Store.close(move item)
+                        .Err(.Closed { item }) => store.Store.close(move item)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        defer shutdown_and_join(move client, move flusher)
+        body(client)?
+    }
+
+    let returned_store = match s_out.try_recv() {
+        .Ok(db) => db
+        .Err(_) => fail store.Error { message: "coalescer failed to return store" }
+    }
+    (move res, move returned_store)
+}

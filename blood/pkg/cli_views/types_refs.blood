@@ -1,0 +1,329 @@
+namespace cli_views
+
+pub const DEFAULT_TELEMETRY_LIMIT: u64 = 25u64
+pub const MAX_CLI_LIMIT: u64 = 10_000u64
+pub const DEFAULT_TELEMETRY_SINCE_NS: u64 = 3_600_000_000_000u64
+pub const MAX_SERVICE_CONNECTIONS_LIMIT: u64 = 500u64
+pub const MAX_SERVICE_CONNECTIONS_OFFSET: u64 = 1_000_000_000u64
+pub const MAX_METRIC_GROUP_BY_GROUPS: u64 = 50u64
+pub const MAX_EVAL_ERRORS_LIMIT: u64 = 100u64
+pub const MAX_EVAL_ERRORS_RUN_IDS: u64 = 64u64
+pub const MAX_STEP_BUCKETS: u64 = 1000u64
+
+@derive(Eq, Show)
+pub struct CliViewError {
+    pub code: str
+    pub message: str
+}
+
+pub fn CliViewError.invalid(code: str, message: str) -> CliViewError {
+    CliViewError { code: code.clone(), message: message.clone() }
+}
+
+// ============================================================================
+// Sealed Validated Identifier & Endpoint Types (make illegal states unrepresentable)
+// ============================================================================
+
+/// Validated 128-bit W3C trace identifier normalized from 32-char hex or dashed UUID.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NormalizedTraceId {
+    priv inner: ids.TraceId
+}
+
+pub fn NormalizedTraceId.parse(raw: str) -> NormalizedTraceId fails { CliViewError } {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 32u64 {
+        let tid = ids.TraceId.from_hex(trimmed) catch {
+            _ => fail CliViewError.invalid("invalid_trace_id", "invalid trace ID \"${raw}\": expected 32-char hex or a dashed UUID")
+        }
+        return NormalizedTraceId { inner: tid }
+    }
+    if n == 36u64 {
+        let tid = ids.TraceId.from_uuid(trimmed) catch {
+            _ => fail CliViewError.invalid("invalid_trace_id", "invalid trace ID \"${raw}\": expected 32-char hex or a dashed UUID")
+        }
+        return NormalizedTraceId { inner: tid }
+    }
+    fail CliViewError.invalid("invalid_trace_id", "invalid trace ID \"${raw}\": expected 32-char hex or a dashed UUID")
+}
+
+pub fn NormalizedTraceId.from_trace_id(tid: ids.TraceId) -> NormalizedTraceId {
+    NormalizedTraceId { inner: tid }
+}
+
+pub fn NormalizedTraceId.inner(t: NormalizedTraceId) -> ids.TraceId { t.inner }
+pub fn NormalizedTraceId.hex(t: NormalizedTraceId) -> str { t.inner.to_hex() }
+pub fn NormalizedTraceId.uuid(t: NormalizedTraceId) -> str { t.inner.to_uuid() }
+
+/// Validated 64-bit W3C span identifier normalized from 16 hexadecimal digits.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NormalizedSpanId {
+    priv inner: ids.SpanId
+}
+
+pub fn NormalizedSpanId.parse(raw: str) -> NormalizedSpanId fails { CliViewError } {
+    let trimmed = raw.trim()
+    if trimmed.len() != 16u64 {
+        fail CliViewError.invalid("invalid_span_id", "invalid span ID: expected exactly 16 hexadecimal digits")
+    }
+    let sid = ids.SpanId.from_hex(trimmed) catch {
+        _ => fail CliViewError.invalid("invalid_span_id", "invalid span ID: expected exactly 16 hexadecimal digits")
+    }
+    NormalizedSpanId { inner: sid }
+}
+
+pub fn NormalizedSpanId.from_span_id(sid: ids.SpanId) -> NormalizedSpanId {
+    NormalizedSpanId { inner: sid }
+}
+
+pub fn NormalizedSpanId.inner(s: NormalizedSpanId) -> ids.SpanId { s.inner }
+pub fn NormalizedSpanId.hex(s: NormalizedSpanId) -> str { s.inner.to_hex() }
+pub fn NormalizedSpanId.u64(s: NormalizedSpanId) -> u64 { s.inner.to_u64() }
+
+/// Validated 128-bit record reference (logRef, metricRef, seriesRef, runID, stepID)
+/// accepted in either 32-char hex or canonical 36-char dashed UUID form.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DetailRef {
+    priv inner: ids.EntityUuid
+}
+
+pub fn DetailRef.parse(raw: str, kind: str) -> DetailRef fails { CliViewError } {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    if b.len == 32u64 {
+        let .Some(hi) = parse_hex_u64_range(b, 0u64, 16u64) else {
+            fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+        }
+        let .Some(lo) = parse_hex_u64_range(b, 16u64, 16u64) else {
+            fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+        }
+        return DetailRef { inner: ids.EntityUuid.from_parts(hi, lo) }
+    }
+    if b.len == 36u64 {
+        let u = ids.EntityUuid.from_uuid(trimmed) catch {
+            _ => fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+        }
+        return DetailRef { inner: u }
+    }
+    fail CliViewError.invalid("invalid_detail_ref", "invalid ${kind} reference: expected 32-char hex or a dashed UUID")
+}
+
+pub fn DetailRef.from_uuid(u: ids.EntityUuid) -> DetailRef {
+    DetailRef { inner: u }
+}
+
+pub fn DetailRef.inner(r: DetailRef) -> ids.EntityUuid { r.inner }
+pub fn DetailRef.uuid(r: DetailRef) -> str { r.inner.to_uuid() }
+pub fn DetailRef.hex(r: DetailRef) -> str { r.inner.to_hex() }
+
+/// Validated 64-char lowercase hexadecimal `serviceIdentity` reference from `services`.
+@derive(Eq, Ord, Hash, Show)
+pub struct ServiceIdentityRef {
+    priv hex64: str
+}
+
+pub fn ServiceIdentityRef.parse(raw: str) -> ServiceIdentityRef fails { CliViewError } {
+    let b: [u8] = raw
+    if b.len != 64u64 {
+        fail CliViewError.invalid("invalid_service_ref", "expected a 64-digit hexadecimal serviceIdentity from services")
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            out.push_byte(c)
+        } else if c >= 'a' && c <= 'f' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'F' {
+            out.push_byte(c + 32u8)
+        } else {
+            fail CliViewError.invalid("invalid_service_ref", "expected a 64-digit hexadecimal serviceIdentity from services")
+        }
+    }
+    ServiceIdentityRef { hex64: out.into_str_lossy() }
+}
+
+pub fn ServiceIdentityRef.as_str(r: ServiceIdentityRef) -> view str { r.hex64 }
+
+/// Validated running-viewer HTTP/HTTPS endpoint URL (`--endpoint` or sidecar).
+/// Enforces explicit scheme (`http://` or `https://`), non-empty valid host, explicit port
+/// in `1..=65535`, no userinfo, no backslash, no query/fragment, and no path prefix.
+@derive(Eq, Show)
+pub struct ViewerEndpoint {
+    priv base_url: str
+    priv host: str
+    priv port: u16
+    priv is_http: bool
+    priv loopback: bool
+}
+
+priv fn parse_endpoint_port(b: [u8], raw: str) -> u16 fails { CliViewError } {
+    if b.len == 0u64 || b.len > 5u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": port must be in 1..=65535")
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": port must be numeric")
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    if acc == 0u64 || acc > 65_535u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": port must be in 1..=65535")
+    }
+    acc.to_u16()
+}
+
+priv fn validate_endpoint_hostname(b: [u8], raw: str) fails { CliViewError } {
+    if b.len == 0u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
+    }
+    if b[0u64] == '.' || b[0u64] == '-' || b[b.len - 1u64] == '.' || b[b.len - 1u64] == '-' {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": invalid host")
+    }
+    let prev_dot = false
+    for i in 0u64..b.len {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '-'
+        if !ok {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": invalid character in host")
+        }
+        if c == '.' {
+            if prev_dot {
+                fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": empty host label")
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+}
+
+pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\"")
+    }
+    let b: [u8] = trimmed
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7fu8 || c == '?' || c == '#' || c == '\\' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\"")
+        }
+    }
+    let is_http = trimmed.starts_with("http://")
+    let is_https = trimmed.starts_with("https://")
+    if !is_http && !is_https {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": expected http:// or https://")
+    }
+    let scheme_len: u64 = if is_http { 7u64 } else { 8u64 }
+    let rest: [u8] = b[scheme_len..b.len]
+    if rest.len == 0u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
+    }
+    let auth_end: u64 = rest.len
+    for i in 0u64..rest.len {
+        if rest[i] == '/' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == 0u64 {
+        fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": missing host")
+    }
+    for i in auth_end..rest.len {
+        if rest[i] != '/' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": path prefix is not allowed")
+        }
+    }
+    let auth: [u8] = rest[0u64..auth_end]
+    for i in 0u64..auth.len {
+        if auth[i] == '@' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": userinfo is not allowed")
+        }
+    }
+
+    let host_str: str = ""
+    let port_u16: u16 = 0u16
+    let is_lb = false
+    if auth[0u64] == '[' {
+        let close_opt: Option<u64> = .None
+        for i in 1u64..auth.len {
+            if auth[i] == ']' {
+                close_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(close_idx) = close_opt else {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": unclosed IPv6 bracket")
+        }
+        if close_idx <= 1u64 {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": empty IPv6 host")
+        }
+        if close_idx + 2u64 > auth.len || auth[close_idx + 1u64] != ':' {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": explicit port required")
+        }
+        let ipv6_buf = std.bytes.Bytes.with_capacity(close_idx - 1u64)
+        ipv6_buf.push_bytes(auth[1u64..close_idx])
+        let ipv6_inner = ipv6_buf.into_str_lossy()
+        let parsed_v6 = std.sys.Ipv6Addr.parse(ipv6_inner) catch {
+            _ => fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": invalid IPv6 host")
+        }
+        port_u16 = parse_endpoint_port(auth[(close_idx + 2u64)..auth.len], raw)?
+        let hb = std.bytes.Bytes.with_capacity(close_idx + 1u64)
+        hb.push_bytes(auth[0u64..(close_idx + 1u64)])
+        host_str = hb.into_str_lossy()
+        is_lb = parsed_v6.text() == "::1"
+    } else {
+        let colon_opt: Option<u64> = .None
+        for i in 0u64..auth.len {
+            let c = auth[i]
+            if c == '[' || c == ']' {
+                fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": unexpected bracket in host")
+            }
+            if c == ':' {
+                if colon_opt.is_some() {
+                    fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": multiple colons in authority")
+                }
+                colon_opt = .Some(i)
+            }
+        }
+        let .Some(colon_idx) = colon_opt else {
+            fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": explicit port required")
+        }
+        let host_bytes = auth[0u64..colon_idx]
+        validate_endpoint_hostname(host_bytes, raw)?
+        port_u16 = parse_endpoint_port(auth[(colon_idx + 1u64)..auth.len], raw)?
+        let hb = std.bytes.Bytes.with_capacity(colon_idx)
+        hb.push_bytes(host_bytes)
+        host_str = hb.into_str_lossy()
+        // Restrict auto-discovered loopback endpoints strictly to numeric loopback IPs
+        // (`127.0.0.1` / `[::1]`) matching what `register_viewer_endpoint` writes, avoiding
+        // `/etc/hosts` or DNS resolution surprises for hostnames such as `localhost`.
+        is_lb = host_str == "127.0.0.1"
+    }
+
+    let norm = std.bytes.Bytes.with_capacity(scheme_len + auth_end)
+    norm.push_bytes(b[0u64..(scheme_len + auth_end)])
+    ViewerEndpoint {
+        base_url: norm.into_str_lossy()
+        host: move host_str
+        port: port_u16
+        is_http: is_http
+        loopback: is_lb
+    }
+}
+
+pub fn ViewerEndpoint.base_url(e: ViewerEndpoint) -> view str { e.base_url }
+pub fn ViewerEndpoint.host(e: ViewerEndpoint) -> view str { e.host }
+pub fn ViewerEndpoint.port(e: ViewerEndpoint) -> u16 { e.port }
+pub fn ViewerEndpoint.is_http(e: ViewerEndpoint) -> bool { e.is_http }
+pub fn ViewerEndpoint.is_loopback(e: ViewerEndpoint) -> bool { e.loopback }
+pub fn ViewerEndpoint.mcp_url(e: ViewerEndpoint) -> str { "${e.base_url}/mcp" }
+pub fn ViewerEndpoint.healthz_url(e: ViewerEndpoint) -> str { "${e.base_url}/healthz" }

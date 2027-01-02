@@ -1,0 +1,315 @@
+namespace cli_views
+
+// Pure caps:[] metric series filtering (--where), grouping (--by), and `--metadata` view + formatters.
+
+pub const MAX_METRIC_VIEW_SERIES_BUCKET_TABLES: u64 = 10u64
+
+pub fn is_histogram_metric_type(metric_type: view str) -> bool {
+    metric_type == "Histogram" || metric_type == "ExponentialHistogram"
+}
+
+@derive(Eq, Show)
+pub struct MetricSeriesCatalogItem {
+    pub series_ref: str
+    pub service_name: str
+    pub attributes: Vec<OtelKv>
+    pub resource_attrs: Vec<OtelKv> = []
+    pub datapoint_count: u64
+    pub first_timestamp_ns: Option<u64>
+    pub last_timestamp_ns: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct MetricSeriesGroup {
+    pub label: str
+    pub tuple: Vec<str>
+    pub series_refs: Vec<str>
+}
+
+priv fn match_metric_where_single(
+    entry: MetricSeriesCatalogItem
+    resource_attrs: [OtelKv]
+    scope_attrs: [OtelKv]
+    spec: MetricWhereSpec
+) -> bool {
+    let eff_res = if entry.resource_attrs.is_empty() { resource_attrs } else { entry.resource_attrs.view_of() }
+    match spec.scope {
+        .Datapoint => lookup_attr_eq(entry.attributes.view_of(), spec.key, spec.value)
+        .Resource => {
+            if spec.key == "service" || spec.key == "service.name" {
+                if lookup_attr_eq(eff_res, spec.key, spec.value) {
+                    return true
+                }
+                return !entry.service_name.is_empty() && entry.service_name == spec.value
+            }
+            lookup_attr_eq(eff_res, spec.key, spec.value)
+        }
+        .Scope => lookup_attr_eq(scope_attrs, spec.key, spec.value)
+        .Any => {
+            if lookup_attr_eq(entry.attributes.view_of(), spec.key, spec.value) {
+                return true
+            }
+            if lookup_attr_eq(eff_res, spec.key, spec.value) {
+                return true
+            }
+            (spec.key == "service" || spec.key == "service.name")
+                && !entry.service_name.is_empty()
+                && entry.service_name == spec.value
+        }
+    }
+}
+
+pub fn filter_metric_series(
+    series: [MetricSeriesCatalogItem]
+    resource_attrs: [OtelKv]
+    scope_attrs: [OtelKv]
+    specs: [MetricWhereSpec]
+) -> Vec<MetricSeriesCatalogItem> {
+    let out: Vec<MetricSeriesCatalogItem> = Vec.with_capacity<MetricSeriesCatalogItem>(series.len)
+    for i in 0u64..series.len {
+        let entry = series[i]
+        let keep = for si in 0u64..specs.len {
+            if !match_metric_where_single(entry, resource_attrs, scope_attrs, specs[si]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if keep {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn cmp_str_vec(a: [str], b: [str]) -> std.Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0u64..n {
+        let c = std.Ord.cmp(a[i], b[i])
+        if c != .Equal { return c }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+priv fn cmp_metric_series_group(a: MetricSeriesGroup, b: MetricSeriesGroup) -> std.Ordering {
+    cmp_str_vec(a.tuple.view_of(), b.tuple.view_of())
+}
+
+pub fn group_metric_series(
+    series: [MetricSeriesCatalogItem]
+    resource_attrs: [OtelKv]
+    keys: [str]
+    max_groups: u64
+) -> Vec<MetricSeriesGroup> fails { CliViewError } {
+    let group_idx = Map.new<str, u64>()
+    let groups: Vec<MetricSeriesGroup> = []
+    for i in 0u64..series.len {
+        let entry = series[i]
+        let eff_res = if entry.resource_attrs.is_empty() { resource_attrs } else { entry.resource_attrs.view_of() }
+        let tuple: Vec<str> = Vec.with_capacity<str>(keys.len)
+        let label_buf = std.bytes.Bytes.new()
+        let key_buf = std.bytes.Bytes.new()
+        for ki in 0u64..keys.len {
+            if ki > 0u64 { label_buf.push_str(", ") }
+            let key = keys[ki]
+            let val_opt: Option<str> = lookup_attr_text(entry.attributes.view_of(), key)
+            let resolved: str = match val_opt {
+                .Some(v) => move v
+                .None => {
+                    if key == "service" || key == "service.name" {
+                        let alt = if key == "service" { "service.name" } else { "service" }
+                        match lookup_attr_text(entry.attributes.view_of(), alt) {
+                            .Some(av) => move av
+                            .None => match lookup_attr_text(eff_res, "service.name") {
+                                .Some(rv) => move rv
+                                .None => if !entry.service_name.is_empty() { entry.service_name.clone() } else { "(absent)" }
+                            }
+                        }
+                    } else {
+                        match lookup_attr_text(eff_res, key) {
+                            .Some(rv) => move rv
+                            .None => "(absent)"
+                        }
+                    }
+                }
+            }
+            label_buf.push_str(key)
+            label_buf.push_byte('=')
+            label_buf.push_str(resolved)
+            key_buf.push_u64(resolved.len())
+            key_buf.push_byte(':')
+            key_buf.push_str(resolved)
+            key_buf.push_byte('|')
+            tuple.push(move resolved)
+        }
+        let gkey = key_buf.into_str_lossy()
+        match group_idx.lookup(gkey) {
+            .Some(gi) => groups[gi].series_refs.push(entry.series_ref.clone())
+            .None => {
+                group_idx.insert(move gkey, groups.len())
+                groups.push(MetricSeriesGroup {
+                    label: label_buf.into_str_lossy()
+                    tuple: move tuple
+                    series_refs: [entry.series_ref.clone()]
+                })
+            }
+        }
+    }
+    if max_groups > 0u64 && groups.len() > max_groups {
+        fail CliViewError.invalid("too_many_groups", "--by matched ${groups.len()} groups (max ${max_groups}): add a narrower --where filter")
+    }
+    if groups.len() > 1u64 {
+        groups.sort_by(cmp_metric_series_group)
+    }
+    groups
+}
+
+@derive(Eq, Show)
+pub struct MetricMetadataView {
+    pub metric_ref: str
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub metric_type: str
+    pub aggregation_temporality_code: i32
+    pub is_monotonic: bool
+    pub metadata: Vec<OtelKv>
+    pub resource: OtlpResourceRecord
+    pub scope: OtlpScopeRecord
+    pub series: Vec<MetricSeriesCatalogItem>
+}
+
+@derive(Eq, Show)
+pub struct MetricSeriesDetailView {
+    pub metric_ref: str
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub metric_type: str
+    pub aggregation_temporality_code: i32
+    pub is_monotonic: bool
+    pub metadata: Vec<OtelKv>
+    pub resource: OtlpResourceRecord
+    pub scope: OtlpScopeRecord
+    pub series_ref: str
+    pub attributes: Vec<OtelKv>
+    pub datapoints: Vec<OtlpMetricDatapointRecord>
+}
+
+priv fn push_metric_descriptor_fields_json(
+    mut b: std.bytes.Bytes
+    metric_ref: view str
+    name: view str
+    metric_type: view str
+    temporality_code: i32
+    is_monotonic: bool
+    description: view str
+    unit: view str
+    metadata: [OtelKv]
+    resource: OtlpResourceRecord
+    scope: OtlpScopeRecord
+) {
+    b.push_str("\"metricRef\":")
+    std.json.push_str(mut b, metric_ref)
+    b.push_str(",\"name\":")
+    std.json.push_str(mut b, name)
+    b.push_str(",\"description\":")
+    std.json.push_str(mut b, description)
+    b.push_str(",\"unit\":")
+    std.json.push_str(mut b, unit)
+    b.push_str(",\"metricType\":")
+    std.json.push_str(mut b, metric_type)
+    if metric_type == "Sum" || metric_type == "Histogram" || metric_type == "ExponentialHistogram" {
+        b.push_str(",\"aggregationTemporalityCode\":")
+        b.push_i64(temporality_code.to_i64())
+    }
+    if metric_type == "Sum" {
+        b.push_str(",\"isMonotonic\":")
+        b.push_str(if is_monotonic { "true" } else { "false" })
+    }
+    b.push_str(",\"metadata\":")
+    push_tagged_attrs_json(mut b, metadata)
+    b.push_str(",\"resource\":")
+    push_detail_resource_json(mut b, resource, true)
+    b.push_str(",\"scope\":")
+    push_detail_scope_json(mut b, scope, true)
+}
+
+pub fn format_metric_metadata_json(v: MetricMetadataView) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.series.len() * 192u64 + 384u64)
+    b.push_byte('{')
+    push_metric_descriptor_fields_json(
+        mut b
+        v.metric_ref
+        v.name
+        v.metric_type
+        v.aggregation_temporality_code
+        v.is_monotonic
+        v.description
+        v.unit
+        v.metadata.view_of()
+        v.resource
+        v.scope
+    )
+    b.push_str(",\"series\":[")
+    for i in 0u64..v.series.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let s = v.series[i]
+        b.push_str("{\"seriesRef\":")
+        std.json.push_str(mut b, s.series_ref)
+        b.push_str(",\"attributes\":")
+        push_tagged_attrs_json(mut b, s.attributes.view_of())
+        b.push_str(",\"datapointCount\":\"")
+        b.push_u64(s.datapoint_count)
+        b.push_str("\",\"firstDatapointTimestamp\":")
+        push_json_opt_u64_str(mut b, s.first_timestamp_ns)
+        b.push_str(",\"lastDatapointTimestamp\":")
+        push_json_opt_u64_str(mut b, s.last_timestamp_ns)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_metric_metadata_human(v: MetricMetadataView) -> str {
+    let cols: Vec<str> = ["metricRef", "name", "description", "unit", "metricType"]
+    let vals: Vec<str> = [v.metric_ref.clone(), v.name.clone(), v.description.clone(), v.unit.clone(), v.metric_type.clone()]
+    if v.metric_type == "Sum" {
+        cols.push("aggregationTemporalityCode")
+        cols.push("isMonotonic")
+        vals.push("${v.aggregation_temporality_code}")
+        vals.push(if v.is_monotonic { "true" } else { "false" })
+    } else if v.metric_type == "Histogram" || v.metric_type == "ExponentialHistogram" {
+        cols.push("aggregationTemporalityCode")
+        vals.push("${v.aggregation_temporality_code}")
+    }
+    let srows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(v.series.len())
+    for i in 0u64..v.series.len() {
+        let s = v.series[i]
+        let ab = std.bytes.Bytes.new()
+        push_tagged_attrs_json(mut ab, s.attributes.view_of())
+        srows.push([
+            s.series_ref.clone()
+            ab.into_str_lossy()
+            "${s.datapoint_count}"
+            match s.first_timestamp_ns { .Some(t) => "${t}", .None => "NULL" }
+            match s.last_timestamp_ns { .Some(t) => "${t}", .None => "NULL" }
+        ])
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("METRIC\n")
+    b.push_str(format_detail_table(cols.view_of(), [move vals]))
+    b.push_str("\nMETADATA\n")
+    b.push_str(format_attrs_table(v.metadata.view_of()))
+    b.push_str("\nRESOURCE\n")
+    b.push_str(format_detail_table(["schemaUrl", "droppedAttributesCount"], [[v.resource.schema_url.clone(), "${v.resource.dropped_attributes_count}"]]))
+    b.push_str("\nRESOURCE ATTRIBUTES\n")
+    b.push_str(format_attrs_table(v.resource.attributes.view_of()))
+    b.push_str("\nSCOPE\n")
+    b.push_str(format_detail_table(["name", "version", "schemaUrl", "droppedAttributesCount"], [[v.scope.name.clone(), v.scope.version.clone(), v.scope.schema_url.clone(), "${v.scope.dropped_attributes_count}"]]))
+    b.push_str("\nSCOPE ATTRIBUTES\n")
+    b.push_str(format_attrs_table(v.scope.attributes.view_of()))
+    b.push_str("\nSERIES (${v.series.len()}; counts and timestamp bounds are computed)\n")
+    b.push_str(format_detail_table(["seriesRef", "attributes", "datapointCount", "firstDatapointTimestamp", "lastDatapointTimestamp"], srows.view_of()))
+    b.into_str_lossy()
+}
