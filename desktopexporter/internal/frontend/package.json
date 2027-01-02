@@ -31,7 +31,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.3",
     "@fontsource/atkinson-hyperlegible-mono": "^5.3.1",
-    "@fontsource/atkinson-hyperlegible-next": "^5.3.1",
+    "@fontsource/atkinson-hyperlegible-next": "^6.0.0",
     "@hugeicons/core-free-icons": "^4.5.1",
     "@hugeicons/svelte": "^1.1.6",
     "@humanspeak/svelte-virtual-list": "^0.5.16",
