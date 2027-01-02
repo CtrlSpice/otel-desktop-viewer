@@ -29,7 +29,7 @@
     "@codemirror/lint": "^6.9.8",
     "@codemirror/search": "^6.7.3",
     "@codemirror/state": "^6.7.6",
-    "@codemirror/view": "^6.44.3",
+    "@codemirror/view": "^6.44.5",
     "@fontsource/atkinson-hyperlegible-mono": "^5.3.1",
     "@fontsource/atkinson-hyperlegible-next": "^5.3.1",
     "@hugeicons/core-free-icons": "^4.5.1",
@@ -50,8 +50,8 @@
     "d3-scale": "^4.0.3",
     "d3-shape": "^3.2.1",
     "daisyui": "^5.8.3",
-    "layerchart": "^2.17.0",
-    "marked": "18.4.2",
+    "layerchart": "^2.17.1",
+    "marked": "18.4.4",
     "style-mod": "4.1.5",
     "svelte": "^5.63.0",
     "vanilla-colorful": "0.7.2"
@@ -80,10 +80,10 @@
     "postcss": "^8.5.35",
     "prettier": "^3.10.3",
     "prettier-plugin-svelte": "^4.2.0",
-    "svelte-check": "^4.8.1",
+    "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5",
+    "vite": "^8.4.6",
     "vite-plugin-singlefile": "^2.3.4",
     "vitest": "^5.1.2"
   }
