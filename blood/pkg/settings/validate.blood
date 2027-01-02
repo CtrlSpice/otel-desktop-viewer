@@ -1,0 +1,532 @@
+namespace settings
+
+// ============================================================================
+// Pure Validation & Normalization Helpers (parity with Go internal/settings)
+// ============================================================================
+
+priv fn is_unicode_control_scalar(c: u32) -> bool {
+    c <= 0x1fu32 || (c >= 0x7fu32 && c <= 0x9fu32)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn trim_space_owned(s: view str) -> str {
+    trim_unicode_space_view(s).to_owned()
+}
+
+priv fn parse_strict_ipv4_bytes(b: [u8]) -> bool {
+    if b.len < 7u64 || b.len > 15u64 {
+        return false
+    }
+    let dots: u64 = 0u64
+    let part_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == '.' {
+            let part_len = i - part_start
+            if part_len == 0u64 || part_len > 3u64 {
+                return false
+            }
+            if part_len > 1u64 && b[part_start] == '0' {
+                return false
+            }
+            let val: u32 = 0u32
+            for j in part_start..i {
+                let c = b[j]
+                if c < '0' || c > '9' {
+                    return false
+                }
+                val = val * 10u32 + (c - '0').to_u32()
+            }
+            if val > 255u32 {
+                return false
+            }
+            if i < b.len {
+                dots += 1u64
+                if dots > 3u64 {
+                    return false
+                }
+                part_start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    dots == 3u64
+}
+
+priv fn is_hex_digit_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Strict RFC 4291 / Go `netip.ParseAddr` IPv6 check rejecting zones (`%...`).
+priv fn parse_strict_ipv6_no_zone_bytes(b: [u8]) -> bool {
+    if b.len < 2u64 || b.len > 45u64 {
+        return false
+    }
+    let saw_colon = false
+    for i in 0u64..b.len {
+        if b[i] == '%' {
+            return false
+        }
+        if b[i] == ':' {
+            saw_colon = true
+        }
+    }
+    if !saw_colon {
+        return false
+    }
+    let groups: u64 = 0u64
+    let ellipsis = false
+    let i: u64 = 0u64
+
+    if b[0u64] == ':' {
+        if b[1u64] != ':' {
+            return false
+        }
+        ellipsis = true
+        i = 2u64
+        if i == b.len {
+            return true
+        }
+    }
+
+    while i < b.len {
+        let seg_start = i
+        let has_dot = false
+        while i < b.len && b[i] != ':' {
+            if b[i] == '.' {
+                has_dot = true
+            }
+            i += 1u64
+        }
+        if has_dot {
+            if i != b.len || !parse_strict_ipv4_bytes(b[seg_start..b.len]) {
+                return false
+            }
+            groups += 2u64
+            break
+        }
+        let seg_len = i - seg_start
+        if seg_len == 0u64 || seg_len > 4u64 {
+            return false
+        }
+        for j in seg_start..i {
+            if !is_hex_digit_byte(b[j]) {
+                return false
+            }
+        }
+        groups += 1u64
+        if i == b.len {
+            break
+        }
+        if i + 1u64 == b.len {
+            return false
+        }
+        if b[i + 1u64] == ':' {
+            if ellipsis {
+                return false
+            }
+            ellipsis = true
+            i += 2u64
+            if i == b.len {
+                break
+            }
+            if b[i] == ':' {
+                return false
+            }
+        } else {
+            i += 1u64
+        }
+    }
+
+    if ellipsis {
+        groups < 8u64
+    } else {
+        groups == 8u64
+    }
+}
+
+priv fn is_valid_netip_no_zone(host: view str) -> bool {
+    let b: [u8] = host
+    parse_strict_ipv4_bytes(b) || parse_strict_ipv6_no_zone_bytes(b)
+}
+
+/// Validates a viewer/OTLP bind host matching Go `validateHost`.
+pub fn validate_host(raw: str) fails { Error } {
+    let host = trim_unicode_space_view(raw)
+    if host.is_empty() {
+        fail Error.InvalidSettings { message: "host cannot be empty" }
+    }
+    if is_valid_netip_no_zone(host) {
+        return
+    }
+    for ch in host.chars() {
+        if is_unicode_space_scalar(ch) || is_unicode_control_scalar(ch) || ch <= 0x20u32 || ch == 0x7fu32 {
+            fail Error.InvalidSettings { message: "host '${raw}' cannot contain whitespace or control characters" }
+        }
+        if ch == 63u32 || ch == 37u32 || ch == 47u32 || ch == 58u32
+            || ch == 91u32 || ch == 93u32 || ch == 64u32 || ch == 35u32
+            || ch == 92u32 || ch == 60u32 || ch == 62u32 || ch == 34u32
+            || ch == 123u32 || ch == 125u32 || ch == 124u32 || ch == 94u32 || ch == 96u32
+        {
+            fail Error.InvalidSettings { message: "host '${raw}' contains invalid character" }
+        }
+    }
+}
+
+pub fn validate_port(name: str, port: i32) fails { Error } {
+    if port < 1i32 || port > 65535i32 {
+        fail Error.InvalidSettings { message: "${name} ${port} must be between 1 and 65535" }
+    }
+}
+
+pub fn validate_db_max_size(raw: str) fails { Error } {
+    let trimmed = trim_unicode_space_view(raw)
+    if trimmed.is_empty() {
+        fail Error.InvalidSettings { message: "dbMaxSize cannot be empty (use \"0\" to disable pruning)" }
+    }
+    let n = parse_byte_size_view(trimmed) catch {
+        e => fail Error.InvalidSettings { message: "invalid dbMaxSize '${raw}': ${e.message()}" }
+    }
+    if n < 0i64 {
+        fail Error.InvalidSettings { message: "invalid dbMaxSize '${raw}'" }
+    }
+}
+
+pub fn validate_db_max_memory(raw: str) fails { Error } {
+    let trimmed = trim_unicode_space_view(raw)
+    if trimmed.is_empty() {
+        fail Error.InvalidSettings { message: "dbMaxMemory cannot be empty (minimum 128MB)" }
+    }
+    let n = parse_db_max_memory(trimmed.to_owned()) catch {
+        e => fail Error.InvalidSettings { message: "invalid dbMaxMemory '${raw}': ${e.message()}" }
+    }
+    if n < 0i64 {
+        fail Error.InvalidSettings { message: "invalid dbMaxMemory '${raw}'" }
+    }
+}
+
+priv fn find_scheme_sep(b: [u8]) -> Option<u64> {
+    if b.len < 3u64 {
+        return .None
+    }
+    for i in 0u64..(b.len - 2u64) {
+        if b[i] == ':' && b[i + 1u64] == '/' && b[i + 2u64] == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn eq_ascii_lower(b: [u8], want_lower: str) -> bool {
+    let wb: [u8] = want_lower
+    if b.len != wb.len {
+        return false
+    }
+    for i in 0u64..b.len {
+        if ascii_lower_byte(b[i]) != wb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Trims whitespace, lowercases `http`/`https` schemes, and strips a bare root `/`.
+pub fn normalize_endpoint(raw: str) -> str {
+    let trimmed = trim_unicode_space_view(raw)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let b: [u8] = trimmed
+    if find_scheme_sep(b) is .Some(sep) {
+        let scheme = b[0u64..sep]
+        let is_http = eq_ascii_lower(scheme, "http")
+        let is_https = eq_ascii_lower(scheme, "https")
+        if is_http || is_https {
+            let lower = if is_http { "http" } else { "https" }
+            let rest_start = sep + 3u64
+            let rest = trimmed[rest_start..b.len]
+            let rb: [u8] = rest
+            let slash_count: u64 = 0u64
+            let has_qf = false
+            for i in 0u64..rb.len {
+                if rb[i] == '/' {
+                    slash_count += 1u64
+                } else if rb[i] == '?' || rb[i] == '#' {
+                    has_qf = true
+                }
+            }
+            if rb.len > 0u64 && rb[rb.len - 1u64] == '/' && slash_count == 1u64 && !has_qf {
+                let stripped = rest[0u64..(rb.len - 1u64)]
+                return "${lower}://${stripped}"
+            }
+            return "${lower}://${rest}"
+        }
+    }
+    trimmed.to_owned()
+}
+
+priv fn parse_strict_port_bytes(b: [u8]) -> i32 fails { Error } {
+    if b.len == 0u64 || b.len > 5u64 {
+        fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint port" }
+    }
+    let acc: i32 = 0i32
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint port" }
+        }
+        acc = acc * 10i32 + (c - '0').to_i32()
+    }
+    if acc < 1i32 || acc > 65535i32 {
+        fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint port" }
+    }
+    acc
+}
+
+priv fn validate_authority_host_port(
+    authority: view str
+    require_port: bool
+    raw: str
+) fails { Error } {
+    let ab: [u8] = authority
+    if ab.len == 0u64 {
+        fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint '${raw}'" }
+    }
+    if ab[ab.len - 1u64] == ':' {
+        fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint port" }
+    }
+    if ab[0u64] == '[' {
+        let close_idx: Option<u64> = .None
+        for i in 1u64..ab.len {
+            if ab[i] == ']' {
+                close_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ci) = close_idx else {
+            fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint '${raw}'" }
+        }
+        let inside = ab[1u64..ci]
+        if !parse_strict_ipv6_no_zone_bytes(inside) {
+            fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint host" }
+        }
+        let after = ci + 1u64
+        if after == ab.len {
+            if require_port {
+                fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint '${raw}' (expected host:port or http(s) URL)" }
+            }
+            return
+        }
+        if ab[after] != ':' {
+            fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint '${raw}'" }
+        }
+        let _p = parse_strict_port_bytes(ab[(after + 1u64)..ab.len])?
+        return
+    }
+
+    let first_colon: Option<u64> = .None
+    let colon_count: u64 = 0u64
+    for i in 0u64..ab.len {
+        if ab[i] == ':' {
+            if first_colon is .None {
+                first_colon = .Some(i)
+            }
+            colon_count += 1u64
+        }
+    }
+    match first_colon {
+        .None => {
+            if require_port {
+                fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint '${raw}' (expected host:port or http(s) URL)" }
+            }
+            validate_host(authority.to_owned()) catch {
+                _ => fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint host" }
+            }
+        }
+        .Some(ci) => {
+            if colon_count > 1u64 {
+                fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint '${raw}'" }
+            }
+            let host_part = authority[0u64..ci]
+            let port_part = ab[(ci + 1u64)..ab.len]
+            validate_host(host_part) catch {
+                _ => fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint host" }
+            }
+            let _p = parse_strict_port_bytes(port_part)?
+        }
+    }
+}
+
+/// Validates `selfTelemetryEndpoint` matching Go `validateEndpoint` exactly.
+pub fn validate_endpoint(raw: str) fails { Error } {
+    let trimmed = trim_unicode_space_view(raw)
+    if trimmed.is_empty() {
+        return
+    }
+    for ch in trimmed.chars() {
+        if is_unicode_space_scalar(ch) || is_unicode_control_scalar(ch) || ch <= 0x20u32 || ch == 0x7fu32 {
+            fail Error.InvalidSettings { message: "selfTelemetryEndpoint '${raw}' cannot contain whitespace or control characters" }
+        }
+    }
+    let tb: [u8] = trimmed
+    for i in 0u64..tb.len {
+        let c = tb[i]
+        if c == '#' || c == '%' {
+            fail Error.InvalidSettings { message: "selfTelemetryEndpoint '${raw}' cannot include fragments or percent-encoding" }
+        }
+    }
+    if find_scheme_sep(tb) is .Some(sep) {
+        let scheme = tb[0u64..sep]
+        if !eq_ascii_lower(scheme, "http") && !eq_ascii_lower(scheme, "https") {
+            fail Error.InvalidSettings { message: "selfTelemetryEndpoint scheme must be http or https" }
+        }
+        let rest = trimmed[(sep + 3u64)..tb.len]
+        let rb: [u8] = rest
+        for i in 0u64..rb.len {
+            let c = rb[i]
+            if c == '@' || c == '?' {
+                fail Error.InvalidSettings { message: "selfTelemetryEndpoint '${raw}' cannot include credentials, query parameters, or fragments" }
+            }
+        }
+        let slash_idx: Option<u64> = .None
+        for i in 0u64..rb.len {
+            if rb[i] == '/' {
+                slash_idx = .Some(i)
+                break
+            }
+        }
+        let authority = match slash_idx {
+            .None => rest
+            .Some(si) => {
+                if si + 1u64 != rb.len {
+                    fail Error.InvalidSettings { message: "selfTelemetryEndpoint '${raw}' cannot include a URL path" }
+                }
+                rest[0u64..si]
+            }
+        }
+        validate_authority_host_port(authority, false, raw)?
+        return
+    }
+
+    for i in 0u64..tb.len {
+        let c = tb[i]
+        if c == '/' || c == '?' || c == '@' || c == '\\' {
+            fail Error.InvalidSettings { message: "invalid selfTelemetryEndpoint '${raw}' (expected host:port or http(s) URL)" }
+        }
+    }
+    validate_authority_host_port(trimmed, true, raw)?
+}
+
+/// Validates custom redaction regex lists via `redaction.validate_custom_patterns`.
+pub fn validate_patterns(field: str, patterns: Vec<str>) fails { Error } {
+    let _validated = redaction.validate_custom_patterns(field, patterns) catch {
+        e => fail Error.InvalidSettings { message: "${e}" }
+    }
+}
+
+/// Trims and deduplicates pattern entries while keeping blank entries so validation catches them.
+pub fn normalize_pattern_slice(input: Vec<str>) -> Vec<str> {
+    if input.is_empty() {
+        return []
+    }
+    let seen = Set.new<str>()
+    let out: Vec<str> = Vec.with_capacity<str>(input.len())
+    for i in 0u64..input.len() {
+        let trimmed = trim_space_owned(input[i])
+        if trimmed.is_empty() {
+            out.push("")
+            continue
+        }
+        if seen.contains(trimmed) {
+            continue
+        }
+        let _ = seen.insert(trimmed.clone())
+        out.push(move trimmed)
+    }
+    out
+}
+
+pub fn merge_pattern_slices(base: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    if base.is_empty() && extra.is_empty() {
+        return []
+    }
+    let combined: Vec<str> = Vec.with_capacity<str>(base.len() + extra.len())
+    for i in 0u64..base.len() {
+        combined.push(base[i].clone())
+    }
+    for i in 0u64..extra.len() {
+        combined.push(extra[i].clone())
+    }
+    normalize_pattern_slice(combined)
+}
+
+pub fn subtract_patterns(all: Vec<str>, saved: Vec<str>) -> Vec<str> {
+    if saved.is_empty() {
+        return normalize_pattern_slice(all)
+    }
+    let saved_set = Set.new<str>()
+    for i in 0u64..saved.len() {
+        let _ = saved_set.insert(saved[i].clone())
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(all.len())
+    for i in 0u64..all.len() {
+        let item = all[i]
+        if !saved_set.contains(item) {
+            out.push(item.clone())
+        }
+    }
+    normalize_pattern_slice(out)
+}
+
+/// Splits a `host:port` or `[ipv6]:port` string safely matching Go `SplitEndpoint`.
+pub fn split_endpoint(endpoint: str, default_host: str, default_port: i32) -> (str, i32) {
+    let b: [u8] = endpoint
+    if b.len == 0u64 {
+        return (default_host.clone(), default_port)
+    }
+    let host_part: str = ""
+    let port_part: [u8] = b[0u64..0u64]
+    if b[0u64] == '[' {
+        let close_idx: Option<u64> = .None
+        for i in 1u64..b.len {
+            if b[i] == ']' {
+                close_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ci) = close_idx else {
+            return (default_host.clone(), default_port)
+        }
+        if ci + 1u64 >= b.len || b[ci + 1u64] != ':' {
+            return (default_host.clone(), default_port)
+        }
+        host_part = endpoint[1u64..ci]
+        port_part = b[(ci + 2u64)..b.len]
+    } else {
+        let last_colon: Option<u64> = .None
+        let colon_count: u64 = 0u64
+        for i in 0u64..b.len {
+            if b[i] == ':' {
+                last_colon = .Some(i)
+                colon_count += 1u64
+            }
+        }
+        let .Some(ci) = last_colon else {
+            return (default_host.clone(), default_port)
+        }
+        if colon_count > 1u64 {
+            return (default_host.clone(), default_port)
+        }
+        host_part = endpoint[0u64..ci]
+        port_part = b[(ci + 1u64)..b.len]
+    }
+    let port = parse_strict_port_bytes(port_part) catch {
+        Error.InvalidSettings { .. } | Error.SettingsFile { .. } | Error.OversizedSettingsFile { .. } => default_port
+    }
+    let trimmed_host = trim_space_owned(host_part)
+    let final_host = if trimmed_host.is_empty() { default_host.clone() } else { move trimmed_host }
+    (move final_host, port)
+}

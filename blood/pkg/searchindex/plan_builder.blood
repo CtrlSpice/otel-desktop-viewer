@@ -1,0 +1,528 @@
+namespace searchindex
+
+@derive(Copy, Eq)
+priv struct RootTokenKey {
+    signal: u8
+    root_id: ids.EntityUuid
+    token_local_id: u32
+}
+
+impl std.SipHash for RootTokenKey {
+    fn sip_hash(x: RootTokenKey, key: std.crypto.SipKey) -> u64 {
+        let h_root: u64 = std.SipHash.sip_hash(x.root_id, key)
+        let meta: u64 = (x.signal.to_u64() << 32) | x.token_local_id.to_u64()
+        let h_meta: u64 = key.hash13_le(meta, 8)
+        std.hash.mix64(h_root ^ std.hash.mix64(h_meta))
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PathCacheKey {
+    owner_code: u8
+    kind_code: u8
+    path_id: PathId
+}
+
+impl std.SipHash for PathCacheKey {
+    fn sip_hash(x: PathCacheKey, key: std.crypto.SipKey) -> u64 {
+        let packed: u64 = (x.owner_code.to_u64() << 40)
+            | (x.kind_code.to_u64() << 32)
+            | x.path_id.idx.to_u64()
+        key.hash13_le(packed, 6)
+    }
+}
+
+priv struct PathCacheEntry {
+    pkey: str
+    local_id: u32
+}
+
+priv fn owner_code_of(owner: str) -> u8 {
+    if owner == "resource" { 0u8 }
+    else if owner == "scope" { 1u8 }
+    else if owner == "span" { 2u8 }
+    else if owner == "event" { 3u8 }
+    else if owner == "link" { 4u8 }
+    else if owner == "log" { 5u8 }
+    else if owner == "metric" { 6u8 }
+    else if owner == "datapoint" { 7u8 }
+    else if owner == "exemplar" { 8u8 }
+    else { 9u8 }
+}
+
+priv fn kind_code_of(kind: str) -> u8 {
+    if kind == "empty" { 0u8 }
+    else if kind == "string" { 1u8 }
+    else if kind == "bool" { 2u8 }
+    else if kind == "int64" { 3u8 }
+    else if kind == "double" { 4u8 }
+    else if kind == "bytes" { 5u8 }
+    else if kind == "array" { 6u8 }
+    else { 7u8 }
+}
+
+@derive(Copy)
+priv struct MetricCtx {
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+}
+
+@derive(Copy)
+priv struct PairSpan {
+    start: u32
+    len: u32
+}
+
+priv fn cmp_slice_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let min_len: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..min_len {
+        if a[i] < b[i] {
+            return std.Ordering.Less
+        }
+        if a[i] > b[i] {
+            return std.Ordering.Greater
+        }
+    }
+    if a.len < b.len {
+        std.Ordering.Less
+    } else if a.len > b.len {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub struct PlanBuilder {
+    priv append_only_logs: bool
+    priv max_tokens_per_owner: u64
+    priv sip_key: std.crypto.SipKey
+    priv path_arena: PathArena
+    priv owners: Vec<OwnerRow>
+    priv paths: Vec<PathRow>
+    priv values: Vec<ValueRow>
+    priv postings: Vec<PostingRow>
+    priv tokens: Vec<TokenRow>
+    priv root_tokens: Vec<RootTokenRow>
+    priv services: Vec<ServiceRow>
+    priv owner_ids: std.SecureMap<str, u32>
+    priv path_cache: std.SecureMap<PathCacheKey, PathCacheEntry>
+    priv value_ids: std.SecureMap<str, u32>
+    priv token_ids: std.SecureMap<str, u32>
+    priv root_token_seen: std.SecureMap<RootTokenKey, u8>
+    priv service_seen: std.SecureMap<ids.EntityUuid, u8>
+    priv metric_ctxs: std.SecureMap<ids.EntityUuid, MetricCtx>
+    // Reusable per-owner scratch buffers (cleared in O(1) to keep capacity across owners).
+    priv sc_entries: Vec<CatalogueEntry>
+    priv sc_ident_spans: Vec<PairSpan>
+    priv sc_pair_arena: std.bytes.Bytes
+    priv sc_seen_pairs: std.SecureMap<u64, u8>
+    priv sc_tok_seen: std.SecureMap<str, u8>
+    priv sc_tok_buf: Vec<str>
+    priv sc_pair_buf: std.bytes.Bytes
+    priv sc_joined_idents: std.bytes.Bytes
+}
+
+pub fn PlanBuilder.with_options(
+    append_only_logs: bool,
+    max_tokens_per_owner: u64,
+    sip_key: std.crypto.SipKey,
+) -> PlanBuilder {
+    let cap_tokens: u64 = if max_tokens_per_owner == 0u64 {
+        redaction.DEFAULT_MAX_TOKENS_PER_OWNER
+    } else {
+        max_tokens_per_owner
+    }
+    PlanBuilder {
+        append_only_logs,
+        max_tokens_per_owner: cap_tokens,
+        sip_key,
+        path_arena: PathArena.with_sip_key(sip_key),
+        owners: [],
+        paths: [],
+        values: [],
+        postings: [],
+        tokens: [],
+        root_tokens: [],
+        services: [],
+        owner_ids: std.SecureMap.with_key<str, u32>(sip_key),
+        path_cache: std.SecureMap.with_key<PathCacheKey, PathCacheEntry>(sip_key),
+        value_ids: std.SecureMap.with_key<str, u32>(sip_key),
+        token_ids: std.SecureMap.with_key<str, u32>(sip_key),
+        root_token_seen: std.SecureMap.with_key<RootTokenKey, u8>(sip_key),
+        service_seen: std.SecureMap.with_key<ids.EntityUuid, u8>(sip_key),
+        metric_ctxs: std.SecureMap.with_key<ids.EntityUuid, MetricCtx>(sip_key),
+        sc_entries: Vec.with_capacity<CatalogueEntry>(16u64),
+        sc_ident_spans: Vec.with_capacity<PairSpan>(16u64),
+        sc_pair_arena: std.bytes.Bytes.with_capacity(2048u64),
+        sc_seen_pairs: std.SecureMap.with_key_and_capacity<u64, u8>(sip_key, 16u64),
+        sc_tok_seen: std.SecureMap.with_key_and_capacity<str, u8>(sip_key, 32u64),
+        sc_tok_buf: Vec.with_capacity<str>(32u64),
+        sc_pair_buf: std.bytes.Bytes.with_capacity(128u64),
+        sc_joined_idents: std.bytes.Bytes.with_capacity(2048u64),
+    }
+}
+
+pub fn PlanBuilder.new(append_only_logs: bool) -> PlanBuilder {
+    PlanBuilder.with_options(append_only_logs, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, default_sip_key())
+}
+
+pub fn PlanBuilder.with_budget(
+    append_only_logs: bool,
+    budget: redaction.IngestBudget,
+) -> PlanBuilder {
+    PlanBuilder.with_options(append_only_logs, budget.max_tokens_per_owner(), default_sip_key())
+}
+
+priv fn format_prefixed_uuid(mut scratch: std.bytes.Bytes, prefix: str, id: ids.EntityUuid) -> str {
+    scratch.clear()
+    scratch.push_str(prefix)
+    id.push_uuid_into(mut scratch)
+    std.text.from_utf8_lossy(scratch.view_of())
+}
+
+priv fn plan_builder_add_object(mut b: PlanBuilder, move o: CatalogueObject) {
+    let CatalogueObject {
+        ref_key, signal, owner, root_key, record_key,
+        parent_ref, resource_ref, scope_ref, root_uuid,
+    } = move o
+    if b.owner_ids.contains_str(ref_key) {
+        b.sc_entries.clear()
+        return
+    }
+    let owner_local_id: u32 = b.owners.len().to_u32()
+    b.owner_ids.insert(ref_key.clone(), owner_local_id)
+
+    b.sc_ident_spans.clear()
+    b.sc_pair_arena.clear()
+    b.sc_seen_pairs.clear()
+    b.sc_tok_seen.clear()
+    b.sc_tok_buf.clear()
+    let owner_code: u8 = owner_code_of(owner)
+
+    for i in 0..b.sc_entries.len() {
+        let e: view CatalogueEntry = b.sc_entries.items.get(i)
+        let cache_key: PathCacheKey = PathCacheKey {
+            owner_code: owner_code
+            kind_code: kind_code_of(e.kind)
+            path_id: e.path_id
+        }
+        let pair_start: u32 = b.sc_pair_arena.len().to_u32()
+        let path_local_id: u32 = match b.path_cache.get_view(cache_key) {
+            .Some(cached) => {
+                b.sc_pair_arena.push_str(cached.pkey)
+                cached.local_id
+            }
+            .None => {
+                let pjson: str = b.path_arena.materialize_json(e.path_id)
+                let computed_pkey: str = ids.hash_le64_len_hex64_3(owner, pjson, e.kind)
+                let lid: u32 = if e.is_attribute {
+                    let id: u32 = b.paths.len().to_u32()
+                    b.paths.push(path_arena_build_path_row(
+                        b.path_arena,
+                        id,
+                        computed_pkey,
+                        owner,
+                        e.path_id,
+                        move pjson,
+                        e.kind,
+                        e.is_attribute,
+                    ))
+                    id
+                } else {
+                    NO_PATH_ROW
+                }
+                b.sc_pair_arena.push_str(computed_pkey)
+                b.path_cache.insert(
+                    cache_key,
+                    PathCacheEntry { pkey: move computed_pkey, local_id: lid },
+                )
+                lid
+            }
+        }
+        b.sc_pair_arena.push_str(e.identity)
+        let pair_len: u32 = b.sc_pair_arena.len().to_u32() - pair_start
+        b.sc_ident_spans.push(PairSpan { start: pair_start, len: pair_len })
+
+        if b.sc_tok_buf.len() < b.max_tokens_per_owner {
+            let key_text: view str = path_arena_key_text_of(b.path_arena, e.path_id)
+            if !key_text.is_empty() {
+                extract_tokens_into_capped(key_text, b.max_tokens_per_owner, mut b.sc_tok_seen, mut b.sc_tok_buf)
+            }
+            if !e.is_container && b.sc_tok_buf.len() < b.max_tokens_per_owner {
+                extract_tokens_into_capped(e.text, b.max_tokens_per_owner, mut b.sc_tok_seen, mut b.sc_tok_buf)
+            }
+        }
+
+        if !e.is_attribute {
+            continue
+        }
+
+        let value_local_id: u32 = match b.value_ids.get_cloned_str(e.identity) {
+            .Some(existing) => existing
+            .None => {
+                let id: u32 = b.values.len().to_u32()
+                let vkey: str = e.identity.clone()
+                b.value_ids.insert(vkey.clone(), id)
+                let val_opt: Option<str> = if e.is_container {
+                    .Some("")
+                } else {
+                    .Some(e.text.clone())
+                }
+                b.values.push(ValueRow {
+                    local_id: id,
+                    identity: move vkey,
+                    kind: e.kind.clone(),
+                    value: move val_opt,
+                })
+                id
+            }
+        }
+        let packed: u64 = (path_local_id.to_u64() << 32) | value_local_id.to_u64()
+        if !b.sc_seen_pairs.contains(packed) {
+            b.sc_seen_pairs.insert(packed, 1u8)
+            b.postings.push(PostingRow { owner_local_id, path_local_id, value_local_id })
+        }
+    }
+    b.sc_entries.clear()
+
+    if !b.sc_tok_buf.is_empty() {
+        let sig_code: u8 = posting_signal_code(signal, owner)
+        for t in 0..b.sc_tok_buf.len() {
+            let tok: view str = b.sc_tok_buf.items.get(t)
+            let tok_local_id: u32 = match b.token_ids.get_cloned_str(tok) {
+                .Some(existing) => existing
+                .None => {
+                    let id: u32 = b.tokens.len().to_u32()
+                    let h: u64 = token_hash(tok)
+                    let sigs: [u64; 4] = signature_mask(tok)
+                    b.token_ids.insert(tok.to_owned(), id)
+                    b.tokens.push(TokenRow {
+                        token_hash: h,
+                        token_len: tok.len().to_u32(),
+                        sig0: sigs[0],
+                        sig1: sigs[1],
+                        sig2: sigs[2],
+                        sig3: sigs[3],
+                        token: tok.to_owned(),
+                    })
+                    id
+                }
+            }
+            let rt_key: RootTokenKey = RootTokenKey { signal: sig_code, root_id: root_uuid, token_local_id: tok_local_id }
+            if !b.root_token_seen.contains(rt_key) {
+                b.root_token_seen.insert(rt_key, 1u8)
+                let trow: view TokenRow = b.tokens.items.get(tok_local_id.to_u64())
+                b.root_tokens.push(RootTokenRow {
+                    signal: sig_code,
+                    root_id: root_uuid,
+                    token_hash: trow.token_hash,
+                    token: tok.to_owned(),
+                })
+            }
+        }
+    }
+
+    let arena_bytes: [u8] = b.sc_pair_arena.view_of()
+    b.sc_ident_spans.sort_by(|a: PairSpan, c: PairSpan| -> std.Ordering {
+        let sa = a.start.to_u64()
+        let sc = c.start.to_u64()
+        cmp_slice_bytes(arena_bytes[sa..sa + a.len.to_u64()], arena_bytes[sc..sc + c.len.to_u64()])
+    })
+    b.sc_joined_idents.clear()
+    for i in 0..b.sc_ident_spans.len() {
+        let sp = b.sc_ident_spans.items.get(i)
+        let st = sp.start.to_u64()
+        b.sc_joined_idents.push_bytes(arena_bytes[st..st + sp.len.to_u64()])
+    }
+    let fp_h = ids.Le64Hasher.new()
+    fp_h.push_str(signal)
+    fp_h.push_str(owner)
+    fp_h.push_str(root_key)
+    fp_h.push_str(record_key)
+    fp_h.push_str(parent_ref)
+    fp_h.push_str(resource_ref)
+    fp_h.push_str(scope_ref)
+    fp_h.push_bytes(b.sc_joined_idents.view_of())
+    let fingerprint: str = fp_h.finish_hex64()
+    b.owners.push(OwnerRow {
+        local_id: owner_local_id,
+        ref_key: move ref_key,
+        signal: move signal,
+        owner: move owner,
+        root_key: move root_key,
+        record_key: move record_key,
+        parent_ref: move parent_ref,
+        resource_ref: move resource_ref,
+        scope_ref: move scope_ref,
+        fingerprint: move fingerprint,
+    })
+}
+
+pub fn PlanBuilder.add_resource_with_schema(
+    mut b: PlanBuilder,
+    res_id: ids.EntityUuid,
+    res: redaction.RedactedResource,
+    schema_url: str,
+) {
+    let key: str = res_id.to_uuid()
+    let ref_key: str = "resource:$key"
+    if b.owner_ids.contains_str(ref_key) {
+        return
+    }
+    b.sc_entries.clear()
+    walk_root_map("attributes", res.attributes(), b.sip_key, mut b.path_arena, mut b.sc_entries)
+    push_string_entry("schemaUrl", schema_url, "string", mut b.path_arena, mut b.sc_entries)
+    if !b.service_seen.contains(res_id) {
+        b.service_seen.insert(res_id, 1u8)
+        b.services.push(build_service_row(res_id, res.attributes(), b.sip_key))
+    }
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: move ref_key, signal: "", owner: "resource", root_key: "",
+        record_key: move key, parent_ref: "", resource_ref: "", scope_ref: "", root_uuid: res_id,
+    })
+}
+
+pub fn PlanBuilder.add_resource(mut b: PlanBuilder, res_id: ids.EntityUuid, res: redaction.RedactedResource) {
+    b.add_resource_with_schema(res_id, res, "")
+}
+
+pub fn PlanBuilder.add_scope_with_schema(
+    mut b: PlanBuilder,
+    sc_id: ids.EntityUuid,
+    sc: redaction.RedactedScope,
+    schema_url: str,
+) {
+    let key: str = sc_id.to_uuid()
+    let ref_key: str = "scope:$key"
+    if b.owner_ids.contains_str(ref_key) {
+        return
+    }
+    b.sc_entries.clear()
+    walk_root_map("attributes", sc.attributes(), b.sip_key, mut b.path_arena, mut b.sc_entries)
+    push_string_entry("name", sc.name().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("schemaUrl", schema_url, "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("version", sc.version().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: move ref_key, signal: "", owner: "scope", root_key: "",
+        record_key: move key, parent_ref: "", resource_ref: "", scope_ref: "", root_uuid: sc_id,
+    })
+}
+
+pub fn PlanBuilder.add_scope(mut b: PlanBuilder, sc_id: ids.EntityUuid, sc: redaction.RedactedScope) {
+    b.add_scope_with_schema(sc_id, sc, "")
+}
+
+pub fn PlanBuilder.add_span(
+    mut b: PlanBuilder,
+    res_id: ids.EntityUuid,
+    sc_id: ids.EntityUuid,
+    span: redaction.RedactedSpan,
+    event_ids: [ids.EntityUuid],
+    link_ids: [ids.EntityUuid],
+) {
+    let trace_hex: str = match span.trace_id() {
+        .Some(tid) => tid.to_hex()
+        .None => "00000000000000000000000000000000"
+    }
+    let span_hex: str = match span.span_id() {
+        .Some(sid) => sid.to_hex()
+        .None => "0000000000000000"
+    }
+    let root_uuid: ids.EntityUuid = match span.trace_id() {
+        .Some(tid) => ids.EntityUuid.from_parts(tid.hi(), tid.lo())
+        .None => ids.EntityUuid.from_parts(0, 0)
+    }
+    let root_key: str = "$trace_hex:$span_hex"
+    let parent_ref: str = "span:span:$root_key"
+    let res_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "resource:", res_id)
+    let sc_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "scope:", sc_id)
+
+    b.sc_entries.clear()
+    walk_root_map("attributes", span.attributes(), b.sip_key, mut b.path_arena, mut b.sc_entries)
+    push_string_entry("kind", span_kind_str(span.kind()), "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("name", span.name().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    if span.parent_span_id() is .Some(pid) {
+        push_string_entry("parentSpanId", pid.to_hex(), "string", mut b.path_arena, mut b.sc_entries)
+    }
+    push_string_entry("spanId", span_hex, "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("status", status_code_str(span.status_code()), "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("statusMessage", span.status_message().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("traceId", trace_hex, "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("traceState", span.trace_state().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: parent_ref.clone(), signal: "span", owner: "span",
+        root_key: root_key.clone(), record_key: root_key.clone(), parent_ref: "",
+        resource_ref: move res_ref, scope_ref: move sc_ref, root_uuid,
+    })
+
+    let ev_len: u64 = span.events_len()
+    let ev_count: u64 = if ev_len < event_ids.len { ev_len } else { event_ids.len }
+    for i in 0..ev_count {
+        if span.event_at(i) is .Some(ev) {
+            let ev_key: str = event_ids[i].to_uuid()
+            b.sc_entries.clear()
+            walk_root_map("attributes", ev.attributes(), b.sip_key, mut b.path_arena, mut b.sc_entries)
+            push_string_entry("name", ev.name().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+            plan_builder_add_object(mut b, CatalogueObject {
+                ref_key: "span:event:$ev_key", signal: "span", owner: "event",
+                root_key: root_key.clone(), record_key: move ev_key, parent_ref: parent_ref.clone(),
+                resource_ref: "", scope_ref: "", root_uuid,
+            })
+        }
+    }
+
+    let lk_len: u64 = span.links_len()
+    let lk_count: u64 = if lk_len < link_ids.len { lk_len } else { link_ids.len }
+    for i in 0..lk_count {
+        if span.link_at(i) is .Some(lk) {
+            let lk_key: str = link_ids[i].to_uuid()
+            b.sc_entries.clear()
+            walk_root_map("attributes", lk.attributes(), b.sip_key, mut b.path_arena, mut b.sc_entries)
+            if lk.span_id() is .Some(sid) {
+                push_string_entry("spanId", sid.to_hex(), "string", mut b.path_arena, mut b.sc_entries)
+            }
+            if lk.trace_id() is .Some(tid) {
+                push_string_entry("traceId", tid.to_hex(), "string", mut b.path_arena, mut b.sc_entries)
+            }
+            push_string_entry("traceState", lk.trace_state().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+            plan_builder_add_object(mut b, CatalogueObject {
+                ref_key: "span:link:$lk_key", signal: "span", owner: "link",
+                root_key: root_key.clone(), record_key: move lk_key, parent_ref: parent_ref.clone(),
+                resource_ref: "", scope_ref: "", root_uuid,
+            })
+        }
+    }
+}
+
+pub fn PlanBuilder.add_log(
+    mut b: PlanBuilder,
+    res_id: ids.EntityUuid,
+    sc_id: ids.EntityUuid,
+    log_id: ids.EntityUuid,
+    log: redaction.RedactedLogRecord,
+) {
+    let key: str = log_id.to_uuid()
+    let res_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "resource:", res_id)
+    let sc_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "scope:", sc_id)
+
+    b.sc_entries.clear()
+    walk_root_map("attributes", log.attributes(), b.sip_key, mut b.path_arena, mut b.sc_entries)
+    let body_pid: PathId = b.path_arena.root_str("body")
+    let _body_id: str = walk_value(log.body(), body_pid, false, 0u64, b.sip_key, mut b.path_arena, mut b.sc_entries)
+    push_string_entry("eventName", log.event_name().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("severityNumber", i32_decimal(log.severity_number()), "int64", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("severityText", log.severity_text().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    if log.span_id() is .Some(sid) {
+        push_string_entry("spanId", sid.to_hex(), "string", mut b.path_arena, mut b.sc_entries)
+    }
+    if log.trace_id() is .Some(tid) {
+        push_string_entry("traceId", tid.to_hex(), "string", mut b.path_arena, mut b.sc_entries)
+    }
+
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: "log:log:$key", signal: "log", owner: "log",
+        root_key: key.clone(), record_key: move key, parent_ref: "",
+        resource_ref: move res_ref, scope_ref: move sc_ref, root_uuid: log_id,
+    })
+}

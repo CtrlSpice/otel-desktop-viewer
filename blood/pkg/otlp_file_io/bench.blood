@@ -1,0 +1,289 @@
+namespace otlp_file_io
+
+priv fn bench_ddl_dir() -> str needs { std.sys.Fs } {
+    let candidates: [str; 3] = [
+        "../desktopexporter/internal/store/queries/ddl"
+        "../../desktopexporter/internal/store/queries/ddl"
+        "desktopexporter/internal/store/queries/ddl"
+    ]
+    for i in 0u64..3u64 {
+        let p = candidates[i]
+        let ok = std.sys.Fs.exists("${p}/tables/_order") catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return p.clone()
+        }
+    }
+    candidates[0u64].clone()
+}
+
+priv fn pad_zero_id(n: u64, width: u64) -> str {
+    let s = "${n}"
+    if s.len() >= width {
+        s
+    } else {
+        "${std.text.repeat("0", width - s.len())}${s}"
+    }
+}
+
+priv fn build_bench_jsonl(lines_per_signal: u64, batch_salt: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(lines_per_signal * 1500u64)
+    for i in 0u64..lines_per_signal {
+        let id_num = batch_salt * 10_000u64 + i + 1u64
+        let tid_hex = pad_zero_id(id_num, 32u64)
+        let sid_hex = pad_zero_id(id_num, 16u64)
+        let ts = 1_791_360_000_000_000_000u64 + i * 1_000_000u64
+        let te = ts + 25_000_000u64
+        buf.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"bench-api\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"bench.http\",\"version\":\"1.0\"},\"spans\":[{\"traceId\":\"${tid_hex}\",\"spanId\":\"${sid_hex}\",\"name\":\"POST /orders\",\"kind\":2,\"startTimeUnixNano\":\"${ts}\",\"endTimeUnixNano\":\"${te}\",\"attributes\":[{\"key\":\"http.method\",\"value\":{\"stringValue\":\"POST\"}},{\"key\":\"api_key\",\"value\":{\"stringValue\":\"sk_live_bench_secret_${i}\"}},{\"key\":\"order.seq\",\"value\":{\"intValue\":\"${i}\"}}],\"status\":{\"code\":1}}]}]}]}\n")
+        buf.push_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"bench-api\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"bench.http\",\"version\":\"1.0\"},\"logRecords\":[{\"timeUnixNano\":\"${ts}\",\"observedTimeUnixNano\":\"${te}\",\"traceId\":\"${tid_hex}\",\"spanId\":\"${sid_hex}\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"order ${i} processed cleanly with Bearer tok_${i}\"},\"attributes\":[{\"key\":\"http.route\",\"value\":{\"stringValue\":\"/orders\"}}]}]}]}]}\n")
+        buf.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"bench-api\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"bench.http\",\"version\":\"1.0\"},\"metrics\":[{\"name\":\"bench.latency\",\"unit\":\"ms\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${te}\",\"asDouble\":12.5,\"attributes\":[{\"key\":\"http.route\",\"value\":{\"stringValue\":\"/orders\"}}]}]}}]}]}]}\n")
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv layer BenchNoopSink(policy: redaction.Policy): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let n = batch.item_count()
+        let _r = policy.redact_traces(move batch)
+        ingest.SubmitReport { accepted: n, rejected: 0u64 }
+    }
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let n = batch.item_count()
+        let _r = policy.redact_logs(move batch)
+        ingest.SubmitReport { accepted: n, rejected: 0u64 }
+    }
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let n = batch.item_count()
+        let _r = policy.redact_metrics(move batch)
+        ingest.SubmitReport { accepted: n, rejected: 0u64 }
+    }
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
+}
+
+priv layer BenchCoordSink(
+    policy: redaction.Policy
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        defer session.Coordinator.release(move c)
+        let wl = match try c.acquire_write_lease() {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_traces(move batch)
+                fail ingest.SinkError.Storage { message: "${e}" }
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_traces(policy, move batch) catch { e => fail ingest.SinkError.Storage { message: "${e}" } }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        defer session.Coordinator.release(move c)
+        let wl = match try c.acquire_write_lease() {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_logs(move batch)
+                fail ingest.SinkError.Storage { message: "${e}" }
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_logs(policy, move batch) catch { e => fail ingest.SinkError.Storage { message: "${e}" } }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let c = std.sync.Shared.with_mutex(coord) { mut cur => session.Coordinator.share(cur) }
+        defer session.Coordinator.release(move c)
+        let wl = match try c.acquire_write_lease() {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_metrics(move batch)
+                fail ingest.SinkError.Storage { message: "${e}" }
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_metrics(policy, move batch) catch { e => fail ingest.SinkError.Storage { message: "${e}" } }
+        ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_profiles(move batch)
+        fail ingest.SinkError.Storage { message: "profiles unsupported" }
+    }
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_evals(move batch)
+        fail ingest.SinkError.Storage { message: "evals unsupported" }
+    }
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
+}
+
+/// Benchmarks pure OTLP JSONL scanning + batch framing on 120 JSONL lines (40 traces, 40 logs, 40 metrics).
+pub fn bench_otlp_jsonl_plan_120(mut b: std.perf.Bencher) -> u64 {
+    let raw = build_bench_jsonl(40u64, 1u64)
+    let slice = raw.view_of()
+    let acc: u64 = 0u64
+    while b.step() {
+        let .Ok(plan) = try plan_otlp_json_import(slice, DEFAULT_MAX_REQUEST_BYTES) else {
+            return 0u64
+        }
+        acc = acc.wrapping_add(plan.batches.len())
+    }
+    acc
+}
+
+/// Benchmarks streaming chunked JSONL scanner in 4 KiB chunks over 120 JSONL lines.
+pub fn bench_otlp_jsonl_stream_scan_120(mut b: std.perf.Bencher) -> u64 {
+    let raw = build_bench_jsonl(40u64, 1u64)
+    let slice = raw.view_of()
+    let acc: u64 = 0u64
+    while b.step() {
+        let s = scanner_new()
+        let off: u64 = 0u64
+        while off < slice.len {
+            let end = if off + 4096u64 < slice.len { off + 4096u64 } else { slice.len }
+            if (try scanner_feed_chunk(mut s, slice[off..end])) is .Err(_) {
+                return 0u64
+            }
+            off = end
+        }
+        let .Ok(scanned) = try scanner_finish(move s) else {
+            return 0u64
+        }
+        acc = acc.wrapping_add(scanned.traces.len() + scanned.logs.len() + scanned.metrics.len())
+    }
+    acc
+}
+
+/// Benchmarks framing + OTLP JSON decode + redaction pipeline on 60 JSONL lines.
+pub fn bench_otlp_jsonl_import_pipeline_60(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(policy) = try redaction.Policy.default() else { return 0u64 }
+    let raw = build_bench_jsonl(20u64, 1u64)
+    let slice = raw.view_of()
+    let cfg = ImportConfig.default()
+    let acc: u64 = 0u64
+    provide { BenchNoopSink(policy) } {
+        while b.step() {
+            let .Ok(rep) = try import_otlp_bytes("bench.jsonl", slice, cfg) else {
+                return 0u64
+            }
+            acc = acc.wrapping_add(rep.traces_accepted + rep.logs_accepted + rep.metrics_accepted)
+        }
+    }
+    acc
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImportBenchStats {
+    pub accepted: u64
+    pub elapsed_ns: u64
+    pub heap_allocs: u64
+    pub heap_bytes: u64
+    pub buffer_copies: u64
+}
+
+/// Benchmarks full end-to-end OTLP JSONL import into DuckDB via TelemetrySink on 30 JSONL lines/iter.
+pub fn bench_otlp_jsonl_import_duckdb_stats(
+    warmup: u64
+    iters: u64
+) -> ImportBenchStats needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { ImportError } {
+    let policy = redaction.Policy.default() catch {
+        e => fail ImportError.Io { message: "policy: ${e}" }
+    }
+    let ddl = bench_ddl_dir()
+    let coord = session.Coordinator.open_pinned(":memory:", ddl) catch {
+        e => fail ImportError.Io { message: "open coord: ${e}" }
+    }
+    defer session.Coordinator.close(move coord)
+    let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
+    defer std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
+    let sink_ref = std.sync.Shared.share(shared)
+    defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
+    let cfg = ImportConfig.default()
+
+    provide { BenchCoordSink(policy, sink_ref) } {
+        for w in 0u64..warmup {
+            let raw = build_bench_jsonl(10u64, w + 1u64)
+            let _ = import_otlp_bytes("bench.jsonl", raw.view_of(), cfg)?
+        }
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        let c0 = std.perf.buffer_copies()
+        let t0 = std.perf.now_ns()
+        let acc: u64 = 0u64
+        for i in 0u64..iters {
+            let raw = build_bench_jsonl(10u64, warmup + i + 1u64)
+            let rep = import_otlp_bytes("bench.jsonl", raw.view_of(), cfg)?
+            acc += rep.traces_accepted + rep.logs_accepted + rep.metrics_accepted
+        }
+        ImportBenchStats {
+            accepted: acc
+            elapsed_ns: std.perf.now_ns() - t0
+            heap_allocs: std.perf.heap_allocs() - a0
+            heap_bytes: std.perf.heap_bytes() - b0
+            buffer_copies: std.perf.buffer_copies() - c0
+        }
+    }
+}
+
+/// Zero-arg entrypoint for `blood profile otlp_file_io.profile_otlp_jsonl_plan_120 --alloc --release`.
+pub fn profile_otlp_jsonl_plan_120() -> u8 {
+    let raw = build_bench_jsonl(40u64, 1u64)
+    let slice = raw.view_of()
+    let acc: u64 = 0u64
+    for _ in 0u64..20u64 {
+        let .Ok(plan) = try plan_otlp_json_import(slice, DEFAULT_MAX_REQUEST_BYTES) else {
+            return 1u8
+        }
+        acc = acc.wrapping_add(plan.batches.len())
+    }
+    if acc > 0u64 { 0u8 } else { 1u8 }
+}
+
+/// Zero-arg entrypoint for `blood profile otlp_file_io.profile_otlp_jsonl_stream_scan_120 --alloc --release`.
+pub fn profile_otlp_jsonl_stream_scan_120() -> u8 {
+    let raw = build_bench_jsonl(40u64, 1u64)
+    let slice = raw.view_of()
+    let acc: u64 = 0u64
+    for _ in 0u64..20u64 {
+        let s = scanner_new()
+        let off: u64 = 0u64
+        while off < slice.len {
+            let end = if off + 4096u64 < slice.len { off + 4096u64 } else { slice.len }
+            if (try scanner_feed_chunk(mut s, slice[off..end])) is .Err(_) {
+                return 1u8
+            }
+            off = end
+        }
+        let .Ok(scanned) = try scanner_finish(move s) else {
+            return 1u8
+        }
+        acc = acc.wrapping_add(scanned.traces.len() + scanned.logs.len() + scanned.metrics.len())
+    }
+    if acc > 0u64 { 0u8 } else { 1u8 }
+}
+
+/// Zero-arg entrypoint for `blood profile otlp_file_io.profile_otlp_jsonl_import_pipeline_60 --alloc --release`.
+pub fn profile_otlp_jsonl_import_pipeline_60() -> u8 {
+    let .Ok(policy) = try redaction.Policy.default() else { return 1u8 }
+    let raw = build_bench_jsonl(20u64, 1u64)
+    let slice = raw.view_of()
+    let cfg = ImportConfig.default()
+    let acc: u64 = 0u64
+    provide { BenchNoopSink(policy) } {
+        for _ in 0u64..10u64 {
+            let .Ok(rep) = try import_otlp_bytes("bench.jsonl", slice, cfg) else {
+                return 1u8
+            }
+            acc = acc.wrapping_add(rep.traces_accepted + rep.logs_accepted + rep.metrics_accepted)
+        }
+    }
+    if acc > 0u64 { 0u8 } else { 1u8 }
+}

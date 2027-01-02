@@ -36,18 +36,6 @@ priv fn push_file_values_compact(mut b: std.bytes.Bytes, v: FileValues) {
         b.push_str("\"grpcPort\":")
         b.push_i64(p.to_i64())
     }
-    if v.browser_port is .Some(p) {
-        if !first { b.push_byte(',') }
-        first = false
-        b.push_str("\"browserPort\":")
-        b.push_i64(p.to_i64())
-    }
-    if v.open_browser is .Some(ob) {
-        if !first { b.push_byte(',') }
-        first = false
-        b.push_str("\"openBrowser\":")
-        b.push_str(if ob { "true" } else { "false" })
-    }
     if v.db_max_size is .Some(s) {
         if !first { b.push_byte(',') }
         first = false
@@ -108,10 +96,6 @@ priv fn push_values_json(mut b: std.bytes.Bytes, v: Values) {
     b.push_i64(v.http_port.to_i64())
     b.push_str(",\"grpcPort\":")
     b.push_i64(v.grpc_port.to_i64())
-    b.push_str(",\"browserPort\":")
-    b.push_i64(v.browser_port.to_i64())
-    b.push_str(",\"openBrowser\":")
-    b.push_str(if v.open_browser { "true" } else { "false" })
     b.push_str(",\"dbMaxSize\":")
     std.json.push_str(mut b, v.db_max_size)
     b.push_str(",\"dbMaxMemory\":")
@@ -132,10 +116,6 @@ priv fn push_sources_json(mut b: std.bytes.Bytes, s: Sources) {
     b.push_str(s.http_port.as_str())
     b.push_str("\",\"grpcPort\":\"")
     b.push_str(s.grpc_port.as_str())
-    b.push_str("\",\"browserPort\":\"")
-    b.push_str(s.browser_port.as_str())
-    b.push_str("\",\"openBrowser\":\"")
-    b.push_str(s.open_browser.as_str())
     b.push_str("\",\"dbMaxSize\":\"")
     b.push_str(s.db_max_size.as_str())
     b.push_str("\",\"dbMaxMemory\":\"")
@@ -208,18 +188,6 @@ priv fn decode_opt_i32_field(c: std.json.Cursor, src: [u8], field: str) -> Optio
     .Some(n.to_i32())
 }
 
-priv fn decode_opt_bool_field(c: std.json.Cursor, src: [u8], field: str) -> Option<bool> fails { Error } {
-    let k = c.kind() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
-    if k == std.json.Kind.Null {
-        return .None
-    }
-    if k != std.json.Kind.Bool {
-        fail json_file_err("field '${field}' must be a JSON boolean")
-    }
-    let v = c.as_bool() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
-    .Some(v)
-}
-
 priv fn decode_opt_str_list_field(c: std.json.Cursor, src: [u8], field: str) -> Option<Vec<str>> fails { Error } {
     let k = c.kind() catch { e => fail json_file_err("decode ${field}: ${e.format_in(src)}") }
     if k == std.json.Kind.Null {
@@ -289,10 +257,6 @@ pub fn decode_file_values_strict(raw: [u8]) -> FileValues fails { Error } {
             out.http_port = decode_opt_i32_field(f.value, trimmed, "httpPort")?
         } else if key == "grpcPort" {
             out.grpc_port = decode_opt_i32_field(f.value, trimmed, "grpcPort")?
-        } else if key == "browserPort" {
-            out.browser_port = decode_opt_i32_field(f.value, trimmed, "browserPort")?
-        } else if key == "openBrowser" {
-            out.open_browser = decode_opt_bool_field(f.value, trimmed, "openBrowser")?
         } else if key == "dbMaxSize" {
             out.db_max_size = decode_opt_str_field(f.value, trimmed, "dbMaxSize")?
         } else if key == "dbMaxMemory" {
@@ -329,13 +293,6 @@ priv fn format_opt_int(opt: Option<i32>) -> str {
     match opt {
         .None => "(default)"
         .Some(v) => "${v}"
-    }
-}
-
-priv fn format_opt_bool(opt: Option<bool>) -> str {
-    match opt {
-        .None => "(default)"
-        .Some(v) => if v { "true" } else { "false" }
     }
 }
 
@@ -393,10 +350,8 @@ pub fn format_snapshot_table(snap: Snapshot) -> str {
     let rows: Vec<[str; 5]> = [
         ["SETTING", "EFFECTIVE", "SAVED", "SOURCE", "STATUS"]
         ["host", snap.effective.host.clone(), format_opt_str(snap.saved.host), snap.sources.host.as_str(), field_status(rf, "host")]
-        ["browserPort", "${snap.effective.browser_port}", format_opt_int(snap.saved.browser_port), snap.sources.browser_port.as_str(), field_status(rf, "browserPort")]
         ["httpPort", "${snap.effective.http_port}", format_opt_int(snap.saved.http_port), snap.sources.http_port.as_str(), field_status(rf, "httpPort")]
         ["grpcPort", "${snap.effective.grpc_port}", format_opt_int(snap.saved.grpc_port), snap.sources.grpc_port.as_str(), field_status(rf, "grpcPort")]
-        ["openBrowser", if snap.effective.open_browser { "true" } else { "false" }, format_opt_bool(snap.saved.open_browser), snap.sources.open_browser.as_str(), field_status(rf, "openBrowser")]
         ["dbMaxSize", snap.effective.db_max_size.clone(), format_opt_str(snap.saved.db_max_size), snap.sources.db_max_size.as_str(), field_status(rf, "dbMaxSize")]
         ["dbMaxMemory", snap.effective.db_max_memory.clone(), format_opt_str(snap.saved.db_max_memory), snap.sources.db_max_memory.as_str(), field_status(rf, "dbMaxMemory")]
         ["selfTelemetryEndpoint", move eff_ep, format_opt_str(snap.saved.self_telemetry_endpoint), snap.sources.self_telemetry_endpoint.as_str(), field_status(rf, "selfTelemetryEndpoint")]

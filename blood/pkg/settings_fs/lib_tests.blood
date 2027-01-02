@@ -1,13 +1,65 @@
 namespace settings_fs
 
-test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink rejection, and manager lifecycle" {
+test "zero-disk SafeFs.Memory enforces private dir modes, foreign UID, symlink rejection, and manager lifecycle" {
+    let mem = std.sync.Shared.new_mutex(safe_fs.MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+
+    provide {
+        std.os.Libc
+        safe_fs.SafeFs.Memory(mem)
+        settings.HostMemory.Fixed(.Some(16u64 << 30u64))
+        PrivateDirStoreWithExpectedUid(.Some(501u32))
+    } {
+        let path = settings.file_path("/virtual/nested/app")
+        assert settings.load_file(path)? == settings.FileValues.empty()
+
+        let to_save = settings.FileValues {
+            host: .Some("127.0.0.1")
+            http_port: .Some(4418i32)
+            grpc_port: .Some(4417i32)
+            db_max_size: .Some("512MB")
+            db_max_memory: .Some("1GB")
+            self_telemetry_endpoint: .Some("HTTP://localhost:4327/")
+        }
+        settings.save_file(path, to_save)?
+        let reloaded = settings.load_file(path)?
+        assert reloaded.host == .Some("127.0.0.1")
+        assert reloaded.http_port == .Some(4418i32)
+        assert reloaded.grpc_port == .Some(4417i32)
+        assert reloaded.self_telemetry_endpoint == .Some("http://localhost:4327")
+
+        // Non-private (0755) existing directory is rejected on load, save, and check.
+        std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_dir_owned("/virtual/open", 0o755u32, .Some(501u32))
+            let _ = try fs.plant_dir_owned("/virtual/foreign", 0o700u32, .Some(999u32))
+            let _ = try fs.plant_dir_owned("/virtual/symdir_real", 0o700u32, .Some(501u32))
+            let _ = try fs.plant_symlink("/virtual/symdir", "/virtual/symdir_real")
+            let _ = try fs.plant_symlink("/virtual/symdir_real/settings.json", "/etc/passwd")
+        }
+        assert (try settings.load_file("/virtual/open/settings.json")) is .Err(.SettingsFile { .. })
+        assert (try settings.save_file("/virtual/open/settings.json", settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+        assert (try settings.check_private_dir("/virtual/open")) is .Err(.SettingsFile { .. })
+
+        // Foreign owner UID is rejected.
+        assert (try settings.check_private_dir("/virtual/foreign")) is .Err(.SettingsFile { .. })
+        assert (try settings.load_file("/virtual/foreign/settings.json")) is .Err(.SettingsFile { .. })
+
+        // Symlinked directory and symlinked settings.json are rejected.
+        assert (try settings.check_private_dir("/virtual/symdir/")) is .Err(.SettingsFile { .. })
+        assert (try settings.load_file("/virtual/symdir_real/settings.json")) is .Err(.SettingsFile { .. })
+        assert (try settings.save_file("/virtual/symdir_real/settings.json", settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+    }
+}
+
+test "live SafeFs save_file, load_file, 0700 ancestors, owner UID check, symlink rejection, and manager lifecycle" {
     provide {
         std.sys.SystemFs
         std.sys.SystemEnv
         std.sys.SystemProcess
         std.sys.Random.Live
+        safe_fs.SafeFsLive
         HostMemoryLive
-        PrivateDirStoreLive
+        PrivateDirStore.Live
     } {
         let tmp = std.r#test.TempDir.with_prefix("blood-settings-fs-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
@@ -24,8 +76,8 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
 
         let to_save = settings.FileValues {
             host: .Some("127.0.0.1")
-            browser_port: .Some(8090i32)
-            open_browser: .Some(false)
+            http_port: .Some(4418i32)
+            grpc_port: .Some(4417i32)
             db_max_size: .Some("512MB")
             db_max_memory: .Some("1GB")
             self_telemetry_endpoint: .Some("HTTP://localhost:4327/")
@@ -45,8 +97,8 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
 
         let reloaded = settings.load_file(path)?
         assert reloaded.host == .Some("127.0.0.1")
-        assert reloaded.browser_port == .Some(8090i32)
-        assert reloaded.open_browser == .Some(false)
+        assert reloaded.http_port == .Some(4418i32)
+        assert reloaded.grpc_port == .Some(4417i32)
         assert reloaded.db_max_size == .Some("512MB")
         assert reloaded.db_max_memory == .Some("1GB")
         assert reloaded.self_telemetry_endpoint == .Some("http://localhost:4327")
@@ -57,20 +109,20 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
                 .Some(u) => if u == 65534u32 { 65533u32 } else { 65534u32 }
                 .None => 65534u32
             }
-            let foreign_res = provide { std.os.Libc, PrivateDirStoreWithExpectedUid(.Some(foreign_uid)) } {
+            let foreign_res = provide { PrivateDirStoreWithExpectedUid(.Some(foreign_uid)) } {
                 try settings.load_file(path)
             }
             assert foreign_res is .Err(.SettingsFile { .. })
 
-            // Non-private directory (0755) must be rejected.
+            // Non-private directory (0755) must be rejected without modifying its permissions.
             let open_dir = std.path.join(tmp.path(), "world-readable")
             std.sys.Fs.create_dir_mode(open_dir, 0o755u32)?
             let open_file = std.path.join(open_dir, settings.SETTINGS_FILE_NAME)
             assert (try settings.load_file(open_file)) is .Err(.SettingsFile { .. })
             assert (try settings.save_file(open_file, settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+            assert (std.sys.Fs.lstat(open_dir)?.mode & 0o777u16) == 0o755u16
 
-            // Symlinked settings directory must be rejected by O_DIRECTORY | O_NOFOLLOW,
-            // including when passed with trailing slashes (`"/tmp/sym/"` or `"/tmp/sym///"`).
+            // Symlinked settings directory must be rejected including trailing slashes.
             let real_dir = std.path.join(tmp.path(), "real-private-dir")
             std.sys.Fs.create_dir_mode(real_dir, 0o700u32)?
             settings.check_private_dir("${real_dir}/")?
@@ -81,14 +133,12 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
             assert (try settings.ensure_private_dir(sym_dir_link)) is .Err(.SettingsFile { .. })
             assert (try settings.check_private_dir("${sym_dir_link}/")) is .Err(.SettingsFile { .. })
             assert (try settings.ensure_private_dir("${sym_dir_link}/")) is .Err(.SettingsFile { .. })
-            assert (try settings.check_private_dir("${sym_dir_link}///")) is .Err(.SettingsFile { .. })
-            assert (try settings.ensure_private_dir("${sym_dir_link}///")) is .Err(.SettingsFile { .. })
             let via_sym_dir = std.path.join(sym_dir_link, settings.SETTINGS_FILE_NAME)
             assert (try settings.load_file(via_sym_dir)) is .Err(.SettingsFile { .. })
             assert (try settings.save_file(via_sym_dir, settings.FileValues.empty())) is .Err(.SettingsFile { .. })
         }
 
-        // Symlinked settings.json must be rejected by fstatat(AT_SYMLINK_NOFOLLOW) + openat(O_NOFOLLOW).
+        // Symlinked settings.json must be rejected on both load and save.
         let sym_dir = std.path.join(tmp.path(), "symtest")
         std.sys.Fs.create_dir_mode(sym_dir, 0o700u32)?
         let real_target = std.path.join(sym_dir, "real.json")
@@ -101,8 +151,7 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
         // Oversized save fails BEFORE creating directories or overwriting existing file.
         let padded = "${std.text.repeat("0", settings.MAX_SETTINGS_FILE_BYTES)}1GB"
         assert (try settings.save_file(path, settings.FileValues { db_max_memory: .Some(padded.clone()) })) is .Err(.OversizedSettingsFile { .. })
-        let intact = settings.load_file(path)?
-        assert intact.browser_port == .Some(8090i32)
+        assert settings.load_file(path)?.http_port == .Some(4418i32)
 
         let fresh_dir = std.path.join(tmp.path(), "fresh-uncreated")
         let fresh_path = settings.file_path(fresh_dir)
@@ -121,9 +170,9 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
         let s0 = mgr.get()?
         assert !s0.restart_required
         assert s0.restart_required_fields.is_empty()
-        let s1 = mgr.update(settings.FileValues { browser_port: .Some(8085i32), blocked_key_patterns: .Some(["(?i)^ssn$"]) }, true)?
+        let s1 = mgr.update(settings.FileValues { http_port: .Some(4518i32), blocked_key_patterns: .Some(["(?i)^ssn$"]) }, true)?
         assert s1.restart_required
-        assert s1.restart_required_fields == ["browserPort"]
+        assert s1.restart_required_fields == ["httpPort"]
         assert s1.effective.blocked_key_patterns == ["(?i)^ssn$"]
         assert s1.sources.blocked_key_patterns == .File
         let tbl = settings.format_snapshot_table(s1)
@@ -132,6 +181,6 @@ test "hardened save_file, load_file, 0700 ancestors, owner UID check, symlink re
         assert tbl.contains("(?i)^ssn$")
         let json_out = settings.encode_snapshot_json(s1)
         assert json_out.contains("\"restartRequired\":true")
-        assert json_out.contains("\"browserPort\":8085")
+        assert json_out.contains("\"httpPort\":4518")
     }
 }

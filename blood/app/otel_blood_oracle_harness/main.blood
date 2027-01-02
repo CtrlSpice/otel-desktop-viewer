@@ -1,0 +1,22 @@
+namespace otel_blood_oracle_harness
+
+/// Dedicated test-only differential oracle harness built ONLY by `make test-oracle`.
+/// Keeps `hostguard-eval` and `settings-eval` completely out of the production binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("Usage: otel-blood-oracle-harness <hostguard-eval|settings-eval>")
+            return 1u8
+        }
+        let sub = args[0u64]
+        if sub == "hostguard-eval" {
+            run_hostguard_eval_subcommand()
+        } else if sub == "settings-eval" {
+            run_settings_eval_subcommand()
+        } else {
+            std.sys.Stdio.eprintln("error: unknown oracle harness command '${sub}'")
+            1u8
+        }
+    }
+}

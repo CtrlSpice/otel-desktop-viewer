@@ -2,6 +2,7 @@ Package {
     name: "settings_fs"
     ffi: Ffi {}
     deps: [
+        Dep { name: "safe_fs", allow_ffi: true }
         Dep { name: "settings" }
     ]
     test_caps: [.Fs, .Env, .Random, .Process]

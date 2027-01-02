@@ -1,18 +1,7 @@
 namespace otlp_file_io
 
-priv fn same_file_id_stat(a: std.sys.Stat, b: std.sys.Stat) -> bool {
-    match (a.file_id(), b.file_id()) {
-        (.Some(fa), .Some(fb)) => fa.dev == fb.dev && fa.low == fb.low && fa.high == fb.high
-        _ => false
-    }
-}
-
 priv fn signal_label(sig: ingest.SignalKind) -> str {
-    match sig {
-        .Traces => "traces"
-        .Logs => "logs"
-        .Metrics => "metrics"
-    }
+    sig.as_str().to_owned()
 }
 
 priv fn decode_err_to_rejection(sig: ingest.SignalKind, kind: receiver_otlp_http.DecodeErrorKind) -> ingest.RejectionSample {
@@ -31,9 +20,76 @@ priv fn format_sink_error(e: ingest.SinkError) -> str {
     }
 }
 
-priv enum Pass2Error {
-    Sink { error: ingest.SinkError }
-    Io { message: str }
+priv fn map_safe_fs_import_err(path: str, max_bytes: u64, e: safe_fs.Error) -> ImportError {
+    match e {
+        .TooLarge { .. } => .FileTooLarge { path: path.clone(), max_bytes }
+        .SymlinkRefused { .. } | .NotRegularFile { .. } | .InvalidPath { .. } | .NotDirectory { .. } => .UnsafePath {
+            path: path.clone()
+            reason: "import requires a regular JSON or JSONL file (${e})"
+        }
+        .NotFound { .. } | .PermissionDenied { .. } | .AlreadyExists { .. } | .Io { .. } => .Io {
+            message: "read import file '${path}': ${e}"
+        }
+    }
+}
+
+priv fn ends_with_ci(s: view str, suffix_lower: str) -> bool {
+    let b: [u8] = s
+    let sb: [u8] = suffix_lower
+    if b.len < sb.len {
+        return false
+    }
+    let base = b.len - sb.len
+    for i in 0u64..sb.len {
+        let c = b[base + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Detects gzip or zstd encoding by extension or wire magic bytes without touching plain JSON/UTF-8.
+priv fn detect_import_encoding(label: str, raw: [u8]) -> decompress.Encoding {
+    if ends_with_ci(label, ".gz") || ends_with_ci(label, ".gzip") {
+        return .Gzip
+    }
+    if ends_with_ci(label, ".zst") || ends_with_ci(label, ".zstd") {
+        return .Zstd
+    }
+    if raw.len >= 2u64 && raw[0u64] == 0x1fu8 && raw[1u64] == 0x8bu8 {
+        return .Gzip
+    }
+    if raw.len >= 4u64
+        && raw[0u64] == 0x28u8
+        && raw[1u64] == 0xb5u8
+        && raw[2u64] == 0x2fu8
+        && raw[3u64] == 0xfdu8
+    {
+        return .Zstd
+    }
+    .Identity
+}
+
+priv fn maybe_decompress_import(
+    label: str
+    raw: [u8]
+    max_bytes: u64
+) -> Option<Vec<u8>> fails { ImportError } {
+    let enc = detect_import_encoding(label, raw)
+    if enc == .Identity {
+        return .None
+    }
+    let decoded = decompress.decompress_bounded(enc, raw, max_bytes) catch {
+        e => {
+            if e is .OutputTooLarge { .. } {
+                fail ImportError.FileTooLarge { path: label.clone(), max_bytes }
+            }
+            fail ImportError.Decompress { error: e }
+        }
+    }
+    .Some(move decoded)
 }
 
 priv struct ImportCounters {
@@ -80,6 +136,7 @@ priv fn ImportCounters.record_batch_result(
         .Traces => acc.traces_accepted += accepted
         .Logs => acc.logs_accepted += accepted
         .Metrics => acc.metrics_accepted += accepted
+        .Profiles | .Evals => {}
     }
     acc.rejected_records += batch_rej
     if batch_rej > 0u64 {
@@ -90,10 +147,8 @@ priv fn ImportCounters.record_batch_result(
 }
 
 /// Decodes and submits one framed OTLP batch into `ingest.TelemetrySink`.
-/// Matching Go `internal/cli/import_command.go`, a per-batch decode or budget failure
-/// records the rejection and appends to `issues` without aborting remaining batches or
-/// discarding accepted counts from earlier batches. A `SinkError` appends the failure
-/// to `issues` and returns the error so the caller can attach the already-committed counts.
+/// A per-batch decode/budget failure records the rejection and appends to `issues` without
+/// aborting remaining batches; a `SinkError` propagates with partial counts.
 priv fn submit_framed_batch(
     sig: ingest.SignalKind
     payload: [u8]
@@ -161,6 +216,7 @@ priv fn submit_framed_batch(
             }
             (submitted, rej)
         }
+        .Profiles | .Evals => return
     }
     acc.record_batch_result(sig, rep.accepted, dec_rej, rep.rejected)
 }
@@ -187,60 +243,7 @@ priv fn submit_signal_spans_from_slice(
     if spans.is_empty() {
         return
     }
-    let .Some(packer) = packer_new(sig, config.max_request_bytes(), mut acc.issues) else {
-        return
-    }
-    let budget = config.budget()
-    let pieces: Vec<SpanPiece> = []
-    for i in 0u64..spans.len() {
-        pieces.clear()
-        split_otlp_span_into(raw, spans[i], sig, 0u8, packer.budget, mut pieces, mut acc.issues)
-        for j in 0u64..pieces.len() {
-            let piece = pieces[j]
-            if packer_needs_flush_for(packer, piece.byte_len) {
-                flush_packer_to_sink(mut packer, budget, mut acc)?
-            }
-            packer_begin_item(mut packer)
-            materialize_span_piece(raw, piece, mut packer.buf)
-        }
-    }
-    flush_packer_to_sink(mut packer, budget, mut acc)?
-}
-
-priv fn read_exact_at_into(
-    fd: std.os.Fd
-    path: str
-    at: u64
-    len: u64
-    mut into: std.bytes.Bytes
-) needs { std.sys.Fs } fails { Pass2Error } {
-    let remaining = len
-    let pos = at
-    while remaining > 0u64 {
-        let want = if remaining > STREAM_CHUNK_BYTES { STREAM_CHUNK_BYTES } else { remaining }
-        let n = std.sys.Fs.read_at(fd, pos, want, mut into) catch {
-            e => fail Pass2Error.Io { message: "pread import file '${path}' at ${pos}: ${e}" }
-        }
-        if n == 0u64 {
-            fail Pass2Error.Io { message: "unexpected EOF while reading import file '${path}' at ${pos}" }
-        }
-        pos += n
-        remaining -= n
-    }
-}
-
-priv fn submit_signal_spans_from_fd(
-    fd: std.os.Fd
-    path: str
-    sig: ingest.SignalKind
-    spans: Vec<ByteSpan>
-    config: ImportConfig
-    mut acc: ImportCounters
-) needs { ingest.TelemetrySink, std.sys.Fs } fails { Pass2Error } {
-    if spans.is_empty() {
-        return
-    }
-    let .Some(packer) = packer_new(sig, config.max_request_bytes(), mut acc.issues) else {
+    let .Some(packer) = packer_new(sig, config.max_request_bytes(), spans, mut acc.issues) else {
         return
     }
     let budget = config.budget()
@@ -249,51 +252,29 @@ priv fn submit_signal_spans_from_fd(
         let sp = spans[i]
         let span_len = sp.end - sp.start
         if span_len <= packer.budget {
+            // Fast path: emit directly into reusable packer buffer without SpanPiece allocations.
             if packer_needs_flush_for(packer, span_len) {
-                flush_packer_to_sink(mut packer, budget, mut acc) catch {
-                    e => fail Pass2Error.Sink { error: e }
-                }
+                flush_packer_to_sink(mut packer, budget, mut acc)?
             }
             packer_begin_item(mut packer)
-            read_exact_at_into(fd, path, sp.start, span_len, mut packer.buf)?
+            packer.buf.push_bytes(raw[sp.start..sp.end])
         } else {
-            // Read only this single oversized resource to split its child collections.
-            let oversized = std.bytes.Bytes.with_capacity(span_len)
-            read_exact_at_into(fd, path, sp.start, span_len, mut oversized)?
             pieces.clear()
-            split_otlp_span_into(
-                oversized.view_of()
-                ByteSpan { start: 0u64, end: span_len }
-                sig
-                0u8
-                packer.budget
-                mut pieces
-                mut acc.issues
-            )
+            split_otlp_span_into(raw, sp, sig, 0u8, packer.budget, mut pieces, mut acc.issues)
             for j in 0u64..pieces.len() {
                 let piece = pieces[j]
                 if packer_needs_flush_for(packer, piece.byte_len) {
-                    flush_packer_to_sink(mut packer, budget, mut acc) catch {
-                        e => fail Pass2Error.Sink { error: e }
-                    }
+                    flush_packer_to_sink(mut packer, budget, mut acc)?
                 }
                 packer_begin_item(mut packer)
-                materialize_span_piece(oversized.view_of(), piece, mut packer.buf)
+                materialize_span_piece(raw, piece, mut packer.buf)
             }
         }
     }
-    flush_packer_to_sink(mut packer, budget, mut acc) catch {
-        e => fail Pass2Error.Sink { error: e }
-    }
+    flush_packer_to_sink(mut packer, budget, mut acc)?
 }
 
-/// Imports an OTLP JSON or JSONL byte slice through `receiver_otlp_http` decoders
-/// and submits every linear `redaction.Unredacted*` batch into `ingest.TelemetrySink`,
-/// materializing only one `max_request_bytes` batch buffer at a time.
-///
-/// Never accesses `redaction.Policy`, `store`, or `duckdb_sys`, making redaction bypass
-/// compile-time impossible.
-pub fn import_otlp_bytes(
+priv fn import_uncompressed_bytes(
     label: str
     raw: [u8]
     config: ImportConfig
@@ -312,95 +293,34 @@ pub fn import_otlp_bytes(
     }
 }
 
-/// Opens a regular file safely with `O_NOFOLLOW`, verifying `lstat`/`fstat` inode identity
-/// and `max_bytes` before streaming.
-priv fn open_regular_file_nofollow(
-    path: str
-    max_bytes: u64
-) -> std.os.Fd needs { std.sys.Fs } fails { ImportError } {
-    if path.trim().is_empty() {
-        fail ImportError.UnsafePath { path: path.clone(), reason: "import file path cannot be empty" }
+/// Imports an OTLP JSON, JSONL, `.gz`, or `.zst` byte slice through `pkg/decompress` and
+/// `receiver_otlp_http` decoders, submitting every linear `redaction.Unredacted*` batch
+/// through `ingest.TelemetrySink` one `max_request_bytes` buffer at a time.
+pub fn import_otlp_bytes(
+    label: str
+    raw: [u8]
+    config: ImportConfig
+) -> ImportFileReport needs { ingest.TelemetrySink } fails { ImportError } {
+    let decompressed = maybe_decompress_import(label, raw, config.max_file_bytes())?
+    match decompressed {
+        .Some(buf) => import_uncompressed_bytes(label, buf.view_of(), config)?
+        .None => import_uncompressed_bytes(label, raw, config)?
     }
-    let os_path = std.path.OsPath.from_str(path)
-    let lstat_info = std.sys.Fs.stat_os(os_path) catch {
-        e => fail ImportError.Io { message: "stat import file '${path}': ${e}" }
-    }
-    if !(lstat_info.kind is .File) {
-        fail ImportError.UnsafePath {
-            path: path.clone()
-            reason: "import requires a regular JSON or JSONL file (symlinks and special files are rejected)"
-        }
-    }
-    if lstat_info.len > max_bytes {
-        fail ImportError.FileTooLarge { path: path.clone(), max_bytes }
-    }
-
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
-        e => fail ImportError.UnsafePath {
-            path: path.clone()
-            reason: "refused to open import file with O_NOFOLLOW: ${e}"
-        }
-    }
-    errdefer std.sys.Fs.close_quiet(move fd)
-
-    let fstat_info = std.sys.Fs.stat_fd(fd) catch {
-        e => fail ImportError.Io { message: "fstat import file '${path}': ${e}" }
-    }
-    if !same_file_id_stat(lstat_info, fstat_info) || !(fstat_info.kind is .File) {
-        fail ImportError.UnsafePath {
-            path: path.clone()
-            reason: "import file changed or is not a regular file after open"
-        }
-    }
-    if fstat_info.len > max_bytes {
-        fail ImportError.FileTooLarge { path: path.clone(), max_bytes }
-    }
-    move fd
 }
 
-/// Hardened streaming OTLP JSON/JSONL file importer (`O_NOFOLLOW`, regular-file check,
-/// size cap, bounded chunked syntax/span scan + `pread` one-batch-at-a-time emission
-/// through `ingest.TelemetrySink`).
+/// Hardened OTLP JSON/JSONL/gzip/zstd file importer layered on `pkg/safe_fs` (`O_NOFOLLOW`,
+/// regular-file check, bounded read) and `pkg/decompress` (bounded gzip/zstd), routing all
+/// linear unredacted batches through `ingest.TelemetrySink`.
 pub fn import_otlp_file(
     path: str
     config: ImportConfig
-) -> ImportFileReport needs { ingest.TelemetrySink, std.sys.Fs } fails { ImportError } {
+) -> ImportFileReport needs { ingest.TelemetrySink, safe_fs.SafeFs } fails { ImportError } {
+    if path.trim().is_empty() {
+        fail ImportError.UnsafePath { path: path.clone(), reason: "import file path cannot be empty" }
+    }
     let max_bytes = config.max_file_bytes()
-    let fd = open_regular_file_nofollow(path, max_bytes)?
-    defer std.sys.Fs.close_quiet(move fd)
-
-    // Pass 1: Stream 64 KiB chunks to validate UTF-8 / RFC 8259 JSON syntax and collect
-    // lightweight 16-byte resource `ByteSpan`s before mutating TelemetrySink.
-    let scanner = scanner_new()
-    let total_read: u64 = 0u64
-    let chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
-    loop {
-        chunk.clear()
-        let n = std.sys.Fs.read_some(fd, mut chunk) catch {
-            e => fail ImportError.Io { message: "read import file '${path}': ${e}" }
-        }
-        if n == 0u64 {
-            break
-        }
-        total_read += n
-        if total_read > max_bytes {
-            fail ImportError.FileTooLarge { path: path.clone(), max_bytes }
-        }
-        scanner_feed_chunk(mut scanner, chunk.view_of())?
+    let raw = safe_fs.read_regular_bounded(path, max_bytes) catch {
+        e => fail map_safe_fs_import_err(path, max_bytes, e)
     }
-    let scanned = scanner_finish(move scanner)?
-
-    // Pass 2: `pread` each resource span directly into one reusable `max_request_bytes`
-    // batch buffer per signal and submit immediately to `TelemetrySink`.
-    let acc = ImportCounters.with_issues(move scanned.issues)
-    let submit_res: Result<(), Pass2Error> = try {
-        submit_signal_spans_from_fd(fd, path, .Traces, scanned.traces, config, mut acc)?
-        submit_signal_spans_from_fd(fd, path, .Logs, scanned.logs, config, mut acc)?
-        submit_signal_spans_from_fd(fd, path, .Metrics, scanned.metrics, config, mut acc)?
-    }
-    match submit_res {
-        .Ok(_) => acc.into_report(path)
-        .Err(.Sink { error }) => fail ImportError.Sink { error, partial: acc.into_report(path) }
-        .Err(.Io { message }) => fail ImportError.Io { message }
-    }
+    import_otlp_bytes(path, raw.view_of(), config)?
 }

@@ -79,8 +79,8 @@ test "resolve precedence, validation, normalization, and restart detection" {
 
     let saved = FileValues {
         host: .Some(" 127.0.0.1 ")
-        browser_port: .Some(9000i32)
-        open_browser: .Some(false)
+        http_port: .Some(4418i32)
+        grpc_port: .Some(4417i32)
         db_max_size: .Some("0")
         db_max_memory: .Some("512MB")
         self_telemetry_endpoint: .Some(" HTTP://localhost:4327/ ")
@@ -88,7 +88,7 @@ test "resolve precedence, validation, normalization, and restart detection" {
         blocked_values: .Some(["/Users/moya"])
     }
     let flags = Overrides {
-        browser_port: .Some(9090i32)
+        http_port: .Some(4518i32)
         db_max_size: .Some("512MB")
         db_max_memory: .Some("1GB")
         blocked_values: .Some(["\\bacme_[0-9]+"])
@@ -97,17 +97,16 @@ test "resolve precedence, validation, normalization, and restart detection" {
     let eff = r.effective()
     let src = r.sources()
     assert eff.host == "127.0.0.1"
-    assert eff.http_port == 4318i32
-    assert eff.grpc_port == 4317i32
-    assert eff.browser_port == 9090i32
-    assert !eff.open_browser
+    assert eff.http_port == 4518i32
+    assert eff.grpc_port == 4417i32
     assert eff.db_max_size == "512MB"
     assert eff.db_max_memory == "1GB"
     assert eff.self_telemetry_endpoint == "http://localhost:4327"
     assert eff.blocked_key_patterns == ["(?i)^customer_id$"]
     assert eff.blocked_values == ["/Users/moya", "\\bacme_[0-9]+"]
     assert src.host == .File
-    assert src.browser_port == .Flag
+    assert src.http_port == .Flag
+    assert src.grpc_port == .File
     assert src.blocked_key_patterns == .File
     assert src.blocked_values == .Flag
 
@@ -136,10 +135,10 @@ test "resolve precedence, validation, normalization, and restart detection" {
         defs
         default_sources()
         FileValues.empty()
-        FileValues { host: .Some("0.0.0.0"), browser_port: .Some(8080i32) }
+        FileValues { host: .Some("0.0.0.0"), http_port: .Some(4418i32) }
         ram
     )
-    assert changed == ["host", "browserPort"]
+    assert changed == ["host", "httpPort"]
 
     // Validation errors match Go cases.
     let bad_hosts: Vec<str> = [
@@ -170,7 +169,7 @@ test "resolve precedence, validation, normalization, and restart detection" {
     }
 
     // Port collision fails cleanly.
-    let port_col = try resolve_for_ram(FileValues { browser_port: .Some(4318i32) }, Overrides.empty(), ram)
+    let port_col = try resolve_for_ram(FileValues { grpc_port: .Some(4318i32) }, Overrides.empty(), ram)
     assert port_col is .Err(.InvalidSettings { .. })
 
     // Invalid regex patterns fail cleanly.
@@ -285,27 +284,28 @@ test "pure load_file, save_file, oversized guard, and manager lifecycle via Priv
 
         let to_save = FileValues {
             host: .Some("127.0.0.1")
-            browser_port: .Some(8090i32)
-            open_browser: .Some(false)
+            http_port: .Some(4418i32)
+            grpc_port: .Some(4417i32)
             db_max_size: .Some("512MB")
             db_max_memory: .Some("1GB")
             self_telemetry_endpoint: .Some("HTTP://localhost:4327/")
         }
         save_file(path, to_save)?
         let reloaded = load_file(path)?
-        assert reloaded.browser_port == .Some(8090i32)
+        assert reloaded.http_port == .Some(4418i32)
+        assert reloaded.grpc_port == .Some(4417i32)
         assert reloaded.self_telemetry_endpoint == .Some("http://localhost:4327")
 
         let padded = "${std.text.repeat("0", MAX_SETTINGS_FILE_BYTES)}1GB"
         assert (try save_file(path, FileValues { db_max_memory: .Some(move padded) })) is .Err(.OversizedSettingsFile { .. })
-        assert load_file(path)?.browser_port == .Some(8090i32)
+        assert load_file(path)?.http_port == .Some(4418i32)
 
         let mgr = Manager.new(file_path("/virtual/mgr"), defaults(), default_sources(), FileValues.empty())
         let s0 = mgr.get()?
         assert !s0.restart_required
-        let s1 = mgr.update(FileValues { browser_port: .Some(8085i32), blocked_key_patterns: .Some(["(?i)^ssn$"]) }, true)?
+        let s1 = mgr.update(FileValues { http_port: .Some(4518i32), blocked_key_patterns: .Some(["(?i)^ssn$"]) }, true)?
         assert s1.restart_required
-        assert s1.restart_required_fields == ["browserPort"]
+        assert s1.restart_required_fields == ["httpPort"]
         assert s1.effective.blocked_key_patterns == ["(?i)^ssn$"]
         assert s1.sources.blocked_key_patterns == .File
         let tbl = format_snapshot_table(s1)

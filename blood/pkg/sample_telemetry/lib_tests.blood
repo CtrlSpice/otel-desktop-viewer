@@ -19,6 +19,18 @@ priv layer RecordingSink(policy: redaction.Policy): ingest.TelemetrySink {
         ingest.SubmitReport { accepted: count, rejected: 0u64 }
     }
 
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
+    }
+
     fn record_rejection(_sample: ingest.RejectionSample) {}
     fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
 }

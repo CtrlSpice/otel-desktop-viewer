@@ -1,0 +1,330 @@
+namespace settings
+
+// ============================================================================
+// Pure Settings Resolution & Restart Detection (default -> file -> flag)
+// ============================================================================
+
+priv fn normalize_pattern_opt(opt: Option<Vec<str>>) -> Option<Vec<str>> {
+    match opt {
+        .None => .None
+        .Some(list) => {
+            let norm = normalize_pattern_slice(list)
+            if norm.is_empty() { .None } else { .Some(move norm) }
+        }
+    }
+}
+
+priv fn trim_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .None => .None
+        .Some(s) => .Some(trim_space_owned(s))
+    }
+}
+
+priv fn normalize_endpoint_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .None => .None
+        .Some(s) => .Some(normalize_endpoint(s))
+    }
+}
+
+/// Returns a normalized deep copy of `v` matching Go `NormalizeFileValues`.
+pub fn normalize_file_values(v: FileValues) -> FileValues {
+    FileValues {
+        host: trim_opt(v.host)
+        http_port: v.http_port
+        grpc_port: v.grpc_port
+        db_max_size: trim_opt(v.db_max_size)
+        db_max_memory: trim_opt(v.db_max_memory)
+        self_telemetry_endpoint: normalize_endpoint_opt(v.self_telemetry_endpoint)
+        blocked_key_patterns: normalize_pattern_opt(v.blocked_key_patterns)
+        blocked_values: normalize_pattern_opt(v.blocked_values)
+    }
+}
+
+/// Validates every present field in `v` matching Go `ValidateFileValues`.
+pub fn validate_file_values(v: FileValues) fails { Error } {
+    if v.host is .Some(h) {
+        validate_host(h)?
+    }
+    if v.http_port is .Some(p) {
+        validate_port("httpPort", p)?
+    }
+    if v.grpc_port is .Some(p) {
+        validate_port("grpcPort", p)?
+    }
+    if v.db_max_size is .Some(s) {
+        validate_db_max_size(s)?
+    }
+    if v.db_max_memory is .Some(m) {
+        validate_db_max_memory(m)?
+    }
+    if v.self_telemetry_endpoint is .Some(ep) {
+        validate_endpoint(ep)?
+    }
+    if v.blocked_key_patterns is .Some(pats) {
+        validate_patterns("blockedKeyPatterns", pats)?
+    }
+    if v.blocked_values is .Some(pats) {
+        validate_patterns("blockedValues", pats)?
+    }
+}
+
+/// Validates all resolved startup settings.
+pub fn validate_values(v: Values) fails { Error } {
+    validate_host(v.host)?
+    validate_port("httpPort", v.http_port)?
+    validate_port("grpcPort", v.grpc_port)?
+    if v.http_port == v.grpc_port {
+        fail Error.InvalidSettings { message: "httpPort and grpcPort must be distinct" }
+    }
+    validate_db_max_size(v.db_max_size)?
+    validate_db_max_memory(v.db_max_memory)?
+    validate_endpoint(v.self_telemetry_endpoint)?
+    validate_patterns("blockedKeyPatterns", v.blocked_key_patterns)?
+    validate_patterns("blockedValues", v.blocked_values)?
+}
+
+priv fn apply_file(mut eff: Values, mut src: Sources, saved: FileValues) {
+    if saved.host is .Some(v) {
+        eff.host = v.clone()
+        src.host = .File
+    }
+    if saved.http_port is .Some(v) {
+        eff.http_port = v
+        src.http_port = .File
+    }
+    if saved.grpc_port is .Some(v) {
+        eff.grpc_port = v
+        src.grpc_port = .File
+    }
+    if saved.db_max_size is .Some(v) {
+        eff.db_max_size = v.clone()
+        src.db_max_size = .File
+    }
+    if saved.db_max_memory is .Some(v) {
+        eff.db_max_memory = v.clone()
+        src.db_max_memory = .File
+    }
+    if saved.self_telemetry_endpoint is .Some(v) {
+        eff.self_telemetry_endpoint = v.clone()
+        src.self_telemetry_endpoint = .File
+    }
+    if saved.blocked_key_patterns is .Some(v) {
+        eff.blocked_key_patterns = normalize_pattern_slice(v)
+        src.blocked_key_patterns = .File
+    }
+    if saved.blocked_values is .Some(v) {
+        eff.blocked_values = normalize_pattern_slice(v)
+        src.blocked_values = .File
+    }
+}
+
+priv fn apply_flags(mut eff: Values, mut src: Sources, flags: Overrides, defs: Values) {
+    if flags.host is .Some(v) {
+        eff.host = v.clone()
+        src.host = .Flag
+    }
+    if flags.http_port is .Some(v) {
+        eff.http_port = v
+        src.http_port = .Flag
+    }
+    if flags.grpc_port is .Some(v) {
+        eff.grpc_port = v
+        src.grpc_port = .Flag
+    }
+    if flags.db_max_size is .Some(v) {
+        let trimmed = trim_space_owned(v)
+        eff.db_max_size = if trimmed.is_empty() { defs.db_max_size.clone() } else { move trimmed }
+        src.db_max_size = .Flag
+    }
+    if flags.db_max_memory is .Some(v) {
+        let trimmed = trim_space_owned(v)
+        eff.db_max_memory = if trimmed.is_empty() { defs.db_max_memory.clone() } else { move trimmed }
+        src.db_max_memory = .Flag
+    }
+    if flags.self_telemetry_endpoint is .Some(v) {
+        eff.self_telemetry_endpoint = v.clone()
+        src.self_telemetry_endpoint = .Flag
+    }
+    if flags.blocked_key_patterns is .Some(v) {
+        eff.blocked_key_patterns = merge_pattern_slices(eff.blocked_key_patterns, v)
+        src.blocked_key_patterns = .Flag
+    }
+    if flags.blocked_values is .Some(v) {
+        eff.blocked_values = merge_pattern_slices(eff.blocked_values, v)
+        src.blocked_values = .Flag
+    }
+}
+
+/// Computes effective settings with `default -> file -> flag` precedence and merges
+/// CLI redaction patterns onto saved rules, using explicit `total_ram_bytes`.
+pub fn resolve_for_ram(
+    saved: FileValues
+    flags: Overrides
+    total_ram_bytes: u64
+) -> Resolved fails { Error } {
+    validate_file_values(saved)?
+    let normalized = normalize_file_values(saved)
+    validate_file_values(normalized)?
+    if flags.blocked_key_patterns is .Some(pats) {
+        validate_patterns("blockedKeyPatterns", pats)?
+    }
+    if flags.blocked_values is .Some(pats) {
+        validate_patterns("blockedValues", pats)?
+    }
+
+    let defs = defaults_for_ram(total_ram_bytes)
+    let eff = defs.clone()
+    let src = default_sources()
+
+    apply_file(mut eff, mut src, normalized)
+    apply_flags(mut eff, mut src, flags, defs)
+
+    eff.host = trim_space_owned(eff.host)
+    eff.db_max_size = trim_space_owned(eff.db_max_size)
+    eff.db_max_memory = trim_space_owned(eff.db_max_memory)
+    eff.self_telemetry_endpoint = normalize_endpoint(eff.self_telemetry_endpoint)
+    eff.blocked_key_patterns = normalize_pattern_slice(eff.blocked_key_patterns)
+    eff.blocked_values = normalize_pattern_slice(eff.blocked_values)
+
+    validate_values(eff)?
+
+    Resolved {
+        effective: move eff
+        saved: move normalized
+        defaults: move defs
+        sources: src
+    }
+}
+
+/// Computes effective settings using the active `HostMemory` capability.
+pub fn resolve(saved: FileValues, flags: Overrides) -> Resolved needs { HostMemory } fails { Error } {
+    resolve_for_ram(saved, flags, HostMemory.total_ram_bytes() ?? 0u64)?
+}
+
+priv fn vec_str_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn deref_patterns(opt: Option<Vec<str>>) -> Vec<str> {
+    match opt {
+        .Some(v) => v.clone()
+        .None => []
+    }
+}
+
+/// Reports which settings in `current_saved` differ from the running process,
+/// given explicit CLI flag redaction patterns and `total_ram_bytes`.
+pub fn restart_required_fields_with_flags_for_ram(
+    running: Values
+    sources: Sources
+    startup_saved: FileValues
+    current_saved: FileValues
+    flag_keys: Vec<str>
+    flag_values: Vec<str>
+    total_ram_bytes: u64
+) -> Vec<str> {
+    let defs = defaults_for_ram(total_ram_bytes)
+    let next = defs.clone()
+    let next_src = default_sources()
+    let norm_current = normalize_file_values(current_saved)
+    apply_file(mut next, mut next_src, norm_current)
+
+    let startup_next = defs.clone()
+    let startup_src = default_sources()
+    apply_file(mut startup_next, mut startup_src, normalize_file_values(startup_saved))
+
+    let running_host = trim_space_owned(running.host)
+    let running_size_raw = trim_space_owned(running.db_max_size)
+    let running_size = if running_size_raw.is_empty() { defs.db_max_size.clone() } else { move running_size_raw }
+    let running_mem_raw = trim_space_owned(running.db_max_memory)
+    let running_mem = if running_mem_raw.is_empty() { defs.db_max_memory.clone() } else { move running_mem_raw }
+    let running_ep = normalize_endpoint(running.self_telemetry_endpoint)
+    let running_keys = normalize_pattern_slice(running.blocked_key_patterns)
+    let running_values = normalize_pattern_slice(running.blocked_values)
+
+    let expected_keys = merge_pattern_slices(next.blocked_key_patterns, flag_keys)
+    let expected_values = merge_pattern_slices(next.blocked_values, flag_values)
+
+    let changed: Vec<str> = Vec.with_capacity<str>(8u64)
+    if running_host != next.host && !(sources.host == .Flag && startup_next.host == next.host) {
+        changed.push("host")
+    }
+    if running.http_port != next.http_port && !(sources.http_port == .Flag && startup_next.http_port == next.http_port) {
+        changed.push("httpPort")
+    }
+    if running.grpc_port != next.grpc_port && !(sources.grpc_port == .Flag && startup_next.grpc_port == next.grpc_port) {
+        changed.push("grpcPort")
+    }
+    if !equal_byte_size(running_size, next.db_max_size)
+        && !(sources.db_max_size == .Flag && equal_byte_size(startup_next.db_max_size, next.db_max_size))
+    {
+        changed.push("dbMaxSize")
+    }
+    if !equal_byte_size(running_mem, next.db_max_memory)
+        && !(sources.db_max_memory == .Flag && equal_byte_size(startup_next.db_max_memory, next.db_max_memory))
+    {
+        changed.push("dbMaxMemory")
+    }
+    if running_ep != next.self_telemetry_endpoint
+        && !(sources.self_telemetry_endpoint == .Flag && startup_next.self_telemetry_endpoint == next.self_telemetry_endpoint)
+    {
+        changed.push("selfTelemetryEndpoint")
+    }
+    if !vec_str_eq(running_keys, expected_keys) {
+        changed.push("blockedKeyPatterns")
+    }
+    if !vec_str_eq(running_values, expected_values) {
+        changed.push("blockedValues")
+    }
+    changed
+}
+
+/// Reports which settings in `current_saved` differ from the running process,
+/// matching Go `RestartRequiredFields`.
+pub fn restart_required_fields_for_ram(
+    running: Values
+    sources: Sources
+    startup_saved: FileValues
+    current_saved: FileValues
+    total_ram_bytes: u64
+) -> Vec<str> {
+    let norm_startup = normalize_file_values(startup_saved)
+    let flag_keys: Vec<str> = if sources.blocked_key_patterns == .Flag {
+        subtract_patterns(normalize_pattern_slice(running.blocked_key_patterns), deref_patterns(norm_startup.blocked_key_patterns))
+    } else {
+        []
+    }
+    let flag_values: Vec<str> = if sources.blocked_values == .Flag {
+        subtract_patterns(normalize_pattern_slice(running.blocked_values), deref_patterns(norm_startup.blocked_values))
+    } else {
+        []
+    }
+    restart_required_fields_with_flags_for_ram(
+        running
+        sources
+        norm_startup
+        current_saved
+        flag_keys
+        flag_values
+        total_ram_bytes
+    )
+}
+
+pub fn restart_required_fields(
+    running: Values
+    sources: Sources
+    startup_saved: FileValues
+    current_saved: FileValues
+) -> Vec<str> needs { HostMemory } {
+    restart_required_fields_for_ram(running, sources, startup_saved, current_saved, HostMemory.total_ram_bytes() ?? 0u64)
+}

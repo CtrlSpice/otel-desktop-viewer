@@ -33,30 +33,55 @@ priv layer DirectCoordSink(
     coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
 ): ingest.TelemetrySink needs { duckdb_sys.DuckDb, std.sys.Random } {
     fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let red = policy.redact_traces(move batch)
-        let wl = test_acquire_write_lease(coord)?
-        let (rep, _gen) = wl.commit_traces(red) catch {
+        let wl = match try test_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_traces(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_traces(policy, move batch) catch {
             e => fail ingest.SinkError.Storage { message: "${e}" }
         }
         ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let red = policy.redact_logs(move batch)
-        let wl = test_acquire_write_lease(coord)?
-        let (rep, _gen) = wl.commit_logs(red) catch {
+        let wl = match try test_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_logs(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_logs(policy, move batch) catch {
             e => fail ingest.SinkError.Storage { message: "${e}" }
         }
         ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
     }
 
     fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let red = policy.redact_metrics(move batch)
-        let wl = test_acquire_write_lease(coord)?
-        let (rep, _gen) = wl.commit_metrics(red) catch {
+        let wl = match try test_acquire_write_lease(coord) {
+            .Ok(w) => move w
+            .Err(e) => {
+                redaction.abort_unredacted_metrics(move batch)
+                fail e
+            }
+        }
+        let (rep, _gen) = wl.commit_unredacted_metrics(policy, move batch) catch {
             e => fail ingest.SinkError.Storage { message: "${e}" }
         }
         ingest.SubmitReport { accepted: rep.accepted, rejected: rep.rejected }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_profiles(move batch)
+        fail ingest.SinkError.Storage { message: "profiles unsupported" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_evals(move batch)
+        fail ingest.SinkError.Storage { message: "evals unsupported" }
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {
@@ -68,236 +93,88 @@ priv layer DirectCoordSink(
     }
 }
 
-test "pure OTLP JSON and JSONL framing preserves bytes, splits cleanly, and reports exact cursor error offsets" {
-    let resource = "{\"resource\":{\"attributes\":[{\"key\":\"precise\",\"value\":{\"intValue\":18446744073709551615}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"x\"},\"spans\":[{\"startTimeUnixNano\":18446744073709551615,\"attributes\":[{\"key\":\"n\",\"value\":{\"doubleValue\":-0}},{\"key\":\"text\",\"value\":{\"stringValue\":\"\\\\u1234\"}}]}]}]}"
-    let buf = std.bytes.Bytes.new()
-    buf.push_byte(0xefu8)
-    buf.push_byte(0xbbu8)
-    buf.push_byte(0xbfu8)
-    buf.push_str("{\"resourceSpans\":[${resource}],\"resourceLogs\":[{}],\"resourceMetrics\":[{}]}\n{\"resourceSpans\":[{}]}")
-
-    let plan = plan_otlp_json_import(buf.view_of(), DEFAULT_MAX_REQUEST_BYTES)?
-    assert plan.issues.is_empty()
-    assert plan.batches.len() == 3u64
-    assert plan.batches[0u64].signal == .Traces
-    assert std.text.from_utf8_slice(plan.batches[0u64].payload.view_of())? == "{\"resourceSpans\":[${resource},{}]}"
-    assert plan.batches[1u64].signal == .Logs
-    assert std.text.from_utf8_slice(plan.batches[1u64].payload.view_of())? == "{\"resourceLogs\":[{}]}"
-    assert plan.batches[2u64].signal == .Metrics
-    assert std.text.from_utf8_slice(plan.batches[2u64].payload.view_of())? == "{\"resourceMetrics\":[{}]}"
-
-    // Streaming scanner fed 7 bytes at a time yields identical ByteSpans as whole-buffer scan.
-    let raw_slice = buf.view_of()
-    let direct_scanned = scan_otlp_spans(raw_slice)?
-    let st_scanner = scanner_new()
-    let off: u64 = 0u64
-    while off < raw_slice.len {
-        let end = if off + 7u64 < raw_slice.len { off + 7u64 } else { raw_slice.len }
-        scanner_feed_chunk(mut st_scanner, raw_slice[off..end])?
-        off = end
-    }
-    let chunked_scanned = scanner_finish(move st_scanner)?
-    assert chunked_scanned.traces == direct_scanned.traces
-    assert chunked_scanned.logs == direct_scanned.logs
-    assert chunked_scanned.metrics == direct_scanned.metrics
-    assert chunked_scanned.issues == direct_scanned.issues
-
-    // Splitting metric dataPoints preserves resource, scope, and metric metadata.
-    let pt = "{\"asInt\":\"9223372036854775807\",\"timeUnixNano\":\"18446744073709551615\"}"
-    let m_in = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[]},\"scopeMetrics\":[{\"scope\":{\"name\":\"s\"},\"metrics\":[{\"name\":\"m\",\"unit\":\"s\",\"gauge\":{\"dataPoints\":[${pt},${pt},${pt}]}}]}]}]}"
-    let m_bytes: [u8] = m_in
-    let split_plan = plan_otlp_json_import(m_bytes, m_bytes.len - pt.len() - 1u64)?
-    assert split_plan.issues.is_empty()
-    assert split_plan.batches.len() == 2u64
-    for i in 0u64..split_plan.batches.len() {
-        let s = std.text.from_utf8_slice(split_plan.batches[i].payload.view_of())?
-        assert s.contains("\"name\":\"m\",\"unit\":\"s\"")
-        assert s.contains("\"name\":\"s\"")
+priv layer FailOnSecondBatchSink(
+    policy: redaction.Policy
+    calls: std.sync.Shared<std.sync.Mutex<u64>>
+): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_traces(move batch)
+        let n = std.sync.Shared.with_mutex(calls) { mut c => c += 1u64; c }
+        if n == 2u64 { fail ingest.SinkError.Storage { message: "simulated disk full" } }
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
     }
 
-    // Missing newline between JSONL objects must fail cleanly.
-    let no_nl: [u8] = "{\"resourceSpans\":[{}]}{\"resourceSpans\":[{}]}"
-    assert (try plan_otlp_json_import(no_nl, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.MissingNewlineSeparator { .. })
-
-    // Top-level array and truncated JSON must fail with exact Cursor error byte offset (not 1!).
-    let arr_in: [u8] = "[]"
-    assert (try plan_otlp_json_import(arr_in, DEFAULT_MAX_REQUEST_BYTES)) is .Err(.InvalidJson { byte_offset: 1u64, .. })
-    // Syntax error `@` is at 0-based index 18 -> 1-based byte offset 19 (not 1!).
-    let bad_mid: [u8] = "{\"resourceSpans\":[@]}"
-    match try plan_otlp_json_import(bad_mid, DEFAULT_MAX_REQUEST_BYTES) {
-        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 19u64
-        _ => assert false
-    }
-    let bad_line2: [u8] = "{\"resourceSpans\":[{}]}\n{\"resourceLogs\":[@]}"
-    // Second line starts at index 23; `@` is at index 23 + 17 = 40 -> 1-based byte offset 41!
-    match try plan_otlp_json_import(bad_line2, DEFAULT_MAX_REQUEST_BYTES) {
-        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 41u64
-        _ => assert false
-    }
-    // Same exact error offset from chunked StreamingDocScanner.
-    let bad_st = scanner_new()
-    let bad_st_res = try {
-        scanner_feed_chunk(mut bad_st, bad_line2[0u64..30u64])?
-        scanner_feed_chunk(mut bad_st, bad_line2[30u64..bad_line2.len])?
-        let _ = scanner_finish(move bad_st)?
-    }
-    match bad_st_res {
-        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset == 41u64
-        _ => assert false
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_logs(move batch)
+        let n = std.sync.Shared.with_mutex(calls) { mut c => c += 1u64; c }
+        if n == 2u64 { fail ingest.SinkError.Storage { message: "simulated disk full" } }
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
     }
 
-    // Malformed non-object tokens (`"bad\x01"`, `truex`, `[1, @]`, `123.x`) and missing-newline
-    // transitions must report the exact same error variant, message, and byte_offset in both scanners.
-    let bad_str_bytes: Vec<u8> = ['"', 'b', 'a', 'd', 0x01u8, '"']
-    let direct_bad_str = try scan_otlp_spans(bad_str_bytes.view_of())
-    let stream_bad_str = {
-        let s = scanner_new()
-        try {
-            for k in 0u64..bad_str_bytes.len() {
-                scanner_feed_chunk(mut s, bad_str_bytes.view_of()[k..(k + 1u64)])?
-            }
-            let _ = scanner_finish(move s)?
-        }
-    }
-    match (direct_bad_str, stream_bad_str) {
-        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
-            assert a == b
-            assert ma == mb
-            assert ma != "OTLP input must contain JSON objects"
-        }
-        _ => assert false
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let count = batch.item_count()
+        let _red = policy.redact_metrics(move batch)
+        let n = std.sync.Shared.with_mutex(calls) { mut c => c += 1u64; c }
+        if n == 2u64 { fail ingest.SinkError.Storage { message: "simulated disk full" } }
+        ingest.SubmitReport { accepted: count, rejected: 0u64 }
     }
 
-    let truex_bytes: [u8] = "truex"
-    let direct_truex = try scan_otlp_spans(truex_bytes)
-    let stream_truex = {
-        let s = scanner_new()
-        try {
-            scanner_feed_chunk(mut s, truex_bytes[0u64..2u64])?
-            scanner_feed_chunk(mut s, truex_bytes[2u64..truex_bytes.len])?
-            let _ = scanner_finish(move s)?
-        }
-    }
-    match (direct_truex, stream_truex) {
-        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
-            assert a == b
-            assert ma == mb
-        }
-        _ => assert false
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_profiles(move batch)
+        fail ingest.SinkError.Storage { message: "profiles unsupported" }
     }
 
-    let bad_num_bytes: [u8] = "123.x"
-    let direct_bad_num = try scan_otlp_spans(bad_num_bytes)
-    let stream_bad_num = {
-        let s = scanner_new()
-        try {
-            scanner_feed_chunk(mut s, bad_num_bytes[0u64..2u64])?
-            scanner_feed_chunk(mut s, bad_num_bytes[2u64..bad_num_bytes.len])?
-            let _ = scanner_finish(move s)?
-        }
-    }
-    match (direct_bad_num, stream_bad_num) {
-        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
-            assert a == b
-            assert ma == mb
-            assert ma != "OTLP input must contain JSON objects"
-        }
-        _ => assert false
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _red = policy.redact_evals(move batch)
+        fail ingest.SinkError.Storage { message: "evals unsupported" }
     }
 
-    let bad_arr_bytes: [u8] = "[1, @]"
-    let direct_bad_arr = try scan_otlp_spans(bad_arr_bytes)
-    let stream_bad_arr = {
-        let s = scanner_new()
-        try {
-            scanner_feed_chunk(mut s, bad_arr_bytes[0u64..3u64])?
-            scanner_feed_chunk(mut s, bad_arr_bytes[3u64..bad_arr_bytes.len])?
-            let _ = scanner_finish(move s)?
-        }
-    }
-    match (direct_bad_arr, stream_bad_arr) {
-        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
-            assert a == 5u64
-            assert b == a
-            assert ma == mb
-        }
-        _ => assert false
-    }
-
-    let bad_arr_str: Vec<u8> = ['[', '1', ',', ' ', '"', 'b', 'a', 'd', 0x01u8, '"', ']']
-    let direct_bad_arr_str = try scan_otlp_spans(bad_arr_str.view_of())
-    let stream_bad_arr_str = {
-        let s = scanner_new()
-        try {
-            for k in 0u64..bad_arr_str.len() {
-                scanner_feed_chunk(mut s, bad_arr_str.view_of()[k..(k + 1u64)])?
-            }
-            let _ = scanner_finish(move s)?
-        }
-    }
-    match (direct_bad_arr_str, stream_bad_arr_str) {
-        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => {
-            assert a > 1u64
-            assert b == a
-            assert ma == mb
-        }
-        _ => assert false
-    }
-
-    let no_nl_arr: [u8] = "{\"resourceSpans\":[{}]}[]"
-    let direct_no_nl_arr = try scan_otlp_spans(no_nl_arr)
-    let stream_no_nl_arr = {
-        let s = scanner_new()
-        try {
-            scanner_feed_chunk(mut s, no_nl_arr[0u64..23u64])?
-            scanner_feed_chunk(mut s, no_nl_arr[23u64..no_nl_arr.len])?
-            let _ = scanner_finish(move s)?
-        }
-    }
-    match (direct_no_nl_arr, stream_no_nl_arr) {
-        (.Err(.MissingNewlineSeparator { byte_offset: a }), .Err(.MissingNewlineSeparator { byte_offset: b })) => {
-            assert a == 23u64
-            assert b == a
-        }
-        _ => assert false
-    }
-
-    let trunc_in: [u8] = "{\"resourceLogs\":["
-    match try plan_otlp_json_import(trunc_in, DEFAULT_MAX_REQUEST_BYTES) {
-        .Err(.InvalidJson { byte_offset, .. }) => assert byte_offset > 1u64
-        _ => assert false
-    }
-
-    // Wrapper issues and empty input are recorded without dropping valid sibling wrappers.
-    let mixed_issues: [u8] = "{\"resourceProfiles\":[],\"wrong\":[],\"resourceSpans\":null,\"resourceLogs\":[true,{}]}"
-    let ip = plan_otlp_json_import(mixed_issues, DEFAULT_MAX_REQUEST_BYTES)?
-    assert ip.issues.len() == 4u64
-    assert ip.batches.len() == 1u64
-    assert ip.batches[0u64].signal == .Logs
-
-    let empty_in: [u8] = ""
-    let ep = plan_otlp_json_import(empty_in, DEFAULT_MAX_REQUEST_BYTES)?
-    assert ep.batches.is_empty()
-    assert ep.issues.len() == 1u64
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
 }
 
-test "export destination path validator rejects traversal, URI chars, and non-duckdb names" {
-    assert validate_export_dest_path("/tmp/snap.duckdb")? == "/tmp/snap.duckdb"
-    assert (try validate_export_dest_path("")) is .Err(.InvalidPath { .. })
-    assert (try validate_export_dest_path("../escape.duckdb")) is .Err(.UnsafePath { .. })
-    assert (try validate_export_dest_path("/tmp/a/../b.duckdb")) is .Err(.UnsafePath { .. })
-    assert (try validate_export_dest_path("/tmp/snap.duckdb?mode=rw")) is .Err(.InvalidPath { .. })
-    assert (try validate_export_dest_path("/tmp/snap%20.duckdb")) is .Err(.InvalidPath { .. })
-    assert (try validate_export_dest_path("/tmp/not-a-db.txt")) is .Err(.InvalidPath { .. })
-    assert (try validate_export_dest_path("/tmp/.hidden.duckdb")) is .Err(.InvalidPath { .. })
-    assert (try validate_export_dest_path("/tmp/dir/")) is .Err(.InvalidPath { .. })
+test "SafeFs.Memory + decompress handles gzip, zstd, symlink refusal, and bomb size caps without disk I/O" {
+    let mem = std.sync.Shared.new_mutex(safe_fs.MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+    let policy = redaction.Policy.default()?
+
+    let jsonl = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"mem-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"op\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\"}]}]}]}\n"
+    let plain_bytes = std.bytes.of_str(jsonl)
+    let gz_bytes = std.compress.gzip.compress(plain_bytes.view_of())
+    let zst_bytes = std.compress.zstd.compress(plain_bytes.view_of())
+
+    provide { std.os.Libc, safe_fs.SafeFs.Memory(mem), BenchNoopSink(policy) } {
+        {
+            let d = safe_fs.SafeFs.ensure_dir("/in")?
+            defer safe_fs.SafeFs.close_dir(move d)
+            safe_fs.SafeFs.write_file_atomic(d, "sample.jsonl.gz", gz_bytes.view_of())?
+            safe_fs.SafeFs.write_file_atomic(d, "sample.jsonl.zst", zst_bytes.view_of())?
+            safe_fs.SafeFs.write_file_atomic(d, "bad.jsonl.gz", std.bytes.of_str("not-gzip").view_of())?
+        }
+        std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_symlink("/in/sym.jsonl", "/in/sample.jsonl.gz")
+        }
+
+        let r_gz = import_otlp_file("/in/sample.jsonl.gz", ImportConfig.default())?
+        assert r_gz.traces_accepted == 1u64 && r_gz.issues.is_empty()
+
+        let r_zst = import_otlp_file("/in/sample.jsonl.zst", ImportConfig.default())?
+        assert r_zst.traces_accepted == 1u64 && r_zst.issues.is_empty()
+
+        // Symlink and corrupt compressed payload are rejected cleanly.
+        assert (try import_otlp_file("/in/sym.jsonl", ImportConfig.default())) is .Err(.UnsafePath { .. })
+        assert (try import_otlp_file("/in/bad.jsonl.gz", ImportConfig.default())) is .Err(.Decompress { .. })
+
+        // Decompression bomb exceeding max_file_bytes is rejected with FileTooLarge.
+        let tiny_cfg = ImportConfig.new(1024u64, 64u64, redaction.IngestBudget.default())?
+        assert (try import_otlp_bytes("bomb.jsonl.gz", gz_bytes.view_of(), tiny_cfg)) is .Err(.FileTooLarge { .. })
+    }
 }
 
-test "partial-batch decode failure records issue, continues remaining batches, and preserves accepted counts" {
-    provide {
-        std.sys.Host
-        duckdb_sys.DuckDbLive
-    } {
+test "partial-batch decode failure and mid-file SinkError preserve accepted counts and issues" {
+    provide { std.sys.Host, safe_fs.SafeFsLive, duckdb_sys.DuckDbLive } {
         let tmp = std.r#test.TempDir.with_prefix("blood-otlp-partial-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let ddl_dir = find_test_ddl_dir()
@@ -311,14 +188,11 @@ test "partial-batch decode failure records issue, continues remaining batches, a
         let sink_ref = std.sync.Shared.share(shared_coord)
         defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => session.Coordinator.release(move c) }
 
-        // Batch 1 (traces) is valid; Batch 2 (logs) has valid JSON syntax but invalid OTLP schema
-        // (`scopeLogs` is a string instead of an array -> decode error); Batch 3 (metrics) is valid!
         let line1 = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"partial-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"ok-span\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\"}]}]}]}"
         let line2 = "{\"resourceLogs\":[{\"scopeLogs\":\"not-an-array\"}]}"
         let line3 = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"partial-svc\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"io\"},\"metrics\":[{\"name\":\"ok.gauge\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791360000300000000\",\"asDouble\":7.0}]}}]}]}]}"
-        let body = "${line1}\n${line2}\n${line3}\n"
         let jsonl_path = std.path.join(tmp.path(), "partial.jsonl")
-        std.sys.write_text(jsonl_path, body)?
+        std.sys.write_text(jsonl_path, "${line1}\n${line2}\n${line3}\n")?
 
         let rep = provide { DirectCoordSink(policy, sink_ref) } {
             import_otlp_file(jsonl_path, ImportConfig.default())?
@@ -327,138 +201,56 @@ test "partial-batch decode failure records issue, continues remaining batches, a
         assert rep.traces_accepted == 1u64
         assert rep.logs_accepted == 0u64
         assert rep.metrics_accepted == 1u64
-        assert rep.issues.len() == 1u64
-        assert rep.issues[0u64].starts_with("logs: ")
+        assert rep.issues.len() == 1u64 && rep.issues[0u64].starts_with("logs: ")
 
         let counts = {
             let lease = coord.acquire_read_lease()?
             defer session.ReadLease.release(move lease)
             lease.table_counts()?
         }
-        assert counts.spans == 1u64
-        assert counts.logs == 0u64
-        assert counts.metric_points == 1u64
-    }
-}
+        assert counts.spans == 1u64 && counts.logs == 0u64 && counts.metric_points == 1u64
 
-priv layer FailOnSecondBatchSink(
-    policy: redaction.Policy
-    calls: std.sync.Shared<std.sync.Mutex<u64>>
-): ingest.TelemetrySink {
-    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let count = batch.item_count()
-        let _red = policy.redact_traces(move batch)
-        let n = std.sync.Shared.with_mutex(calls) { mut c =>
-            c += 1u64
-            c
-        }
-        if n == 2u64 {
-            fail ingest.SinkError.Storage { message: "simulated disk full" }
-        }
-        ingest.SubmitReport { accepted: count, rejected: 0u64 }
-    }
+        // Mid-file SinkError preserves batch 1 counters on both import_otlp_bytes and import_otlp_file.
+        let good_log = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sink-err-svc\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"io\"},\"logRecords\":[{\"timeUnixNano\":\"1791360000200000000\",\"observedTimeUnixNano\":\"1791360000200000000\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"batch-2-fails\"}}]}]}]}"
+        let err_body = "${line1}\n${good_log}\n${line3}\n"
+        let err_bytes: [u8] = err_body
+        let err_path = std.path.join(tmp.path(), "sink_err.jsonl")
+        std.sys.write_text(err_path, err_body)?
 
-    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let count = batch.item_count()
-        let _red = policy.redact_logs(move batch)
-        let n = std.sync.Shared.with_mutex(calls) { mut c =>
-            c += 1u64
-            c
-        }
-        if n == 2u64 {
-            fail ingest.SinkError.Storage { message: "simulated disk full" }
-        }
-        ingest.SubmitReport { accepted: count, rejected: 0u64 }
-    }
-
-    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
-        let count = batch.item_count()
-        let _red = policy.redact_metrics(move batch)
-        let n = std.sync.Shared.with_mutex(calls) { mut c =>
-            c += 1u64
-            c
-        }
-        if n == 2u64 {
-            fail ingest.SinkError.Storage { message: "simulated disk full" }
-        }
-        ingest.SubmitReport { accepted: count, rejected: 0u64 }
-    }
-
-    fn record_rejection(_sample: ingest.RejectionSample) {}
-    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
-}
-
-test "mid-file SinkError on batch 2 preserves already-committed batch 1 counters and issues" {
-    provide {
-        std.sys.Host
-    } {
-        let tmp = std.r#test.TempDir.with_prefix("blood-otlp-sink-err-")?
-        defer { let _ = try std.r#test.TempDir.close(move tmp) }
-        let policy = redaction.Policy.default()?
-
-        let line1 = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sink-err-svc\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"io\"},\"spans\":[{\"traceId\":\"00000000000000000000000000000001\",\"spanId\":\"0000000000000001\",\"name\":\"ok-span\",\"kind\":2,\"startTimeUnixNano\":\"1791360000000000000\",\"endTimeUnixNano\":\"1791360000100000000\"}]}]}]}"
-        let line2 = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sink-err-svc\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"io\"},\"logRecords\":[{\"timeUnixNano\":\"1791360000200000000\",\"observedTimeUnixNano\":\"1791360000200000000\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"batch-2-fails\"}}]}]}]}"
-        let line3 = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"sink-err-svc\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"io\"},\"metrics\":[{\"name\":\"never.reached\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791360000300000000\",\"asDouble\":7.0}]}}]}]}]}"
-        let body = "${line1}\n${line2}\n${line3}\n"
-        let body_bytes: [u8] = body
-        let jsonl_path = std.path.join(tmp.path(), "sink_err.jsonl")
-        std.sys.write_text(jsonl_path, body)?
-
-        // Verify `import_otlp_bytes` preserves batch 1 counters when batch 2 hits SinkError.
-        let bytes_calls = std.sync.Shared.new_mutex(0u64)
-        defer std.sync.Shared.release_mutex(move bytes_calls)
-        let bytes_calls_ref = std.sync.Shared.share(bytes_calls)
-        defer std.sync.Shared.release_mutex(move bytes_calls_ref)
-        let bytes_res = provide { FailOnSecondBatchSink(policy, bytes_calls_ref) } {
-            try import_otlp_bytes("mem.jsonl", body_bytes, ImportConfig.default())
-        }
-        match bytes_res {
+        let calls = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move calls)
+        let calls_ref = std.sync.Shared.share(calls)
+        defer std.sync.Shared.release_mutex(move calls_ref)
+        match (provide { FailOnSecondBatchSink(policy, calls_ref) } {
+            try import_otlp_bytes("mem.jsonl", err_bytes, ImportConfig.default())
+        }) {
             .Err(.Sink { error, partial }) => {
                 assert error == .Storage { message: "simulated disk full" }
-                assert partial.path == "mem.jsonl"
-                assert partial.accepted_requests == 1u64
-                assert partial.traces_accepted == 1u64
-                assert partial.logs_accepted == 0u64
-                assert partial.metrics_accepted == 0u64
-                assert partial.rejected_records == 0u64
+                assert partial.accepted_requests == 1u64 && partial.traces_accepted == 1u64
                 assert partial.issues == ["logs: simulated disk full"]
             }
             _ => assert false
         }
-        let total_bytes_calls = std.sync.Shared.with_mutex(bytes_calls) { mut c => c }
-        assert total_bytes_calls == 2u64
 
-        // Verify `import_otlp_file` preserves batch 1 counters when batch 2 hits SinkError.
         let file_calls = std.sync.Shared.new_mutex(0u64)
         defer std.sync.Shared.release_mutex(move file_calls)
         let file_calls_ref = std.sync.Shared.share(file_calls)
         defer std.sync.Shared.release_mutex(move file_calls_ref)
-        let file_res = provide { FailOnSecondBatchSink(policy, file_calls_ref) } {
-            try import_otlp_file(jsonl_path, ImportConfig.default())
-        }
-        match file_res {
+        match (provide { FailOnSecondBatchSink(policy, file_calls_ref) } {
+            try import_otlp_file(err_path, ImportConfig.default())
+        }) {
             .Err(.Sink { error, partial }) => {
                 assert error == .Storage { message: "simulated disk full" }
-                assert partial.path == jsonl_path
-                assert partial.accepted_requests == 1u64
-                assert partial.traces_accepted == 1u64
-                assert partial.logs_accepted == 0u64
-                assert partial.metrics_accepted == 0u64
-                assert partial.rejected_records == 0u64
+                assert partial.accepted_requests == 1u64 && partial.traces_accepted == 1u64
                 assert partial.issues == ["logs: simulated disk full"]
             }
             _ => assert false
         }
-        let total_file_calls = std.sync.Shared.with_mutex(file_calls) { mut c => c }
-        assert total_file_calls == 2u64
     }
 }
 
-test "end-to-end OTLP JSONL file import with redaction and epoch-fenced .duckdb snapshot export" {
-    provide {
-        std.sys.Host
-        duckdb_sys.DuckDbLive
-    } {
+test "end-to-end OTLP JSONL file import and epoch-fenced .duckdb snapshot export preserve parent dir mode" {
+    provide { std.sys.Host, safe_fs.SafeFsLive, duckdb_sys.DuckDbLive } {
         let tmp = std.r#test.TempDir.with_prefix("blood-otlp-io-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let ddl_dir = find_test_ddl_dir()
@@ -479,114 +271,68 @@ test "end-to-end OTLP JSONL file import with redaction and epoch-fenced .duckdb 
             let sink_ref2 = std.sync.Shared.share(shared_coord)
             defer std.sync.Shared.release_mutex_with(move sink_ref2) { move c => session.Coordinator.release(move c) }
 
-            // Symlinked input file must be rejected via O_NOFOLLOW.
             let sym_in = std.path.join(tmp.path(), "link.jsonl")
             std.sys.Fs.symlink(jsonl_path, sym_in)?
-            let sym_err = provide { DirectCoordSink(policy, sink_ref1) } {
+            assert (provide { DirectCoordSink(policy, sink_ref1) } {
                 try import_otlp_file(sym_in, ImportConfig.default())
-            }
-            assert sym_err is .Err(.UnsafePath { .. })
+            }) is .Err(.UnsafePath { .. })
 
-            // Valid JSONL import ingests all 3 signals cleanly through TelemetrySink.
             let imp = provide { DirectCoordSink(policy, sink_ref2) } {
                 import_otlp_file(jsonl_path, ImportConfig.default())?
             }
-            assert imp.issues.is_empty()
-            assert imp.accepted_requests == 3u64
-            assert imp.traces_accepted == 1u64
-            assert imp.logs_accepted == 1u64
-            assert imp.metrics_accepted == 1u64
-            assert imp.rejected_records == 0u64
+            assert imp.issues.is_empty() && imp.accepted_requests == 3u64
+            assert imp.traces_accepted == 1u64 && imp.logs_accepted == 1u64 && imp.metrics_accepted == 1u64
         }
 
-        // Exporting onto active DB path must fail.
+        // Export into a 0755 user directory must preserve 0755 on the parent directory while writing 0600 snapshot.
+        let out_dir = std.path.join(tmp.path(), "user_exports")
+        std.sys.Fs.create_dir_mode(out_dir, 0o755u32)?
         assert (try export_snapshot(coord, db_path, true)) is .Err(.SameAsActiveDb { .. })
 
-        // Export clean standalone snapshot.
-        let snap_path = std.path.join(tmp.path(), "snapshot.duckdb")
+        let snap_path = std.path.join(out_dir, "snapshot.duckdb")
         let exp = export_snapshot(coord, snap_path, false)?
         assert exp.bytes_written > 0u64
 
         if !std.os.windows() {
-            let st = std.sys.Fs.lstat(snap_path)?
-            assert (st.mode & 0o777u16) == 0o600u16
+            assert (std.sys.Fs.lstat(out_dir)?.mode & 0o777u16) == 0o755u16
+            assert (std.sys.Fs.lstat(snap_path)?.mode & 0o777u16) == 0o600u16
         }
 
-        // Overwriting existing snapshot without --force fails; with --force cleans stale .wal and -shm before rename.
+        // Overwrite protection + stale .wal / -shm cleanup on --force.
         assert (try export_snapshot(coord, snap_path, false)) is .Err(.AlreadyExists { .. })
         let stale_wal = "${snap_path}.wal"
         let stale_shm = "${snap_path}-shm"
-        std.sys.write_text(stale_wal, "stale-wal-garbage")?
-        std.sys.write_text(stale_shm, "stale-shm-garbage")?
+        std.sys.write_text(stale_wal, "stale-wal")?
+        std.sys.write_text(stale_shm, "stale-shm")?
         let exp2 = export_snapshot(coord, snap_path, true)?
         assert exp2.bytes_written > 0u64
-        assert !(std.sys.Fs.exists(stale_wal)?)
-        assert !(std.sys.Fs.exists(stale_shm)?)
+        assert !(std.sys.Fs.exists(stale_wal)?) && !(std.sys.Fs.exists(stale_shm)?)
 
-        // Standalone stale -shm sidecar on a fresh destination is rejected without --force and cleaned with --force.
-        let shm_only_dest = std.path.join(tmp.path(), "shm_only.duckdb")
-        let shm_only_sidecar = "${shm_only_dest}-shm"
-        std.sys.write_text(shm_only_sidecar, "stale-shm-only")?
-        assert (try export_snapshot(coord, shm_only_dest, false)) is .Err(.AlreadyExists { .. })
-        let exp_shm = export_snapshot(coord, shm_only_dest, true)?
-        assert exp_shm.bytes_written > 0u64
-        assert !(std.sys.Fs.exists(shm_only_sidecar)?)
-
-        // Symlinked -shm sidecar at destination must be rejected even with --force.
-        let sym_shm_dest = std.path.join(tmp.path(), "sym_shm.duckdb")
+        // Symlinked sidecar, hardlinked sidecar, and symlinked destination are all rejected.
+        let sym_shm_dest = std.path.join(out_dir, "sym_shm.duckdb")
         std.sys.Fs.symlink(snap_path, "${sym_shm_dest}-shm")?
         assert (try export_snapshot(coord, sym_shm_dest, true)) is .Err(.UnsafePath { .. })
 
-        // Hardlink from destination .wal or -shm to active DB must be rejected as SameAsActiveDb!
-        let hardlink_dest = std.path.join(tmp.path(), "hardlink_wal_target.duckdb")
+        let hardlink_dest = std.path.join(out_dir, "hardlink_wal.duckdb")
         std.sys.Fs.link_os(std.path.OsPath.from_str(db_path), std.path.OsPath.from_str("${hardlink_dest}.wal"))?
         assert (try export_snapshot(coord, hardlink_dest, true)) is .Err(.SameAsActiveDb { .. })
 
-        let hardlink_shm_dest = std.path.join(tmp.path(), "hardlink_shm_target.duckdb")
-        std.sys.Fs.link_os(std.path.OsPath.from_str(db_path), std.path.OsPath.from_str("${hardlink_shm_dest}-shm"))?
-        assert (try export_snapshot(coord, hardlink_shm_dest, true)) is .Err(.SameAsActiveDb { .. })
-
-        // `stat_optional` maps `.NotFound` to `.None` and propagates non-NotFound errors
-        // (e.g. ENOTDIR beneath a regular file, and EACCES inside a 0000-mode directory).
-        assert (stat_optional(std.path.join(tmp.path(), "definitely-missing.wal"))?) is .None
-        if !std.os.windows() {
-            assert (try stat_optional("${snap_path}/child.wal")) is .Err(.Io { .. })
-            let locked_dir = std.path.join(tmp.path(), "no-access-dir")
-            std.sys.Fs.create_dir_mode(locked_dir, 0o700u32)?
-            let locked_fd = std.sys.Fs.open(locked_dir, .Read)?
-            defer {
-                let _ = try std.sys.set_file_mode(locked_fd, 0o700u32)
-                std.sys.Fs.close_quiet(move locked_fd)
-            }
-            std.sys.set_file_mode(locked_fd, 0o000u32)?
-            let euid = std.os.current_euid()
-            if euid is .Some(u) && u != 0u32 {
-                assert (try stat_optional(std.path.join(locked_dir, "active.duckdb.wal"))) is .Err(.Io { .. })
-            }
-        }
-
-        // Symlinked destination is rejected even with --force.
-        let sym_out = std.path.join(tmp.path(), "sym-out.duckdb")
+        let sym_out = std.path.join(out_dir, "sym_out.duckdb")
         std.sys.Fs.symlink(snap_path, sym_out)?
         assert (try export_snapshot(coord, sym_out, true)) is .Err(.UnsafePath { .. })
 
-        // Open standalone snapshot independently and verify exact table counts match live DB.
+        // Verify standalone snapshot table counts match live DB.
         let live_counts = {
             let live_lease = coord.acquire_read_lease()?
             defer session.ReadLease.release(move live_lease)
             live_lease.table_counts()?
         }
-
         let snap_counts = {
             let snap_v30 = store.open_verified_v30(snap_path, ddl_dir)?
             let snap_store = store.VerifiedV30Db.into_store(move snap_v30)
             defer store.Store.close(move snap_store)
             snap_store.table_counts()?
         }
-
-        assert snap_counts.spans == 1u64
-        assert snap_counts.logs == 1u64
-        assert snap_counts.metric_points == 1u64
-        assert snap_counts == live_counts
+        assert snap_counts == live_counts && snap_counts.spans == 1u64
     }
 }

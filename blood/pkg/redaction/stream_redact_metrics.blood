@@ -1,0 +1,157 @@
+namespace redaction
+
+// ============================================================================
+// 1-Pass Streaming Metric Cursor (@sealed linear + single-metric scratch)
+// ============================================================================
+
+priv fn empty_redacted_metric() -> RedactedMetric {
+    RedactedMetric {
+        name: "",
+        description: "",
+        unit: "",
+        metadata: RedactedMap { entries: [] },
+        data: MetricData.Summary { data_points: [] },
+    }
+}
+
+priv fn empty_raw_resource_metrics() -> RawResourceMetrics {
+    RawResourceMetrics { resource: RawResource.empty(), scope_metrics: [], schema_url: "" }
+}
+
+priv fn empty_raw_scope_metrics() -> RawScopeMetrics {
+    RawScopeMetrics { scope: RawScope.empty(), metrics: [], schema_url: "" }
+}
+
+priv fn empty_raw_metric() -> RawMetric {
+    RawMetric { name: "", description: "", unit: "", metadata: [], data: RawMetricData.Summary { data_points: [] } }
+}
+
+@sealed
+pub linear struct RedactingMetricStream {
+    priv cursor: StreamCursorState
+    priv resource_metrics: Vec<RawResourceMetrics>
+    priv ri: u64
+    priv cur_scopes: Vec<RawScopeMetrics>
+    priv si: u64
+    priv cur_metrics: Vec<RawMetric>
+    priv mi: u64
+    priv scratch_metric: RedactedMetric
+}
+
+pub fn Policy.stream_metrics(p: view Policy, move raw: UnredactedMetrics) -> RedactingMetricStream from { p } {
+    let UnredactedMetrics { resource_metrics } = move raw
+    RedactingMetricStream {
+        cursor: new_stream_cursor(p),
+        resource_metrics: move resource_metrics,
+        ri: 0u64,
+        cur_scopes: [],
+        si: 0u64,
+        cur_metrics: [],
+        mi: 0u64,
+        scratch_metric: empty_redacted_metric(),
+    }
+}
+
+pub fn RedactingMetricStream.next_resource(mut s: RedactingMetricStream) -> bool {
+    if s.ri >= s.resource_metrics.len() {
+        return false
+    }
+    let rm = s.resource_metrics.replace(s.ri, empty_raw_resource_metrics()) catch {
+        std.NotFound {} => return false
+    }
+    s.ri += 1u64
+    let RawResourceMetrics { resource, scope_metrics, schema_url } = move rm
+    let rem_scopes = s.cur_scopes.len() - s.si
+    let rem_items = s.cur_metrics.len() - s.mi
+    cursor_begin_resource(mut s.cursor, move resource, move schema_url, rem_scopes, rem_items)
+    s.cur_scopes = move scope_metrics
+    s.si = 0u64
+    s.cur_metrics = []
+    s.mi = 0u64
+    true
+}
+
+pub fn RedactingMetricStream.resource_schema_url(s: RedactingMetricStream) -> view str { s.cursor.cur_res_schema }
+
+pub fn RedactingMetricStream.redact_current_resource(mut s: RedactingMetricStream) {
+    cursor_redact_resource(mut s.cursor)
+}
+
+pub fn RedactingMetricStream.current_resource(s: RedactingMetricStream) -> view RedactedResource { s.cursor.scratch_res }
+
+pub fn RedactingMetricStream.next_scope(mut s: RedactingMetricStream) -> bool {
+    if s.si >= s.cur_scopes.len() {
+        return false
+    }
+    let sm = s.cur_scopes.replace(s.si, empty_raw_scope_metrics()) catch {
+        std.NotFound {} => return false
+    }
+    s.si += 1u64
+    let RawScopeMetrics { scope, metrics, schema_url } = move sm
+    let rem_items = s.cur_metrics.len() - s.mi
+    cursor_begin_scope(mut s.cursor, move scope, move schema_url, rem_items)
+    s.cur_metrics = move metrics
+    s.mi = 0u64
+    true
+}
+
+pub fn RedactingMetricStream.scope_schema_url(s: RedactingMetricStream) -> view str { s.cursor.cur_sc_schema }
+
+pub fn RedactingMetricStream.redact_current_scope(mut s: RedactingMetricStream) {
+    cursor_redact_scope(mut s.cursor)
+}
+
+pub fn RedactingMetricStream.current_scope(s: RedactingMetricStream) -> view RedactedScope { s.cursor.scratch_scope }
+
+pub fn RedactingMetricStream.has_next_metric(s: RedactingMetricStream) -> bool {
+    s.mi < s.cur_metrics.len()
+}
+
+pub fn RedactingMetricStream.peek_metric_kind(s: RedactingMetricStream) -> (RedactedMetricKind, u64) {
+    if s.mi >= s.cur_metrics.len() {
+        return (.Summary, 0u64)
+    }
+    let m: view RawMetric = s.cur_metrics.items.get(s.mi)
+    match m.data {
+        RawMetricData.Gauge { .. } => (.Gauge, 0u64)
+        RawMetricData.Sum { .. } => (.Sum, 0u64)
+        RawMetricData.Histogram { .. } => (.Histogram, 0u64)
+        RawMetricData.ExponentialHistogram { .. } => (.ExponentialHistogram, 0u64)
+        RawMetricData.Summary { data_points } => (.Summary, data_points.len())
+    }
+}
+
+pub fn RedactingMetricStream.skip_metric(mut s: RedactingMetricStream) {
+    if s.mi < s.cur_metrics.len() {
+        s.mi += 1u64
+    }
+}
+
+pub fn RedactingMetricStream.redact_next_metric(mut s: RedactingMetricStream) -> bool {
+    if s.mi >= s.cur_metrics.len() {
+        return false
+    }
+    let raw = s.cur_metrics.replace(s.mi, empty_raw_metric()) catch {
+        std.NotFound {} => return false
+    }
+    s.mi += 1u64
+    s.scratch_metric = redact_raw_metric(s.cursor.policy, move raw, mut s.cursor.sc)
+    s.cursor.records_redacted += 1u64
+    true
+}
+
+pub fn RedactingMetricStream.current_metric(s: RedactingMetricStream) -> view RedactedMetric { s.scratch_metric }
+
+/// Consumes an in-progress stream on an error path without minting `RedactProof`.
+pub fn RedactingMetricStream.abort(move s: RedactingMetricStream) {
+    let RedactingMetricStream { .. } = move s
+}
+
+/// Mints `RedactProof` only after every resource, scope, and metric has been redacted or skipped.
+pub fn RedactingMetricStream.finish(move s: RedactingMetricStream) -> RedactProof fails { StreamError } {
+    let rem_res = s.resource_metrics.len() - s.ri
+    let rem_sc = s.cur_scopes.len() - s.si
+    let rem_items = s.cur_metrics.len() - s.mi
+    let RedactingMetricStream { cursor, .. } = move s
+    cursor_finish_proof(cursor, rem_res, rem_sc, rem_items)?
+}

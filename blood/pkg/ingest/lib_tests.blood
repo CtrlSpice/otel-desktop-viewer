@@ -1,0 +1,32 @@
+namespace ingest
+
+test "SignalKind covers all 5 signals in canonical order" {
+    let kinds: [SignalKind; 5] = [
+        .Traces,
+        .Logs,
+        .Metrics,
+        .Profiles,
+        .Evals,
+    ]
+    assert kinds[0].as_str() == "traces"
+    assert kinds[1].as_str() == "logs"
+    assert kinds[2].as_str() == "metrics"
+    assert kinds[3].as_str() == "profiles"
+    assert kinds[4].as_str() == "evals"
+}
+
+test "IngestContext.Live exposes read-only policy, budget, and sip_key" {
+    let policy = redaction.Policy.default()?
+    let budget = redaction.IngestBudget.new(100u64, 500u64, 8u64, 64u64, 128u64)?
+    let key = std.crypto.SipKey.from_bytes([1u8; 16])
+    provide { IngestContext.Live(policy, budget, key) } {
+        let got_budget = IngestContext.budget()
+        assert got_budget.max_items() == 100u64
+        assert got_budget.max_nodes() == 500u64
+        let got_key = IngestContext.sip_key()
+        assert got_key.hash13(std.bytes.of_str("probe").view_of()) == key.hash13(std.bytes.of_str("probe").view_of())
+        let got_policy = IngestContext.policy()
+        let red = got_policy.redact_text(redaction.UnredactedText.from_str("authorization: Bearer secret-token"))
+        assert red.as_str().contains("****")
+    }
+}

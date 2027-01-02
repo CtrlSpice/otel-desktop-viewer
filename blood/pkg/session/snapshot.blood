@@ -1,0 +1,89 @@
+namespace session
+
+/// Linear exclusive snapshot lease holding the coordinator in `CoordPhase.Switching`
+/// with all readers/writers/queued writes drained, WAL checkpointed, and DuckDB closed.
+///
+/// Linearity guarantees callers cannot forget to call `SnapshotLease.finish(move lease)`
+/// to reopen the active database and restore `CoordPhase.Running`.
+pub linear struct SnapshotLease {
+    priv coord: Coordinator
+    priv active_path: str
+    priv epoch_id: u64
+    priv commit_gen: u64
+}
+
+pub fn SnapshotLease.active_path(l: SnapshotLease) -> str {
+    l.active_path.clone()
+}
+
+pub fn SnapshotLease.epoch_id(l: SnapshotLease) -> u64 {
+    l.epoch_id
+}
+
+pub fn SnapshotLease.commit_gen(l: SnapshotLease) -> u64 {
+    l.commit_gen
+}
+
+/// Drains active readers/writers/queued writes under the 3-phase epoch fence,
+/// runs `CHECKPOINT`, closes the active DuckDB handle cleanly, and returns a linear
+/// `SnapshotLease` pointing to the checkpointed file on disk.
+pub fn Coordinator.acquire_snapshot_lease(
+    c: Coordinator
+) -> SnapshotLease needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let res: Result<(str, u64, u64), Error> = std.sync.Shared.with_mutex(c.switch_lock) { mut _guard =>
+        if c.phase() is .Closed {
+            return Result.Err(Error.Closed)
+        }
+        let active_now = c.active_path()
+        if active_now.is_empty() || active_now == ":memory:" {
+            return Result.Err(Error.Storage {
+                message: "cannot export snapshot from an in-memory database"
+            })
+        }
+        let taken = try { fence_and_take_store_for_switch(c)? }
+        match move taken {
+            .Err(e) => Result.Err(e)
+            .Ok((old_store, old_path, old_epoch)) => {
+                let ck_res = try { old_store.checkpoint()? }
+                store.Store.close(move old_store)
+                if ck_res is .Err(e) {
+                    let restore_res = restore_epoch_after_failed_switch(c, old_path)
+                    let msg = match restore_res {
+                        .Ok(_) => "checkpoint before snapshot failed: ${e.message}"
+                        .Err(re) => "checkpoint before snapshot failed (${e.message}) and reopen also failed (${re})"
+                    }
+                    return Result.Err(Error.Storage { message: move msg })
+                }
+                let gen_val = c.commit_gen().value()
+                Result.Ok((move old_path, old_epoch.id(), gen_val))
+            }
+        }
+    }
+    let (active_path, epoch_id, commit_gen) = match move res {
+        .Ok(tuple) => move tuple
+        .Err(e) => fail e
+    }
+    SnapshotLease {
+        coord: Coordinator.share(c)
+        active_path: move active_path
+        epoch_id
+        commit_gen
+    }
+}
+
+/// Reopens the active database after snapshotting, restores `CoordPhase.Running`,
+/// wakes any waiting `Coordinator.close`, and consumes the linear `SnapshotLease`.
+///
+/// Deliberately does NOT acquire `switch_lock` so a concurrent `Coordinator.close`
+/// waiting on `CoordPhase.Switching` can never deadlock against `finish`.
+pub fn SnapshotLease.finish(
+    move l: SnapshotLease
+) needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let SnapshotLease { coord, active_path, epoch_id: _, commit_gen: _ } = l
+    let restore_res = restore_epoch_after_failed_switch(coord, active_path)
+    Coordinator.release(move coord)
+    match restore_res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}

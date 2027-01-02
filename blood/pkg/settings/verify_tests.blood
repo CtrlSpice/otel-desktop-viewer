@@ -45,19 +45,18 @@ priv fn check_ram_default_invariants(total_ram: u64) -> bool {
     parsed == bytes
 }
 
-priv fn check_json_settings_roundtrip(host_choice: u64, port_delta: u64, open_browser: bool, mem_mb: u64) -> bool {
+priv fn check_json_settings_roundtrip(host_choice: u64, port_delta: u64, mem_mb: u64) -> bool {
     let host = match host_choice % 4u64 {
         0u64 => "localhost"
         1u64 => "127.0.0.1"
         2u64 => "::1"
         _ => "otel.local"
     }
-    let bport = (8001u64 + (port_delta % 1000u64)).to_i32()
+    let hport = (4400u64 + (port_delta % 1000u64)).to_i32()
     let mem_str = "${128u64 + (mem_mb % 4096u64)}MB"
     let fv = FileValues {
         host: .Some(host)
-        browser_port: .Some(bport)
-        open_browser: .Some(open_browser)
+        http_port: .Some(hport)
         db_max_size: .Some("512MB")
         db_max_memory: .Some(move mem_str)
     }
@@ -97,9 +96,8 @@ test "property: settings.json strict encode/decode round-trip" {
     verify.property(.{ name: "settings_json_roundtrip", seed: 502u64, trials: 256u64 }) { mut t =>
         let hc = std.Draw.draw<u64>(mut t)
         let pd = std.Draw.draw<u64>(mut t)
-        let ob = t.bool()
         let mb = std.Draw.draw<u64>(mut t)
-        check_json_settings_roundtrip(hc, pd, ob, mb)
+        check_json_settings_roundtrip(hc, pd, mb)
     }
 }
 
@@ -122,7 +120,6 @@ test "fuzz: settings.json strict decoder and validators" (_seed: u64, mut t: std
     assert check_parsers_crash_free(s)
     let hc = std.Draw.draw<u64>(mut t)
     let pd = std.Draw.draw<u64>(mut t)
-    let ob = t.bool()
     let mb = std.Draw.draw<u64>(mut t)
-    assert check_json_settings_roundtrip(hc, pd, ob, mb)
+    assert check_json_settings_roundtrip(hc, pd, mb)
 }

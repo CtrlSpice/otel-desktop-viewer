@@ -1,559 +1,29 @@
 namespace otlp_file_io
 
-/// Default maximum OTLP JSON request payload size per framed batch (20 MiB),
-/// matching Go `internal/cli/import_file.go`'s `importRequestBytes`.
-pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 20_971_520u64
-
-/// Default hard cap on total OTLP JSON/JSONL file size accepted by streaming import (256 MiB).
-pub const DEFAULT_MAX_FILE_BYTES: u64 = 268_435_456u64
-
-/// Bounded chunk size for streaming file reads and snapshot copies (64 KiB).
-pub const STREAM_CHUNK_BYTES: u64 = 65_536u64
-
-/// Durable summary returned after importing one OTLP JSON or JSONL file through `TelemetrySink`.
-@derive(Eq, Show)
-pub struct ImportFileReport {
-    pub path: str
-    pub accepted_requests: u64
-    pub traces_accepted: u64
-    pub logs_accepted: u64
-    pub metrics_accepted: u64
-    pub rejected_records: u64
-    pub issues: Vec<str>
-}
-
-/// Typed OTLP file import failure.
-@derive(Eq, Show)
-pub enum ImportError {
-    InvalidJson { byte_offset: u64, message: str }
-    MissingNewlineSeparator { byte_offset: u64 }
-    FileTooLarge { path: str, max_bytes: u64 }
-    UnsafePath { path: str, reason: str }
-    InvalidConfig { message: str }
-    Decode { signal: ingest.SignalKind, message: str }
-    Sink { error: ingest.SinkError, partial: ImportFileReport }
-    Io { message: str }
-}
-
-/// One framed, byte-preserving OTLP JSON request payload targeting a single signal.
-@derive(Eq, Show)
-pub struct FramedBatch {
-    pub signal: ingest.SignalKind
-    pub payload: Vec<u8>
-}
-
-/// Pure result of scanning and batching an OTLP JSON or JSONL byte stream.
-@derive(Eq, Show)
-pub struct ImportPlan {
-    pub batches: Vec<FramedBatch>
-    pub issues: Vec<str>
-}
-
-/// Sealed configuration for OTLP file import enforcing positive bounds.
-@derive(Copy, Eq, Show)
-pub struct ImportConfig {
-    priv max_request_bytes: u64
-    priv max_file_bytes: u64
-    priv budget: redaction.IngestBudget
-}
-
-pub fn ImportConfig.default() -> ImportConfig {
-    ImportConfig {
-        max_request_bytes: DEFAULT_MAX_REQUEST_BYTES
-        max_file_bytes: DEFAULT_MAX_FILE_BYTES
-        budget: redaction.IngestBudget.default()
-    }
-}
-
-pub fn ImportConfig.new(
-    max_request_bytes: u64
-    max_file_bytes: u64
-    budget: redaction.IngestBudget
-) -> ImportConfig fails { ImportError } {
-    if max_request_bytes < 32u64 {
-        fail ImportError.InvalidConfig { message: "max_request_bytes must be at least 32 bytes" }
-    }
-    if max_file_bytes == 0u64 {
-        fail ImportError.InvalidConfig { message: "max_file_bytes must be greater than zero" }
-    }
-    ImportConfig {
-        max_request_bytes
-        max_file_bytes
-        budget
-    }
-}
-
-pub fn ImportConfig.max_request_bytes(c: ImportConfig) -> u64 { c.max_request_bytes }
-pub fn ImportConfig.max_file_bytes(c: ImportConfig) -> u64 { c.max_file_bytes }
-pub fn ImportConfig.budget(c: ImportConfig) -> redaction.IngestBudget { c.budget }
-
-priv fn is_ascii_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
-
-priv fn skip_ascii_ws(src: [u8], from: u64) -> u64 {
-    let i = from
-    while i < src.len && is_ascii_ws(src[i]) {
-        i += 1u64
-    }
-    i
-}
-
-priv fn range_has_newline(src: [u8], from: u64, to: u64) -> bool {
-    let i = from
-    while i < to && i < src.len {
-        if src[i] == '\n' {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn signal_wrapper_key(sig: ingest.SignalKind) -> str {
-    match sig {
-        .Traces => "resourceSpans"
-        .Logs => "resourceLogs"
-        .Metrics => "resourceMetrics"
-    }
-}
-
-priv fn signal_scope_keys(sig: ingest.SignalKind) -> (str, str) {
-    match sig {
-        .Traces => ("scopeSpans", "scope_spans")
-        .Logs => ("scopeLogs", "scope_logs")
-        .Metrics => ("scopeMetrics", "scope_metrics")
-    }
-}
-
-priv fn signal_record_keys(sig: ingest.SignalKind) -> (str, str) {
-    match sig {
-        .Traces => ("spans", "spans")
-        .Logs => ("logRecords", "log_records")
-        .Metrics => ("metrics", "metrics")
-    }
-}
-
-@derive(Copy, Eq)
-priv struct ByteSpan {
-    start: u64
-    end: u64
-}
-
-@derive(Copy, Eq)
-priv struct SpanSeg {
-    start: u64
-    end: u64
-    is_comma: bool
-}
-
-priv struct SpanPiece {
-    segs: Vec<SpanSeg>
-    byte_len: u64
-}
-
-priv struct ScannedImportSpans {
-    traces: Vec<ByteSpan>
-    logs: Vec<ByteSpan>
-    metrics: Vec<ByteSpan>
-    issues: Vec<str>
-    wrappers: u64
-}
-
-priv fn ScannedImportSpans.new() -> ScannedImportSpans {
-    ScannedImportSpans {
-        traces: []
-        logs: []
-        metrics: []
-        issues: []
-        wrappers: 0u64
-    }
-}
-
-priv fn ScannedImportSpans.finalize(mut s: ScannedImportSpans) {
-    if s.wrappers == 0u64 {
-        s.issues.push("No OTLP resource wrappers found (byte 1)")
-    }
-}
-
-/// Finds the exact raw byte span of `key_camel` (or `key_snake`) inside an object slice `obj`
-/// when it holds a JSON array, returning `Option.None` if absent or non-array.
-priv fn find_array_field_span(
-    obj: [u8]
-    key_camel: str
-    key_snake: str
-) -> Option<(ByteSpan, bool, Vec<ByteSpan>)> {
-    let cur = std.json.Cursor.new(obj)
-    let matched_count: u64 = 0u64
-    let arr_span = ByteSpan { start: 0u64, end: 0u64 }
-    let splittable = true
-    let items: Vec<ByteSpan> = []
-
-    loop {
-        let field_opt = cur.next_field() catch {
-            std.json.Bad { .. } => return .None
-        }
-        let .Some(f) = field_opt else {
-            break
-        }
-        if f.key_eq(key_camel) || f.key_eq(key_snake) {
-            let k = f.value.kind() catch {
-                std.json.Bad { .. } => return .None
-            }
-            if k != std.json.Kind.Array {
-                continue
-            }
-            matched_count += 1u64
-            if matched_count > 1u64 {
-                return .None
-            }
-            let raw_arr = f.value.raw() catch {
-                std.json.Bad { .. } => return .None
-            }
-            let val_end = cur.offset()
-            let val_start = val_end - raw_arr.len
-            arr_span = ByteSpan { start: val_start, end: val_end }
-            let arr = f.value
-            loop {
-                let elem_opt = arr.next_elem() catch {
-                    std.json.Bad { .. } => return .None
-                }
-                let .Some(elem) = elem_opt else {
-                    break
-                }
-                let ek = elem.kind() catch {
-                    std.json.Bad { .. } => return .None
-                }
-                if ek != std.json.Kind.Object {
-                    splittable = false
-                } else {
-                    let eraw = elem.raw() catch {
-                        std.json.Bad { .. } => return .None
-                    }
-                    let eend = val_start + arr.offset()
-                    let estart = eend - eraw.len
-                    items.push(ByteSpan { start: estart, end: eend })
-                }
-            }
-        }
-    }
-    if matched_count == 1u64 {
-        .Some((arr_span, splittable, move items))
+/// Classifies a top-level OTLP resource wrapper field without allocating a `str` for known keys.
+priv fn classify_wrapper_field(f: std.json.Field) -> Option<ingest.SignalKind> {
+    if f.key_eq("resourceSpans") || f.key_eq("resource_spans") {
+        .Some(.Traces)
+    } else if f.key_eq("resourceLogs") || f.key_eq("resource_logs") {
+        .Some(.Logs)
+    } else if f.key_eq("resourceMetrics") || f.key_eq("resource_metrics") {
+        .Some(.Metrics)
+    } else if f.key_eq("resourceProfiles") || f.key_eq("resource_profiles") {
+        .Some(.Profiles)
     } else {
         .None
     }
 }
 
-/// Finds `dataPoints` inside a metric object's data field (`gauge`, `sum`, `histogram`,
-/// `exponentialHistogram`, `summary`), returning spans relative to `metric_obj`.
-priv fn find_metric_datapoints_span(metric_obj: [u8]) -> Option<(ByteSpan, bool, Vec<ByteSpan>)> {
-    let cur = std.json.Cursor.new(metric_obj)
-    let matched: u64 = 0u64
-    let data_start: u64 = 0u64
-    let data_end: u64 = 0u64
-
-    loop {
-        let field_opt = cur.next_field() catch {
-            std.json.Bad { .. } => return .None
-        }
-        let .Some(f) = field_opt else {
-            break
-        }
-        if f.key_eq("gauge")
-            || f.key_eq("sum")
-            || f.key_eq("histogram")
-            || f.key_eq("exponentialHistogram")
-            || f.key_eq("exponential_histogram")
-            || f.key_eq("summary")
-        {
-            let k = f.value.kind() catch {
-                std.json.Bad { .. } => return .None
-            }
-            if k == std.json.Kind.Object {
-                matched += 1u64
-                if matched > 1u64 {
-                    return .None
-                }
-                let raw_data = f.value.raw() catch {
-                    std.json.Bad { .. } => return .None
-                }
-                data_end = cur.offset()
-                data_start = data_end - raw_data.len
-            }
-        }
-    }
-    if matched != 1u64 {
-        return .None
-    }
-    let inner = metric_obj[data_start..data_end]
-    let .Some((inner_span, splittable, inner_items)) = find_array_field_span(inner, "dataPoints", "data_points") else {
-        return .None
-    }
-    let shifted_items: Vec<ByteSpan> = Vec.with_capacity<ByteSpan>(inner_items.len())
-    for i in 0u64..inner_items.len() {
-        let s = inner_items[i]
-        shifted_items.push(ByteSpan { start: data_start + s.start, end: data_start + s.end })
-    }
-    .Some((
-        ByteSpan { start: data_start + inner_span.start, end: data_start + inner_span.end },
-        splittable,
-        move shifted_items,
-    ))
-}
-
-priv fn push_wrapped_span_piece(
-    before: SpanSeg
-    after: SpanSeg
-    pending_segs: Vec<SpanSeg>
-    pending_bytes: u64
-    overhead: u64
-    mut out_pieces: Vec<SpanPiece>
-) {
-    let wrapped: Vec<SpanSeg> = Vec.with_capacity<SpanSeg>(pending_segs.len() + 2u64)
-    wrapped.push(before)
-    for i in 0u64..pending_segs.len() {
-        wrapped.push(pending_segs[i])
-    }
-    wrapped.push(after)
-    out_pieces.push(SpanPiece {
-        segs: move wrapped
-        byte_len: overhead + pending_bytes
-    })
-}
-
-/// Zero-copy recursive splitter for an oversized OTLP object (`resource` -> `scope` ->
-/// `metric` -> `dataPoints`). Produces lightweight `SpanPiece` segment lists referencing
-/// byte ranges in `backing` without copying payload bytes until final batch materialization.
-priv fn split_otlp_span_into(
-    backing: [u8]
-    span: ByteSpan
-    signal: ingest.SignalKind
-    level: u8
-    budget: u64
-    mut out_pieces: Vec<SpanPiece>
-    mut issues: Vec<str>
-) {
-    let obj = backing[span.start..span.end]
-    if obj.len <= budget {
-        out_pieces.push(SpanPiece {
-            segs: [SpanSeg { start: span.start, end: span.end, is_comma: false }]
-            byte_len: obj.len
-        })
-        return
-    }
-
-    let found: Option<(ByteSpan, bool, Vec<ByteSpan>)> = match level {
-        0u8 => {
-            let (k1, k2) = signal_scope_keys(signal)
-            find_array_field_span(obj, k1, k2)
-        }
-        1u8 => {
-            let (k1, k2) = signal_record_keys(signal)
-            find_array_field_span(obj, k1, k2)
-        }
-        2u8 => {
-            if signal == .Metrics {
-                find_metric_datapoints_span(obj)
-            } else {
-                .None
-            }
-        }
-        _ => .None
-    }
-
-    let .Some((arr_span, splittable, items)) = found else {
-        issues.push("An individual OTLP record or its metadata exceeds the request limit")
-        return
-    }
-    if !splittable {
-        issues.push("Invalid OTLP collection cannot be split into requests")
-        return
-    }
-    let before_end = arr_span.start + 1u64
-    let after_start = arr_span.end - 1u64
-    let overhead = before_end + (obj.len - after_start)
-    if overhead >= budget || items.is_empty() {
-        issues.push("OTLP resource or scope metadata exceeds the request limit")
-        return
-    }
-    let inner_budget = budget - overhead
-    let before_seg = SpanSeg { start: span.start, end: span.start + before_end, is_comma: false }
-    let after_seg = SpanSeg { start: span.start + after_start, end: span.end, is_comma: false }
-
-    let child_pieces: Vec<SpanPiece> = []
-    for i in 0u64..items.len() {
-        let sp = items[i]
-        split_otlp_span_into(
-            backing
-            ByteSpan { start: span.start + sp.start, end: span.start + sp.end }
-            signal
-            level + 1u8
-            inner_budget
-            mut child_pieces
-            mut issues
-        )
-    }
-
-    // Pack child pieces into minimal wrapped SpanPieces <= budget without copying bytes.
-    let pending_segs: Vec<SpanSeg> = []
-    let pending_bytes: u64 = 0u64
-    let pending_count: u64 = 0u64
-    for i in 0u64..child_pieces.len() {
-        let piece = child_pieces[i]
-        let sep: u64 = if pending_count > 0u64 { 1u64 } else { 0u64 }
-        if pending_bytes + sep + piece.byte_len > inner_budget && pending_count > 0u64 {
-            push_wrapped_span_piece(before_seg, after_seg, pending_segs, pending_bytes, overhead, mut out_pieces)
-            pending_segs.clear()
-            pending_bytes = 0u64
-            pending_count = 0u64
-        }
-        if pending_count > 0u64 {
-            pending_segs.push(SpanSeg { start: 0u64, end: 0u64, is_comma: true })
-            pending_bytes += 1u64
-        }
-        for j in 0u64..piece.segs.len() {
-            pending_segs.push(piece.segs[j])
-        }
-        pending_bytes += piece.byte_len
-        pending_count += 1u64
-    }
-    if pending_count > 0u64 {
-        push_wrapped_span_piece(before_seg, after_seg, pending_segs, pending_bytes, overhead, mut out_pieces)
-    }
-}
-
-priv fn materialize_span_piece(backing: [u8], piece: SpanPiece, mut into: std.bytes.Bytes) {
-    for i in 0u64..piece.segs.len() {
-        let seg = piece.segs[i]
-        if seg.is_comma {
-            into.push_byte(',')
-        } else {
-            into.push_bytes(backing[seg.start..seg.end])
-        }
-    }
-}
-
-/// Reusable single-batch envelope packer that holds at most one `max_request_bytes`
-/// OTLP JSON payload at a time instead of buffering an entire file's framed batches.
-priv struct SignalBatchPacker {
-    signal: ingest.SignalKind
-    opening: Vec<u8>
-    closing: Vec<u8>
-    budget: u64
-    buf: std.bytes.Bytes
-    item_count: u64
-}
-
-priv fn packer_new(
-    signal: ingest.SignalKind
-    max_request_bytes: u64
-    mut issues: Vec<str>
-) -> Option<SignalBatchPacker> {
-    let wrapper = signal_wrapper_key(signal)
-    let open_str = "{\"${wrapper}\":["
-    let close_str = "]}"
-    let open_slice: [u8] = open_str
-    let close_slice: [u8] = close_str
-    let envelope_len = open_slice.len + close_slice.len
-    if max_request_bytes <= envelope_len {
-        issues.push("${wrapper}: request size budget too small for OTLP envelope")
-        return .None
-    }
-    let opening: Vec<u8> = Vec.with_capacity<u8>(open_slice.len)
-    opening.push_bytes(open_slice)
-    let closing: Vec<u8> = Vec.with_capacity<u8>(close_slice.len)
-    closing.push_bytes(close_slice)
-    let buf = std.bytes.Bytes.new()
-    buf.push_bytes(open_slice)
-    .Some(SignalBatchPacker {
-        signal
-        opening: move opening
-        closing: move closing
-        budget: max_request_bytes - envelope_len
-        buf: move buf
-        item_count: 0u64
-    })
-}
-
-priv fn packer_payload_len(p: SignalBatchPacker) -> u64 {
-    p.buf.len() - p.opening.len()
-}
-
-priv fn packer_needs_flush_for(p: SignalBatchPacker, next_len: u64) -> bool {
-    if p.item_count == 0u64 {
-        return false
-    }
-    packer_payload_len(p) + 1u64 + next_len > p.budget
-}
-
-priv fn packer_begin_item(mut p: SignalBatchPacker) {
-    if p.item_count > 0u64 {
-        p.buf.push_byte(',')
-    }
-    p.item_count += 1u64
-}
-
-priv fn packer_finish_batch_in_place(mut p: SignalBatchPacker) -> bool {
-    if p.item_count == 0u64 {
-        return false
-    }
-    p.buf.push_bytes(p.closing.view_of())
-    true
-}
-
-priv fn packer_reset(mut p: SignalBatchPacker) {
-    p.buf.clear()
-    p.buf.push_bytes(p.opening.view_of())
-    p.item_count = 0u64
-}
-
-priv fn packer_take_framed_batch(mut p: SignalBatchPacker) -> Option<FramedBatch> {
-    if !packer_finish_batch_in_place(mut p) {
-        return .None
-    }
-    let out: Vec<u8> = Vec.with_capacity<u8>(p.buf.len())
-    out.push_bytes(p.buf.view_of())
-    packer_reset(mut p)
-    .Some(FramedBatch {
-        signal: p.signal
-        payload: move out
-    })
-}
-
-/// Scans one validated single top-level JSON document slice starting at `doc_file_offset`
-/// and appends lightweight absolute-offset `ByteSpan`s into `scanned` (zero byte copies).
-priv fn scan_single_otlp_doc_spans(
-    doc_src: [u8]
-    doc_file_offset: u64
+/// Scans one top-level JSON object starting at `doc` (`doc_base` in the logical input stream),
+/// validates RFC 8259 + `MAX_DEPTH` in a single pass, appends lightweight absolute-offset
+/// `ByteSpan`s into `scanned`, and returns the number of bytes consumed from `doc_slice`.
+priv fn scan_doc_cursor_spans(
+    doc: std.json.Cursor
+    doc_slice: [u8]
+    doc_base: u64
     mut scanned: ScannedImportSpans
-) fails { ImportError } {
-    if !std.bytes.is_valid_utf8(doc_src) {
-        fail ImportError.InvalidJson {
-            byte_offset: doc_file_offset + 1u64
-            message: "input must be valid UTF-8"
-        }
-    }
-    let stream = std.json.Cursor.new(doc_src)
-    let doc_opt = stream.next_doc() catch {
-        e => fail ImportError.InvalidJson {
-            byte_offset: doc_file_offset + e.offset() + 1u64
-            message: e.format_in(doc_src)
-        }
-    }
-    let .Some(doc) = doc_opt else {
-        return
-    }
-    let doc_end = stream.offset()
-    let doc_raw = doc.raw() catch {
-        e => fail ImportError.InvalidJson {
-            byte_offset: doc_file_offset + e.offset() + 1u64
-            message: e.format_in(doc_src)
-        }
-    }
-    let doc_start = doc_end - doc_raw.len
-    let doc_slice = doc_src[doc_start..doc_end]
-    let doc_base = doc_file_offset + doc_start
-
+) -> u64 fails { ImportError } {
     let doc_kind = doc.kind() catch {
         e => fail ImportError.InvalidJson {
             byte_offset: doc_base + e.offset() + 1u64
@@ -561,6 +31,13 @@ priv fn scan_single_otlp_doc_spans(
         }
     }
     if doc_kind != std.json.Kind.Object {
+        let check_cur = doc
+        let _ = check_cur.next_doc() catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: doc_base + e.offset() + 1u64
+                message: e.format_in(doc_slice)
+            }
+        }
         fail ImportError.InvalidJson {
             byte_offset: doc_base + 1u64
             message: "OTLP input must contain JSON objects"
@@ -579,27 +56,19 @@ priv fn scan_single_otlp_doc_spans(
             break
         }
         scanned.wrappers += 1u64
-        let key = f.key_str() catch {
-            e => fail ImportError.InvalidJson {
-                byte_offset: doc_base + e.offset() + 1u64
-                message: e.format_in(doc_slice)
-            }
-        }
-        let sig_opt: Option<ingest.SignalKind> = if key == "resourceSpans" || key == "resource_spans" {
-            .Some(.Traces)
-        } else if key == "resourceLogs" || key == "resource_logs" {
-            .Some(.Logs)
-        } else if key == "resourceMetrics" || key == "resource_metrics" {
-            .Some(.Metrics)
-        } else {
-            .None
-        }
 
-        if key == "resourceProfiles" || key == "resource_profiles" {
+        let sig_opt = classify_wrapper_field(f)
+        if sig_opt is .Some(.Profiles) {
             scanned.issues.push("Profiles support coming soon")
             continue
         }
         let .Some(sig) = sig_opt else {
+            let key = f.key_str() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: doc_base + e.offset() + 1u64
+                    message: e.format_in(doc_slice)
+                }
+            }
             scanned.issues.push("Invalid OTLP wrapper: ${key}")
             continue
         }
@@ -621,6 +90,12 @@ priv fn scan_single_otlp_doc_spans(
             }
         }
         if val_kind != std.json.Kind.Array {
+            let key = f.key_str() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: doc_base + e.offset() + 1u64
+                    message: e.format_in(doc_slice)
+                }
+            }
             scanned.issues.push("${key} must be an array")
             continue
         }
@@ -653,6 +128,12 @@ priv fn scan_single_otlp_doc_spans(
                 }
             }
             if ek != std.json.Kind.Object {
+                let key = f.key_str() catch {
+                    e => fail ImportError.InvalidJson {
+                        byte_offset: doc_base + e.offset() + 1u64
+                        message: e.format_in(doc_slice)
+                    }
+                }
                 scanned.issues.push("${key} must contain resource objects")
                 continue
             }
@@ -661,13 +142,38 @@ priv fn scan_single_otlp_doc_spans(
                 .Traces => scanned.traces.push(span)
                 .Logs => scanned.logs.push(span)
                 .Metrics => scanned.metrics.push(span)
+                .Profiles | .Evals => {}
             }
         }
     }
+    obj_cur.offset()
+}
+
+/// Validates UTF-8 (when `check_utf8` is true) and scans one single top-level JSON document
+/// slice starting at `doc_file_offset` in a single pass.
+priv fn scan_single_otlp_doc_spans(
+    doc_src: [u8]
+    doc_file_offset: u64
+    check_utf8: bool
+    mut scanned: ScannedImportSpans
+) fails { ImportError } {
+    if check_utf8 && !std.bytes.is_valid_utf8(doc_src) {
+        fail ImportError.InvalidJson {
+            byte_offset: doc_file_offset + 1u64
+            message: "input must be valid UTF-8"
+        }
+    }
+    let doc_start = skip_ascii_ws(doc_src, 0u64)
+    if doc_start >= doc_src.len {
+        return
+    }
+    let doc_slice = doc_src[doc_start..doc_src.len]
+    let doc = std.json.Cursor.new(doc_slice)
+    let _ = scan_doc_cursor_spans(doc, doc_slice, doc_file_offset + doc_start, mut scanned)?
 }
 
 /// Scans an in-memory OTLP JSON/JSONL byte slice into lightweight `ByteSpan` offsets
-/// without copying any resource payloads, reporting exact `std.json.Cursor` error offsets.
+/// in a single UTF-8 + cursor pass without re-parsing each document.
 priv fn scan_otlp_spans(raw: [u8]) -> ScannedImportSpans fails { ImportError } {
     if !std.bytes.is_valid_utf8(raw) {
         fail ImportError.InvalidJson { byte_offset: 1u64, message: "input must be valid UTF-8" }
@@ -680,35 +186,36 @@ priv fn scan_otlp_spans(raw: [u8]) -> ScannedImportSpans fails { ImportError } {
     }
     let src = raw[base..raw.len]
 
-    let scanned = ScannedImportSpans.new()
+    let scanned = scanned_spans_new()
     let doc_count: u64 = 0u64
-    let stream = std.json.Cursor.new(src)
+    let pos: u64 = 0u64
     loop {
-        let prev_end = stream.offset()
-        let next_start = skip_ascii_ws(src, prev_end)
-        let doc_opt = stream.next_doc() catch {
-            e => fail ImportError.InvalidJson {
-                byte_offset: base + e.offset() + 1u64
-                message: e.format_in(src)
-            }
-        }
-        let .Some(_) = doc_opt else {
+        let next_start = skip_ascii_ws(src, pos)
+        if next_start >= src.len {
             break
         }
-        if doc_count > 0u64 && !range_has_newline(src, prev_end, next_start) {
+        let rem_slice = src[next_start..src.len]
+        if doc_count > 0u64 && !range_has_newline(src, pos, next_start) {
+            let check_cur = std.json.Cursor.new(rem_slice)
+            let _ = check_cur.next_doc() catch {
+                e => fail ImportError.InvalidJson {
+                    byte_offset: base + next_start + e.offset() + 1u64
+                    message: e.format_in(rem_slice)
+                }
+            }
             fail ImportError.MissingNewlineSeparator { byte_offset: base + next_start + 1u64 }
         }
+        let doc = std.json.Cursor.new(rem_slice)
+        let consumed = scan_doc_cursor_spans(doc, rem_slice, base + next_start, mut scanned)?
         doc_count += 1u64
-        let doc_end = stream.offset()
-        scan_single_otlp_doc_spans(src[next_start..doc_end], base + next_start, mut scanned)?
+        pos = next_start + consumed
     }
-    scanned.finalize()
+    scanned_spans_finalize(mut scanned)
     scanned
 }
 
 /// Incremental O(N) top-level JSON object stream scanner for chunked file reads.
-/// Consumes 64 KiB chunks into a bounded sliding window, validates each top-level doc
-/// once it closes, records only 16-byte `ByteSpan`s, and immediately drops consumed bytes.
+/// Compacts trailing partial lines in-place via `Vec.copy_within` (zero compaction allocs).
 priv struct StreamingDocScanner {
     bom_checked: bool
     file_offset: u64
@@ -720,6 +227,7 @@ priv struct StreamingDocScanner {
     depth: u64
     in_string: bool
     escaped: bool
+    doc_or_bytes: u8
     doc_count: u64
     saw_newline: bool
     missing_newline: bool
@@ -730,7 +238,7 @@ priv fn scanner_new() -> StreamingDocScanner {
     StreamingDocScanner {
         bom_checked: false
         file_offset: 0u64
-        buf: Vec.with_capacity<u8>(STREAM_CHUNK_BYTES)
+        buf: Vec.with_capacity_u8(8192u64)
         head: 0u64
         scan_pos: 0u64
         in_doc: false
@@ -738,10 +246,11 @@ priv fn scanner_new() -> StreamingDocScanner {
         depth: 0u64
         in_string: false
         escaped: false
+        doc_or_bytes: 0u8
         doc_count: 0u64
         saw_newline: false
         missing_newline: false
-        scanned: ScannedImportSpans.new()
+        scanned: scanned_spans_new()
     }
 }
 
@@ -752,10 +261,11 @@ priv fn scanner_compact(mut s: StreamingDocScanner) {
     let rem = s.buf.len() - s.head
     if rem == 0u64 {
         s.buf.clear()
+    } else if s.head >= rem {
+        s.buf.copy_within(0u64, s.head, rem)
+        s.buf.truncate(rem)
     } else {
-        let next: Vec<u8> = Vec.with_capacity<u8>(rem)
-        next.push_bytes(s.buf.view_of()[s.head..s.buf.len()])
-        s.buf = move next
+        return
     }
     s.file_offset += s.head
     if s.in_doc {
@@ -784,26 +294,15 @@ priv fn scanner_drain_ready_docs(mut s: StreamingDocScanner, is_eof: bool) fails
 
     loop {
         if !s.in_doc {
-            while s.scan_pos < s.buf.len() {
-                let b = s.buf[s.scan_pos]
-                if is_ascii_ws(b) {
-                    if b == '\n' {
-                        s.saw_newline = true
-                    }
-                    s.scan_pos += 1u64
-                } else {
-                    break
-                }
-            }
+            let (ws_end, saw_nl) = skip_ws_track_nl(s.buf.view_of(), s.scan_pos, s.saw_newline)
+            s.scan_pos = ws_end
+            s.saw_newline = saw_nl
             s.head = s.scan_pos
             if s.scan_pos >= s.buf.len() {
                 break
             }
             let first = s.buf[s.scan_pos]
             if first != '{' {
-                // Non-object top-level value or invalid syntax: wait for full token (bounded
-                // by STREAM_CHUNK_BYTES) and validate via Cursor before reporting non-object,
-                // so malformed tokens like `"bad\x01"` or `truex` match `scan_otlp_spans`.
                 let avail = s.buf.len() - s.scan_pos
                 if !is_eof && avail < STREAM_CHUNK_BYTES {
                     break
@@ -845,42 +344,32 @@ priv fn scanner_drain_ready_docs(mut s: StreamingDocScanner, is_eof: bool) fails
             s.depth = 1u64
             s.in_string = false
             s.escaped = false
+            s.doc_or_bytes = 0u8
             s.scan_pos += 1u64
         }
 
-        // Advance linearly across unread bytes inside the current top-level `{...}` object.
-        let completed = false
-        while s.scan_pos < s.buf.len() {
-            let b = s.buf[s.scan_pos]
-            s.scan_pos += 1u64
-            if s.in_string {
-                if s.escaped {
-                    s.escaped = false
-                } else if b == '\\' {
-                    s.escaped = true
-                } else if b == '"' {
-                    s.in_string = false
-                }
-            } else if b == '"' {
-                s.in_string = true
-            } else if b == '{' {
-                s.depth += 1u64
-            } else if b == '}' {
-                s.depth -= 1u64
-                if s.depth == 0u64 {
-                    completed = true
-                    break
-                }
-            }
-        }
+        let (next_pos, next_depth, next_in_str, next_esc, next_or, completed) = scan_object_end(
+            s.buf.view_of()
+            s.scan_pos
+            s.depth
+            s.in_string
+            s.escaped
+            s.doc_or_bytes
+        )
+        s.scan_pos = next_pos
+        s.depth = next_depth
+        s.in_string = next_in_str
+        s.escaped = next_esc
+        s.doc_or_bytes = next_or
         if !completed {
             break
         }
 
         let doc_slice = s.buf.view_of()[s.doc_start..s.scan_pos]
         let doc_abs = s.file_offset + s.doc_start
+        let has_non_ascii = (s.doc_or_bytes & 0x80u8) != 0u8
         if s.missing_newline {
-            if !std.bytes.is_valid_utf8(doc_slice) {
+            if has_non_ascii && !std.bytes.is_valid_utf8(doc_slice) {
                 fail ImportError.InvalidJson {
                     byte_offset: doc_abs + 1u64
                     message: "input must be valid UTF-8"
@@ -895,7 +384,7 @@ priv fn scanner_drain_ready_docs(mut s: StreamingDocScanner, is_eof: bool) fails
             }
             fail ImportError.MissingNewlineSeparator { byte_offset: doc_abs + 1u64 }
         }
-        scan_single_otlp_doc_spans(doc_slice, doc_abs, mut s.scanned)?
+        scan_single_otlp_doc_spans(doc_slice, doc_abs, has_non_ascii, mut s.scanned)?
         s.doc_count += 1u64
         s.in_doc = false
         s.saw_newline = false
@@ -920,15 +409,14 @@ priv fn scanner_finish(move s: StreamingDocScanner) -> ScannedImportSpans fails 
     if cur.in_doc {
         let tail = cur.buf.view_of()[cur.doc_start..cur.buf.len()]
         let abs_pos = cur.file_offset + cur.doc_start
-        scan_single_otlp_doc_spans(tail, abs_pos, mut cur.scanned)?
-        // An unterminated `{...}` should always fail in `scan_single_otlp_doc_spans`.
+        scan_single_otlp_doc_spans(tail, abs_pos, true, mut cur.scanned)?
         fail ImportError.InvalidJson {
             byte_offset: abs_pos + tail.len + 1u64
             message: "incomplete JSON object"
         }
     }
     let out = move cur.scanned
-    out.finalize()
+    scanned_spans_finalize(mut out)
     out
 }
 
@@ -943,36 +431,44 @@ priv fn pack_signal_batches_from_spans(
     if spans.is_empty() {
         return
     }
-    let .Some(packer) = packer_new(signal, max_request_bytes, mut issues) else {
+    let .Some(packer) = packer_new(signal, max_request_bytes, spans, mut issues) else {
         return
     }
     let pieces: Vec<SpanPiece> = []
     for i in 0u64..spans.len() {
-        pieces.clear()
-        split_otlp_span_into(raw, spans[i], signal, 0u8, packer.budget, mut pieces, mut issues)
-        for j in 0u64..pieces.len() {
-            let piece = pieces[j]
-            if packer_needs_flush_for(packer, piece.byte_len) {
-                if packer_take_framed_batch(mut packer) is .Some(b) {
+        let sp = spans[i]
+        let span_len = sp.end - sp.start
+        if span_len <= packer.budget {
+            // Fast path: emit resource span directly into packer buffer with zero SpanPiece allocs.
+            if packer_needs_flush_for(packer, span_len) {
+                if packer_take_framed_batch(mut packer, false) is .Some(b) {
                     out_batches.push(move b)
                 }
             }
             packer_begin_item(mut packer)
-            materialize_span_piece(raw, piece, mut packer.buf)
+            packer.buf.push_bytes(raw[sp.start..sp.end])
+        } else {
+            pieces.clear()
+            split_otlp_span_into(raw, sp, signal, 0u8, packer.budget, mut pieces, mut issues)
+            for j in 0u64..pieces.len() {
+                let piece = pieces[j]
+                if packer_needs_flush_for(packer, piece.byte_len) {
+                    if packer_take_framed_batch(mut packer, false) is .Some(b) {
+                        out_batches.push(move b)
+                    }
+                }
+                packer_begin_item(mut packer)
+                materialize_span_piece(raw, piece, mut packer.buf)
+            }
         }
     }
-    if packer_take_framed_batch(mut packer) is .Some(b) {
+    if packer_take_framed_batch(mut packer, true) is .Some(b) {
         out_batches.push(move b)
     }
 }
 
 /// Pure, byte-preserving OTLP JSON and JSONL scanner and batch splitter matching
 /// Go `internal/cli/import_file.go`.
-///
-/// Validates UTF-8 and RFC 8259 JSON syntax once, strips an optional UTF-8 BOM,
-/// enforces newline separation between top-level JSONL objects, collects non-fatal
-/// wrapper issues, and packs valid `resourceSpans`/`resourceLogs`/`resourceMetrics`
-/// objects into request payloads bounded by `max_request_bytes`.
 pub fn plan_otlp_json_import(
     raw: [u8]
     max_request_bytes: u64

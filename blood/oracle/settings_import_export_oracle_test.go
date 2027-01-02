@@ -5,6 +5,7 @@ package oracle
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -70,7 +71,6 @@ type bloodImportReport struct {
 
 func optStrPtr(s string) *string        { return &s }
 func optIntPtr(v int) *int              { return &v }
-func optBoolPtr(v bool) *bool           { return &v }
 func optSlicePtr(v ...string) *[]string { cp := append([]string(nil), v...); return &cp }
 
 func toGoOverrides(fv *settings.FileValues) settings.Overrides {
@@ -81,8 +81,6 @@ func toGoOverrides(fv *settings.FileValues) settings.Overrides {
 		Host:                  fv.Host,
 		HTTPPort:              fv.HTTPPort,
 		GRPCPort:              fv.GRPCPort,
-		BrowserPort:           fv.BrowserPort,
-		OpenBrowser:           fv.OpenBrowser,
 		DBMaxSize:             fv.DBMaxSize,
 		DBMaxMemory:           fv.DBMaxMemory,
 		SelfTelemetryEndpoint: fv.SelfTelemetryEndpoint,
@@ -91,18 +89,29 @@ func toGoOverrides(fv *settings.FileValues) settings.Overrides {
 	}
 }
 
-func runBloodSettingsEval(ctx context.Context, bloodBin string, cases []settingsEvalInput) ([]settingsEvalOutput, error) {
+func resolveOracleHarnessBin(repoRoot string) (string, error) {
+	harnessBin := strings.TrimSpace(os.Getenv("ORACLE_HARNESS_BIN"))
+	if harnessBin == "" {
+		harnessBin = filepath.Join(repoRoot, "blood", "bin", "otel-blood-oracle-harness")
+	}
+	if _, err := os.Stat(harnessBin); err != nil {
+		return "", fmt.Errorf("oracle harness binary not found at %s (run `make -C blood build-oracle-harness`): %w", harnessBin, err)
+	}
+	return harnessBin, nil
+}
+
+func runBloodSettingsEval(ctx context.Context, harnessBin string, cases []settingsEvalInput) ([]settingsEvalOutput, error) {
 	payload, err := json.Marshal(cases)
 	if err != nil {
 		return nil, fmt.Errorf("marshal settings-eval cases: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, bloodBin, "settings-eval")
+	cmd := exec.CommandContext(ctx, harnessBin, "settings-eval")
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("otel-blood-ingest settings-eval failed: %w\nstderr: %s", err, stderr.String())
+		return nil, fmt.Errorf("otel-blood-oracle-harness settings-eval failed: %w\nstderr: %s", err, stderr.String())
 	}
 	var results []settingsEvalOutput
 	if err := json.Unmarshal(stdout.Bytes(), &results); err != nil {
@@ -134,6 +143,24 @@ func TestSettingsDifferentialParity(t *testing.T) {
 	_, bloodBin, err := resolveBinaries(repoRoot)
 	if err != nil {
 		t.Fatalf("resolve binaries: %v", err)
+	}
+	harnessBin, err := resolveOracleHarnessBin(repoRoot)
+	if err != nil {
+		t.Fatalf("resolve oracle harness: %v", err)
+	}
+
+	// Verify production binary does NOT expose test-only `settings-eval` or web-era flags.
+	if _, _, err := runBloodCLI(ctx, bloodBin, nil, "settings-eval"); err == nil {
+		t.Fatalf("production binary must not accept test-only settings-eval subcommand")
+	}
+	for _, obsoleteArgs := range [][]string{
+		{"settings", "set", "--browser-port", "8090"},
+		{"settings", "set", "--open-browser=false"},
+		{"settings", "set", "--no-open-browser"},
+	} {
+		if _, _, err := runBloodCLI(ctx, bloodBin, nil, obsoleteArgs...); err == nil {
+			t.Fatalf("expected obsolete web-era flag %v to be rejected", obsoleteArgs)
+		}
 	}
 
 	// 1. Batch pure differential parity: size parsing/formatting (including i64 boundaries),
@@ -203,8 +230,8 @@ func TestSettingsDifferentialParity(t *testing.T) {
 			name: "precedence_and_normalization",
 			saved: settings.FileValues{
 				Host:                  optStrPtr(" 127.0.0.1 "),
-				BrowserPort:           optIntPtr(9000),
-				OpenBrowser:           optBoolPtr(false),
+				HTTPPort:              optIntPtr(4418),
+				GRPCPort:              optIntPtr(4417),
 				DBMaxSize:             optStrPtr("0"),
 				DBMaxMemory:           optStrPtr("512MB"),
 				SelfTelemetryEndpoint: optStrPtr(" HTTP://localhost:4327/ "),
@@ -212,14 +239,14 @@ func TestSettingsDifferentialParity(t *testing.T) {
 				BlockedValues:         optSlicePtr("/Users/moya"),
 			},
 			flags: settings.FileValues{
-				BrowserPort:   optIntPtr(9090),
+				HTTPPort:      optIntPtr(4518),
 				DBMaxSize:     optStrPtr("512MB"),
 				DBMaxMemory:   optStrPtr("1GB"),
 				BlockedValues: optSlicePtr(`\bacme_[0-9]+`),
 			},
 			nextSaved: &settings.FileValues{
-				Host:        optStrPtr("0.0.0.0"),
-				BrowserPort: optIntPtr(9091),
+				Host:     optStrPtr("0.0.0.0"),
+				HTTPPort: optIntPtr(4519),
 			},
 		},
 		{
@@ -235,9 +262,9 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		{name: "bad_host_blank", saved: settings.FileValues{Host: optStrPtr("   ")}},
 		{name: "bad_host_bracketed", saved: settings.FileValues{Host: optStrPtr("[::1]")}},
 		{name: "bad_host_zone", saved: settings.FileValues{Host: optStrPtr("fe80::1%en0")}},
-		{name: "bad_port_collision", saved: settings.FileValues{BrowserPort: optIntPtr(4318)}},
+		{name: "bad_port_collision", saved: settings.FileValues{GRPCPort: optIntPtr(4318)}},
 		{name: "bad_port_zero", saved: settings.FileValues{HTTPPort: optIntPtr(0)}},
-		{name: "bad_port_overflow_i32_wrap", saved: settings.FileValues{BrowserPort: optIntPtr((1 << 32) + 8000)}},
+		{name: "bad_port_overflow_i32_wrap", saved: settings.FileValues{HTTPPort: optIntPtr((1 << 32) + 4318)}},
 		{name: "bad_memory_below_min", saved: settings.FileValues{DBMaxMemory: optStrPtr("64MB")}},
 		{name: "bad_endpoint_path", saved: settings.FileValues{SelfTelemetryEndpoint: optStrPtr("http://localhost:4327/v1/traces")}},
 		{name: "bad_endpoint_scheme", saved: settings.FileValues{SelfTelemetryEndpoint: optStrPtr("ftp://localhost:4327")}},
@@ -261,7 +288,7 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		})
 	}
 
-	bloodOut, err := runBloodSettingsEval(ctx, bloodBin, cases)
+	bloodOut, err := runBloodSettingsEval(ctx, harnessBin, cases)
 	if err != nil {
 		t.Fatalf("runBloodSettingsEval: %v", err)
 	}
@@ -323,14 +350,21 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		if gotRestart == nil {
 			gotRestart = []string{}
 		}
-		if !reflect.DeepEqual(got.Snapshot.Effective, goRes.Effective) {
-			t.Errorf("Resolve(%s) Effective mismatch:\n  blood: %+v\n  go:    %+v", rc.name, got.Snapshot.Effective, goRes.Effective)
+		// Align stripped web-era fields (BrowserPort/OpenBrowser) which exist only in Go's legacy struct.
+		wantEff := goRes.Effective
+		wantEff.BrowserPort = got.Snapshot.Effective.BrowserPort
+		wantEff.OpenBrowser = got.Snapshot.Effective.OpenBrowser
+		wantSrc := goRes.Sources
+		wantSrc.BrowserPort = got.Snapshot.Sources.BrowserPort
+		wantSrc.OpenBrowser = got.Snapshot.Sources.OpenBrowser
+		if !reflect.DeepEqual(got.Snapshot.Effective, wantEff) {
+			t.Errorf("Resolve(%s) Effective mismatch:\n  blood: %+v\n  go:    %+v", rc.name, got.Snapshot.Effective, wantEff)
 		}
 		if !reflect.DeepEqual(got.Snapshot.Saved, goRes.Saved) {
 			t.Errorf("Resolve(%s) Saved mismatch:\n  blood: %+v\n  go:    %+v", rc.name, got.Snapshot.Saved, goRes.Saved)
 		}
-		if !reflect.DeepEqual(got.Snapshot.Sources, goRes.Sources) {
-			t.Errorf("Resolve(%s) Sources mismatch:\n  blood: %+v\n  go:    %+v", rc.name, got.Snapshot.Sources, goRes.Sources)
+		if !reflect.DeepEqual(got.Snapshot.Sources, wantSrc) {
+			t.Errorf("Resolve(%s) Sources mismatch:\n  blood: %+v\n  go:    %+v", rc.name, got.Snapshot.Sources, wantSrc)
 		}
 		if !reflect.DeepEqual(gotRestart, wantRestart) {
 			t.Errorf("Resolve(%s) RestartRequiredFields mismatch: blood=%v go=%v", rc.name, gotRestart, wantRestart)
@@ -343,13 +377,13 @@ func TestSettingsDifferentialParity(t *testing.T) {
 	nestedAppDir := filepath.Join(tmpDir, "nested-parent", "app-data")
 	settingsPath := settings.FilePath(nestedAppDir)
 
-	// Blood CLI writes settings.json with `--open-browser=0` -> Go settings.LoadFile reads identical overrides + 0700 ancestors/leaf & 0600 file.
+	// Blood CLI writes settings.json -> Go settings.LoadFile reads identical overrides + 0700 ancestors/leaf & 0600 file.
 	stdout, stderr, err := runBloodCLI(ctx, bloodBin, nil,
 		"settings", "set",
 		"--settings-file", settingsPath,
 		"--host", "127.0.0.1",
-		"--browser-port", "8090",
-		"--open-browser=0",
+		"--http", "4418",
+		"--grpc", "4417",
 		"--db-max-size", "512MB",
 		"--db-max-memory", "1GB",
 		"--self-telemetry-endpoint", "HTTP://localhost:4327/",
@@ -364,7 +398,7 @@ func TestSettingsDifferentialParity(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &bloodSnap); err != nil {
 		t.Fatalf("unmarshal blood settings snapshot: %v\nstdout: %s", err, stdout)
 	}
-	if bloodSnap.Effective.Host != "127.0.0.1" || bloodSnap.Effective.BrowserPort != 8090 || bloodSnap.Effective.OpenBrowser {
+	if bloodSnap.Effective.Host != "127.0.0.1" || bloodSnap.Effective.HTTPPort != 4418 || bloodSnap.Effective.GRPCPort != 4417 {
 		t.Fatalf("unexpected blood effective settings: %+v", bloodSnap.Effective)
 	}
 	if bloodSnap.Effective.SelfTelemetryEndpoint != "http://localhost:4327" {
@@ -396,24 +430,12 @@ func TestSettingsDifferentialParity(t *testing.T) {
 		t.Fatalf("Go LoadFile vs Blood Saved mismatch:\n  go:    %+v\n  blood: %+v", goLoaded, bloodSnap.Saved)
 	}
 
-	// Verify `--open-browser=1` also works cleanly.
-	ob1Out, ob1Err, err := runBloodCLI(ctx, bloodBin, nil, "settings", "set", "--settings-file", settingsPath, "--open-browser=1", "--json")
-	if err != nil {
-		t.Fatalf("blood settings set --open-browser=1 failed: %v\nstderr: %s", err, ob1Err)
-	}
-	var ob1Snap settings.Snapshot
-	if err := json.Unmarshal([]byte(ob1Out), &ob1Snap); err != nil || !ob1Snap.Effective.OpenBrowser {
-		t.Fatalf("expected openBrowser=true after --open-browser=1, got %+v (err=%v)", ob1Snap.Effective, err)
-	}
-
 	// Go-written -> Blood-read settings.json cross-compatibility!
 	goWrittenPath := settings.FilePath(filepath.Join(tmpDir, "go-written-app"))
 	goValues := settings.FileValues{
 		Host:                  optStrPtr("0.0.0.0"),
 		HTTPPort:              optIntPtr(4418),
 		GRPCPort:              optIntPtr(4417),
-		BrowserPort:           optIntPtr(8800),
-		OpenBrowser:           optBoolPtr(false),
 		DBMaxSize:             optStrPtr("1GB"),
 		DBMaxMemory:           optStrPtr("512MB"),
 		SelfTelemetryEndpoint: optStrPtr("https://collector.example:4318"),
@@ -438,8 +460,11 @@ func TestSettingsDifferentialParity(t *testing.T) {
 	if !reflect.DeepEqual(bloodFromGoSnap.Saved, goResolvedRef.Saved) {
 		t.Fatalf("Blood-read Saved vs Go-written Saved mismatch:\n  blood: %+v\n  go:    %+v", bloodFromGoSnap.Saved, goResolvedRef.Saved)
 	}
-	if !reflect.DeepEqual(bloodFromGoSnap.Effective, goResolvedRef.Effective) {
-		t.Fatalf("Blood-read Effective vs Go-written Effective mismatch:\n  blood: %+v\n  go:    %+v", bloodFromGoSnap.Effective, goResolvedRef.Effective)
+	wantEffFromGo := goResolvedRef.Effective
+	wantEffFromGo.BrowserPort = bloodFromGoSnap.Effective.BrowserPort
+	wantEffFromGo.OpenBrowser = bloodFromGoSnap.Effective.OpenBrowser
+	if !reflect.DeepEqual(bloodFromGoSnap.Effective, wantEffFromGo) {
+		t.Fatalf("Blood-read Effective vs Go-written Effective mismatch:\n  blood: %+v\n  go:    %+v", bloodFromGoSnap.Effective, wantEffFromGo)
 	}
 
 	// Blood settings reset clears saved overrides back to {}.
@@ -463,7 +488,7 @@ func TestSettingsDifferentialParity(t *testing.T) {
 	for _, badArgs := range [][]string{
 		{"settings", "set", "--storage-id", "--host", "127.0.0.1"},
 		{"settings", "reset", "--storage-id"},
-		{"settings", "--storage-id", "--browser-port", "8080"},
+		{"settings", "--storage-id", "--http", "4418"},
 		{"settings", "--storage-id", "--settings-file", settingsPath},
 	} {
 		if _, _, err := runBloodCLI(ctx, bloodBin, nil, badArgs...); err == nil {
@@ -734,6 +759,32 @@ func TestOTLPFileImportDifferentialParity(t *testing.T) {
 	}
 	if len(partCounts.Rows) != 1 || fmt.Sprint(partCounts.Rows[0][0]) != "1" || fmt.Sprint(partCounts.Rows[0][1]) != "0" || fmt.Sprint(partCounts.Rows[0][2]) != "1" {
 		t.Fatalf("expected stored partialDB counts [1 0 1], got %v", partCounts.Rows)
+	}
+
+	// 5. Gzip-compressed OTLP JSONL file imports cleanly via pkg/decompress + pkg/safe_fs!
+	gzPath := filepath.Join(tmpDir, "mixed.jsonl.gz")
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	if _, err := gzw.Write([]byte(jsonlBody)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	if err := os.WriteFile(gzPath, gzBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write mixed.jsonl.gz: %v", err)
+	}
+	gzDB := filepath.Join(tmpDir, "import_gz_blood.duckdb")
+	gzOut, gzErr, err := runBloodCLI(ctx, bloodBin, nil, "import", "--db", gzDB, "--ddl-dir", ddlDir, gzPath)
+	if err != nil {
+		t.Fatalf("blood gzip import failed: %v\nstdout: %s\nstderr: %s", err, gzOut, gzErr)
+	}
+	var gzRep bloodImportReport
+	if err := json.Unmarshal([]byte(gzOut), &gzRep); err != nil {
+		t.Fatalf("unmarshal gzip import report: %v\nstdout: %s", err, gzOut)
+	}
+	if gzRep.TracesAccepted != 1 || gzRep.LogsAccepted != 1 || gzRep.MetricsAccepted != 1 {
+		t.Fatalf("unexpected gzip import counts: %+v", gzRep)
 	}
 }
 

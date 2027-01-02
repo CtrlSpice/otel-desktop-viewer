@@ -1,14 +1,16 @@
 # Operational parity compile-fail & caps:[] proofs (sourced by scripts/run_compile_fail_tests.sh)
-# Parses structured `blood check --json` output with `jq` to verify `.ok`, zero `syntax_error`,
-# exact compiler diagnostic codes, and `caps: []` purity against actual production sources.
+# Uses structured `blood --json check` + `jq` verification for exact diagnostic codes
+# with zero syntax_error/parse_error/lexer_error/unbound_name fallbacks.
 
 if ! command -v jq >/dev/null 2>&1; then
-  echo "FAIL [harness] jq is required for structured blood check --json verification"
+  echo "FAIL [harness] jq is required for structured blood --json check verification"
   FAIL=$((FAIL + 1))
   return 0 2>/dev/null || exit 1
 fi
 
 OPS_PARITY_DEPS='        Dep { name: "ids" }
+        Dep { name: "decompress" }
+        Dep { name: "safe_fs", allow_ffi: true }
         Dep { name: "redaction" }
         Dep { name: "settings" }
         Dep { name: "ingest" }
@@ -19,18 +21,16 @@ OPS_PARITY_DEPS='        Dep { name: "ids" }
 
 assert_json_check_ok() {
   local label="$1"
-  local stderr_file="$TMP_BASE/probe.stderr"
   set +e
-  out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>"$stderr_file")
+  out=$(cd "$WS" && "$BLOOD" --json --db "$TMP_BASE/.store" check probe 2>&1)
   rc=$?
   set -e
-  if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.ok == true and ((.diagnostics // []) | length == 0)' >/dev/null 2>&1; then
-    echo "PASS [positive control --json] $label"
+  if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | jq -e '.ok == true and (.error == null) and ((.diagnostics // []) | length == 0)' >/dev/null 2>&1; then
+    echo "PASS [positive control/json] $label"
     PASS=$((PASS + 1))
   else
-    echo "FAIL [positive control --json] $label failed unexpectedly (rc=$rc):"
+    echo "FAIL [positive control/json] $label failed unexpectedly (rc=$rc):"
     echo "$out"
-    cat "$stderr_file"
     FAIL=$((FAIL + 1))
   fi
 }
@@ -38,41 +38,43 @@ assert_json_check_ok() {
 assert_json_check_rejected() {
   local label="$1"
   local expect_code_re="$2"
-  local stderr_file="$TMP_BASE/probe.stderr"
   set +e
-  out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check --json probe 2>"$stderr_file")
+  out=$(cd "$WS" && "$BLOOD" --json --db "$TMP_BASE/.store" check probe 2>&1)
   rc=$?
   set -e
   if [ "$rc" -eq 0 ]; then
-    echo "FAIL [compile-fail --json] $label: compiled successfully (should have been rejected!)"
+    echo "FAIL [compile-fail/json] $label: compiled successfully (should have been rejected!)"
     FAIL=$((FAIL + 1))
     return
   fi
-  if ! printf '%s' "$out" | jq -e '.ok == false and ((.diagnostics // []) | type == "array") and ((.diagnostics // []) | length > 0)' >/dev/null 2>&1; then
-    echo "FAIL [compile-fail --json] $label: expected structured JSON with ok:false and diagnostics, got:"
+  if ! printf '%s\n' "$out" | jq -e '.ok == false and (.error == null) and ((.diagnostics // []) | length > 0)' >/dev/null 2>&1; then
+    echo "FAIL [compile-fail/json] $label: missing structured check diagnostics:"
     echo "$out"
-    cat "$stderr_file"
     FAIL=$((FAIL + 1))
     return
   fi
-  if ! printf '%s' "$out" | jq -e '[.diagnostics[] | tostring | select(test("syntax_error"; "i"))] | length == 0' >/dev/null 2>&1; then
-    echo "FAIL [compile-fail --json] $label: probe triggered syntax_error instead of semantic check:"
-    printf '%s' "$out" | jq '.diagnostics'
+  local codes
+  codes=$(printf '%s\n' "$out" | jq -r '
+    [.diagnostics[] | capture("\\[[^\\]]+\\] rejected (?<code>[a-z0-9_]+):") | .code] | unique | join(",")
+  ')
+  if printf '%s\n' "$out" | jq -e '
+    [.diagnostics[] | capture("\\[[^\\]]+\\] rejected (?<code>[a-z0-9_]+):") | .code]
+    | any(. == "syntax_error" or . == "parse_error" or . == "lexer_error" or . == "unbound_name")
+  ' >/dev/null 2>&1; then
+    echo "FAIL [compile-fail/json] $label: rejected via syntax/parse/lexer/unbound error ($codes):"
+    echo "$out"
     FAIL=$((FAIL + 1))
     return
   fi
-  local matched
-  matched=$(printf '%s' "$out" | jq -r --arg re "$expect_code_re" '
-    [.diagnostics[] | tostring | select(test("\\[(check|access|load)\\] rejected (" + $re + "):"; "i"))] | .[0] // empty
-  ' 2>/dev/null || true)
-  if [ -n "$matched" ]; then
-    local short_match
-    short_match=$(printf '%s' "$matched" | head -n 1 | sed -E 's/^(\[(check|access|load)\] rejected [^:]+:).*/\1/')
-    echo "PASS [compile-fail --json] $label -> $short_match"
+  if printf '%s\n' "$out" | jq -e --arg re "^(${expect_code_re})$" '
+    [.diagnostics[] | capture("\\[[^\\]]+\\] rejected (?<code>[a-z0-9_]+):") | .code]
+    | any(test($re))
+  ' >/dev/null 2>&1; then
+    echo "PASS [compile-fail/json] $label -> codes=[$codes]"
     PASS=$((PASS + 1))
   else
-    echo "FAIL [compile-fail --json] $label: rejected, but diagnostics did not match /(${expect_code_re})/:"
-    printf '%s' "$out" | jq '.diagnostics'
+    echo "FAIL [compile-fail/json] $label: expected code matching /(${expect_code_re})/, got [$codes]:"
+    echo "$out"
     FAIL=$((FAIL + 1))
   fi
 }
@@ -118,7 +120,7 @@ run_json_positive "ops_parity_control" "$OPS_PARITY_DEPS" 'namespace probe
 pub fn valid_ops_flow(
     coord: session.Coordinator
     raw_jsonl: [u8]
-) -> bool needs { duckdb_sys.DuckDb, ingest.TelemetrySink, std.sys.Fs } fails {
+) -> bool needs { duckdb_sys.DuckDb, ingest.TelemetrySink, safe_fs.SafeFs, std.sys.Fs } fails {
     settings.Error
     ingest.SinkError
     otlp_file_io.ImportError
@@ -134,7 +136,7 @@ pub fn valid_ops_flow(
     let lease = coord.acquire_snapshot_lease()?
     let _p = lease.active_path()
     session.SnapshotLease.finish(move lease)?
-    resolved.effective().browser_port == 8000i32
+    resolved.effective().http_port == 4318i32
 }
 '
 
@@ -169,7 +171,7 @@ pub fn tamper_resolved(mut r: settings.Resolved) {
 '
 
 # O4a & O4b: Verify actual production `pkg/settings/*.blood` sources compile verbatim under `caps: []`
-# and reject ambient `std.sys.SystemFs` / `std.sys.SystemProcess` inside that pure context.
+# and reject ambient `std.sys.SystemFs` inside that pure context.
 write_pure_settings_probe() {
   local extra_body="$1"
   rm -rf "$WS/probe"
@@ -183,7 +185,7 @@ Package {
     ]
 }
 EOF
-  for f in settings.blood size.blood json.blood storage_id.blood store.blood; do
+  for f in settings.blood validate.blood resolve.blood size.blood json.blood storage_id.blood store.blood; do
     sed '1s/^namespace settings$/namespace probe/' "$ROOT/pkg/settings/$f" > "$WS/probe/$f"
   done
   printf "%s\n" "$extra_body" > "$WS/probe/probe_extra.blood"
@@ -193,7 +195,7 @@ write_pure_settings_probe 'namespace probe
 
 pub fn verify_pure_settings() -> bool fails { Error } {
     let res = resolve_for_ram(FileValues.empty(), Overrides.empty(), 16u64 << 30u64)?
-    res.effective().browser_port == 8000i32
+    res.effective().http_port == 4318i32
 }
 '
 assert_json_check_ok "ops_settings_prod_sources_pure_caps_empty_control"
@@ -238,8 +240,8 @@ pub fn bypass_sink(red: redaction.RedactedTraces) -> ingest.SubmitReport needs {
 }
 '
 
-# O8a & O8b: Verify actual production `pkg/sample_telemetry/lib.blood` compiles verbatim under `caps: []`
-# and refuses `std.sys.Net.Live` inside that pure context.
+# O8a & O8b: Verify actual production `pkg/sample_telemetry` sources compile verbatim under `caps: []`
+# and refuse `std.sys.Net.Live` inside that pure context.
 write_pure_sample_probe() {
   local extra_body="$1"
   rm -rf "$WS/probe"
@@ -255,7 +257,9 @@ Package {
     ]
 }
 EOF
-  sed '1s/^namespace sample_telemetry$/namespace probe/' "$ROOT/pkg/sample_telemetry/lib.blood" > "$WS/probe/lib.blood"
+  for f in lib.blood traces.blood logs_metrics.blood; do
+    sed '1s/^namespace sample_telemetry$/namespace probe/' "$ROOT/pkg/sample_telemetry/$f" > "$WS/probe/$f"
+  done
   printf "%s\n" "$extra_body" > "$WS/probe/probe_extra.blood"
 }
 
@@ -292,7 +296,7 @@ pub fn forge_import_cfg() -> otlp_file_io.ImportConfig {
 # O10. Calling otlp_file_io.import_otlp_file without needs { ingest.TelemetrySink } must fail effect wiring.
 run_json_negative "ops_import_requires_telemetry_sink" "service_wiring" "$OPS_PARITY_DEPS" 'namespace probe
 
-pub fn import_without_sink(path: str) -> otlp_file_io.ImportFileReport needs { std.sys.Fs } fails { otlp_file_io.ImportError } {
+pub fn import_without_sink(path: str) -> otlp_file_io.ImportFileReport needs { safe_fs.SafeFs } fails { otlp_file_io.ImportError } {
     otlp_file_io.import_otlp_file(path, otlp_file_io.ImportConfig.default())?
 }
 '
@@ -318,8 +322,8 @@ pub fn forge_snapshot_lease(coord: session.Coordinator) -> session.SnapshotLease
 }
 '
 
-# O13 & O14: Verify production `otlp_file_io/import_framer.blood` compiles verbatim under `caps: []`
-# with zero Fs/Net/DuckDB dependencies, and refuses `std.sys.Fs` inside that pure context.
+# O13 & O14: Verify production pure framing sources (`import_types`, `import_splitter`, `import_framer`)
+# compile verbatim under `caps: []` with zero Fs/Net/DuckDB deps, and refuse `std.sys.Fs`.
 write_pure_import_framer_probe() {
   local extra_body="$1"
   rm -rf "$WS/probe"
@@ -330,12 +334,15 @@ Package {
     caps: []
     deps: [
         Dep { name: "ids" }
+        Dep { name: "decompress" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
     ]
 }
 EOF
-  sed '1s/^namespace otlp_file_io$/namespace probe/' "$ROOT/pkg/otlp_file_io/import_framer.blood" > "$WS/probe/import_framer.blood"
+  for f in import_types.blood import_splitter.blood import_framer.blood; do
+    sed '1s/^namespace otlp_file_io$/namespace probe/' "$ROOT/pkg/otlp_file_io/$f" > "$WS/probe/$f"
+  done
   printf "%s\n" "$extra_body" > "$WS/probe/lib.blood"
 }
 

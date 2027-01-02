@@ -1,0 +1,455 @@
+namespace duckdb_sys
+
+// ResultSet materialization, chunk lookup, and columnar cell accessors.
+
+priv fn destroy_chunks(mut chunks: Vec<RawChunk>) needs { RawDuckDb } {
+    for i in 0..chunks.len() {
+        destroy_chunk(chunks.items.get(i))
+    }
+    chunks.clear()
+}
+
+priv fn drain_result_discard(mut raw: RawResult) needs { RawDuckDb } fails { DbError } {
+    if RawDuckDb.result_error(mut raw) is .Some(err_cs) {
+        let msg = cstr_to_owned_or(.Some(err_cs), "DuckDB query failed")
+        RawDuckDb.destroy_result(mut raw)
+        fail DbError { message: msg }
+    }
+    loop {
+        match RawDuckDb.fetch_chunk(mut raw) {
+            .None => break
+            .Some(ch) => destroy_chunk(ch)
+        }
+    }
+    if RawDuckDb.result_error(mut raw) is .Some(err_cs) {
+        let msg = cstr_to_owned_or(.Some(err_cs), "DuckDB query failed")
+        RawDuckDb.destroy_result(mut raw)
+        fail DbError { message: msg }
+    }
+    RawDuckDb.destroy_result(mut raw)
+}
+
+priv fn materialize_result_bounded(
+    mut raw: RawResult
+    max_rows: Option<u64>
+) -> (ResultSet, bool) needs { RawDuckDb } fails { DbError } {
+    if RawDuckDb.result_error(mut raw) is .Some(err_cs) {
+        let msg = cstr_to_owned_or(.Some(err_cs), "DuckDB query failed")
+        RawDuckDb.destroy_result(mut raw)
+        fail DbError { message: msg }
+    }
+    let col_count: u64 = RawDuckDb.column_count(mut raw)
+    let col_names: Vec<str> = Vec.with_capacity<str>(col_count)
+    let col_types: Vec<u32> = Vec.with_capacity<u32>(col_count)
+    let col_dec_scale: Vec<u8> = Vec.with_capacity<u8>(col_count)
+    let col_dec_internal: Vec<u32> = Vec.with_capacity<u32>(col_count)
+    let col_is_variant_parts: Vec<bool> = Vec.filled<bool>(col_count, false)
+    for c in 0..col_count {
+        let cname = cstr_to_owned_or(RawDuckDb.column_name(mut raw, c), "")
+        col_names.push(move cname)
+        let ty: u32 = RawDuckDb.column_type(mut raw, c)
+        col_types.push(ty)
+        let sc: u8 = 0u8
+        let internal_ty: u32 = DUCKDB_TYPE_INVALID
+        if ty == DUCKDB_TYPE_DECIMAL {
+            if RawDuckDb.column_logical_type(mut raw, c) is .Some(lt) {
+                sc = RawDuckDb.decimal_scale(lt)
+                internal_ty = RawDuckDb.decimal_internal_type(lt)
+                destroy_lt(lt)
+            }
+        }
+        col_dec_scale.push(sc)
+        col_dec_internal.push(internal_ty)
+    }
+    let chunks: Vec<RawChunk> = []
+    let chunk_row_starts: Vec<u64> = []
+    let row_count: u64 = 0u64
+    let truncated: bool = false
+    loop {
+        match RawDuckDb.fetch_chunk(mut raw) {
+            .None => break
+            .Some(ch) => {
+                let sz: u64 = RawDuckDb.data_chunk_get_size(ch)
+                if sz == 0u64 {
+                    destroy_chunk(ch)
+                    continue
+                }
+                if max_rows is .Some(lim) {
+                    if row_count >= lim {
+                        truncated = true
+                        destroy_chunk(ch)
+                        break
+                    }
+                    chunks.push(ch)
+                    chunk_row_starts.push(row_count)
+                    if sz > lim - row_count {
+                        row_count = lim
+                        truncated = true
+                        break
+                    }
+                    row_count += sz
+                } else {
+                    chunks.push(ch)
+                    chunk_row_starts.push(row_count)
+                    row_count += sz
+                }
+            }
+        }
+    }
+    if RawDuckDb.result_error(mut raw) is .Some(err_cs) {
+        let msg = cstr_to_owned_or(.Some(err_cs), "DuckDB query failed")
+        destroy_chunks(mut chunks)
+        RawDuckDb.destroy_result(mut raw)
+        fail DbError { message: msg }
+    }
+    RawDuckDb.destroy_result(mut raw)
+    (
+        ResultSet {
+            chunks: move chunks
+            chunk_row_starts: move chunk_row_starts
+            row_count
+            col_count
+            col_names: move col_names
+            col_types: move col_types
+            col_dec_scale: move col_dec_scale
+            col_dec_internal: move col_dec_internal
+            col_is_variant_parts: move col_is_variant_parts
+        },
+        truncated
+    )
+}
+
+priv fn materialize_result(mut raw: RawResult) -> ResultSet needs { RawDuckDb } fails { DbError } {
+    let (rs, _trunc) = materialize_result_bounded(mut raw, .None)?
+    move rs
+}
+
+priv fn read_variant_struct_parts(vec: RawVector, idx: u64) -> Option<(Vec<u8>, Vec<u8>)> needs { RawDuckDb } {
+    let .Some(meta_vec) = RawDuckDb.struct_vector_get_child(vec, 0u64) else {
+        return .None
+    }
+    let .Some(val_vec) = RawDuckDb.struct_vector_get_child(vec, 1u64) else {
+        return .None
+    }
+    if !vec_row_valid(meta_vec, idx) || !vec_row_valid(val_vec, idx) {
+        return .None
+    }
+    let meta = read_vec_bytes(meta_vec, idx)
+    let val = read_vec_bytes(val_vec, idx)
+    .Some((move meta, move val))
+}
+
+priv fn locate_cell(res: ResultSet, col: u64, row: u64) -> Option<(RawVector, u64)> needs { RawDuckDb } {
+    if col >= res.col_count || row >= res.row_count || res.chunks.is_empty() {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = res.chunks.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if res.chunk_row_starts.items.get(mid) <= row {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let ch: RawChunk = res.chunks.items.get(lo)
+    let .Some(vec) = RawDuckDb.data_chunk_get_vector(ch, col) else {
+        return .None
+    }
+    .Some((vec, row - res.chunk_row_starts.items.get(lo)))
+}
+
+priv fn read_cell_i64(res: ResultSet, col: u64, row: u64) -> i64 needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return 0i64
+    }
+    if !vec_row_valid(vec, idx) {
+        return 0i64
+    }
+    RawDuckDb.vec_read_i64(vec, res.col_types.items.get(col), idx)
+}
+
+priv fn live_res_get_str(res: ResultSet, col: u64, row: u64) -> str needs { RawDuckDb } fails { DbError } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return ""
+    }
+    if !vec_row_valid(vec, idx) {
+        return ""
+    }
+    let out: str = ""
+    format_vector_cell(
+        vec
+        res.col_types.items.get(col)
+        res.col_dec_scale.items.get(col)
+        res.col_dec_internal.items.get(col)
+        idx
+        mut out
+    )?
+    out
+}
+
+priv fn live_res_get_blob(res: ResultSet, col: u64, row: u64) -> Vec<u8> needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return []
+    }
+    if !vec_row_valid(vec, idx) {
+        return []
+    }
+    let ty: u32 = res.col_types.items.get(col)
+    if ty != DUCKDB_TYPE_BLOB && ty != DUCKDB_TYPE_VARCHAR {
+        return []
+    }
+    read_vec_bytes(vec, idx)
+}
+
+priv fn live_res_get_u64(res: ResultSet, col: u64, row: u64) -> u64 needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return 0u64
+    }
+    if !vec_row_valid(vec, idx) {
+        return 0u64
+    }
+    RawDuckDb.vec_read_u64(vec, res.col_types.items.get(col), idx)
+}
+
+priv fn live_res_get_f64(res: ResultSet, col: u64, row: u64) -> f64 needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return 0.0
+    }
+    if !vec_row_valid(vec, idx) {
+        return 0.0
+    }
+    RawDuckDb.vec_read_f64(
+        vec
+        res.col_types.items.get(col)
+        res.col_dec_scale.items.get(col)
+        res.col_dec_internal.items.get(col)
+        idx
+    )
+}
+
+priv fn live_res_get_uuid_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return .None
+    }
+    if !vec_row_valid(vec, idx) || res.col_types.items.get(col) != DUCKDB_TYPE_UUID {
+        return .None
+    }
+    let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+    RawDuckDb.vec_read_hugeint(vec, DUCKDB_TYPE_UUID, 0u32, idx, mut h)
+    let hi: u64 = h.upper.to_u64() ^ 0x8000_0000_0000_0000u64
+    .Some((hi, h.lower))
+}
+
+priv fn live_res_get_u128_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return .None
+    }
+    if !vec_row_valid(vec, idx) {
+        return .None
+    }
+    let ty = res.col_types.items.get(col)
+    if ty == DUCKDB_TYPE_UHUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        return .Some((h.upper.to_u64(), h.lower))
+    }
+    if ty == DUCKDB_TYPE_HUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        if h.upper < 0i64 {
+            return .None
+        }
+        return .Some((h.upper.to_u64(), h.lower))
+    }
+    if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+        || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+    {
+        return .Some((0u64, RawDuckDb.vec_read_u64(vec, ty, idx)))
+    }
+    if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+        || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+    {
+        let v = RawDuckDb.vec_read_i64(vec, ty, idx)
+        if v < 0i64 {
+            return .None
+        }
+        return .Some((0u64, v.to_u64()))
+    }
+    .None
+}
+
+priv fn live_res_get_i128_parts(res: ResultSet, col: u64, row: u64) -> Option<(i64, u64)> needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return .None
+    }
+    if !vec_row_valid(vec, idx) {
+        return .None
+    }
+    let ty = res.col_types.items.get(col)
+    if ty == DUCKDB_TYPE_HUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        return .Some((h.upper, h.lower))
+    }
+    if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+        || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+    {
+        let v = RawDuckDb.vec_read_i64(vec, ty, idx)
+        let upper: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+        return .Some((upper, v.to_u64()))
+    }
+    if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+        || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+    {
+        return .Some((0i64, RawDuckDb.vec_read_u64(vec, ty, idx)))
+    }
+    .None
+}
+
+priv fn live_res_get_u64_list(res: ResultSet, col: u64, row: u64) -> Vec<u64> needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return []
+    }
+    if !vec_row_valid(vec, idx) || res.col_types.items.get(col) != DUCKDB_TYPE_LIST {
+        return []
+    }
+    let entry: RawListEntry = RawListEntry { offset: 0u64, length: 0u64 }
+    RawDuckDb.vec_read_list_entry(vec, idx, mut entry)
+    let .Some(child) = RawDuckDb.list_vector_get_child(vec) else {
+        return []
+    }
+    let cty: u32 = DUCKDB_TYPE_UBIGINT
+    if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+        cty = RawDuckDb.get_type_id(clt)
+        destroy_lt(clt)
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(entry.length)
+    for i in 0u64..entry.length {
+        let cidx = entry.offset + i
+        if !vec_row_valid(child, cidx) {
+            out.push(0u64)
+        } else {
+            out.push(RawDuckDb.vec_read_u64(child, cty, cidx))
+        }
+    }
+    out
+}
+
+priv fn live_res_get_f64_list(res: ResultSet, col: u64, row: u64) -> Vec<f64> needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return []
+    }
+    if !vec_row_valid(vec, idx) || res.col_types.items.get(col) != DUCKDB_TYPE_LIST {
+        return []
+    }
+    let entry: RawListEntry = RawListEntry { offset: 0u64, length: 0u64 }
+    RawDuckDb.vec_read_list_entry(vec, idx, mut entry)
+    let .Some(child) = RawDuckDb.list_vector_get_child(vec) else {
+        return []
+    }
+    let cty: u32 = DUCKDB_TYPE_DOUBLE
+    if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+        cty = RawDuckDb.get_type_id(clt)
+        destroy_lt(clt)
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(entry.length)
+    for i in 0u64..entry.length {
+        let cidx = entry.offset + i
+        if !vec_row_valid(child, cidx) {
+            out.push(0.0)
+        } else {
+            out.push(RawDuckDb.vec_read_f64(child, cty, 0u8, 0u32, cidx))
+        }
+    }
+    out
+}
+
+priv fn live_res_get_variant_parts(res: ResultSet, col: u64, row: u64) -> Option<(Vec<u8>, Vec<u8>)> needs { RawDuckDb } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return .None
+    }
+    if !vec_row_valid(vec, idx) || res.col_types.items.get(col) != DUCKDB_TYPE_STRUCT {
+        return .None
+    }
+    read_variant_struct_parts(vec, idx)
+}
+
+priv fn live_res_get_cell(res: ResultSet, col: u64, row: u64) -> CellValue needs { RawDuckDb } fails { DbError } {
+    let .Some((vec, idx)) = locate_cell(res, col, row) else {
+        return .Null
+    }
+    if !vec_row_valid(vec, idx) {
+        return .Null
+    }
+    let ty = res.col_types.items.get(col)
+    if res.col_is_variant_parts.items.get(col) && ty == DUCKDB_TYPE_STRUCT {
+        return match read_variant_struct_parts(vec, idx) {
+            .Some((meta, val)) => CellValue.Variant { metadata: move meta, value: move val }
+            .None => .Null
+        }
+    }
+    if ty == DUCKDB_TYPE_BOOLEAN {
+        return .Bool(RawDuckDb.vec_read_i64(vec, ty, idx) != 0i64)
+    }
+    if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+        || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+    {
+        return .Int64(RawDuckDb.vec_read_i64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+        || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+    {
+        return .UInt64(RawDuckDb.vec_read_u64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_HUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        return CellValue.Int128 { upper: h.upper, lower: h.lower }
+    }
+    if ty == DUCKDB_TYPE_UHUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        return CellValue.UInt128 { upper: h.upper.to_u64(), lower: h.lower }
+    }
+    if ty == DUCKDB_TYPE_FLOAT || ty == DUCKDB_TYPE_DOUBLE {
+        return .Float64(RawDuckDb.vec_read_f64(vec, ty, 0u8, 0u32, idx))
+    }
+    if ty == DUCKDB_TYPE_DECIMAL {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, res.col_dec_internal.items.get(col), idx, mut h)
+        let dec: str = ""
+        push_decimal_str(mut dec, h.upper, h.lower, res.col_dec_scale.items.get(col))
+        return .Decimal(move dec)
+    }
+    if ty == DUCKDB_TYPE_UUID {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        let hi: u64 = h.upper.to_u64() ^ 0x8000_0000_0000_0000u64
+        return CellValue.Uuid { hi, lo: h.lower }
+    }
+    if ty == DUCKDB_TYPE_VARCHAR {
+        let buf: Vec<u8> = read_vec_bytes(vec, idx)
+        if buf.is_empty() {
+            return .Text("")
+        }
+        let s = std.text.from_utf8_slice(buf.view_of()) catch {
+            std.Malformed { .. } => return .Blob(move buf)
+        }
+        return .Text(move s)
+    }
+    if ty == DUCKDB_TYPE_BLOB {
+        return .Blob(read_vec_bytes(vec, idx))
+    }
+    let out: str = ""
+    format_vector_cell(
+        vec
+        ty
+        res.col_dec_scale.items.get(col)
+        res.col_dec_internal.items.get(col)
+        idx
+        mut out
+    )?
+    .Formatted(move out)
+}

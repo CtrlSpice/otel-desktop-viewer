@@ -1,0 +1,361 @@
+namespace otlp_file_io
+
+/// Finds the exact raw byte span of `key_camel` (or `key_snake`) inside an object slice `obj`
+/// when it holds a JSON array, returning `Option.None` if absent or non-array.
+priv fn find_array_field_span(
+    obj: [u8]
+    key_camel: str
+    key_snake: str
+) -> Option<(ByteSpan, bool, Vec<ByteSpan>)> {
+    let cur = std.json.Cursor.new(obj)
+    let matched_count: u64 = 0u64
+    let arr_span = ByteSpan { start: 0u64, end: 0u64 }
+    let splittable = true
+    let items: Vec<ByteSpan> = []
+
+    loop {
+        let field_opt = cur.next_field() catch {
+            std.json.Bad { .. } => return .None
+        }
+        let .Some(f) = field_opt else {
+            break
+        }
+        if f.key_eq(key_camel) || f.key_eq(key_snake) {
+            let k = f.value.kind() catch {
+                std.json.Bad { .. } => return .None
+            }
+            if k != std.json.Kind.Array {
+                continue
+            }
+            matched_count += 1u64
+            if matched_count > 1u64 {
+                return .None
+            }
+            let raw_arr = f.value.raw() catch {
+                std.json.Bad { .. } => return .None
+            }
+            let val_end = cur.offset()
+            let val_start = val_end - raw_arr.len
+            arr_span = ByteSpan { start: val_start, end: val_end }
+            let arr = f.value
+            loop {
+                let elem_opt = arr.next_elem() catch {
+                    std.json.Bad { .. } => return .None
+                }
+                let .Some(elem) = elem_opt else {
+                    break
+                }
+                let ek = elem.kind() catch {
+                    std.json.Bad { .. } => return .None
+                }
+                if ek != std.json.Kind.Object {
+                    splittable = false
+                } else {
+                    let eraw = elem.raw() catch {
+                        std.json.Bad { .. } => return .None
+                    }
+                    let eend = val_start + arr.offset()
+                    let estart = eend - eraw.len
+                    items.push(ByteSpan { start: estart, end: eend })
+                }
+            }
+        }
+    }
+    if matched_count == 1u64 {
+        .Some((arr_span, splittable, move items))
+    } else {
+        .None
+    }
+}
+
+/// Finds `dataPoints` inside a metric object's data field (`gauge`, `sum`, `histogram`,
+/// `exponentialHistogram`, `summary`), returning spans relative to `metric_obj`.
+priv fn find_metric_datapoints_span(metric_obj: [u8]) -> Option<(ByteSpan, bool, Vec<ByteSpan>)> {
+    let cur = std.json.Cursor.new(metric_obj)
+    let matched: u64 = 0u64
+    let data_start: u64 = 0u64
+    let data_end: u64 = 0u64
+
+    loop {
+        let field_opt = cur.next_field() catch {
+            std.json.Bad { .. } => return .None
+        }
+        let .Some(f) = field_opt else {
+            break
+        }
+        if f.key_eq("gauge")
+            || f.key_eq("sum")
+            || f.key_eq("histogram")
+            || f.key_eq("exponentialHistogram")
+            || f.key_eq("exponential_histogram")
+            || f.key_eq("summary")
+        {
+            let k = f.value.kind() catch {
+                std.json.Bad { .. } => return .None
+            }
+            if k == std.json.Kind.Object {
+                matched += 1u64
+                if matched > 1u64 {
+                    return .None
+                }
+                let raw_data = f.value.raw() catch {
+                    std.json.Bad { .. } => return .None
+                }
+                data_end = cur.offset()
+                data_start = data_end - raw_data.len
+            }
+        }
+    }
+    if matched != 1u64 {
+        return .None
+    }
+    let inner = metric_obj[data_start..data_end]
+    let .Some((inner_span, splittable, inner_items)) = find_array_field_span(inner, "dataPoints", "data_points") else {
+        return .None
+    }
+    let shifted_items: Vec<ByteSpan> = Vec.with_capacity<ByteSpan>(inner_items.len())
+    for i in 0u64..inner_items.len() {
+        let s = inner_items[i]
+        shifted_items.push(ByteSpan { start: data_start + s.start, end: data_start + s.end })
+    }
+    .Some((
+        ByteSpan { start: data_start + inner_span.start, end: data_start + inner_span.end },
+        splittable,
+        move shifted_items,
+    ))
+}
+
+priv fn push_wrapped_span_piece(
+    before: SpanSeg
+    after: SpanSeg
+    pending_segs: Vec<SpanSeg>
+    pending_bytes: u64
+    overhead: u64
+    mut out_pieces: Vec<SpanPiece>
+) {
+    let wrapped: Vec<SpanSeg> = Vec.with_capacity<SpanSeg>(pending_segs.len() + 2u64)
+    wrapped.push(before)
+    for i in 0u64..pending_segs.len() {
+        wrapped.push(pending_segs[i])
+    }
+    wrapped.push(after)
+    out_pieces.push(SpanPiece {
+        segs: move wrapped
+        byte_len: overhead + pending_bytes
+    })
+}
+
+/// Zero-copy recursive splitter for an oversized OTLP object (`resource` -> `scope` ->
+/// `metric` -> `dataPoints`). Produces lightweight `SpanPiece` segment lists referencing
+/// byte ranges in `backing` without copying payload bytes until final batch materialization.
+priv fn split_otlp_span_into(
+    backing: [u8]
+    span: ByteSpan
+    signal: ingest.SignalKind
+    level: u8
+    budget: u64
+    mut out_pieces: Vec<SpanPiece>
+    mut issues: Vec<str>
+) {
+    let obj = backing[span.start..span.end]
+    if obj.len <= budget {
+        out_pieces.push(SpanPiece {
+            segs: [SpanSeg { start: span.start, end: span.end, is_comma: false }]
+            byte_len: obj.len
+        })
+        return
+    }
+
+    let found: Option<(ByteSpan, bool, Vec<ByteSpan>)> = match level {
+        0u8 => {
+            let (k1, k2) = signal_scope_keys(signal)
+            find_array_field_span(obj, k1, k2)
+        }
+        1u8 => {
+            let (k1, k2) = signal_record_keys(signal)
+            find_array_field_span(obj, k1, k2)
+        }
+        2u8 => {
+            if signal == .Metrics {
+                find_metric_datapoints_span(obj)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+
+    let .Some((arr_span, splittable, items)) = found else {
+        issues.push("An individual OTLP record or its metadata exceeds the request limit")
+        return
+    }
+    if !splittable {
+        issues.push("Invalid OTLP collection cannot be split into requests")
+        return
+    }
+    let before_end = arr_span.start + 1u64
+    let after_start = arr_span.end - 1u64
+    let overhead = before_end + (obj.len - after_start)
+    if overhead >= budget || items.is_empty() {
+        issues.push("OTLP resource or scope metadata exceeds the request limit")
+        return
+    }
+    let inner_budget = budget - overhead
+    let before_seg = SpanSeg { start: span.start, end: span.start + before_end, is_comma: false }
+    let after_seg = SpanSeg { start: span.start + after_start, end: span.end, is_comma: false }
+
+    let child_pieces: Vec<SpanPiece> = []
+    for i in 0u64..items.len() {
+        let sp = items[i]
+        split_otlp_span_into(
+            backing
+            ByteSpan { start: span.start + sp.start, end: span.start + sp.end }
+            signal
+            level + 1u8
+            inner_budget
+            mut child_pieces
+            mut issues
+        )
+    }
+
+    let pending_segs: Vec<SpanSeg> = []
+    let pending_bytes: u64 = 0u64
+    let pending_count: u64 = 0u64
+    for i in 0u64..child_pieces.len() {
+        let piece = child_pieces[i]
+        let sep: u64 = if pending_count > 0u64 { 1u64 } else { 0u64 }
+        if pending_bytes + sep + piece.byte_len > inner_budget && pending_count > 0u64 {
+            push_wrapped_span_piece(before_seg, after_seg, pending_segs, pending_bytes, overhead, mut out_pieces)
+            pending_segs.clear()
+            pending_bytes = 0u64
+            pending_count = 0u64
+        }
+        if pending_count > 0u64 {
+            pending_segs.push(SpanSeg { start: 0u64, end: 0u64, is_comma: true })
+            pending_bytes += 1u64
+        }
+        for j in 0u64..piece.segs.len() {
+            pending_segs.push(piece.segs[j])
+        }
+        pending_bytes += piece.byte_len
+        pending_count += 1u64
+    }
+    if pending_count > 0u64 {
+        push_wrapped_span_piece(before_seg, after_seg, pending_segs, pending_bytes, overhead, mut out_pieces)
+    }
+}
+
+priv fn materialize_span_piece(backing: [u8], piece: SpanPiece, mut into: std.bytes.Bytes) {
+    for i in 0u64..piece.segs.len() {
+        let seg = piece.segs[i]
+        if seg.is_comma {
+            into.push_byte(',')
+        } else {
+            into.push_bytes(backing[seg.start..seg.end])
+        }
+    }
+}
+
+/// Computes exact initial byte capacity for one `SignalBatchPacker` buffer capped at `max_request_bytes`.
+priv fn estimate_packer_capacity(spans: Vec<ByteSpan>, max_request_bytes: u64, open_len: u64) -> u64 {
+    let total: u64 = open_len + 2u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        let add = (sp.end - sp.start) + 1u64
+        if total >= max_request_bytes || add > max_request_bytes - total {
+            return max_request_bytes
+        }
+        total += add
+    }
+    total
+}
+
+/// Reusable single-batch envelope packer that holds at most one `max_request_bytes`
+/// OTLP JSON payload at a time without allocating per-packer envelope `Vec`s.
+priv struct SignalBatchPacker {
+    signal: ingest.SignalKind
+    open_len: u64
+    budget: u64
+    init_cap: u64
+    buf: std.bytes.Bytes
+    item_count: u64
+}
+
+priv fn packer_new(
+    signal: ingest.SignalKind
+    max_request_bytes: u64
+    spans: Vec<ByteSpan>
+    mut issues: Vec<str>
+) -> Option<SignalBatchPacker> {
+    let open_str = signal_open_prefix(signal)
+    let open_slice: [u8] = open_str
+    let envelope_len = open_slice.len + 2u64
+    if max_request_bytes <= envelope_len {
+        let wrapper = signal_wrapper_key(signal)
+        issues.push("${wrapper}: request size budget too small for OTLP envelope")
+        return .None
+    }
+    let init_cap = estimate_packer_capacity(spans, max_request_bytes, open_slice.len)
+    let buf = std.bytes.Bytes.with_capacity(init_cap)
+    buf.push_bytes(open_slice)
+    .Some(SignalBatchPacker {
+        signal
+        open_len: open_slice.len
+        budget: max_request_bytes - envelope_len
+        init_cap
+        buf: move buf
+        item_count: 0u64
+    })
+}
+
+priv fn packer_payload_len(p: SignalBatchPacker) -> u64 {
+    p.buf.len() - p.open_len
+}
+
+priv fn packer_needs_flush_for(p: SignalBatchPacker, next_len: u64) -> bool {
+    if p.item_count == 0u64 {
+        return false
+    }
+    packer_payload_len(p) + 1u64 + next_len > p.budget
+}
+
+priv fn packer_begin_item(mut p: SignalBatchPacker) {
+    if p.item_count > 0u64 {
+        p.buf.push_byte(',')
+    }
+    p.item_count += 1u64
+}
+
+priv fn packer_finish_batch_in_place(mut p: SignalBatchPacker) -> bool {
+    if p.item_count == 0u64 {
+        return false
+    }
+    p.buf.push_str("]}")
+    true
+}
+
+priv fn packer_reset(mut p: SignalBatchPacker) {
+    p.buf.clear()
+    p.buf.push_str(signal_open_prefix(p.signal))
+    p.item_count = 0u64
+}
+
+/// Zero-copy extraction of the finished batch buffer when building `ImportPlan`.
+priv fn packer_take_framed_batch(mut p: SignalBatchPacker, is_final: bool) -> Option<FramedBatch> {
+    if !packer_finish_batch_in_place(mut p) {
+        return .None
+    }
+    let next_buf = if is_final {
+        std.bytes.Bytes.new()
+    } else {
+        let nb = std.bytes.Bytes.with_capacity(p.init_cap)
+        nb.push_str(signal_open_prefix(p.signal))
+        move nb
+    }
+    let finished = std.mem.replace(mut p.buf, move next_buf)
+    p.item_count = 0u64
+    .Some(FramedBatch {
+        signal: p.signal
+        payload: std.bytes.Bytes.into_vec(move finished)
+    })
+}

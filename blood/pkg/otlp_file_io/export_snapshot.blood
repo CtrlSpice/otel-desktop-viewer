@@ -64,7 +64,6 @@ pub fn validate_export_dest_path(dest_path: str) -> str fails { ExportError } {
         fail ExportError.InvalidPath { path: dest_path.clone(), reason: "export destination must be a file path, not a directory" }
     }
 
-    // Reject any `..` traversal component across both POSIX and Windows separators.
     let seg_start: u64 = 0u64
     let i: u64 = 0u64
     while i <= b.len {
@@ -96,226 +95,202 @@ pub fn validate_export_dest_path(dest_path: str) -> str fails { ExportError } {
     trimmed
 }
 
-priv fn remove_file_quiet(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove_os(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
+priv fn map_safe_fs_export_err(path: str, action: str, e: safe_fs.Error) -> ExportError {
+    match e {
+        .SymlinkRefused { .. } | .NotRegularFile { .. } | .NotDirectory { .. } | .InvalidPath { .. } => .UnsafePath {
+            path: path.clone()
+            reason: "${action}: ${e}"
+        }
+        .AlreadyExists { .. } => .AlreadyExists { path: path.clone() }
+        .NotFound { .. } | .PermissionDenied { .. } | .TooLarge { .. } | .Io { .. } => .Io {
+            message: "${action} '${path}': ${e}"
+        }
     }
 }
 
-priv fn sync_dir_quiet(dir: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn random_hex16() -> str needs { std.sys.Random } fails { ExportError } {
-    let raw = std.sys.Random.bytes(8u64) catch {
-        e => fail ExportError.Io { message: "random bytes for snapshot staging: ${e}" }
-    }
-    let out = std.bytes.Bytes.with_capacity(16u64)
-    for i in 0u64..raw.len() {
-        let byte = raw.items.get(i)
-        let hi = byte >> 4u8
-        let lo = byte & 0x0fu8
-        out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
-        out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
-    }
-    out.into_str_lossy()
+priv fn same_entry_inode(a: safe_fs.EntryMeta, b: safe_fs.EntryMeta) -> bool {
+    a.dev == b.dev && a.ino == b.ino
 }
 
 priv struct ResolvedDest {
     path: str
-    canon_parent: str
+    parent: str
+    leaf: str
     canon_dest: str
 }
 
-priv fn resolve_dest(dest: str) -> ResolvedDest needs { std.sys.Fs } fails { ExportError } {
-    let flavor = std.path.host_flavor()
-    let parent = std.path.parent_in(flavor, dest) catch {
-        std.NotFound { .. } => "."
+priv fn resolve_dest(dest: str) -> ResolvedDest needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let (parent, leaf) = safe_fs.split_parent_and_leaf(dest) catch {
+        e => fail map_safe_fs_export_err(dest, "invalid export path", e)
     }
-    let base = std.path.file_name_in(flavor, dest) catch {
-        std.NotFound { .. } => fail ExportError.InvalidPath { path: dest.clone(), reason: "missing destination filename" }
+    // Verify parent directory via `SafeFs.open_dir` (refusing symlinks and preserving parent mode).
+    let pdir = safe_fs.SafeFs.open_dir(parent) catch {
+        e => fail map_safe_fs_export_err(dest, "inspect export parent directory", e)
     }
-    let parent_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent)) catch {
-        e => fail ExportError.Io { message: "inspect export parent directory '${parent}': ${e}" }
-    }
-    if !(parent_st.kind is .Dir) {
-        fail ExportError.UnsafePath { path: dest.clone(), reason: "export destination parent is not a directory" }
-    }
+    safe_fs.SafeFs.close_dir(move pdir)
+
     let canon_parent = std.sys.Fs.resolve(parent) catch {
         e => fail ExportError.Io { message: "resolve export parent directory '${parent}': ${e}" }
     }
-    let canon_dest = std.path.join_in(flavor, canon_parent, base)
+    let canon_dest = std.path.join_in(std.path.host_flavor(), canon_parent, leaf)
     ResolvedDest {
         path: dest.clone()
-        canon_parent: move canon_parent
+        parent: move parent
+        leaf: move leaf
         canon_dest: move canon_dest
     }
 }
 
-priv struct ActiveDbInodes {
+priv struct ActiveDbMeta {
     canon_db: str
     canon_wal: str
     canon_shm: str
-    db_stat: Option<std.sys.Stat>
-    wal_stat: Option<std.sys.Stat>
-    shm_stat: Option<std.sys.Stat>
+    db_meta: Option<safe_fs.EntryMeta>
+    wal_meta: Option<safe_fs.EntryMeta>
+    shm_meta: Option<safe_fs.EntryMeta>
 }
 
-priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ExportError } {
-    match try { std.sys.Fs.stat_os(std.path.OsPath.from_str(path))? } {
-        .Ok(st) => .Some(st)
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None
-        .Err(e) => fail ExportError.Io { message: "stat active database path '${path}': ${e}" }
-    }
-}
-
-priv fn load_active_db_inodes(source_path: str) -> ActiveDbInodes needs { std.sys.Fs } fails { ExportError } {
+priv fn load_active_db_meta(
+    source_path: str
+    src_dir: safe_fs.SafeDir
+    src_leaf: str
+) -> ActiveDbMeta needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
     let canon_db = std.sys.Fs.resolve(source_path) catch {
         e => fail ExportError.Io { message: "resolve active database path '${source_path}': ${e}" }
     }
-    let db_stat = stat_optional(source_path)?
-    let wal_stat = stat_optional("${source_path}.wal")?
-    let shm_stat = stat_optional("${source_path}-shm")?
-    ActiveDbInodes {
+    let db_meta = safe_fs.SafeFs.stat_entry(src_dir, src_leaf) catch {
+        e => fail map_safe_fs_export_err(source_path, "stat active database", e)
+    }
+    let wal_meta = safe_fs.SafeFs.stat_entry(src_dir, "${src_leaf}.wal") catch {
+        e => fail map_safe_fs_export_err("${source_path}.wal", "stat active .wal sidecar", e)
+    }
+    let shm_meta = safe_fs.SafeFs.stat_entry(src_dir, "${src_leaf}-shm") catch {
+        e => fail map_safe_fs_export_err("${source_path}-shm", "stat active -shm sidecar", e)
+    }
+    ActiveDbMeta {
         canon_wal: "${canon_db}.wal"
         canon_shm: "${canon_db}-shm"
         canon_db: move canon_db
-        db_stat
-        wal_stat
-        shm_stat
+        db_meta
+        wal_meta
+        shm_meta
     }
 }
 
-priv fn ActiveDbInodes.matches_path(a: ActiveDbInodes, canon_candidate: str) -> bool {
+priv fn ActiveDbMeta.matches_path(a: ActiveDbMeta, canon_candidate: str) -> bool {
     canon_candidate == a.canon_db || canon_candidate == a.canon_wal || canon_candidate == a.canon_shm
 }
 
-priv fn ActiveDbInodes.matches_stat(a: ActiveDbInodes, st: std.sys.Stat) -> bool {
-    (a.db_stat is .Some(s) && same_file_id_stat(s, st))
-        || (a.wal_stat is .Some(s) && same_file_id_stat(s, st))
-        || (a.shm_stat is .Some(s) && same_file_id_stat(s, st))
+priv fn ActiveDbMeta.matches_meta(a: ActiveDbMeta, m: safe_fs.EntryMeta) -> bool {
+    (a.db_meta is .Some(s) && same_entry_inode(s, m))
+        || (a.wal_meta is .Some(s) && same_entry_inode(s, m))
+        || (a.shm_meta is .Some(s) && same_entry_inode(s, m))
 }
 
 priv fn check_sidecar_safety(
-    sidecar_path: str
+    dst_dir: safe_fs.SafeDir
+    sidecar_leaf: str
+    canon_sidecar: str
     sidecar_label: str
-    active: ActiveDbInodes
+    active: ActiveDbMeta
     force: bool
-) needs { std.sys.Fs } fails { ExportError } {
-    if active.matches_path(sidecar_path) {
-        fail ExportError.SameAsActiveDb { path: sidecar_path.clone() }
+) needs { safe_fs.SafeFs } fails { ExportError } {
+    if active.matches_path(canon_sidecar) {
+        fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
     }
-    let st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(sidecar_path))? }
-    match st_res {
-        .Ok(st) => {
-            if !(st.kind is .File) {
-                fail ExportError.UnsafePath {
-                    path: sidecar_path.clone()
-                    reason: "export destination has a non-regular ${sidecar_label} sidecar"
-                }
-            }
-            if active.matches_stat(st) {
-                fail ExportError.SameAsActiveDb { path: sidecar_path.clone() }
-            }
-            if !force {
-                fail ExportError.AlreadyExists { path: sidecar_path.clone() }
+    let st_opt = safe_fs.SafeFs.stat_entry(dst_dir, sidecar_leaf) catch {
+        e => fail map_safe_fs_export_err(canon_sidecar, "stat export destination ${sidecar_label}", e)
+    }
+    if st_opt is .Some(st) {
+        if !(st.kind is .File) {
+            fail ExportError.UnsafePath {
+                path: canon_sidecar.clone()
+                reason: "export destination has a non-regular ${sidecar_label} sidecar"
             }
         }
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
-        .Err(e) => fail ExportError.Io { message: "stat export destination ${sidecar_label} '${sidecar_path}': ${e}" }
+        if active.matches_meta(st) {
+            fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
+        }
+        if !force {
+            fail ExportError.AlreadyExists { path: canon_sidecar.clone() }
+        }
     }
 }
 
-priv fn check_dest_safety(
+priv fn check_dest_safety_pinned(
     source_path: str
+    src_dir: safe_fs.SafeDir
+    src_leaf: str
+    dst_dir: safe_fs.SafeDir
     dest: ResolvedDest
     force: bool
-) -> ActiveDbInodes needs { std.sys.Fs } fails { ExportError } {
-    let active = load_active_db_inodes(source_path)?
+) -> ActiveDbMeta needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let active = load_active_db_meta(source_path, src_dir, src_leaf)?
     if active.matches_path(dest.canon_dest) {
         fail ExportError.SameAsActiveDb { path: dest.path.clone() }
     }
 
-    let dest_os = std.path.OsPath.from_str(dest.canon_dest)
-    let dest_st_res = try { std.sys.Fs.stat_os(dest_os)? }
-    match dest_st_res {
-        .Ok(dst) => {
-            if !(dst.kind is .File) {
-                fail ExportError.UnsafePath {
-                    path: dest.path.clone()
-                    reason: "export destination must not be a symlink, directory, or special file"
-                }
-            }
-            if active.matches_stat(dst) {
-                fail ExportError.SameAsActiveDb { path: dest.path.clone() }
-            }
-            if !force {
-                fail ExportError.AlreadyExists { path: dest.path.clone() }
+    let dest_st_opt = safe_fs.SafeFs.stat_entry(dst_dir, dest.leaf) catch {
+        e => fail map_safe_fs_export_err(dest.path, "stat export destination", e)
+    }
+    if dest_st_opt is .Some(dst) {
+        if !(dst.kind is .File) {
+            fail ExportError.UnsafePath {
+                path: dest.path.clone()
+                reason: "export destination must not be a symlink, directory, or special file"
             }
         }
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
-        .Err(e) => fail ExportError.Io { message: "stat export destination '${dest.path}': ${e}" }
+        if active.matches_meta(dst) {
+            fail ExportError.SameAsActiveDb { path: dest.path.clone() }
+        }
+        if !force {
+            fail ExportError.AlreadyExists { path: dest.path.clone() }
+        }
     }
 
-    // Refuse symlinked, active-inode, or unexpected .wal / -shm sidecars at destination.
-    check_sidecar_safety("${dest.canon_dest}.wal", ".wal", active, force)?
-    check_sidecar_safety("${dest.canon_dest}-shm", "-shm", active, force)?
+    check_sidecar_safety(dst_dir, "${dest.leaf}.wal", "${dest.canon_dest}.wal", ".wal", active, force)?
+    check_sidecar_safety(dst_dir, "${dest.leaf}-shm", "${dest.canon_dest}-shm", "-shm", active, force)?
 
-    let tmp_sidecar = "${dest.canon_dest}.tmp"
-    let tmp_st_res = try { std.sys.Fs.stat_os(std.path.OsPath.from_str(tmp_sidecar))? }
-    match tmp_st_res {
-        .Ok(tst) => {
-            if tst.kind is .Symlink || tst.kind is .Other {
-                fail ExportError.UnsafePath {
-                    path: tmp_sidecar
-                    reason: "export destination has a symlink or special .tmp sidecar"
-                }
-            }
+    let tmp_st_opt = safe_fs.SafeFs.stat_entry(dst_dir, "${dest.leaf}.tmp") catch {
+        e => fail map_safe_fs_export_err("${dest.canon_dest}.tmp", "stat export destination .tmp", e)
+    }
+    if tmp_st_opt is .Some(tst) && (tst.kind is .Symlink || tst.kind is .Other) {
+        fail ExportError.UnsafePath {
+            path: "${dest.canon_dest}.tmp"
+            reason: "export destination has a symlink or special .tmp sidecar"
         }
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
-        .Err(e) => fail ExportError.Io { message: "stat export destination .tmp '${tmp_sidecar}': ${e}" }
     }
     active
 }
 
-/// Safely unlinks a stale regular sidecar file (`.wal` / `-shm`) BEFORE replacing the
-/// destination `.duckdb` file so no concurrent reader can replay stale WAL bytes onto the fresh snapshot.
 priv fn remove_stale_regular_sidecar(
-    sidecar_path: str
+    dst_dir: safe_fs.SafeDir
+    sidecar_leaf: str
+    canon_sidecar: str
     sidecar_label: str
-    active: ActiveDbInodes
-) needs { std.sys.Fs } fails { ExportError } {
-    if active.matches_path(sidecar_path) {
-        fail ExportError.SameAsActiveDb { path: sidecar_path.clone() }
+    active: ActiveDbMeta
+) needs { safe_fs.SafeFs } fails { ExportError } {
+    if active.matches_path(canon_sidecar) {
+        fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
     }
-    let sidecar_os = std.path.OsPath.from_str(sidecar_path)
-    match try { std.sys.Fs.stat_os(sidecar_os)? } {
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return
-        .Err(e) => fail ExportError.Io { message: "stat stale ${sidecar_label} sidecar '${sidecar_path}': ${e}" }
-        .Ok(st) => {
-            if !(st.kind is .File) {
-                fail ExportError.UnsafePath {
-                    path: sidecar_path.clone()
-                    reason: "export destination has a non-regular ${sidecar_label} sidecar"
-                }
-            }
-            if active.matches_stat(st) {
-                fail ExportError.SameAsActiveDb { path: sidecar_path.clone() }
-            }
+    let st_opt = safe_fs.SafeFs.stat_entry(dst_dir, sidecar_leaf) catch {
+        e => fail map_safe_fs_export_err(canon_sidecar, "stat stale ${sidecar_label} sidecar", e)
+    }
+    let .Some(st) = st_opt else {
+        return
+    }
+    if !(st.kind is .File) {
+        fail ExportError.UnsafePath {
+            path: canon_sidecar.clone()
+            reason: "export destination has a non-regular ${sidecar_label} sidecar"
         }
     }
-    match try { std.sys.Fs.remove_os(sidecar_os)? } {
-        .Ok(_) => {}
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
-        .Err(e) => fail ExportError.Io { message: "remove stale ${sidecar_label} sidecar '${sidecar_path}': ${e}" }
+    if active.matches_meta(st) {
+        fail ExportError.SameAsActiveDb { path: canon_sidecar.clone() }
+    }
+    match try safe_fs.SafeFs.remove_file(dst_dir, sidecar_leaf) {
+        .Ok(_) | .Err(safe_fs.Error.NotFound { .. }) => {}
+        .Err(e) => fail map_safe_fs_export_err(canon_sidecar, "remove stale ${sidecar_label} sidecar", e)
     }
 }
 
@@ -323,128 +298,62 @@ priv fn copy_checkpointed_file_atomic(
     source_path: str
     dest: ResolvedDest
     force: bool
-) -> u64 needs { std.sys.Fs, std.sys.Random } fails { ExportError } {
-    // Re-verify destination safety inside the epoch fence (closes drain-window TOCTOU).
-    let _initial_active = check_dest_safety(source_path, dest, force)?
+) -> u64 needs { safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
+    let (src_parent, src_leaf) = safe_fs.split_parent_and_leaf(source_path) catch {
+        e => fail map_safe_fs_export_err(source_path, "invalid active database path", e)
+    }
+    // Pin both directories via `SafeFs.open_dir` — never calls `ensure_dir` / `chmod 0700` on user output dirs!
+    let src_dir = safe_fs.SafeFs.open_dir(src_parent) catch {
+        e => fail map_safe_fs_export_err(source_path, "open active database directory", e)
+    }
+    defer safe_fs.SafeFs.close_dir(move src_dir)
 
-    let src_lstat = std.sys.Fs.stat_os(std.path.OsPath.from_str(source_path)) catch {
-        e => fail ExportError.Io { message: "stat checkpointed database '${source_path}': ${e}" }
+    let dst_dir = safe_fs.SafeFs.open_dir(dest.parent) catch {
+        e => fail map_safe_fs_export_err(dest.path, "open export destination directory", e)
     }
-    if !(src_lstat.kind is .File) {
-        fail ExportError.UnsafePath {
-            path: source_path.clone()
-            reason: "active database path is not a regular file"
-        }
-    }
-    let src_fd = std.sys.Fs.open(source_path, .ReadNonBlockNoFollow) catch {
-        e => fail ExportError.Io { message: "open checkpointed database '${source_path}': ${e}" }
-    }
-    defer std.sys.Fs.close_quiet(move src_fd)
+    defer safe_fs.SafeFs.close_dir(move dst_dir)
 
-    let src_fstat = std.sys.Fs.stat_fd(src_fd) catch {
-        e => fail ExportError.Io { message: "fstat checkpointed database '${source_path}': ${e}" }
-    }
-    if !same_file_id_stat(src_lstat, src_fstat) || !(src_fstat.kind is .File) {
-        fail ExportError.UnsafePath {
-            path: source_path.clone()
-            reason: "active database changed or is not regular during snapshot"
-        }
+    let active = check_dest_safety_pinned(source_path, src_dir, src_leaf, dst_dir, dest, force)?
+    if force {
+        remove_stale_regular_sidecar(dst_dir, "${dest.leaf}.wal", "${dest.canon_dest}.wal", ".wal", active)?
+        remove_stale_regular_sidecar(dst_dir, "${dest.leaf}-shm", "${dest.canon_dest}-shm", "-shm", active)?
     }
 
-    let suffix = random_hex16()?
-    let tmp_path = std.path.join(dest.canon_parent, ".export-${suffix}.duckdb.tmp")
-    let tmp_os = std.path.OsPath.from_str(tmp_path)
-    let tmp_fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 0o600u32) catch {
-        e => fail ExportError.Io { message: "create staging snapshot '${tmp_path}': ${e}" }
+    safe_fs.SafeFs.copy_file_atomic(src_dir, src_leaf, dst_dir, dest.leaf, force) catch {
+        e => fail map_safe_fs_export_err(dest.path, "publish snapshot", e)
     }
-    let published = false
-    defer {
-        if !published {
-            let _rm = remove_file_quiet(tmp_os)
-        }
-    }
-
-    let copied_bytes: u64 = 0u64
-    let write_res: Result<(), ExportError> = try {
-        if !std.os.windows() {
-            std.sys.set_file_mode(tmp_fd, 0o600u32) catch {
-                e => fail ExportError.Io { message: "chmod staging snapshot '${tmp_path}': ${e}" }
-            }
-        }
-        let chunk = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
-        loop {
-            chunk.clear()
-            let n = std.sys.Fs.read_some(src_fd, mut chunk) catch {
-                e => fail ExportError.Io { message: "read checkpointed database '${source_path}': ${e}" }
-            }
-            if n == 0u64 {
-                break
-            }
-            std.sys.Fs.write_all(tmp_fd, chunk.view_of()) catch {
-                e => fail ExportError.Io { message: "write staging snapshot '${tmp_path}': ${e}" }
-            }
-            copied_bytes += n
-        }
-        std.sys.Fs.sync(tmp_fd, .Stable) catch {
-            e => fail ExportError.Io { message: "fsync staging snapshot '${tmp_path}': ${e}" }
-        }
-    }
-    if write_res is .Err(e) {
-        std.sys.Fs.close_quiet(move tmp_fd)
-        fail e
-    }
-    std.sys.Fs.close(move tmp_fd) catch {
-        e => fail ExportError.Io { message: "close staging snapshot '${tmp_path}': ${e}" }
-    }
-
-    let dest_os = std.path.OsPath.from_str(dest.canon_dest)
-    if !force {
-        // Atomic link(2) fails with Exists if anything raced to create dest_path.
-        std.sys.Fs.link_os(tmp_os, dest_os) catch {
-            e => {
-                if e.kind is .Exists {
-                    fail ExportError.AlreadyExists { path: dest.path.clone() }
-                }
-                fail ExportError.Io { message: "publish snapshot '${dest.path}': ${e}" }
-            }
-        }
-        // `tmp_os` still exists as a second link; leaving `published = false` ensures `defer` unlinks it.
-    } else {
-        // Re-check destination + sidecar safety right before removing stale sidecars and renaming.
-        let active = check_dest_safety(source_path, dest, true)?
-        // Remove any stale regular .wal / -shm sidecar BEFORE atomic rename swaps the fresh snapshot in.
-        remove_stale_regular_sidecar("${dest.canon_dest}.wal", ".wal", active)?
-        remove_stale_regular_sidecar("${dest.canon_dest}-shm", "-shm", active)?
-        std.sys.Fs.rename_os(tmp_os, dest_os) catch {
-            e => fail ExportError.Io { message: "replace snapshot '${dest.path}': ${e}" }
-        }
-        published = true
-    }
-
-    let _synced = sync_dir_quiet(dest.canon_parent)
-    copied_bytes
 }
 
 /// Exports a clean, standalone, `0600`-private `.duckdb` snapshot of `coord`'s active
-/// database under the 3-phase epoch fence.
-///
-/// Drains active readers/writers/queued writes, runs `CHECKPOINT` and closes the active
-/// DuckDB file cleanly, atomically copies the checkpointed file to `dest_path` (refusing
-/// overwrites unless `force` is true, and always refusing symlinks, `..` traversal, and
-/// exporting onto the active DB or its active sidecars), then reopens the active database seamlessly.
+/// database under the 3-phase epoch fence using `pkg/safe_fs` (preserving the destination
+/// directory's existing permissions via `SafeFs.open_dir`).
 pub fn export_snapshot(
     coord: session.Coordinator
     dest_path: str
     force: bool
-) -> ExportSnapshotReport needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { ExportError } {
+) -> ExportSnapshotReport needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Fs } fails { ExportError } {
     let clean_dest = validate_export_dest_path(dest_path)?
     let source_preview = coord.active_path()
     if source_preview.is_empty() || source_preview == ":memory:" {
         fail ExportError.InMemoryUnsupported
     }
     let resolved_dest = resolve_dest(clean_dest)?
+
     // Fail fast before disturbing readers/writers when destination is obviously invalid.
-    let _precheck = check_dest_safety(source_preview, resolved_dest, force)?
+    {
+        let (src_parent, src_leaf) = safe_fs.split_parent_and_leaf(source_preview) catch {
+            e => fail map_safe_fs_export_err(source_preview, "invalid active database path", e)
+        }
+        let src_dir = safe_fs.SafeFs.open_dir(src_parent) catch {
+            e => fail map_safe_fs_export_err(source_preview, "open active database directory", e)
+        }
+        defer safe_fs.SafeFs.close_dir(move src_dir)
+        let dst_dir = safe_fs.SafeFs.open_dir(resolved_dest.parent) catch {
+            e => fail map_safe_fs_export_err(resolved_dest.path, "open export destination directory", e)
+        }
+        defer safe_fs.SafeFs.close_dir(move dst_dir)
+        let _precheck = check_dest_safety_pinned(source_preview, src_dir, src_leaf, dst_dir, resolved_dest, force)?
+    }
 
     let lease = coord.acquire_snapshot_lease() catch {
         e => fail ExportError.Session { error: e }
@@ -453,11 +362,7 @@ pub fn export_snapshot(
     let epoch_id = lease.epoch_id()
     let commit_gen = lease.commit_gen()
     let copy_res: Result<u64, ExportError> = try {
-        copy_checkpointed_file_atomic(
-            active_path
-            resolved_dest
-            force
-        )?
+        copy_checkpointed_file_atomic(active_path, resolved_dest, force)?
     }
     let finish_res = try { session.SnapshotLease.finish(move lease)? }
     match (copy_res, finish_res) {

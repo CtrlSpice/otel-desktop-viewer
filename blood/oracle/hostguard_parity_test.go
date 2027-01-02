@@ -552,18 +552,18 @@ func buildHostguardParityCases() []hostguardOracleCase {
 	return cases
 }
 
-func runBloodHostguardEval(ctx context.Context, bloodBin string, cases []hostguardOracleCase) ([]hostguardOracleResult, error) {
+func runBloodHostguardEval(ctx context.Context, harnessBin string, cases []hostguardOracleCase) ([]hostguardOracleResult, error) {
 	payload, err := json.Marshal(cases)
 	if err != nil {
 		return nil, fmt.Errorf("marshal cases: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, bloodBin, "hostguard-eval")
+	cmd := exec.CommandContext(ctx, harnessBin, "hostguard-eval")
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("otel-blood-ingest hostguard-eval failed: %w\nstderr: %s", err, stderr.String())
+		return nil, fmt.Errorf("otel-blood-oracle-harness hostguard-eval failed: %w\nstderr: %s", err, stderr.String())
 	}
 	var results []hostguardOracleResult
 	if err := json.Unmarshal(stdout.Bytes(), &results); err != nil {
@@ -581,12 +581,25 @@ func TestHostguardDifferentialParity(t *testing.T) {
 		t.Fatalf("find repo root: %v", err)
 	}
 
-	bloodBin := strings.TrimSpace(os.Getenv("ORACLE_BLOOD_BIN"))
-	if bloodBin == "" {
-		bloodBin = filepath.Join(repoRoot, "blood", "bin", "otel-blood-ingest")
+	harnessBin := strings.TrimSpace(os.Getenv("ORACLE_HARNESS_BIN"))
+	if harnessBin == "" {
+		harnessBin = filepath.Join(repoRoot, "blood", "bin", "otel-blood-oracle-harness")
 	}
-	if _, err := os.Stat(bloodBin); err != nil {
-		t.Fatalf("blood binary not found at %s (run `make -C blood build` first): %v", bloodBin, err)
+	if _, err := os.Stat(harnessBin); err != nil {
+		t.Fatalf("oracle harness binary not found at %s (run `make -C blood build-oracle-harness` first): %v", harnessBin, err)
+	}
+
+	// Verify production binary does NOT expose the test-only `hostguard-eval` hook.
+	prodBin := strings.TrimSpace(os.Getenv("ORACLE_BLOOD_BIN"))
+	if prodBin == "" {
+		prodBin = filepath.Join(repoRoot, "blood", "bin", "otel-blood-ingest")
+	}
+	if _, err := os.Stat(prodBin); err == nil {
+		checkCmd := exec.CommandContext(ctx, prodBin, "hostguard-eval")
+		checkCmd.Stdin = strings.NewReader("[]")
+		if err := checkCmd.Run(); err == nil {
+			t.Fatalf("production binary %s must not accept test-only hostguard-eval subcommand", prodBin)
+		}
 	}
 
 	cases := buildHostguardParityCases()
@@ -594,7 +607,7 @@ func TestHostguardDifferentialParity(t *testing.T) {
 		t.Fatalf("expected at least 200 differential parity cases, got %d", len(cases))
 	}
 
-	bloodResults, err := runBloodHostguardEval(ctx, bloodBin, cases)
+	bloodResults, err := runBloodHostguardEval(ctx, harnessBin, cases)
 	if err != nil {
 		t.Fatalf("runBloodHostguardEval: %v", err)
 	}
