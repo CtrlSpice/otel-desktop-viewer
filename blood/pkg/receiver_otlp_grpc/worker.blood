@@ -107,6 +107,9 @@ priv fn decode_otlp_proto(
             let (batch, rej) = receiver_otlp_http.DecodedMetrics.into_parts(move decoded_metrics)
             (.Metrics(move batch), rej)
         }
+        .Profiles | .Evals => {
+            fail GrpcError.unimplemented("signal export method not enabled")
+        }
     }
     let decode_ns = std.perf.now_ns() - t_dec
     (move decoded, rejected, decode_ns)
@@ -436,6 +439,9 @@ priv fn otap_execute_batch(
             let (batch_id, batch, decode_rejected) = decoded.into_parts()
             let sub_res = try { ingest.TelemetrySink.submit_metrics(move batch)? }
             finalize_otap_submit(sig, enc_label, batch_id, decode_rejected, sub_res, body_bytes, decompress_ns, decode_ns, t_start, config)
+        }
+        .Profiles | .Evals => {
+            return (move session, [], .Some(GrpcError.unimplemented("OTAP signal not supported")))
         }
     }
     if reconcile_server_dict_bytes(mut session, before_dict, otap_dict_bytes, total_dict_cap, config) is .Some(fe) {

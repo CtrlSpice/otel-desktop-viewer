@@ -426,3 +426,29 @@ test "OTAP connection and server dictionary byte caps bound retention and refund
         assert conn.proto.otap_conn_dict_bytes == 0 && atomic_load_u64(r.otap_dict_bytes) == 0
     }
 }
+
+test "put_slot displacing an occupied ConnEntry releases it and preserves open_conns invariant" {
+    provide { std.sys.Host } {
+        let cfg = ServerConfig {}
+        let r = make_test_reactor(cfg, 4, effective_queued_work_cap(cfg))?
+        defer close_reactor(move r)
+
+        let slot = alloc_slot(mut r)
+        let c1 = make_test_conn(r.h2_cfg, r.sip_key, 1_000)?
+        c1.rx.push_bytes(b"buffered")
+        sync_unparsed_rx(mut c1.proto, mut r.global_rx_bytes, c1.rx.len())
+        put_slot(mut r, slot, move c1)
+        r.open_conns += 1
+        assert r.open_conns == 1 && r.global_rx_bytes == 8
+
+        // Displacing slot 0 with a new ConnEntry must release c1's RX bytes and decrement open_conns
+        // so callers that increment open_conns (or hold a single live slot) stay exact.
+        let c2 = make_test_conn(r.h2_cfg, r.sip_key, 2_000)?
+        put_slot(mut r, slot, move c2)
+        r.open_conns += 1
+        assert r.open_conns == 1 && r.global_rx_bytes == 0
+
+        close_slot(mut r, slot)
+        assert r.open_conns == 0
+    }
+}

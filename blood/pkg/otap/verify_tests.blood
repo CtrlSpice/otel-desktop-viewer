@@ -114,6 +114,7 @@ test "fuzz OTAP BatchArrowRecords, CBOR AnyValue, and Session across all signals
                     .Traces => ArrowPayloadType.Spans
                     .Logs => ArrowPayloadType.Logs
                     .Metrics => ArrowPayloadType.UnivariateMetrics
+                    .Profiles | .Evals => ArrowPayloadType.Unknown
                 }
                 record: move raw
             },

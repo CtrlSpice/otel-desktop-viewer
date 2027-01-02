@@ -1,0 +1,174 @@
+namespace otap
+
+// Regression tests for flat-log signed-int32 rejection on batch 2+, delta-dictionary
+// quadratic copy amplification + dict-batch count caps, and saturating max_fields math.
+
+priv fn build_int32_logs_ipc(include_schema: bool, dac: i32, flags: i32) -> Vec<u8> fails { arrow.Error } {
+    let sch = arrow.Schema.new([
+        arrow.Field.new("severity_text", arrow.DataType.Utf8, true),
+        arrow.Field.new("dropped_attributes_count", arrow.DataType.Int32, true),
+        arrow.Field.new("flags", arrow.DataType.Int32, true),
+    ])
+    let sb = arrow.StringBuilder.with_capacity(1u64, 4u64)
+    sb.append("INFO")?
+    let db = arrow.PrimitiveBuilder.with_capacity<i32>(1u64)
+    db.append(dac)
+    let fb = arrow.PrimitiveBuilder.with_capacity<i32>(1u64)
+    fb.append(flags)
+    let rb = arrow.RecordBatch.new(sch.clone(), [sb.finish(), db.finish(), fb.finish()], .Some(1u64))?
+    let out = std.bytes.Bytes.new()
+    let cscr = arrow.IpcCompressScratch.new()
+    if include_schema {
+        let _ = arrow.write_schema_message(mut out, sch)?
+    }
+    let _ = arrow.write_record_batch_message(mut out, rb, mut cscr)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "negative Int32 dropped_attributes_count and flags fail TypeMismatch on batch 2+ schema reuse" {
+    let pol = redaction.Policy.default()?
+    let sess = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+
+    // Batch 1 installs flat Int32 schema with valid non-negative values.
+    let b1 = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload {
+            schema_id: "logs-i32"
+            payload_type: ArrowPayloadType.Logs
+            record: build_int32_logs_ipc(true, 2i32, 1i32)?
+        }]
+        headers: []
+    }
+    let d1 = sess.process_logs_batch(encode_batch_arrow_records(b1).view_of())?
+    let (_, raw1, _) = d1.into_parts()
+    assert raw1.item_count() == 1u64
+    let _ = pol.redact_logs(move raw1)
+
+    // Batch 2 reuses schema without Schema message and supplies negative dropped_attributes_count -> rejected.
+    let b2 = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [ArrowPayload {
+            schema_id: "logs-i32"
+            payload_type: ArrowPayloadType.Logs
+            record: build_int32_logs_ipc(false, -1i32, 0i32)?
+        }]
+        headers: []
+    }
+    match (try { sess.process_logs_batch(encode_batch_arrow_records(b2).view_of())? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert status.batch_id == 2i64 && !is_budget_error && status.status_code == StatusCode.InvalidArgument
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+
+    // Batch 3 reuses schema with negative flags -> also rejected.
+    let b3 = BatchArrowRecords {
+        batch_id: 3i64
+        payloads: [ArrowPayload {
+            schema_id: "logs-i32"
+            payload_type: ArrowPayloadType.Logs
+            record: build_int32_logs_ipc(false, 0i32, -5i32)?
+        }]
+        headers: []
+    }
+    match (try { sess.process_logs_batch(encode_batch_arrow_records(b3).view_of())? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert status.batch_id == 3i64 && !is_budget_error && status.status_code == StatusCode.InvalidArgument
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+}
+
+priv fn make_dict_delta_payload(
+    include_schema: bool,
+    initial_rows: u64,
+    delta_count: u64,
+) -> Vec<u8> fails { arrow.Error } {
+    let dict_dt = arrow.DataType.Dictionary {
+        key_type: arrow.DictKeyType.UInt8
+        value_type: Box.new(arrow.DataType.Utf8)
+        ordered: false
+    }
+    let sch = arrow.Schema.new([arrow.Field.new("severity_text", move dict_dt, true, .Some(7i64))])
+    let out = std.bytes.Bytes.new()
+    let cscr = arrow.IpcCompressScratch.new()
+    if include_schema {
+        let _ = arrow.write_schema_message(mut out, sch)?
+    }
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" // 64B
+    let dv = arrow.StringBuilder.with_capacity(initial_rows, initial_rows * 64u64)
+    for _ in 0u64..initial_rows { dv.append(chunk)? }
+    let init_vals = dv.finish()
+    let _ = arrow.write_dictionary_message(mut out, 7i64, init_vals, false, mut cscr)?
+
+    let empty_delta = arrow.StringBuilder.with_capacity(0u64, 0u64).finish()
+    for _ in 0u64..delta_count {
+        let _ = arrow.write_dictionary_message(mut out, 7i64, empty_delta, true, mut cscr)?
+    }
+
+    let kb = arrow.PrimitiveBuilder.with_capacity<u8>(1u64)
+    kb.append(0u8)
+    let karr = match kb.finish() {
+        .Primitive(pa) => move pa
+        _ => fail arrow.Error.InvalidBatch
+    }
+    let darr = arrow.DictionaryArray.from_parts(arrow.DictKeyType.UInt8, false, move karr, init_vals.slice(0u64, initial_rows)?)?
+    let rb = arrow.RecordBatch.new(sch.clone(), [arrow.Array.Dictionary(move darr)], .Some(1u64))?
+    let _ = arrow.write_record_batch_message(mut out, rb, mut cscr)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "repeated isDelta DictionaryBatches are bounded by rem_body_bytes and max dict-batch count" {
+    let pol = redaction.Policy.default()?
+
+    // 1. 0-row delta-dict amplification: 32 rows * 64B (~2,180B dict) repeated 5 times exceeds 8,192B batch budget.
+    let cfg_bytes = SessionConfig.new(8u64, DEFAULT_MAX_DICTIONARY_BYTES, 8u64, 8_192u64, redaction.IngestBudget.default())?
+    let s1 = Session.new(ingest.SignalKind.Logs, cfg_bytes)
+    let amp_rec = make_dict_delta_payload(true, 32u64, 5u64)?
+    let b_amp = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [ArrowPayload { schema_id: "delta-amp", payload_type: ArrowPayloadType.Logs, record: move amp_rec }]
+        headers: []
+    }
+    match (try { s1.process_logs_batch(encode_batch_arrow_records(b_amp).view_of())? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert is_budget_error && status.status_code == StatusCode.ResourceExhausted
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+    assert s1.total_dict_bytes() == 0u64
+
+    // 2. Exceeding DEFAULT_MAX_DICT_BATCHES (64) with tiny 0-row deltas fails ResourceExhausted even with large batch cap.
+    let s2 = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    let many_rec = make_dict_delta_payload(true, 1u64, 65u64)?
+    let b_many = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [ArrowPayload { schema_id: "delta-many", payload_type: ArrowPayloadType.Logs, record: move many_rec }]
+        headers: []
+    }
+    match (try { s2.process_logs_batch(encode_batch_arrow_records(b_many).view_of())? }) {
+        .Err(.Rejected { status, is_budget_error }) => {
+            assert is_budget_error && status.status_code == StatusCode.ResourceExhausted
+        }
+        .Ok(d) => { let (_, r, _) = d.into_parts(); let _ = pol.redact_logs(move r); assert false }
+        .Err(.EmptyOk { .. }) => assert false
+    }
+}
+
+test "decode_batch_arrow_records saturates max_fields and SessionConfig caps max_payloads_per_batch" {
+    let wire = encode_batch_arrow_records(BatchArrowRecords {
+        batch_id: 7i64
+        payloads: [ArrowPayload { schema_id: "s", payload_type: ArrowPayloadType.Logs, record: [1u8] }]
+        headers: []
+    })
+    let dec = decode_batch_arrow_records(wire.view_of(), std.u64.MAX, 4096u64)?
+    assert dec.batch_id == 7i64 && dec.payloads.len() == 1u64
+    let spans = decode_batch_arrow_records_spans(wire.view_of(), std.u64.MAX, 4096u64)?
+    assert spans.batch_id == 7i64 && spans.payloads.len() == 1u64
+
+    let cfg = SessionConfig.new(8u64, 4096u64, std.u64.MAX, 65_536u64, redaction.IngestBudget.default())?
+    assert cfg.max_payloads_per_batch() == MAX_PAYLOADS_PER_BATCH
+}

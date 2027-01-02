@@ -176,6 +176,18 @@ priv layer FakeTelemetrySink(shared: std.sync.Shared<FakeSinkState>): ingest.Tel
         ingest.SubmitReport { accepted: point_count, rejected: 0 }
     }
 
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with(shared) { st => st.policy.clone() }
+        let red = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: red.records_len(), rejected: 0 }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with(shared) { st => st.policy.clone() }
+        let red = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: red.records_len(), rejected: 0 }
+    }
+
     fn record_rejection(sample: ingest.RejectionSample) {
         std.sync.Shared.with(shared) { st => st.rejections.with(|mut ring: ingest.RejectionRing| { ring.push(sample) }) }
     }

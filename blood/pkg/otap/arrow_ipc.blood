@@ -8,6 +8,7 @@ namespace otap
 priv const DEFAULT_MAX_ROWS: u64 = 1_048_576u64
 priv const DEFAULT_MAX_COLUMNS: u64 = 512u64
 priv const DEFAULT_MAX_METADATA_BYTES: u64 = 16_777_216u64
+priv const DEFAULT_MAX_DICT_BATCHES: u64 = 64u64
 priv const IPC_CONTINUATION: u32 = 0xFFFF_FFFFu32
 priv const MSG_SCHEMA: u8 = 1u8
 priv const MSG_DICT_BATCH: u8 = 2u8
@@ -81,6 +82,13 @@ priv fn estimate_dicts_bytes(dicts: [arrow.DictEntry]) -> u64 {
     total
 }
 
+priv fn find_dict_bytes(dicts: [arrow.DictEntry], id: i64) -> u64 {
+    for i in 0u64..dicts.len {
+        if dicts[i].id == id { return estimate_array_bytes(dicts[i].values, 0u64) }
+    }
+    0u64
+}
+
 priv fn estimate_record_batch_bytes(rb: arrow.RecordBatch) -> u64 {
     let total: u64 = 0u64
     for i in 0u64..rb.num_columns() {
@@ -122,6 +130,7 @@ priv fn decode_otap_arrow_payload(
 ) -> (arrow.RecordBatch, Option<StagedSlot>) fails { Error } {
     let pos: u64 = 0u64
     let mutated = false
+    let dict_batches: u64 = 0u64
     let staged_schema: Option<arrow.Schema> = .None
     let staged_dicts: Vec<arrow.DictEntry> = []
 
@@ -162,6 +171,10 @@ priv fn decode_otap_arrow_payload(
                 mutated = true
             }
             MSG_DICT_BATCH => {
+                dict_batches += 1u64
+                if dict_batches > DEFAULT_MAX_DICT_BATCHES {
+                    fail Error.LimitExceeded { message: "ArrowPayload exceeded max dictionary batches per payload" }
+                }
                 if !mutated {
                     let .Some(ex_sch) = existing_schema else {
                         fail Error.SchemaViolation { message: "Arrow DictionaryBatch received before Schema" }
@@ -173,23 +186,32 @@ priv fn decode_otap_arrow_payload(
                 let .Some(cur_sch) = staged_schema else {
                     fail Error.SchemaViolation { message: "Arrow DictionaryBatch received before Schema" }
                 }
+                let dict_id = hdr_tbl.get_i64(4u64, 0i64) catch { e => fail Error.Arrow { err: e } }
+                let is_delta = hdr_tbl.get_bool(8u64, false) catch { e => fail Error.Arrow { err: e } }
+                let prev_total = estimate_dicts_bytes(staged_dicts.view_of())
+                let prev_id_bytes = find_dict_bytes(staged_dicts.view_of(), dict_id)
+                let other_bytes = if prev_total >= prev_id_bytes { prev_total - prev_id_bytes } else { 0u64 }
+                let existing_copy = if is_delta { prev_id_bytes } else { 0u64 }
+                if existing_copy > rem_body_bytes {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
+                }
+                let dict_cap = std.num.min<u64>(max_slot_dict_bytes, sat_add_u64(other_bytes, rem_body_bytes))
                 let dict_opts = arrow.IpcReadOptions {
                     max_message_bytes: max_meta_bytes
-                    max_decompressed_bytes: max_slot_dict_bytes
+                    max_decompressed_bytes: dict_cap
                 }
-                arrow.apply_dictionary_batch_ipc(
-                    cur_sch,
-                    hdr_tbl,
-                    body,
-                    mut scratch,
-                    mut staged_dicts,
-                    dict_opts,
-                ) catch {
+                arrow.apply_dictionary_batch_ipc(cur_sch, hdr_tbl, body, mut scratch, mut staged_dicts, dict_opts) catch {
                     e => fail Error.Arrow { err: e }
                 }
                 if estimate_dicts_bytes(staged_dicts.view_of()) > max_slot_dict_bytes {
                     fail Error.LimitExceeded { message: "OTAP dictionary memory exceeded limit" }
                 }
+                let post_bytes = find_dict_bytes(staged_dicts.view_of(), dict_id)
+                let work = std.num.max<u64>(std.num.max<u64>(post_bytes, existing_copy), msg.body_len)
+                if work > rem_body_bytes {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
+                }
+                rem_body_bytes -= work
             }
             MSG_RECORD_BATCH => {
                 if pos < src.len && !is_exact_eos_at_end(src, pos) {
@@ -210,18 +232,10 @@ priv fn decode_otap_arrow_payload(
                     let .Some(st_sch) = move staged_schema else {
                         fail Error.SchemaViolation { message: "Arrow RecordBatch received before Schema" }
                     }
-                    let rb = arrow.decode_record_batch_ipc(
-                        st_sch,
-                        hdr_tbl,
-                        body,
-                        staged_dicts.view_of(),
-                        mut scratch,
-                        rb_opts,
-                    ) catch {
+                    let rb = arrow.decode_record_batch_ipc(st_sch, hdr_tbl, body, staged_dicts.view_of(), mut scratch, rb_opts) catch {
                         e => fail Error.Arrow { err: e }
                     }
-                    let est = estimate_record_batch_bytes(rb)
-                    let charge = if est > msg.body_len { est } else { msg.body_len }
+                    let charge = std.num.max<u64>(estimate_record_batch_bytes(rb), msg.body_len)
                     if charge > rem_body_bytes {
                         fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
                     }
@@ -232,18 +246,10 @@ priv fn decode_otap_arrow_payload(
                     let .Some(ex_sch) = existing_schema else {
                         fail Error.SchemaViolation { message: "Arrow RecordBatch received before Schema" }
                     }
-                    let rb = arrow.decode_record_batch_ipc(
-                        ex_sch,
-                        hdr_tbl,
-                        body,
-                        existing_dicts,
-                        mut scratch,
-                        rb_opts,
-                    ) catch {
+                    let rb = arrow.decode_record_batch_ipc(ex_sch, hdr_tbl, body, existing_dicts, mut scratch, rb_opts) catch {
                         e => fail Error.Arrow { err: e }
                     }
-                    let est = estimate_record_batch_bytes(rb)
-                    let charge = if est > msg.body_len { est } else { msg.body_len }
+                    let charge = std.num.max<u64>(estimate_record_batch_bytes(rb), msg.body_len)
                     if charge > rem_body_bytes {
                         fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
                     }

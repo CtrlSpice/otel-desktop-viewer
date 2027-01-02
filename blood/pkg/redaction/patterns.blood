@@ -1,0 +1,500 @@
+namespace redaction
+
+// Necessary-condition bitmask and exact literal pre-filters for the 20 built-in
+// blocked_values patterns and 3 built-in blocked_key_patterns in DEFAULT_POLICY_YAML.
+// Every pre-filter is a mathematically necessary condition for a match (falling back
+// conservatively on non-ASCII bytes so Unicode case-folding has zero false negatives).
+
+priv const MASK_COLON_OR_EQ: u32 = 1u32
+priv const MASK_SPACE: u32 = 2u32
+priv const MASK_DASH: u32 = 4u32
+priv const MASK_UNDERSCORE: u32 = 8u32
+priv const MASK_DOT: u32 = 16u32
+priv const MASK_UPPER_A: u32 = 32u32
+priv const MASK_OPEN_BRACKET: u32 = 64u32
+priv const MASK_AT: u32 = 128u32
+priv const MASK_SLASH: u32 = 256u32
+priv const MASK_NON_ASCII: u32 = 512u32
+
+priv const MASK_ANY_BUILTIN_VALUE: u32 =
+    MASK_COLON_OR_EQ | MASK_SPACE | MASK_DASH | MASK_UNDERSCORE | MASK_DOT | MASK_UPPER_A
+
+@inline
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn has_bytes(data: [u8], needle: [u8]) -> bool {
+    let nlen = needle.len
+    if nlen == 0 {
+        return true
+    }
+    if data.len < nlen {
+        return false
+    }
+    let first = needle[0]
+    let limit = data.len - nlen + 1
+    for i in 0..limit {
+        if data[i] != first {
+            continue
+        }
+        let ok = for j in 1..nlen {
+            if data[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_ascii_ci_at(data: [u8], at: u64, lower_needle: [u8]) -> bool {
+    let nlen = lower_needle.len
+    if at + nlen > data.len {
+        return false
+    }
+    for j in 0..nlen {
+        if ascii_lower(data[at + j]) != lower_needle[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_ascii_ci(data: [u8], lower_needle: [u8]) -> bool {
+    let nlen = lower_needle.len
+    if nlen == 0 {
+        return true
+    }
+    if data.len < nlen {
+        return false
+    }
+    let first = lower_needle[0]
+    let limit = data.len - nlen + 1
+    for i in 0..limit {
+        if ascii_lower(data[i]) != first {
+            continue
+        }
+        let ok = for j in 1..nlen {
+            if ascii_lower(data[i + j]) != lower_needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ends_with_ascii_ci(data: [u8], lower_suffix: [u8]) -> bool {
+    let slen = lower_suffix.len
+    if data.len < slen {
+        return false
+    }
+    let start = data.len - slen
+    for j in 0..slen {
+        if ascii_lower(data[start + j]) != lower_suffix[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_aws_prefix(data: [u8]) -> bool {
+    if data.len < 4 {
+        return false
+    }
+    let limit = data.len - 3
+    for i in 0..limit {
+        if data[i] != 'A' {
+            continue
+        }
+        let b1 = data[i + 1]
+        let b2 = data[i + 2]
+        if b1 == '3' && b2 == 'T' {
+            return true
+        }
+        let b3 = data[i + 3]
+        if b3 == 'A' {
+            if (b1 == 'K' && b2 == 'I') || (b1 == 'S' && b2 == 'I') || (b1 == 'B' && b2 == 'I') || (b1 == 'C' && b2 == 'C') {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_gh_classic_prefix(data: [u8]) -> bool {
+    if data.len < 4 {
+        return false
+    }
+    let limit = data.len - 3
+    for i in 0..limit {
+        if data[i] == 'g' && data[i + 1] == 'h' && data[i + 3] == '_' {
+            let c = data[i + 2]
+            if c == 'p' || c == 'o' || c == 'u' || c == 's' || c == 'r' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_secret_keyword_ascii_ci(data: [u8]) -> bool {
+    if data.len < 3 {
+        return false
+    }
+    let limit = data.len - 2
+    for i in 0..limit {
+        let c = ascii_lower(data[i])
+        if c == 'k' {
+            if matches_ascii_ci_at(data, i, b"key") {
+                return true
+            }
+        } else if c == 't' {
+            if matches_ascii_ci_at(data, i, b"token") {
+                return true
+            }
+        } else if c == 's' {
+            if matches_ascii_ci_at(data, i, b"secret") {
+                return true
+            }
+        } else if c == 'p' {
+            if matches_ascii_ci_at(data, i, b"passw") {
+                return true
+            }
+        } else if c == 'c' {
+            if matches_ascii_ci_at(data, i, b"cookie") {
+                return true
+            }
+        } else if c == 'a' {
+            if matches_ascii_ci_at(data, i, b"access") || matches_ascii_ci_at(data, i, b"authorization") {
+                return true
+            }
+        } else if c == 'r' {
+            if matches_ascii_ci_at(data, i, b"refresh") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_builtin_key_suffix(key_bytes: [u8]) -> bool {
+    let n = key_bytes.len
+    if n < 5 {
+        return false
+    }
+    let last = key_bytes[n - 1]
+    if last >= 0x80u8 {
+        return true
+    }
+    let lo = ascii_lower(last)
+    if lo != 'd' && lo != 'e' && lo != 'h' && lo != 'n' && lo != 's' && lo != 't' && lo != 'y' {
+        return false
+    }
+    // Check tail for any non-ASCII bytes (Unicode case-folding fallback).
+    let tail_start = if n > 16 { n - 16 } else { 0 }
+    for i in tail_start..n {
+        if key_bytes[i] >= 0x80u8 {
+            return true
+        }
+    }
+    if lo == 'y' {
+        ends_with_ascii_ci(key_bytes, b"key")
+    } else if lo == 'n' {
+        ends_with_ascii_ci(key_bytes, b"token") || ends_with_ascii_ci(key_bytes, b"authorization")
+    } else if lo == 't' {
+        ends_with_ascii_ci(key_bytes, b"secret")
+    } else if lo == 'd' {
+        ends_with_ascii_ci(key_bytes, b"password") || ends_with_ascii_ci(key_bytes, b"passwd")
+    } else if lo == 'e' {
+        ends_with_ascii_ci(key_bytes, b"cookie")
+    } else if lo == 's' {
+        n == 6 && ends_with_ascii_ci(key_bytes, b"access")
+    } else {
+        n == 7 && ends_with_ascii_ci(key_bytes, b"refresh")
+    }
+}
+
+priv fn scan_value_mask(data: [u8]) -> u32 {
+    let mask: u32 = 0u32
+    for i in 0..data.len {
+        let c: u8 = data[i]
+        if c == ':' || c == '=' {
+            mask = mask | MASK_COLON_OR_EQ
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0bu8 || c == 0x0cu8 {
+            mask = mask | MASK_SPACE
+        } else if c >= 0x80u8 {
+            mask = mask | MASK_SPACE | MASK_NON_ASCII
+        } else if c == '-' {
+            mask = mask | MASK_DASH
+        } else if c == '_' {
+            mask = mask | MASK_UNDERSCORE
+        } else if c == '.' {
+            mask = mask | MASK_DOT
+        } else if c == 'A' {
+            mask = mask | MASK_UPPER_A
+        } else if c == '[' || c == '{' {
+            mask = mask | MASK_OPEN_BRACKET
+        } else if c == '@' {
+            mask = mask | MASK_AT
+        } else if c == '/' {
+            mask = mask | MASK_SLASH
+        }
+    }
+    mask
+}
+
+priv fn builtin_value_may_match(idx: u64, data: [u8], mask: u32) -> bool {
+    let data_len = data.len
+    let non_ascii = (mask & MASK_NON_ASCII) != 0u32
+    match idx {
+        // 0: PEM/PGP private key block
+        0 => (mask & MASK_DASH) != 0u32 && data_len >= 34 && has_bytes(data, b"-----BEGIN ")
+        // 1: Bearer token
+        1 => (mask & MASK_SPACE) != 0u32 && data_len >= 8 && (non_ascii || has_ascii_ci(data, b"bearer"))
+        // 2: Basic auth
+        2 => (mask & MASK_SPACE) != 0u32 && data_len >= 14 && has_bytes(data, b"Basic")
+        // 3: Authorization header
+        3 => (mask & (MASK_COLON_OR_EQ | MASK_SPACE)) == (MASK_COLON_OR_EQ | MASK_SPACE) && data_len >= 17 && (non_ascii || has_ascii_ci(data, b"authorization"))
+        // 4: Credentialed URL
+        4 => (mask & (MASK_COLON_OR_EQ | MASK_SLASH | MASK_AT)) == (MASK_COLON_OR_EQ | MASK_SLASH | MASK_AT) && data_len >= 8 && has_bytes(data, b"://")
+        // 5: JWT
+        5 => (mask & MASK_DOT) != 0u32 && data_len >= 26 && has_bytes(data, b".ey")
+        // 6: OpenAI API key
+        6 => (mask & MASK_DASH) != 0u32 && data_len >= 28 && has_bytes(data, b"sk-")
+        // 7: Anthropic API key
+        7 => (mask & MASK_DASH) != 0u32 && data_len >= 32 && has_bytes(data, b"sk-ant-")
+        // 8: GCP / Gemini API key
+        8 => (mask & MASK_UPPER_A) != 0u32 && data_len >= 39 && has_bytes(data, b"AIza")
+        // 9: AWS access key ID
+        9 => (mask & MASK_UPPER_A) != 0u32 && data_len >= 20 && has_aws_prefix(data)
+        // 10: Hugging Face token
+        10 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 37 && (has_bytes(data, b"hf_") || has_bytes(data, b"api_org_"))
+        // 11: OpenRouter API key
+        11 => (mask & MASK_DASH) != 0u32 && data_len >= 41 && has_bytes(data, b"sk-or-v")
+        // 12: Groq API key
+        12 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 52 && has_bytes(data, b"gsk_")
+        // 13: GitHub classic token
+        13 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 40 && has_gh_classic_prefix(data)
+        // 14: GitHub fine-grained token
+        14 => (mask & MASK_UNDERSCORE) != 0u32 && data_len >= 93 && has_bytes(data, b"github_pat_")
+        // 15: Slack bot token
+        15 => (mask & MASK_DASH) != 0u32 && data_len >= 26 && has_bytes(data, b"xoxb-")
+        // 16: Slack user/enterprise token
+        16 => (mask & MASK_DASH) != 0u32 && data_len >= 65 && (has_bytes(data, b"xoxp-") || has_bytes(data, b"xoxe-"))
+        // 17: Slack app token
+        17 => (mask & MASK_DASH) != 0u32 && data_len >= 12 && (non_ascii || has_ascii_ci(data, b"xapp-"))
+        // 18: Container secret assignment
+        18 => (mask & (MASK_COLON_OR_EQ | MASK_OPEN_BRACKET)) == (MASK_COLON_OR_EQ | MASK_OPEN_BRACKET) && data_len >= 7 && (non_ascii || has_secret_keyword_ascii_ci(data))
+        // 19: Scalar secret assignment
+        19 => (mask & MASK_COLON_OR_EQ) != 0u32 && data_len >= 7 && (non_ascii || has_secret_keyword_ascii_ci(data))
+        _ => true
+    }
+}
+
+pub fn Policy.is_blocked_key(p: Policy, key: str) -> bool {
+    let key_bytes: [u8] = key
+    let start: u64 = 0
+    if p.builtin_key_count == 3 && p.key_patterns.len() >= 3 {
+        if has_builtin_key_suffix(key_bytes) {
+            for i in 0..3 {
+                let m: view regex.Matcher = p.key_patterns.items.get(i)
+                if m.is_match_bytes_at(key_bytes, 0) {
+                    return true
+                }
+            }
+        }
+        start = 3
+    }
+    for i in start..p.key_patterns.len() {
+        let m: view regex.Matcher = p.key_patterns.items.get(i)
+        if m.is_match_bytes_at(key_bytes, 0) {
+            return true
+        }
+    }
+    false
+}
+
+// --- Pure byte/string comparison and interval-merging engine ---
+
+priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..min_len {
+        if ab[i] < bb[i] {
+            return std.Ordering.Less
+        }
+        if ab[i] > bb[i] {
+            return std.Ordering.Greater
+        }
+    }
+    if ab.len < bb.len {
+        std.Ordering.Less
+    } else if ab.len > bb.len {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn cmp_span(a: regex.Span, b: regex.Span) -> std.Ordering {
+    if a.lo < b.lo {
+        std.Ordering.Less
+    } else if a.lo > b.lo {
+        std.Ordering.Greater
+    } else if a.hi > b.hi {
+        std.Ordering.Less
+    } else if a.hi < b.hi {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv struct RedactScratch {
+    re_scratch: regex.Scratch
+    spans: buf<regex.Span>
+}
+
+priv fn new_redact_scratch() -> RedactScratch {
+    RedactScratch {
+        re_scratch: regex.Scratch.new(),
+        spans: std.buf.new<regex.Span>(),
+    }
+}
+
+priv fn collect_and_merge_spans(
+    p: Policy,
+    data: [u8],
+    mut sc: RedactScratch,
+) -> u64 {
+    std.buf.clear<regex.Span>(mut sc.spans)
+    if data.len == 0 || p.value_patterns.is_empty() {
+        return 0
+    }
+    let start: u64 = 0
+    if p.builtin_value_count == 20 && p.value_patterns.len() >= 20 {
+        if data.len >= 7 {
+            let mask: u32 = scan_value_mask(data)
+            if (mask & MASK_ANY_BUILTIN_VALUE) != 0u32 {
+                for i in 0..20 {
+                    if builtin_value_may_match(i, data, mask) {
+                        let m: view regex.Matcher = p.value_patterns.items.get(i)
+                        m.find_all_bytes_into_scratch(data, mut sc.re_scratch, mut sc.spans)
+                    }
+                }
+            }
+        }
+        start = 20
+    }
+    for i in start..p.value_patterns.len() {
+        let m: view regex.Matcher = p.value_patterns.items.get(i)
+        m.find_all_bytes_into_scratch(data, mut sc.re_scratch, mut sc.spans)
+    }
+    let n: u64 = std.buf.len<regex.Span>(sc.spans)
+    if n <= 1 {
+        return n
+    }
+    let slice: [regex.Span] = std.buf.slice_mut<regex.Span>(mut sc.spans, 0, n)
+    slice.sort_by(cmp_span)
+    let write_idx: u64 = 0
+    let cur: regex.Span = std.buf.get<regex.Span>(sc.spans, 0)
+    for i in 1..n {
+        let next: regex.Span = std.buf.get<regex.Span>(sc.spans, i)
+        if next.lo < cur.hi || (next.lo == cur.hi && next.lo == next.hi) {
+            if next.hi > cur.hi {
+                cur = regex.Span { lo: cur.lo, hi: next.hi }
+            }
+        } else {
+            std.buf.set<regex.Span>(mut sc.spans, write_idx, cur)
+            write_idx += 1
+            cur = next
+        }
+    }
+    std.buf.set<regex.Span>(mut sc.spans, write_idx, cur)
+    write_idx + 1
+}
+
+priv fn write_masked_into(data: [u8], spans: buf<regex.Span>, merged_len: u64, mut dst: [u8]) {
+    let mask_bytes: [u8] = MASK
+    let pos: u64 = 0
+    let w: u64 = 0
+    for i in 0..merged_len {
+        let iv: regex.Span = std.buf.get<regex.Span>(spans, i)
+        if iv.lo > pos {
+            let chunk_len = iv.lo - pos
+            let _ = std.slice.copy_bytes(mut dst[w..w + chunk_len], data[pos..iv.lo])
+            w += chunk_len
+        }
+        let _ = std.slice.copy_bytes(mut dst[w..w + mask_bytes.len], mask_bytes)
+        w += mask_bytes.len
+        pos = iv.hi
+    }
+    if pos < data.len {
+        let tail_len = data.len - pos
+        let _ = std.slice.copy_bytes(mut dst[w..w + tail_len], data[pos..data.len])
+    }
+}
+
+priv fn masked_output_len(data_len: u64, spans: buf<regex.Span>, merged_len: u64) -> u64 {
+    let matched: u64 = 0
+    for i in 0..merged_len {
+        let iv: regex.Span = std.buf.get<regex.Span>(spans, i)
+        matched += iv.hi - iv.lo
+    }
+    data_len - matched + merged_len * MASK.len()
+}
+
+priv fn apply_mask_to_bytes(data: [u8], spans: buf<regex.Span>, merged_len: u64) -> Vec<u8> {
+    let out_len = masked_output_len(data.len, spans, merged_len)
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let slice: [u8] = out.items.slice_mut(0, out_len)
+    write_masked_into(data, spans, merged_len, mut slice)
+    out
+}
+
+priv fn redact_str_raw(p: Policy, s: str, mut sc: RedactScratch) -> Option<str> {
+    let bytes: [u8] = s
+    let merged: u64 = collect_and_merge_spans(p, bytes, mut sc)
+    if merged == 0 {
+        return .None
+    }
+    if merged == 1 {
+        let iv: regex.Span = std.buf.get<regex.Span>(sc.spans, 0)
+        if iv.lo == 0 && iv.hi == bytes.len {
+            return .Some(MASK)
+        }
+    }
+    let out_len = masked_output_len(bytes.len, sc.spans, merged)
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(out_len, 0u8)
+        write_masked_into(bytes, sc.spans, merged, mut buf)
+        try {
+            .Some(std.text.from_utf8_slice(buf)?)
+        } catch {
+            std.Malformed { .. } => .Some(MASK)
+        }
+    }
+}
+
+priv fn redact_bytes_raw(p: Policy, b: [u8], mut sc: RedactScratch) -> Option<Vec<u8>> {
+    let merged: u64 = collect_and_merge_spans(p, b, mut sc)
+    if merged == 0 {
+        return .None
+    }
+    .Some(apply_mask_to_bytes(b, sc.spans, merged))
+}

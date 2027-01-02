@@ -1,0 +1,481 @@
+namespace redaction
+
+// --- Write-only constructors and builders ---
+
+pub fn UnredactedText.from_str(s: str) -> UnredactedText {
+    UnredactedText { raw: s.clone() }
+}
+
+pub fn UnredactedText.from_owned(move s: str) -> UnredactedText {
+    UnredactedText { raw: move s }
+}
+
+pub fn RawValue.empty() -> RawValue {
+    RawValue { repr: RawValueRepr.Empty }
+}
+
+pub fn RawValue.bool_val(b: bool) -> RawValue {
+    RawValue { repr: RawValueRepr.Bool(b) }
+}
+
+pub fn RawValue.int_val(i: i64) -> RawValue {
+    RawValue { repr: RawValueRepr.Int(i) }
+}
+
+pub fn RawValue.double_val(f: f64) -> RawValue {
+    RawValue { repr: RawValueRepr.Double(f) }
+}
+
+pub fn RawValue.str_val(s: str) -> RawValue {
+    RawValue { repr: RawValueRepr.Str(s.clone()) }
+}
+
+pub fn RawValue.str_owned(move s: str) -> RawValue {
+    RawValue { repr: RawValueRepr.Str(move s) }
+}
+
+pub fn RawValue.bytes_val(move b: Vec<u8>) -> RawValue {
+    RawValue { repr: RawValueRepr.Bytes(move b) }
+}
+
+pub fn RawValue.array(move items: Vec<RawValue>) -> RawValue {
+    RawValue { repr: RawValueRepr.Array(move items) }
+}
+
+pub fn RawValue.map(move m: RawMap) -> RawValue {
+    RawValue { repr: RawValueRepr.Map(move m.entries) }
+}
+
+pub fn RawValue.into_unredacted(move v: RawValue) -> UnredactedValue {
+    UnredactedValue { raw: move v }
+}
+
+pub fn RawMap.empty() -> RawMap {
+    RawMap { entries: [] }
+}
+
+pub fn RawMapBuilder.new() -> RawMapBuilder {
+    RawMapBuilder { entries: [] }
+}
+
+pub fn RawMapBuilder.with_capacity(cap: u64) -> RawMapBuilder {
+    RawMapBuilder { entries: Vec.with_capacity<RawEntry>(cap) }
+}
+
+pub fn RawMapBuilder.put(mut b: RawMapBuilder, key: str, move value: RawValue) {
+    b.entries.push(RawEntry { key: key.clone(), value: move value })
+}
+
+pub fn RawMapBuilder.put_empty(mut b: RawMapBuilder, key: str) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.empty() })
+}
+
+pub fn RawMapBuilder.put_bool(mut b: RawMapBuilder, key: str, v: bool) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.bool_val(v) })
+}
+
+pub fn RawMapBuilder.put_int(mut b: RawMapBuilder, key: str, v: i64) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.int_val(v) })
+}
+
+pub fn RawMapBuilder.put_double(mut b: RawMapBuilder, key: str, v: f64) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.double_val(v) })
+}
+
+pub fn RawMapBuilder.put_str(mut b: RawMapBuilder, key: str, v: str) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.str_val(v) })
+}
+
+pub fn RawMapBuilder.put_bytes(mut b: RawMapBuilder, key: str, move v: Vec<u8>) {
+    b.entries.push(RawEntry { key: key.clone(), value: RawValue.bytes_val(move v) })
+}
+
+pub fn RawMapBuilder.into_raw(move b: RawMapBuilder) -> RawMap {
+    RawMap { entries: move b.entries }
+}
+
+pub fn RawMapBuilder.build(move b: RawMapBuilder) -> UnredactedMap {
+    UnredactedMap { raw: move b.entries }
+}
+
+pub fn RawResource.empty() -> RawResource {
+    RawResource { attributes: [], dropped_attributes_count: 0 }
+}
+
+pub fn RawResource.new(move attributes: RawMap, dropped_attributes_count: u32 = 0) -> RawResource {
+    RawResource { attributes: move attributes.entries, dropped_attributes_count }
+}
+
+pub fn RawScope.empty() -> RawScope {
+    RawScope { name: "", version: "", attributes: [], dropped_attributes_count: 0 }
+}
+
+pub fn RawScope.new(name: str, version: str, move attributes: RawMap, dropped_attributes_count: u32 = 0) -> RawScope {
+    RawScope {
+        name: name.clone(),
+        version: version.clone(),
+        attributes: move attributes.entries,
+        dropped_attributes_count,
+    }
+}
+
+pub struct RawEventBuilder {
+    priv name: str
+    priv time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub fn RawEventBuilder.new(name: str, time_unix_nano: ids.TimestampNs) -> RawEventBuilder {
+    RawEventBuilder { name: name.clone(), time_unix_nano, attributes: [], dropped_attributes_count: 0 }
+}
+
+pub fn RawEventBuilder.with_attributes(mut b: RawEventBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawEventBuilder.set_dropped_attributes_count(mut b: RawEventBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawEventBuilder.build(move b: RawEventBuilder) -> RawEvent {
+    RawEvent {
+        name: move b.name,
+        time_unix_nano: b.time_unix_nano,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+    }
+}
+
+pub struct RawLinkBuilder {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+}
+
+pub fn RawLinkBuilder.new(trace_id: Option<ids.TraceId>, span_id: Option<ids.SpanId>) -> RawLinkBuilder {
+    RawLinkBuilder {
+        trace_id,
+        span_id,
+        trace_state: "",
+        attributes: [],
+        dropped_attributes_count: 0,
+        flags: 0,
+    }
+}
+
+pub fn RawLinkBuilder.set_trace_state(mut b: RawLinkBuilder, trace_state: str) {
+    b.trace_state = trace_state.clone()
+}
+
+pub fn RawLinkBuilder.with_attributes(mut b: RawLinkBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawLinkBuilder.set_dropped_attributes_count(mut b: RawLinkBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawLinkBuilder.set_flags(mut b: RawLinkBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawLinkBuilder.build(move b: RawLinkBuilder) -> RawLink {
+    RawLink {
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+        trace_state: move b.trace_state,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+        flags: b.flags,
+    }
+}
+
+pub struct RawSpanBuilder {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv parent_span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv name: str
+    priv kind: i32
+    priv start_time_unix_nano: ids.TimestampNs
+    priv end_time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv events: Vec<RawEvent>
+    priv dropped_events_count: u32
+    priv links: Vec<RawLink>
+    priv dropped_links_count: u32
+    priv status_code: i32
+    priv status_message: str
+    priv flags: u32
+}
+
+pub fn RawSpanBuilder.new(name: str) -> RawSpanBuilder {
+    RawSpanBuilder {
+        trace_id: .None,
+        span_id: .None,
+        parent_span_id: .None,
+        trace_state: "",
+        name: name.clone(),
+        kind: 0,
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        end_time_unix_nano: ids.TimestampNs.zero(),
+        attributes: [],
+        dropped_attributes_count: 0,
+        events: [],
+        dropped_events_count: 0,
+        links: [],
+        dropped_links_count: 0,
+        status_code: 0,
+        status_message: "",
+        flags: 0,
+    }
+}
+
+pub fn RawSpanBuilder.set_trace_id(mut b: RawSpanBuilder, trace_id: Option<ids.TraceId>) {
+    b.trace_id = trace_id
+}
+
+pub fn RawSpanBuilder.set_span_id(mut b: RawSpanBuilder, span_id: Option<ids.SpanId>) {
+    b.span_id = span_id
+}
+
+pub fn RawSpanBuilder.set_parent_span_id(mut b: RawSpanBuilder, parent_span_id: Option<ids.SpanId>) {
+    b.parent_span_id = parent_span_id
+}
+
+pub fn RawSpanBuilder.set_trace_state(mut b: RawSpanBuilder, trace_state: str) {
+    b.trace_state = trace_state.clone()
+}
+
+pub fn RawSpanBuilder.set_kind(mut b: RawSpanBuilder, kind: i32) {
+    b.kind = kind
+}
+
+pub fn RawSpanBuilder.set_times(mut b: RawSpanBuilder, start: ids.TimestampNs, end: ids.TimestampNs) {
+    b.start_time_unix_nano = start
+    b.end_time_unix_nano = end
+}
+
+pub fn RawSpanBuilder.with_attributes(mut b: RawSpanBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawSpanBuilder.set_dropped_attributes_count(mut b: RawSpanBuilder, count: u32) {
+    b.dropped_attributes_count = count
+}
+
+pub fn RawSpanBuilder.push_event(mut b: RawSpanBuilder, move event: RawEvent) {
+    b.events.push(move event)
+}
+
+pub fn RawSpanBuilder.set_dropped_events_count(mut b: RawSpanBuilder, count: u32) {
+    b.dropped_events_count = count
+}
+
+pub fn RawSpanBuilder.push_link(mut b: RawSpanBuilder, move link: RawLink) {
+    b.links.push(move link)
+}
+
+pub fn RawSpanBuilder.set_dropped_links_count(mut b: RawSpanBuilder, count: u32) {
+    b.dropped_links_count = count
+}
+
+pub fn RawSpanBuilder.set_status(mut b: RawSpanBuilder, code: i32, message: str) {
+    b.status_code = code
+    b.status_message = message.clone()
+}
+
+pub fn RawSpanBuilder.set_flags(mut b: RawSpanBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawSpanBuilder.build(move b: RawSpanBuilder) -> RawSpan {
+    RawSpan {
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+        parent_span_id: b.parent_span_id,
+        trace_state: move b.trace_state,
+        name: move b.name,
+        kind: b.kind,
+        start_time_unix_nano: b.start_time_unix_nano,
+        end_time_unix_nano: b.end_time_unix_nano,
+        attributes: move b.attributes,
+        dropped_attributes_count: b.dropped_attributes_count,
+        events: move b.events,
+        dropped_events_count: b.dropped_events_count,
+        links: move b.links,
+        dropped_links_count: b.dropped_links_count,
+        status_code: b.status_code,
+        status_message: move b.status_message,
+        flags: b.flags,
+    }
+}
+
+pub struct RawScopeSpansBuilder {
+    priv scope: RawScope
+    priv spans: Vec<RawSpan>
+    priv schema_url: str
+}
+
+pub fn RawScopeSpansBuilder.new(move scope: RawScope, schema_url: str = "") -> RawScopeSpansBuilder {
+    RawScopeSpansBuilder { scope: move scope, spans: [], schema_url: schema_url.clone() }
+}
+
+pub fn RawScopeSpansBuilder.push_span(mut b: RawScopeSpansBuilder, move span: RawSpan) {
+    b.spans.push(move span)
+}
+
+pub fn RawScopeSpansBuilder.build(move b: RawScopeSpansBuilder) -> RawScopeSpans {
+    RawScopeSpans { scope: move b.scope, spans: move b.spans, schema_url: move b.schema_url }
+}
+
+pub struct RawResourceSpansBuilder {
+    priv resource: RawResource
+    priv scope_spans: Vec<RawScopeSpans>
+    priv schema_url: str
+}
+
+pub fn RawResourceSpansBuilder.new(move resource: RawResource, schema_url: str = "") -> RawResourceSpansBuilder {
+    RawResourceSpansBuilder {
+        resource: move resource,
+        scope_spans: [],
+        schema_url: schema_url.clone(),
+    }
+}
+
+pub fn RawResourceSpansBuilder.push_scope_spans(mut b: RawResourceSpansBuilder, move ss: RawScopeSpans) {
+    b.scope_spans.push(move ss)
+}
+
+pub fn RawResourceSpansBuilder.build(move b: RawResourceSpansBuilder) -> RawResourceSpans {
+    RawResourceSpans {
+        resource: move b.resource,
+        scope_spans: move b.scope_spans,
+        schema_url: move b.schema_url,
+    }
+}
+
+priv fn charge_raw_entries_budget(
+    mut tracker: BudgetTracker,
+    entries: Vec<RawEntry>,
+    depth: u64,
+) fails { BudgetError } {
+    tracker.check_depth(depth)?
+    for i in 0..entries.len() {
+        tracker.charge_node()?
+        let e: view RawEntry = entries.items.get(i)
+        charge_raw_value_budget(mut tracker, e.value, depth)?
+    }
+}
+
+priv fn charge_raw_value_budget(
+    mut tracker: BudgetTracker,
+    val: RawValue,
+    depth: u64,
+) fails { BudgetError } {
+    tracker.check_depth(depth)?
+    tracker.charge_node()?
+    match val.repr {
+        RawValueRepr.Array(items) => {
+            let next_depth = depth + 1u64
+            tracker.check_depth(next_depth)?
+            for i in 0..items.len() {
+                let item: view RawValue = items.items.get(i)
+                charge_raw_value_budget(mut tracker, item, next_depth)?
+            }
+        }
+        RawValueRepr.Map(entries) => {
+            let next_depth = depth + 1u64
+            charge_raw_entries_budget(mut tracker, entries, next_depth)?
+        }
+        RawValueRepr.Empty
+        | RawValueRepr.Bool(_)
+        | RawValueRepr.Int(_)
+        | RawValueRepr.Double(_)
+        | RawValueRepr.Str(_)
+        | RawValueRepr.Bytes(_) => {}
+    }
+}
+
+priv fn charge_raw_exemplars_budget(
+    mut tracker: BudgetTracker,
+    exemplars: Vec<RawExemplar>,
+) fails { BudgetError } {
+    for i in 0..exemplars.len() {
+        tracker.charge_item()?
+        tracker.charge_node()?
+        let ex: view RawExemplar = exemplars.items.get(i)
+        charge_raw_entries_budget(mut tracker, ex.filtered_attributes, 1u64)?
+    }
+}
+
+pub struct TraceBatchBuilder {
+    priv resource_spans: Vec<RawResourceSpans>
+    priv tracker: BudgetTracker
+}
+
+pub fn TraceBatchBuilder.new() -> TraceBatchBuilder {
+    TraceBatchBuilder { resource_spans: [], tracker: BudgetTracker.new(IngestBudget.default()) }
+}
+
+pub fn TraceBatchBuilder.with_budget(budget: IngestBudget) -> TraceBatchBuilder {
+    TraceBatchBuilder { resource_spans: [], tracker: BudgetTracker.new(budget) }
+}
+
+pub fn TraceBatchBuilder.push_resource_spans(mut b: TraceBatchBuilder, move rs: RawResourceSpans) {
+    b.resource_spans.push(move rs)
+}
+
+pub fn TraceBatchBuilder.try_push_resource_spans(
+    mut b: TraceBatchBuilder,
+    move rs: RawResourceSpans,
+) fails { BudgetError } {
+    b.tracker.charge_node()?
+    charge_raw_entries_budget(mut b.tracker, rs.resource.attributes, 1u64)?
+    for si in 0..rs.scope_spans.len() {
+        b.tracker.charge_node()?
+        let ss: view RawScopeSpans = rs.scope_spans.items.get(si)
+        charge_raw_entries_budget(mut b.tracker, ss.scope.attributes, 1u64)?
+        for pi in 0..ss.spans.len() {
+            b.tracker.charge_item()?
+            b.tracker.charge_node()?
+            let sp: view RawSpan = ss.spans.items.get(pi)
+            charge_raw_entries_budget(mut b.tracker, sp.attributes, 1u64)?
+            for ei in 0..sp.events.len() {
+                b.tracker.charge_item()?
+                b.tracker.charge_node()?
+                let ev: view RawEvent = sp.events.items.get(ei)
+                charge_raw_entries_budget(mut b.tracker, ev.attributes, 1u64)?
+            }
+            for li in 0..sp.links.len() {
+                b.tracker.charge_item()?
+                b.tracker.charge_node()?
+                let lk: view RawLink = sp.links.items.get(li)
+                charge_raw_entries_budget(mut b.tracker, lk.attributes, 1u64)?
+            }
+        }
+    }
+    b.resource_spans.push(move rs)
+}
+
+pub fn TraceBatchBuilder.build(move b: TraceBatchBuilder) -> UnredactedTraces {
+    UnredactedTraces { resource_spans: move b.resource_spans }
+}
+
+/// Returns the number of spans in this batch without exposing any unredacted content.
+pub fn UnredactedTraces.item_count(batch: UnredactedTraces) -> u64 {
+    let total: u64 = 0u64
+    for ri in 0u64..batch.resource_spans.len() {
+        let ss_len = batch.resource_spans[ri].scope_spans.len()
+        for si in 0u64..ss_len {
+            total += batch.resource_spans[ri].scope_spans[si].spans.len()
+        }
+    }
+    total
+}
+

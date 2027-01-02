@@ -113,11 +113,7 @@ priv fn gen_of_token(raw: u64) -> u32 { ((raw >> 32) & 0x7fff_ffff).to_u32() }
 priv fn next_gen(cur: u32) -> u32 { if cur >= 0x7fff_fffe || cur == 0 { 1 } else { cur + 1 } }
 
 priv fn signal_name(kind: ingest.SignalKind) -> str {
-    match kind {
-        .Traces => "traces"
-        .Logs => "logs"
-        .Metrics => "metrics"
-    }
+    kind.as_str().to_owned()
 }
 
 priv fn build_h2_config(config: ServerConfig) -> http.H2Config {

@@ -18,6 +18,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "ids" }
+        Dep { name: "decompress" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
     ]
@@ -35,6 +36,7 @@ Package {
     name: "probe"
     deps: [
         Dep { name: "ids" }
+        Dep { name: "decompress" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
         Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

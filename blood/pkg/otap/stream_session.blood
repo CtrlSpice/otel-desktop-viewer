@@ -8,6 +8,7 @@ namespace otap
 pub const DEFAULT_MAX_SCHEMAS: u64 = 32u64
 pub const DEFAULT_MAX_DICTIONARY_BYTES: u64 = 16_777_216u64
 pub const DEFAULT_MAX_PAYLOADS_PER_BATCH: u64 = 32u64
+pub const MAX_PAYLOADS_PER_BATCH: u64 = 1_024u64
 pub const DEFAULT_MAX_BATCH_BYTES: u64 = 67_108_864u64
 
 /// Configuration validation failure for `SessionConfig`.
@@ -50,10 +51,11 @@ pub fn SessionConfig.new(
         || max_batch_bytes == 0u64 {
         fail SessionConfigError.ZeroLimit
     }
+    let capped_payloads = std.num.min<u64>(max_payloads_per_batch, MAX_PAYLOADS_PER_BATCH)
     SessionConfig {
         max_schemas
         max_dictionary_bytes
-        max_payloads_per_batch
+        max_payloads_per_batch: capped_payloads
         max_batch_bytes
         budget
     }
@@ -135,6 +137,7 @@ priv fn payload_allowed_for_signal(sig: ingest.SignalKind, ptype: ArrowPayloadTy
             | .UnivariateMetrics | .NumberDataPoints | .SummaryDataPoints
             | .HistogramDataPoints | .ExpHistogramDataPoints
             | .NumberDpExemplars | .HistogramDpExemplars | .ExpHistogramDpExemplars
+        .Profiles | .Evals => false
     }
 }
 
@@ -522,6 +525,10 @@ pub fn Session.process_batch(mut s: Session, wire: [u8]) -> BatchOutcome {
             }
             .Err(.EmptyOk { status }) => BatchOutcome.EmptyOk { status }
             .Err(.Rejected { status, is_budget_error }) => BatchOutcome.Rejected { status, is_budget_error }
+        }
+        .Profiles | .Evals => BatchOutcome.Rejected {
+            status: BatchStatus.err(0i64, StatusCode.InvalidArgument, "OTAP signal not supported")
+            is_budget_error: false
         }
     }
 }

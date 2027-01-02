@@ -211,16 +211,23 @@ pub fn encode_grpc_frame(payload: [u8]) -> Vec<u8> fails { GrpcError } {
     }
 }
 
-/// Decompresses a gzip-compressed gRPC message payload with a strict anti-zip-bomb ceiling.
-pub fn decompress_gzip_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { GrpcError } {
-    std.compress.gzip.decompress(input, max_decompressed_bytes) catch {
-        std.compress.gzip.Error.OutputTooLarge => fail GrpcError.resource_exhausted(
+priv fn decompress_error_to_grpc(err: decompress.Error) -> GrpcError {
+    match err {
+        decompress.Error.OutputTooLarge { .. } | decompress.Error.WindowTooLarge => GrpcError.resource_exhausted(
             "decompressed gRPC message exceeds configured limit",
         )
-        std.compress.gzip.Error.BadMagic => fail GrpcError.invalid_argument("invalid gzip header")
-        std.compress.gzip.Error.Truncated => fail GrpcError.invalid_argument("truncated gzip stream")
-        std.compress.gzip.Error.ChecksumMismatch => fail GrpcError.invalid_argument("gzip checksum mismatch")
-        std.compress.gzip.Error.Corrupt => fail GrpcError.invalid_argument("corrupt gzip stream")
+        decompress.Error.UnsupportedEncoding => GrpcError.unimplemented("unsupported grpc-encoding")
+        decompress.Error.BadHeader => GrpcError.invalid_argument("invalid compressed header")
+        decompress.Error.Truncated => GrpcError.invalid_argument("truncated compressed stream")
+        decompress.Error.ChecksumMismatch => GrpcError.invalid_argument("compressed checksum mismatch")
+        decompress.Error.Corrupt => GrpcError.invalid_argument("corrupt compressed stream")
+    }
+}
+
+/// Decompresses a gzip-compressed gRPC message payload with a strict anti-zip-bomb ceiling.
+pub fn decompress_gzip_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { GrpcError } {
+    decompress.decompress_gzip_bounded(input, max_decompressed_bytes) catch {
+        e => fail decompress_error_to_grpc(e)
     }
 }
 
@@ -229,45 +236,19 @@ pub fn decompress_deflate_bounded(input: [u8], max_decompressed_bytes: u64) -> V
     if input.len == 0 {
         fail GrpcError.invalid_argument("empty deflate stream")
     }
-    let hint: u64 = if max_decompressed_bytes == 0u64 {
-        0u64
-    } else {
-        std.num.min<u64>(max_decompressed_bytes, 65_536u64)
-    }
-    let opts = std.compress.deflate.Options { max_out: max_decompressed_bytes, size_hint: hint }
-    std.compress.deflate.inflate_zlib(input, opts) catch {
-        std.compress.deflate.Error.OutputTooLarge => fail GrpcError.resource_exhausted(
-            "decompressed deflate gRPC message exceeds configured limit",
-        )
-        std.compress.deflate.Error.Malformed
-        | std.compress.deflate.Error.Truncated
-        | std.compress.deflate.Error.ChecksumMismatch
-        | std.compress.deflate.Error.BlockLimit
-        | std.compress.deflate.Error.UnsupportedDictionary => fail GrpcError.invalid_argument(
-            "corrupt or truncated deflate stream",
-        )
+    decompress.decompress_deflate_bounded(input, max_decompressed_bytes) catch {
+        e => fail decompress_error_to_grpc(e)
     }
 }
 
 /// Decompresses a zstd-compressed gRPC message payload with a strict anti-zip-bomb ceiling,
-/// matching `std.compress.zstd.Error` variants directly.
+/// matching `decompress.Error` variants directly.
 pub fn decompress_zstd_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { GrpcError } {
     if input.len == 0 {
         fail GrpcError.invalid_argument("empty zstd stream")
     }
-    std.compress.zstd.decompress(input, max_decompressed_bytes) catch {
-        std.compress.zstd.Error.OutputTooLarge
-        | std.compress.zstd.Error.WindowTooLarge => fail GrpcError.resource_exhausted(
-            "decompressed zstd gRPC message exceeds configured limit",
-        )
-        std.compress.zstd.Error.BadMagic
-        | std.compress.zstd.Error.Corrupt
-        | std.compress.zstd.Error.UnsupportedDict
-        | std.compress.zstd.Error.DictMismatch
-        | std.compress.zstd.Error.ChecksumMismatch
-        | std.compress.zstd.Error.Truncated => fail GrpcError.invalid_argument(
-            "corrupt or truncated zstd stream",
-        )
+    decompress.decompress_zstd_bounded(input, max_decompressed_bytes) catch {
+        e => fail decompress_error_to_grpc(e)
     }
 }
 

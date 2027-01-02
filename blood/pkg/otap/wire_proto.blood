@@ -316,7 +316,7 @@ priv fn decode_batch_arrow_records_spans(
     let opts = proto.Options {
         max_message_bytes: max_bytes
         max_depth: 8u64
-        max_fields: max_payloads * 8u64 + 64u64
+        max_fields: sat_add_u64(sat_mul_u64(max_payloads, 8u64), 64u64)
         max_unknown_bytes: max_bytes
         discard_unknown: true
     }
@@ -404,7 +404,7 @@ pub fn decode_batch_arrow_records(
     let opts = proto.Options {
         max_message_bytes: max_bytes
         max_depth: 8u64
-        max_fields: max_payloads * 8u64 + 64u64
+        max_fields: sat_add_u64(sat_mul_u64(max_payloads, 8u64), 64u64)
         max_unknown_bytes: max_bytes
         discard_unknown: true
     }

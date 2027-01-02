@@ -38,6 +38,9 @@ priv fn put_slot(mut r: Reactor, slot: u64, move c: ConnEntry) needs { std.sys.N
     let prev = std.mem.replace<Option<ConnEntry>>(mut r.slots[slot], .Some(move c))
     if move prev is .Some(old) {
         release_conn_entry(mut r.poll, mut r.global_rx_bytes, r.otap_dict_bytes, move old)
+        if r.open_conns > 0 {
+            r.open_conns -= 1
+        }
     }
 }
 

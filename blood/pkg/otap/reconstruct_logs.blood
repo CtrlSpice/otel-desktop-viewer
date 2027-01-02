@@ -242,7 +242,7 @@ priv fn is_flat_logs_schema(schema: arrow.Schema) -> bool {
             }
             "severity_number" => if !(f.data_type is .Int32) { return false }
             "dropped_attributes_count" | "flags" => {
-                if !(f.data_type is .UInt32 | .Int32) { return false }
+                if !(f.data_type is .UInt32) { return false }
             }
             "severity_text" | "event_name" | "schema_url" => {
                 if !(f.data_type is .Utf8 | .LargeUtf8) { return false }
