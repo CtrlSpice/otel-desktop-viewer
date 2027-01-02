@@ -1,0 +1,94 @@
+namespace duckdb_sys
+
+test "appender_create_query constructs nested struct lists with variant blobs and bool/u32/str/blob lists" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table span_like (id uuid, events struct(id uuid, name varchar, ts ubigint, attrs variant, ord uinteger)[], flags boolean[])")?
+
+        let app = conn.appender_create_query(
+            "insert into span_like select id::uuid, list_transform(list_zip(ev_ids, ev_names, ev_ts, ev_attrs, ev_ord), lambda x: {'id': x[1]::uuid, 'name': x[2], 'ts': x[3], 'attrs': variant_bytes_to_variant(x[4]), 'ord': x[5]})::struct(id uuid, name varchar, ts ubigint, attrs variant, ord uinteger)[], flags from appended_data"
+            [.Varchar, .ListVarchar, .ListVarchar, .ListUBigInt, .ListBlob, .ListUInt32, .ListBool]
+            "appended_data"
+            ["id", "ev_ids", "ev_names", "ev_ts", "ev_attrs", "ev_ord", "flags"]
+        )?
+
+        let empty_var: Vec<u8> = [1u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        let fill = try {
+            // Row 1: 1 event
+            app.begin_row()?
+            app.append_str("550e8400-e29b-41d4-a716-446655440000")?
+            app.append_str_list(["6ba7b810-9dad-11d1-80b4-00c04fd430c8"])?
+            app.append_str_list(["cache.hit"])?
+            app.append_u64_list([1700000000000000001u64])?
+            app.append_blob_list([move empty_var])?
+            app.append_u32_list([0u32])?
+            app.append_bool_list([true, false])?
+            app.end_row()?
+
+            // Row 2: 0 events (empty lists)
+            app.begin_row()?
+            app.append_str("6ba7b810-9dad-11d1-80b4-00c04fd430c9")?
+            app.append_str_list([])?
+            app.append_str_list([])?
+            app.append_u64_list([])?
+            app.append_blob_list([])?
+            app.append_u32_list([])?
+            app.append_bool_list([])?
+            app.end_row()?
+        }
+        match fill {
+            .Err(e) => {
+                Appender.close_quiet(move app)
+                fail e
+            }
+            .Ok(_) => Appender.close(move app)?
+        }
+
+        assert conn.query_u64("select count(*) from span_like")? == .Some(2u64)
+        assert conn.query_u64("select len(events) from span_like where id = '550e8400-e29b-41d4-a716-446655440000'::uuid")? == .Some(1u64)
+        assert conn.query_str("select events[1].name from span_like where id = '550e8400-e29b-41d4-a716-446655440000'::uuid")? == .Some("cache.hit")
+        assert conn.query_str("select to_json(events[1].attrs) from span_like where id = '550e8400-e29b-41d4-a716-446655440000'::uuid")? == .Some("{}")
+        assert conn.query_u64("select len(events) from span_like where id = '6ba7b810-9dad-11d1-80b4-00c04fd430c9'::uuid")? == .Some(0u64)
+        assert conn.query_u64("select count(*) from span_like where id = '6ba7b810-9dad-11d1-80b4-00c04fd430c9'::uuid and events is not null")? == .Some(1u64)
+    }
+}
+
+test "appender_create_query preserves SQL NULL vs empty string/zero in nullable lists" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        conn.exec("create table eval_like (items struct(name varchar, passed boolean, score double, ord ubigint, payload variant)[])")?
+        let app = conn.appender_create_query(
+            "insert into eval_like select list_transform(list_zip(ns, ps, ss, os, bs), lambda x: {'name': x[1], 'passed': x[2], 'score': x[3], 'ord': x[4], 'payload': variant_bytes_to_variant(x[5])})::struct(name varchar, passed boolean, score double, ord ubigint, payload variant)[] from appended_data"
+            [.ListVarchar, .ListBool, .ListDouble, .ListUBigInt, .ListBlob]
+            "appended_data"
+            ["ns", "ps", "ss", "os", "bs"]
+        )?
+        let empty_var: Vec<u8> = [1u8, 0u8, 0u8, 2u8, 0u8, 0u8]
+        let fill = try {
+            app.begin_row()?
+            app.append_opt_str_list([.Some(""), .None])?
+            app.append_opt_bool_list([.Some(false), .None])?
+            app.append_opt_f64_list([.Some(0.0), .None])?
+            app.append_opt_u64_list([.Some(0u64), .None])?
+            app.append_opt_blob_list([.Some(move empty_var), .None])?
+            app.end_row()?
+        }
+        match fill {
+            .Err(e) => { Appender.close_quiet(move app); fail e }
+            .Ok(_) => Appender.close(move app)?
+        }
+        assert conn.query_u64("select count(*) from eval_like where items[1].name = '' and items[2].name is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].passed = false and items[2].passed is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].score = 0.0 and items[2].score is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].ord = 0 and items[2].ord is null")? == .Some(1u64)
+        assert conn.query_u64("select count(*) from eval_like where items[1].payload is not null and items[2].payload is null")? == .Some(1u64)
+    }
+}

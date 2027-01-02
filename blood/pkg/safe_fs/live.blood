@@ -1,0 +1,377 @@
+namespace safe_fs
+
+priv const READ_CHUNK_SIZE: u64 = 16_384u64
+
+priv fn map_errno(e: std.os.Errno, path: str) -> Error {
+    let code = e.code
+    if code == std.os.ENOENT {
+        return .NotFound { path: path.clone() }
+    }
+    if code == std.os.ELOOP {
+        return .SymlinkRefused { path: path.clone() }
+    }
+    if code == std.os.ENOTDIR {
+        return .NotDirectory { path: path.clone() }
+    }
+    if code == std.os.EISDIR {
+        return .NotRegularFile { path: path.clone() }
+    }
+    if code == std.os.EACCES || code == std.os.EPERM {
+        return .PermissionDenied { path: path.clone() }
+    }
+    if code == std.os.EEXIST {
+        return .AlreadyExists { path: path.clone() }
+    }
+    .Io { path: path.clone(), message: e.message() }
+}
+
+priv fn map_dir_at_errno(
+    base: std.os.DirFd
+    name: str
+    e: std.os.Errno
+) -> Error needs { std.os.Libc } {
+    if e.code == std.os.ENOTDIR {
+        if (try base.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(st) {
+            if std.sys.stat_meta(st).kind is .Symlink {
+                return .SymlinkRefused { path: name.clone() }
+            }
+        }
+    }
+    map_errno(e, name)
+}
+
+priv fn map_dir_path_errno(
+    path: str
+    e: std.os.Errno
+) -> Error needs { std.os.Libc } {
+    if e.code == std.os.ENOTDIR {
+        if (try std.os.lstat(path)) is .Ok(st) {
+            if std.sys.stat_meta(st).kind is .Symlink {
+                return .SymlinkRefused { path: path.clone() }
+            }
+        }
+    }
+    map_errno(e, path)
+}
+
+priv fn open_dir_nofollow_clean(path: str) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    validate_path(path)?
+    let clean = strip_trailing_slashes(path)
+    std.os.DirFd.open_dir_nofollow(clean) catch { e => fail map_dir_path_errno(clean, e) }
+}
+
+priv fn fchmod_dir_private(
+    move dir: std.os.DirFd
+    path: str
+) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    match try std.os.fchmod(dir.raw_fd(), DIR_MODE_PRIVATE) {
+        .Ok(_) => move dir
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move dir)
+            fail map_errno(e, path)
+        }
+    }
+}
+
+priv fn ensure_child_dir_live(
+    base: std.os.DirFd
+    seg: str
+) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    let seg_bytes = std.bytes.of_str(seg)
+    match try std.os.DirFd.mkdir_at_bytes(base, seg_bytes.view_of(), DIR_MODE_PRIVATE) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.code != std.os.EEXIST {
+                fail map_errno(e, seg)
+            }
+        }
+    }
+    let sub = std.os.DirFd.open_dir_at_nofollow_bytes(base, seg_bytes.view_of()) catch {
+        e => fail map_dir_at_errno(base, seg, e)
+    }
+    fchmod_dir_private(move sub, seg)?
+}
+
+priv fn open_existing_ancestor(
+    path: str
+    mut pending: Vec<str>
+) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    let cur = strip_trailing_slashes(path)
+    loop {
+        let (parent, leaf) = split_parent_and_leaf(cur)?
+        let parent_clean = strip_trailing_slashes(parent)
+        pending.push(move leaf)
+        match try std.os.DirFd.open_dir_nofollow(parent_clean) {
+            .Ok(d) => return move d
+            .Err(e) => {
+                if e.code != std.os.ENOENT {
+                    fail map_dir_path_errno(parent_clean, e)
+                }
+                if parent_clean == cur || parent_clean == "/" || parent_clean == "." {
+                    fail Error.NotFound { path: parent_clean }
+                }
+                cur = move parent_clean
+            }
+        }
+    }
+}
+
+priv fn ensure_dir_live(path: str) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+    validate_path(path)?
+    let clean = strip_trailing_slashes(path)
+    match try std.os.DirFd.open_dir_nofollow(clean) {
+        .Ok(d) => {
+            if clean == "/" || clean == "." {
+                return move d
+            }
+            return fchmod_dir_private(move d, clean)?
+        }
+        .Err(e) => {
+            if e.code != std.os.ENOENT {
+                fail map_dir_path_errno(clean, e)
+            }
+        }
+    }
+    // Walk up until we find an existing ancestor, collecting missing leaf segments.
+    let pending: Vec<str> = []
+    let dir = open_existing_ancestor(clean, mut pending)?
+    let idx = pending.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let seg = pending[idx].clone()
+        let next = match try ensure_child_dir_live(dir, seg) {
+            .Ok(n) => move n
+            .Err(e) => {
+                std.os.DirFd.close_quiet(move dir)
+                fail e
+            }
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    move dir
+}
+
+priv fn read_regular_fd_bounded(
+    fd: std.os.Fd
+    name: str
+    max_bytes: u64
+) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let st = fd.fstat() catch { e => fail map_errno(e, name) }
+    let meta = std.sys.stat_meta(st)
+    if meta.kind is .Symlink {
+        fail Error.SymlinkRefused { path: name.clone() }
+    }
+    if !(meta.kind is .File) {
+        fail Error.NotRegularFile { path: name.clone() }
+    }
+    if meta.len > max_bytes {
+        fail Error.TooLarge { path: name.clone(), limit: max_bytes }
+    }
+    let init_cap = if meta.len < READ_CHUNK_SIZE { meta.len } else { READ_CHUNK_SIZE }
+    let out: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    let scratch: Vec<u8> = Vec.filled<u8>(READ_CHUNK_SIZE, 0u8)
+    loop {
+        let n = fd.read(mut scratch.view_of_mut()) catch { e => fail map_errno(e, name) }
+        if n == 0u64 {
+            break
+        }
+        if n > max_bytes || out.len() > max_bytes - n {
+            fail Error.TooLarge { path: name.clone(), limit: max_bytes }
+        }
+        out.push_bytes(scratch.view_range(0u64, n))
+    }
+    out
+}
+
+priv fn unlink_best_effort(base: std.os.DirFd, name: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        std.os.DirFd.unlink_at_bytes(base, name, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn random_temp_name(leaf: str) -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(8u64) catch {
+        e => fail Error.Io { path: leaf.clone(), message: "random bytes failed: ${e}" }
+    }
+    let hex = std.enc.hex_str(raw.view_of())
+    ".${leaf}.tmp.${hex}"
+}
+
+/// Live POSIX `SafeFs` implementation using `std.os.DirFd` (`O_NOFOLLOW`, `0700` dirs, `0600` atomic writes).
+pub layer SafeFs.Live: SafeFs needs { std.os.Libc, std.sys.Random } {
+    fn open_dir(path: str) -> SafeDir fails { Error } {
+        let d = open_dir_nofollow_clean(path)?
+        SafeDir { repr: .Os(move d) }
+    }
+
+    fn ensure_dir(path: str) -> SafeDir fails { Error } {
+        let d = ensure_dir_live(path)?
+        SafeDir { repr: .Os(move d) }
+    }
+
+    fn open_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error } {
+        validate_leaf_name(name)?
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        let sub = std.os.DirFd.open_dir_at_nofollow(base, name) catch { e => fail map_dir_at_errno(base, name, e) }
+        SafeDir { repr: .Os(move sub) }
+    }
+
+    fn ensure_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error } {
+        validate_leaf_name(name)?
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        let sub = ensure_child_dir_live(base, name)?
+        SafeDir { repr: .Os(move sub) }
+    }
+
+    fn stat_path(path: str) -> EntryMeta fails { Error } {
+        stat_path_live(path)?
+    }
+
+    fn stat_entry(dir: SafeDir, name: str) -> EntryMeta fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        stat_entry_live(base, name)?
+    }
+
+    fn stat_dir(dir: SafeDir) -> EntryMeta fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: ".", message: "SafeFs.Live received non-OS directory handle" }
+        }
+        stat_dir_live(base)?
+    }
+
+    fn list_dir(dir: SafeDir) -> Vec<str> fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: ".", message: "SafeFs.Live received non-OS directory handle" }
+        }
+        list_dir_live(base)?
+    }
+
+    fn open_regular(dir: SafeDir, name: str) -> SafeFile fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        open_regular_live(base, name)?
+    }
+
+    fn read_at(file: SafeFile, offset: u64, max_len: u64) -> Vec<u8> fails { Error } {
+        let .Os(fd) = file.repr else {
+            fail Error.Io { path: "", message: "SafeFs.Live received non-OS file handle" }
+        }
+        read_fd_at_live(fd, offset, max_len)?
+    }
+
+    fn copy_to_private(
+        src: SafeFile
+        dst_dir: SafeDir
+        dst_name: str
+        max_bytes: u64
+    ) -> (SafeFile, u64) fails { Error } {
+        let .Os(src_fd) = src.repr else {
+            fail Error.Io { path: dst_name.clone(), message: "SafeFs.Live received non-OS file handle" }
+        }
+        let .Os(dst_base) = dst_dir.repr else {
+            fail Error.Io { path: dst_name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        copy_fd_to_private_live(src_fd, dst_base, dst_name, max_bytes)?
+    }
+
+    fn read_file_bounded(dir: SafeDir, name: str, max_bytes: u64) -> Vec<u8> fails { Error } {
+        validate_leaf_name(name)?
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+        let name_bytes = std.bytes.of_str(name)
+        let fd = std.os.DirFd.open_at_bytes(base, name_bytes.view_of(), flags, 0u32) catch {
+            e => fail map_errno(e, name)
+        }
+        defer std.os.close_quiet(move fd)
+        read_regular_fd_bounded(fd, name, max_bytes)?
+    }
+
+    fn write_file_atomic(dir: SafeDir, name: str, data: [u8]) fails { Error } {
+        validate_leaf_name(name)?
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        let tmp = random_temp_name(name)?
+        let tmp_bytes = std.bytes.of_str(tmp)
+        let name_bytes = std.bytes.of_str(name)
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+        let fd = std.os.DirFd.open_at_bytes(base, tmp_bytes.view_of(), flags, FILE_MODE_PRIVATE) catch {
+            e => fail map_errno(e, tmp)
+        }
+        let write_res = try {
+            std.os.fchmod(fd.borrow().raw_fd(), FILE_MODE_PRIVATE) catch { e => fail map_errno(e, tmp) }
+            std.os.write_all(fd, data) catch { e => fail map_errno(e, tmp) }
+            std.os.sync(fd) catch { e => fail map_errno(e, tmp) }
+        }
+        match write_res {
+            .Err(e) => {
+                std.os.close_quiet(move fd)
+                let _ = unlink_best_effort(base, tmp_bytes.view_of())
+                fail e
+            }
+            .Ok(_) => {
+                std.os.close(move fd) catch {
+                    e => {
+                        let _ = unlink_best_effort(base, tmp_bytes.view_of())
+                        fail map_errno(e, tmp)
+                    }
+                }
+            }
+        }
+        std.os.DirFd.rename_at_bytes(base, tmp_bytes.view_of(), base, name_bytes.view_of()) catch {
+            e => {
+                let _ = unlink_best_effort(base, tmp_bytes.view_of())
+                fail map_errno(e, name)
+            }
+        }
+        std.os.DirFd.sync(base) catch { e => fail map_errno(e, name) }
+    }
+
+    fn remove_file(dir: SafeDir, name: str) fails { Error } {
+        validate_leaf_name(name)?
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        let name_bytes = std.bytes.of_str(name)
+        std.os.DirFd.unlink_at_bytes(base, name_bytes.view_of(), 0i32) catch {
+            e => fail map_errno(e, name)
+        }
+    }
+
+    fn create_temp_dir(prefix: str) -> SafeTempDir fails { Error } {
+        create_temp_dir_live(prefix)?
+    }
+
+    fn remove_temp_dir(move tmp: SafeTempDir) {
+        remove_temp_dir_live(move tmp)
+    }
+
+    fn close_file(move file: SafeFile) {
+        let SafeFile { repr, meta: _ } = file
+        match move repr {
+            .Os(fd) => std.os.close_quiet(move fd)
+            .Mem(_) => {}
+        }
+    }
+
+    fn close_dir(move dir: SafeDir) {
+        let SafeDir { repr } = dir
+        match move repr {
+            .Os(d) => std.os.DirFd.close_quiet(move d)
+            .Mem(_) => {}
+        }
+    }
+}

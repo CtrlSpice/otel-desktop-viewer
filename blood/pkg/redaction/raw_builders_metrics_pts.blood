@@ -1,0 +1,323 @@
+namespace redaction
+
+// --- Metric builders ---
+
+pub struct RawExemplarBuilder {
+    priv filtered_attributes: Vec<RawEntry>
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+}
+
+pub fn RawExemplarBuilder.new(time_unix_nano: ids.TimestampNs, value: NumberValue) -> RawExemplarBuilder {
+    RawExemplarBuilder {
+        filtered_attributes: [],
+        time_unix_nano,
+        value,
+        trace_id: .None,
+        span_id: .None,
+    }
+}
+
+pub fn RawExemplarBuilder.with_filtered_attributes(mut b: RawExemplarBuilder, move attributes: RawMap) {
+    b.filtered_attributes = move attributes.entries
+}
+
+pub fn RawExemplarBuilder.set_trace_context(
+    mut b: RawExemplarBuilder,
+    trace_id: Option<ids.TraceId>,
+    span_id: Option<ids.SpanId>,
+) {
+    b.trace_id = trace_id
+    b.span_id = span_id
+}
+
+pub fn RawExemplarBuilder.build(move b: RawExemplarBuilder) -> RawExemplar {
+    RawExemplar {
+        filtered_attributes: move b.filtered_attributes,
+        time_unix_nano: b.time_unix_nano,
+        value: b.value,
+        trace_id: b.trace_id,
+        span_id: b.span_id,
+    }
+}
+
+pub struct RawNumberPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub fn RawNumberPointBuilder.new(time_unix_nano: ids.TimestampNs, value: NumberValue) -> RawNumberPointBuilder {
+    RawNumberPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        value,
+        exemplars: [],
+        flags: 0,
+    }
+}
+
+pub fn RawNumberPointBuilder.set_start_time(mut b: RawNumberPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawNumberPointBuilder.with_attributes(mut b: RawNumberPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawNumberPointBuilder.push_exemplar(mut b: RawNumberPointBuilder, move ex: RawExemplar) {
+    b.exemplars.push(move ex)
+}
+
+pub fn RawNumberPointBuilder.set_flags(mut b: RawNumberPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawNumberPointBuilder.build(move b: RawNumberPointBuilder) -> RawNumberPoint {
+    RawNumberPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        value: b.value,
+        exemplars: move b.exemplars,
+        flags: b.flags,
+    }
+}
+
+pub struct RawHistogramPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv bucket_counts: Vec<u64>
+    priv explicit_bounds: Vec<f64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub fn RawHistogramPointBuilder.new(time_unix_nano: ids.TimestampNs, count: u64) -> RawHistogramPointBuilder {
+    RawHistogramPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        count,
+        sum: .None,
+        bucket_counts: [],
+        explicit_bounds: [],
+        min: .None,
+        max: .None,
+        exemplars: [],
+        flags: 0,
+    }
+}
+
+pub fn RawHistogramPointBuilder.set_start_time(mut b: RawHistogramPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawHistogramPointBuilder.set_sum(mut b: RawHistogramPointBuilder, sum: Option<f64>) {
+    b.sum = sum
+}
+
+pub fn RawHistogramPointBuilder.set_buckets(
+    mut b: RawHistogramPointBuilder,
+    move bucket_counts: Vec<u64>,
+    move explicit_bounds: Vec<f64>,
+) {
+    b.bucket_counts = move bucket_counts
+    b.explicit_bounds = move explicit_bounds
+}
+
+pub fn RawHistogramPointBuilder.try_set_buckets(
+    mut b: RawHistogramPointBuilder,
+    mut tracker: BudgetTracker,
+    move bucket_counts: Vec<u64>,
+    move explicit_bounds: Vec<f64>,
+) fails { BudgetError } {
+    tracker.check_buckets(bucket_counts.len())?
+    tracker.check_buckets(explicit_bounds.len())?
+    b.bucket_counts = move bucket_counts
+    b.explicit_bounds = move explicit_bounds
+}
+
+pub fn RawHistogramPointBuilder.set_min_max(mut b: RawHistogramPointBuilder, min: Option<f64>, max: Option<f64>) {
+    b.min = min
+    b.max = max
+}
+
+pub fn RawHistogramPointBuilder.with_attributes(mut b: RawHistogramPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawHistogramPointBuilder.push_exemplar(mut b: RawHistogramPointBuilder, move ex: RawExemplar) {
+    b.exemplars.push(move ex)
+}
+
+pub fn RawHistogramPointBuilder.set_flags(mut b: RawHistogramPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawHistogramPointBuilder.build(move b: RawHistogramPointBuilder) -> RawHistogramPoint {
+    RawHistogramPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        count: b.count,
+        sum: b.sum,
+        bucket_counts: move b.bucket_counts,
+        explicit_bounds: move b.explicit_bounds,
+        min: b.min,
+        max: b.max,
+        exemplars: move b.exemplars,
+        flags: b.flags,
+    }
+}
+
+pub struct RawExpHistogramPointBuilder {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv scale: i32
+    priv zero_count: u64
+    priv positive_offset: i32
+    priv positive_buckets: Vec<u64>
+    priv negative_offset: i32
+    priv negative_buckets: Vec<u64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv zero_threshold: f64
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub fn RawExpHistogramPointBuilder.new(
+    time_unix_nano: ids.TimestampNs,
+    count: u64,
+    scale: i32,
+) -> RawExpHistogramPointBuilder {
+    RawExpHistogramPointBuilder {
+        attributes: [],
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        time_unix_nano,
+        count,
+        sum: .None,
+        scale,
+        zero_count: 0,
+        positive_offset: 0,
+        positive_buckets: [],
+        negative_offset: 0,
+        negative_buckets: [],
+        min: .None,
+        max: .None,
+        zero_threshold: 0.0,
+        exemplars: [],
+        flags: 0,
+    }
+}
+
+pub fn RawExpHistogramPointBuilder.set_start_time(mut b: RawExpHistogramPointBuilder, ts: ids.TimestampNs) {
+    b.start_time_unix_nano = ts
+}
+
+pub fn RawExpHistogramPointBuilder.set_sum(mut b: RawExpHistogramPointBuilder, sum: Option<f64>) {
+    b.sum = sum
+}
+
+pub fn RawExpHistogramPointBuilder.set_zero(mut b: RawExpHistogramPointBuilder, zero_count: u64, zero_threshold: f64) {
+    b.zero_count = zero_count
+    b.zero_threshold = zero_threshold
+}
+
+pub fn RawExpHistogramPointBuilder.set_positive(
+    mut b: RawExpHistogramPointBuilder,
+    offset: i32,
+    move buckets: Vec<u64>,
+) {
+    b.positive_offset = offset
+    b.positive_buckets = move buckets
+}
+
+pub fn RawExpHistogramPointBuilder.try_set_positive(
+    mut b: RawExpHistogramPointBuilder,
+    mut tracker: BudgetTracker,
+    offset: i32,
+    move buckets: Vec<u64>,
+) fails { BudgetError } {
+    tracker.check_buckets(buckets.len())?
+    b.positive_offset = offset
+    b.positive_buckets = move buckets
+}
+
+pub fn RawExpHistogramPointBuilder.set_negative(
+    mut b: RawExpHistogramPointBuilder,
+    offset: i32,
+    move buckets: Vec<u64>,
+) {
+    b.negative_offset = offset
+    b.negative_buckets = move buckets
+}
+
+pub fn RawExpHistogramPointBuilder.try_set_negative(
+    mut b: RawExpHistogramPointBuilder,
+    mut tracker: BudgetTracker,
+    offset: i32,
+    move buckets: Vec<u64>,
+) fails { BudgetError } {
+    tracker.check_buckets(buckets.len())?
+    b.negative_offset = offset
+    b.negative_buckets = move buckets
+}
+
+pub fn RawExpHistogramPointBuilder.set_min_max(
+    mut b: RawExpHistogramPointBuilder,
+    min: Option<f64>,
+    max: Option<f64>,
+) {
+    b.min = min
+    b.max = max
+}
+
+pub fn RawExpHistogramPointBuilder.with_attributes(mut b: RawExpHistogramPointBuilder, move attributes: RawMap) {
+    b.attributes = move attributes.entries
+}
+
+pub fn RawExpHistogramPointBuilder.push_exemplar(mut b: RawExpHistogramPointBuilder, move ex: RawExemplar) {
+    b.exemplars.push(move ex)
+}
+
+pub fn RawExpHistogramPointBuilder.set_flags(mut b: RawExpHistogramPointBuilder, flags: u32) {
+    b.flags = flags
+}
+
+pub fn RawExpHistogramPointBuilder.build(move b: RawExpHistogramPointBuilder) -> RawExpHistogramPoint {
+    RawExpHistogramPoint {
+        attributes: move b.attributes,
+        start_time_unix_nano: b.start_time_unix_nano,
+        time_unix_nano: b.time_unix_nano,
+        count: b.count,
+        sum: b.sum,
+        scale: b.scale,
+        zero_count: b.zero_count,
+        positive_offset: b.positive_offset,
+        positive_buckets: move b.positive_buckets,
+        negative_offset: b.negative_offset,
+        negative_buckets: move b.negative_buckets,
+        min: b.min,
+        max: b.max,
+        zero_threshold: b.zero_threshold,
+        exemplars: move b.exemplars,
+        flags: b.flags,
+    }
+}
+

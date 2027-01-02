@@ -1,0 +1,329 @@
+namespace eval_import
+
+// Harbor single-trial mapping, status/error inference, and trial grade extraction.
+
+pub fn map_harbor_trial_with_case(
+    trial: HarborTrialFiles
+    case_input: RawCaseInput
+    ordinal: u64
+    sip_key: std.crypto.SipKey
+) -> RawResultInput {
+    let res = trial.result
+    let traj = trial.trajectory
+
+    let source_result_id = clean_optional_id(opt_string(res.field(["trial_name", "trial_id", "id"])))
+    if source_result_id is .None {
+        source_result_id = clean_optional_id(opt_string(traj.field(["trajectory_id", "session_id"])))
+    }
+    if (source_result_id is .None) && trial.rel_path != "." && !trial.rel_path.is_empty() {
+        source_result_id = .Some(trial.rel_path.clone())
+    }
+
+    let repeat_idx = opt_uint64(res.field(["trial_index", "repeat_index", "attempt", "n_attempt"]))
+    if repeat_idx is .None {
+        if opt_uint64(res.field1("epoch")) is .Some(ep) {
+            if ep >= 1u64 { repeat_idx = .Some(ep - 1u64) }
+        }
+    }
+
+    let agent_res = res.field1("agent_result")
+    let final_metrics = traj.field(["final_metrics", "metrics"])
+
+    let in_tokens = first_uint64([
+        agent_res.field(["n_input_tokens", "input_tokens", "prompt_tokens"]),
+        res.field(["n_input_tokens", "input_tokens", "prompt_tokens"]),
+        final_metrics.field(["total_prompt_tokens", "prompt_tokens", "input_tokens"]),
+    ])
+    let out_tokens = first_uint64([
+        agent_res.field(["n_output_tokens", "output_tokens", "completion_tokens"]),
+        res.field(["n_output_tokens", "output_tokens", "completion_tokens"]),
+        final_metrics.field(["total_completion_tokens", "completion_tokens", "output_tokens"]),
+    ])
+    let total_tokens = first_uint64([
+        agent_res.field(["n_total_tokens", "total_tokens"]),
+        res.field(["n_total_tokens", "total_tokens"]),
+        final_metrics.field1("total_tokens"),
+    ])
+
+    let (cost, cost_currency) = extract_harbor_cost(agent_res)
+    if cost is .None {
+        let (c2, cc2) = extract_harbor_cost(res)
+        cost = c2
+        cost_currency = move cc2
+    }
+    if cost is .None {
+        let (c3, cc3) = extract_harbor_cost(final_metrics)
+        cost = c3
+        cost_currency = move cc3
+    }
+
+    let (steps, traj_first_ts, traj_last_ts, last_agent_msg) = map_atif_trajectory_steps(traj, trial.subagent_trajectories.view_of(), sip_key)
+
+    let (start, end, dur) = extract_harbor_timing(res)
+    let (ag_start, ag_end, _) = extract_harbor_timing(agent_res)
+    if start is .None { start = ag_start }
+    if start is .None { start = traj_first_ts }
+    if end is .None { end = ag_end }
+    if end is .None { end = traj_last_ts }
+    if dur is .None { dur = compute_duration(start, end) }
+
+    let output_val = first_recorded([
+        agent_res.non_null_field(["output", "final_output", "response", "answer"]),
+        res.non_null_field(["output", "final_output", "response", "answer"]),
+        move last_agent_msg,
+    ])
+
+    let grades = extract_harbor_trial_grades(res, trial.reward_json, trial.reward_text, sip_key)
+    let has_reward_details = is_harbor_reward_details(trial.reward_details)
+    if has_reward_details {
+        apply_harbor_reward_detail_explanations(mut grades, trial.reward_details)
+    }
+    let (status, err_msg) = extract_harbor_status_and_error(res, agent_res, grades.view_of())
+
+    let trace_id = first_string([
+        res.field(["trace_id", "otel_trace_id"]),
+        agent_res.field(["trace_id", "otel_trace_id"]),
+        traj.field(["trace_id", "otel_trace_id"]),
+        traj.field(["extra", "metadata"]).field(["trace_id", "otel_trace_id"]),
+    ])
+    let (span_hex, span_num) = extract_span_link(first_recorded([
+        res.non_null_field(["span_id", "otel_span_id"]),
+        agent_res.non_null_field(["span_id", "otel_span_id"]),
+        traj.non_null_field(["span_id", "otel_span_id"]),
+        traj.field(["extra", "metadata"]).non_null_field(["span_id", "otel_span_id"]),
+    ]))
+
+    let extra_entries: Vec<EvalMapEntry> = []
+    let rk: [str; 4] = ["agent_execution", "verifier_execution", "environment_setup", "exception_info"]
+    for i in 0u64..4u64 {
+        let v = res.non_null_field1(rk[i])
+        if v.is_recorded() { eval_map_set(mut extra_entries, rk[i], move v) }
+    }
+    let ct = agent_res.non_null_field(["n_cache_tokens", "cache_tokens"])
+    if ct.is_recorded() { eval_map_set(mut extra_entries, "cache_tokens", move ct) }
+    let am = agent_res.non_null_field1("metadata")
+    if am.is_recorded() { eval_map_set(mut extra_entries, "agent_metadata", move am) }
+    if has_reward_details {
+        eval_map_set(mut extra_entries, "reward_details", trial.reward_details.clone())
+    }
+    let extras: EvalValue = if extra_entries.is_empty() { .Unrecorded } else { .Map(move extra_entries) }
+
+    let obs_opt: Option<u64> = match end {
+        .Some(e) => .Some(e)
+        .None => if trial.observed_nanos > 0u64 { .Some(trial.observed_nanos) } else { .None }
+    }
+
+    RawResultInput {
+        case_input: case_input.clone()
+        source_result_id: move source_result_id
+        repeat_index: repeat_idx
+        ordinal: .Some(ordinal)
+        status: move status
+        error_message: move err_msg
+        output: move output_val
+        observed_timestamp: obs_opt
+        start_time: start
+        end_time: end
+        duration: dur
+        input_tokens: in_tokens
+        output_tokens: out_tokens
+        total_tokens: total_tokens
+        cost: cost
+        cost_currency: move cost_currency
+        trace_id: move trace_id
+        span_id_hex: move span_hex
+        span_id: span_num
+        extras: move extras
+        grades: move grades
+        steps: move steps
+    }
+}
+
+priv fn first_uint64(vals: [EvalValue]) -> Option<u64> {
+    for i in 0u64..vals.len {
+        if opt_uint64(vals[i]) is .Some(u) { return .Some(u) }
+    }
+    .None
+}
+
+priv fn extract_harbor_status_and_error(
+    res: EvalValue
+    agent_res: EvalValue
+    grades: [RawGradeInput]
+) -> (Option<str>, Option<str>) {
+    let err_msg: Option<str> = .None
+    let exc = res.non_null_field1("exception_info")
+    if exc is .Map(_) {
+        err_msg = first_string([
+            exc.field(["exception_message", "message", "error"]),
+            exc.field(["exception_type", "type"]),
+        ])
+    } else if opt_string(exc) is .Some(s) {
+        err_msg = .Some(move s)
+    }
+    if err_msg is .None {
+        err_msg = first_string([
+            res.field(["error", "error_message"]),
+            agent_res.field(["error", "error_message"]),
+        ])
+    }
+    let exp_status = opt_string(res.field1("status"))
+    if err_msg is .Some(_) {
+        let st: Option<str> = match exp_status { .Some(s) => .Some(move s), .None => .Some("error") }
+        return (move st, move err_msg)
+    }
+    if exp_status is .Some(_) {
+        return (move exp_status, .None)
+    }
+    for i in 0u64..grades.len {
+        if grades[i].passed is .Some(p) {
+            return (.Some(if p { "passed" } else { "failed" }), .None)
+        }
+    }
+    (.Some("completed"), .None)
+}
+
+priv fn extract_harbor_trial_grades(
+    res: EvalValue
+    reward_json: EvalValue
+    reward_text: Option<str>
+    sip_key: std.crypto.SipKey
+) -> Vec<RawGradeInput> {
+    let grades: Vec<RawGradeInput> = []
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    let verifier = res.field1("verifier_result")
+    let explanation = opt_string(verifier.field(["explanation", "reason", "output"]))
+
+    if verifier.field1("rewards").as_map() is .Some(rm) {
+        append_harbor_metric_map(rm.view_of(), "verifier", explanation, mut seen, mut grades)
+    }
+    if !seen.contains_str("reward") {
+        if harbor_value_to_grade("reward", "verifier", verifier.non_null_field(["reward", "score"]), explanation) is .Some(g) {
+            seen.insert("reward", true)
+            grades.push(move g)
+        }
+    }
+    if res.field1("rewards").as_map() is .Some(rm) {
+        append_harbor_metric_map(rm.view_of(), "verifier", explanation, mut seen, mut grades)
+    }
+    if !seen.contains_str("reward") {
+        if harbor_value_to_grade("reward", "verifier", res.non_null_field(["reward", "score"]), explanation) is .Some(g) {
+            seen.insert("reward", true)
+            grades.push(move g)
+        }
+    }
+    if reward_json.is_recorded() && !reward_json.is_null() {
+        if reward_json.as_map() is .Some(m) {
+            let rew_exp: Option<str> = match opt_string(eval_map_get(m.view_of(), "explanation")) {
+                .Some(s) => .Some(move s)
+                .None => explanation.clone()
+            }
+            let indices = sorted_unique_eval_map_indices(m.view_of())
+            for i in 0u64..indices.len() {
+                let e: view EvalMapEntry = m.items.get(indices.items.get(i))
+                if e.key == "explanation" || e.key == "reason" || e.key == "metadata" || seen.contains_str(e.key) {
+                    continue
+                }
+                if harbor_value_to_grade(e.key, "verifier", e.value, rew_exp) is .Some(g) {
+                    seen.insert(e.key.clone(), true)
+                    grades.push(move g)
+                }
+            }
+        } else if !seen.contains_str("reward") {
+            if harbor_value_to_grade("reward", "verifier", reward_json, explanation) is .Some(g) {
+                seen.insert("reward", true)
+                grades.push(move g)
+            }
+        }
+    }
+    if !seen.contains_str("reward") {
+        if reward_text is .Some(rt) {
+            let trimmed = rt.trim()
+            if !trimmed.is_empty() {
+                let parsed: Option<f64> = try { std.num.parse_f64(trimmed)? }
+                if parsed is .Some(pv) {
+                    let passed: Option<bool> = if pv == 1.0 { .Some(true) } else if pv == 0.0 { .Some(false) } else { .None }
+                    grades.push(RawGradeInput {
+                        name: .Some("reward")
+                        grader: .Some("verifier")
+                        score: .Some(pv)
+                        passed: passed
+                        explanation: explanation.clone()
+                    })
+                }
+            }
+        }
+    }
+    grades
+}
+
+priv fn append_harbor_metric_map(
+    m: [EvalMapEntry]
+    grader: str
+    explanation: Option<str>
+    mut seen: std.SecureMap<str, bool>
+    mut grades: Vec<RawGradeInput>
+) {
+    let indices = sorted_unique_eval_map_indices(m)
+    for i in 0u64..indices.len() {
+        let e = m[indices.items.get(i)]
+        if seen.contains_str(e.key) { continue }
+        if harbor_value_to_grade(e.key, grader, e.value, explanation) is .Some(g) {
+            seen.insert(e.key.clone(), true)
+            grades.push(move g)
+        }
+    }
+}
+
+priv fn harbor_value_to_grade(
+    metric_name: str
+    default_grader: str
+    v: EvalValue
+    fallback_exp: Option<str>
+) -> Option<RawGradeInput> {
+    if !v.is_recorded() || v.is_null() { return .None }
+    if v.as_map() is .Some(m) {
+        let score = opt_float64(v.field(["score", "value", "reward"]))
+        let passed = opt_bool(v.field(["passed", "pass", "success"]))
+        let exp: Option<str> = match opt_string(v.field(["explanation", "reason"])) {
+            .Some(s) => .Some(move s)
+            .None => fallback_exp.clone()
+        }
+        let grader = opt_string(v.field1("grader")) ?? default_grader.clone()
+        if (score is .None) && (passed is .None) { return .None }
+        let extras = copy_eval_map_without(m.view_of(), [
+            "score", "value", "reward", "passed", "pass", "success", "explanation", "reason", "grader",
+        ])
+        return .Some(RawGradeInput {
+            name: .Some(metric_name.clone())
+            grader: .Some(move grader)
+            passed: passed
+            score: score
+            explanation: move exp
+            extras: move extras
+        })
+    }
+    if v.as_bool() is .Some(b) {
+        return .Some(RawGradeInput {
+            name: .Some(metric_name.clone())
+            grader: .Some(default_grader.clone())
+            passed: .Some(b)
+            explanation: fallback_exp.clone()
+        })
+    }
+    if opt_float64(v) is .Some(f) {
+        let passed: Option<bool> = if metric_name == "reward" && (f == 1.0 || f == 0.0) {
+            .Some(f == 1.0)
+        } else {
+            .None
+        }
+        return .Some(RawGradeInput {
+            name: .Some(metric_name.clone())
+            grader: .Some(default_grader.clone())
+            passed: passed
+            score: .Some(f)
+            explanation: fallback_exp.clone()
+        })
+    }
+    .None
+}

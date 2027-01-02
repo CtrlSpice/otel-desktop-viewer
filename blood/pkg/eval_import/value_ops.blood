@@ -1,0 +1,321 @@
+namespace eval_import
+
+// EvalValue field lookups, validation, ASCII/UTF-8 utilities, canonical SHA-256 digest,
+// and approximate decoded footprint estimation.
+
+pub fn eval_map_get(entries: [EvalMapEntry], key: str) -> EvalValue {
+    let i: u64 = entries.len
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            return entries[i].value.clone()
+        }
+    }
+    .Unrecorded
+}
+
+pub fn EvalValue.field1(v: EvalValue, k0: str) -> EvalValue {
+    match v {
+        .Map(entries) => {
+            let child = eval_map_get(entries.view_of(), k0)
+            if child.is_recorded() { child } else { .Unrecorded }
+        }
+        _ => .Unrecorded
+    }
+}
+
+pub fn EvalValue.field(v: EvalValue, keys: [str]) -> EvalValue {
+    match v {
+        .Map(entries) => {
+            for i in 0u64..keys.len {
+                let child = eval_map_get(entries.view_of(), keys[i])
+                if child.is_recorded() {
+                    return child
+                }
+            }
+            .Unrecorded
+        }
+        _ => .Unrecorded
+    }
+}
+
+pub fn EvalValue.non_null_field1(v: EvalValue, k0: str) -> EvalValue {
+    let child = v.field1(k0)
+    if child.is_recorded() && !child.is_null() { child } else { .Unrecorded }
+}
+
+pub fn EvalValue.non_null_field(v: EvalValue, keys: [str]) -> EvalValue {
+    match v {
+        .Map(entries) => {
+            for i in 0u64..keys.len {
+                let child = eval_map_get(entries.view_of(), keys[i])
+                if child.is_recorded() && !child.is_null() {
+                    return child
+                }
+            }
+            .Unrecorded
+        }
+        _ => .Unrecorded
+    }
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] { return std.Ordering.Less }
+        if ab[i] > bb[i] { return std.Ordering.Greater }
+    }
+    if ab.len < bb.len { std.Ordering.Less }
+    else if ab.len > bb.len { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv struct EvalMapKeyIdx {
+    key: str
+    idx: u64
+}
+
+priv fn cmp_eval_map_key_idx(a: EvalMapKeyIdx, b: EvalMapKeyIdx) -> std.Ordering {
+    cmp_str_bytes(a.key, b.key)
+}
+
+/// Deduplicates map entries (last-write-wins) and returns indices sorted by UTF-8 key order.
+/// Uses stable `O(N log N)` sorting with zero hash-table allocations (HashDoS-free).
+priv fn sorted_unique_eval_map_indices(entries: [EvalMapEntry]) -> Vec<u64> {
+    if entries.len == 0u64 {
+        return []
+    }
+    let pairs: Vec<EvalMapKeyIdx> = Vec.with_capacity<EvalMapKeyIdx>(entries.len)
+    for i in 0u64..entries.len {
+        pairs.push(EvalMapKeyIdx { key: entries[i].key.clone(), idx: i })
+    }
+    pairs.sort_by(cmp_eval_map_key_idx)
+    let out: Vec<u64> = Vec.with_capacity<u64>(pairs.len())
+    for i in 0u64..pairs.len() {
+        let is_last = (i + 1u64 == pairs.len()) || (pairs.items.get(i).key != pairs.items.get(i + 1u64).key)
+        if is_last {
+            out.push(pairs.items.get(i).idx)
+        }
+    }
+    out
+}
+
+pub fn EvalValue.validate(v: EvalValue) fails { ImportError } {
+    validate_eval_value_at(v, 0u64)?
+}
+
+priv const MAX_EVAL_VALUE_DEPTH: u64 = 256u64
+
+priv fn validate_eval_value_at(v: EvalValue, depth: u64) fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "value exceeds maximum nesting depth" }
+    }
+    match v {
+        .Unrecorded => {}
+        .Null => {}
+        .Bool(_) => {}
+        .Int64(_) => {}
+        .Uint64(_) => {}
+        .Bytes(_) => {}
+        .String(s) => {
+            if !is_valid_utf8_str(s) {
+                fail ImportError.InvalidUtf8 { message: "invalid UTF-8 in string value" }
+            }
+        }
+        .Float64(f) => {
+            if !is_finite_f64(f) {
+                fail ImportError.NonFiniteFloat { message: "non-finite floating-point value is not supported" }
+            }
+        }
+        .Array(items) => {
+            for i in 0u64..items.len() {
+                let child: view EvalValue = items.items.get(i)
+                if !child.is_recorded() {
+                    fail ImportError.UnrecordedContainerItem { message: "[${i}]: nested Variant array or map item cannot be unrecorded" }
+                }
+                validate_eval_value_at(child, depth + 1u64)?
+            }
+        }
+        .Map(entries) => {
+            for i in 0u64..entries.len() {
+                let e: view EvalMapEntry = entries.items.get(i)
+                if !is_valid_utf8_str(e.key) {
+                    fail ImportError.InvalidUtf8 { message: "map key: invalid UTF-8" }
+                }
+                if !e.value.is_recorded() {
+                    fail ImportError.UnrecordedContainerItem { message: "map entry: nested Variant array or map item cannot be unrecorded" }
+                }
+                validate_eval_value_at(e.value, depth + 1u64)?
+            }
+        }
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn is_valid_utf8_str(s: str) -> bool {
+    let b: [u8] = s
+    try {
+        std.bytes.validate_utf8(b)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn push_u64_hex_min(mut out: str, v: u64) {
+    if v == 0u64 {
+        out.push("0")
+        return
+    }
+    let tmp: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let x: u64 = v
+    while x > 0u64 {
+        tmp[n] = std.enc.hex_digit_lower(x & 15u64)
+        n += 1u64
+        x = x >> 4u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        let d: u8 = tmp[n]
+        if d < 128u8 {
+            out.push_byte(d)
+        }
+    }
+}
+
+priv fn sha256_bytes_eval_parts(parts: [[u8]]) -> [u8; 32] {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let len_buf: [u8; 8] = [0u8; 8]
+    for i in 0u64..parts.len {
+        let p = parts[i]
+        std.bytes.store_u64_le_slice(mut len_buf, 0u64, p.len)
+        h.update(len_buf)
+        h.update(p)
+    }
+    h.finish()
+}
+
+/// Deterministic SHA-256 hex digest matching Go `evals.Value.CanonicalDigest()` bit-for-bit.
+pub fn EvalValue.canonical_digest(v: EvalValue) -> str fails { ImportError } {
+    v.validate()?
+    canonical_digest_valid(v, 0u64)?
+}
+
+priv fn canonical_digest_valid(v: EvalValue, depth: u64) -> str fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "value exceeds maximum nesting depth" }
+    }
+    match v {
+        .Unrecorded => ids.hash_le64_len_hex64_1("unrecorded")
+        .Null => ids.hash_le64_len_hex64_1("null")
+        .String(s) => ids.hash_le64_len_hex64_2("string", s)
+        .Bool(b) => ids.hash_le64_len_hex64_2("bool", if b { "true" } else { "false" })
+        .Int64(n) => {
+            let dec: str = ""
+            std.text.push_i64(mut dec, n)
+            ids.hash_le64_len_hex64_2("int64", dec)
+        }
+        .Uint64(u) => {
+            let dec: str = ""
+            std.text.push_u64(mut dec, u)
+            ids.hash_le64_len_hex64_2("uint64", dec)
+        }
+        .Float64(f) => {
+            let bits: u64 = std.f64.to_bits(f)
+            let norm_bits: u64 = if bits == NEG_ZERO_BITS { 0u64 } else if (bits & ABS_BITS_MASK) > POS_INF_BITS { CANONICAL_NAN_BITS } else { bits }
+            let hex: str = ""
+            push_u64_hex_min(mut hex, norm_bits)
+            ids.hash_le64_len_hex64_2("float64", hex)
+        }
+        .Bytes(bs) => {
+            let tag: [u8] = "bytes"
+            std.enc.hex_32(sha256_bytes_eval_parts([tag, bs.view_of()]))
+        }
+        .Array(items) => {
+            let parts: Vec<str> = Vec.with_capacity<str>(items.len() + 1u64)
+            parts.push("array")
+            for i in 0u64..items.len() {
+                parts.push(canonical_digest_valid(items.items.get(i), depth + 1u64)?)
+            }
+            ids.hash_le64_len_hex64(parts)
+        }
+        .Map(entries) => {
+            let indices = sorted_unique_eval_map_indices(entries.view_of())
+            let parts: Vec<str> = Vec.with_capacity<str>(indices.len() * 2u64 + 1u64)
+            parts.push("map")
+            for i in 0u64..indices.len() {
+                let idx = indices.items.get(i)
+                let e: view EvalMapEntry = entries.items.get(idx)
+                parts.push(e.key.clone())
+                parts.push(canonical_digest_valid(e.value, depth + 1u64)?)
+            }
+            ids.hash_le64_len_hex64(parts)
+        }
+    }
+}
+
+/// Estimates decoded byte footprint for container/streaming budget enforcement.
+pub fn EvalValue.approx_decoded_bytes(v: EvalValue) -> u64 {
+    approx_bytes_at(v, 0u64)
+}
+
+priv fn approx_bytes_at(v: EvalValue, depth: u64) -> u64 {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        return 8u64
+    }
+    match v {
+        .Unrecorded => 0u64
+        .Null => 4u64
+        .Bool(_) => 1u64
+        .Int64(_) => 8u64
+        .Uint64(_) => 8u64
+        .Float64(_) => 8u64
+        .String(s) => s.len() + 1u64
+        .Bytes(b) => b.len() + 1u64
+        .Array(items) => {
+            let total: u64 = 8u64
+            for i in 0u64..items.len() {
+                total = total.saturating_add(approx_bytes_at(items.items.get(i), depth + 1u64))
+            }
+            total
+        }
+        .Map(entries) => {
+            let total: u64 = 8u64
+            for i in 0u64..entries.len() {
+                let e: view EvalMapEntry = entries.items.get(i)
+                total = total.saturating_add(e.key.len()).saturating_add(approx_bytes_at(e.value, depth + 1u64))
+            }
+            total
+        }
+    }
+}

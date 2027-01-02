@@ -17,6 +17,9 @@ int32_t duckdb_shim_init_extensions(void);
 // Pointer-taking C ABI wrapper for duckdb_fetch_chunk (which takes duckdb_result by value).
 duckdb_data_chunk duckdb_shim_fetch_chunk(duckdb_result *res);
 
+// Return byte length of a NUL-terminated C string (0 if NULL) without freeing it.
+uint64_t duckdb_shim_cstr_len(const char *str);
+
 // Copy NUL-terminated DuckDB error string (e.g. from duckdb_open_ext) into out,
 // free it via duckdb_free, and return full byte length (excluding NUL).
 uint64_t duckdb_shim_copy_and_free_str(char *str, uint8_t *out, size_t cap);

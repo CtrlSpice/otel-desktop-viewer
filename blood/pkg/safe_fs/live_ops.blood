@@ -1,0 +1,223 @@
+namespace safe_fs
+
+priv const COPY_CHUNK_SIZE: u64 = 65_536u64
+
+priv fn stat_to_entry_meta(st: std.sys.Stat) -> EntryMeta {
+    let kind: EntryKind = match st.kind {
+        .File => .File
+        .Dir => .Dir
+        .Symlink => .Symlink
+        _ => .Other
+    }
+    let mod_ns = if st.modified.ns > 0i64 { st.modified.ns.to_u64() } else { 0u64 }
+    EntryMeta {
+        kind: kind
+        len: st.len
+        modified_ns: mod_ns
+    }
+}
+
+priv fn stat_path_live(path: str) -> EntryMeta needs { std.os.Libc } fails { Error } {
+    validate_path(path)?
+    let clean = strip_trailing_slashes(path)
+    let st = std.os.lstat(clean) catch { e => fail map_errno(e, clean) }
+    stat_to_entry_meta(std.sys.stat_meta(st))
+}
+
+priv fn stat_entry_live(base: std.os.DirFd, name: str) -> EntryMeta needs { std.os.Libc } fails { Error } {
+    validate_leaf_name(name)?
+    let st = base.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch { e => fail map_errno(e, name) }
+    stat_to_entry_meta(std.sys.stat_meta(st))
+}
+
+priv fn stat_dir_live(base: std.os.DirFd) -> EntryMeta needs { std.os.Libc } fails { Error } {
+    let st = base.fstatat(".", 0i32) catch { e => fail map_errno(e, ".") }
+    stat_to_entry_meta(std.sys.stat_meta(st))
+}
+
+priv fn list_dir_live(base: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails { Error } {
+    let raw = std.os.DirFd.list_dir(base) catch { e => fail map_errno(e, ".") }
+    let out: Vec<str> = Vec.with_capacity<str>(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(raw.items.get(i).name.clone())
+    }
+    out
+}
+
+priv fn open_regular_live(base: std.os.DirFd, name: str) -> SafeFile needs { std.os.Libc } fails { Error } {
+    validate_leaf_name(name)?
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let name_bytes = std.bytes.of_str(name)
+    let fd = std.os.DirFd.open_at_bytes(base, name_bytes.view_of(), flags, 0u32) catch {
+        e => fail map_errno(e, name)
+    }
+    let st_res = try { fd.fstat()? }
+    let meta = match st_res {
+        .Err(e) => {
+            std.os.close_quiet(move fd)
+            fail map_errno(e, name)
+        }
+        .Ok(cst) => stat_to_entry_meta(std.sys.stat_meta(cst))
+    }
+    if meta.kind is .Symlink {
+        std.os.close_quiet(move fd)
+        fail Error.SymlinkRefused { path: name.clone() }
+    }
+    if !(meta.kind is .File) {
+        std.os.close_quiet(move fd)
+        fail Error.NotRegularFile { path: name.clone() }
+    }
+    SafeFile { repr: .Os(move fd), meta: meta }
+}
+
+priv fn read_fd_at_live(
+    fd: std.os.Fd
+    offset: u64
+    max_len: u64
+) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    if max_len == 0u64 {
+        return []
+    }
+    let init_cap = if max_len < COPY_CHUNK_SIZE { max_len } else { COPY_CHUNK_SIZE }
+    let out: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    let scratch: Vec<u8> = Vec.filled<u8>(init_cap, 0u8)
+    let cur = offset
+    let rem = max_len
+    while rem > 0u64 {
+        let want = if rem < scratch.len() { rem } else { scratch.len() }
+        let n = fd.pread(mut scratch.items.slice_mut(0u64, want), cur) catch {
+            e => fail map_errno(e, "")
+        }
+        if n == 0u64 {
+            break
+        }
+        out.push_bytes(scratch.view_range(0u64, n))
+        cur += n
+        rem -= n
+    }
+    out
+}
+
+priv fn copy_fd_to_private_live(
+    src_fd: std.os.Fd
+    dst_base: std.os.DirFd
+    dst_name: str
+    max_bytes: u64
+) -> (SafeFile, u64) needs { std.os.Libc } fails { Error } {
+    validate_leaf_name(dst_name)?
+    let dst_bytes = std.bytes.of_str(dst_name)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let dst_fd = std.os.DirFd.open_at_bytes(dst_base, dst_bytes.view_of(), flags, FILE_MODE_PRIVATE) catch {
+        e => fail map_errno(e, dst_name)
+    }
+    let copy_res: Result<(EntryMeta, u64), Error> = try {
+        std.os.fchmod(dst_fd.borrow().raw_fd(), FILE_MODE_PRIVATE) catch { e => fail map_errno(e, dst_name) }
+        let scratch: Vec<u8> = Vec.filled<u8>(COPY_CHUNK_SIZE, 0u8)
+        let off: u64 = 0u64
+        loop {
+            let rem = max_bytes - off
+            let step: u64 = if rem == 0u64 {
+                1u64
+            } else if rem > COPY_CHUNK_SIZE {
+                COPY_CHUNK_SIZE
+            } else {
+                rem
+            }
+            let n = src_fd.pread(mut scratch.items.slice_mut(0u64, step), off) catch {
+                e => fail map_errno(e, dst_name)
+            }
+            if n == 0u64 {
+                break
+            }
+            if rem == 0u64 || n > rem {
+                fail Error.TooLarge { path: dst_name.clone(), limit: max_bytes }
+            }
+            std.os.write_all(dst_fd, scratch.view_range(0u64, n)) catch {
+                e => fail map_errno(e, dst_name)
+            }
+            off += n
+        }
+        let cst = dst_fd.fstat() catch { e => fail map_errno(e, dst_name) }
+        (stat_to_entry_meta(std.sys.stat_meta(cst)), off)
+    }
+    match copy_res {
+        .Err(e) => {
+            std.os.close_quiet(move dst_fd)
+            let _ = unlink_best_effort(dst_base, dst_bytes.view_of())
+            fail e
+        }
+        .Ok((meta, copied)) => (SafeFile { repr: .Os(move dst_fd), meta: meta }, copied)
+    }
+}
+
+priv fn rmdir_best_effort(base: std.os.DirFd, leaf_bytes: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        std.os.DirFd.unlink_at_bytes(base, leaf_bytes, std.os.AT_REMOVEDIR)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn create_temp_dir_live(prefix: str) -> SafeTempDir needs { std.os.Libc, std.sys.Random } fails { Error } {
+    validate_leaf_name(prefix)?
+    // Open the system /tmp root without mutating its permissions (macOS /tmp -> private/tmp).
+    let tmp_base = std.os.DirFd.open_dir("/tmp") catch { e => fail map_errno(e, "/tmp") }
+    defer std.os.DirFd.close_quiet(move tmp_base)
+
+    for _attempt in 0u64..16u64 {
+        let raw = std.sys.Random.bytes(16u64) catch {
+            e => fail Error.Io { path: "/tmp", message: "random bytes failed: ${e}" }
+        }
+        let hex = std.enc.hex_str(raw.view_of())
+        let leaf = "${prefix}_${hex}"
+        let leaf_bytes = std.bytes.of_str(leaf)
+        match try std.os.DirFd.mkdir_at_bytes(tmp_base, leaf_bytes.view_of(), DIR_MODE_PRIVATE) {
+            .Ok(_) => {
+                let sub = std.os.DirFd.open_dir_at_nofollow_bytes(tmp_base, leaf_bytes.view_of()) catch {
+                    e => {
+                        let mapped = map_dir_at_errno(tmp_base, leaf, e)
+                        let _ = rmdir_best_effort(tmp_base, leaf_bytes.view_of())
+                        fail mapped
+                    }
+                }
+                let sub = fchmod_dir_private(move sub, leaf) catch {
+                    e => {
+                        let _ = rmdir_best_effort(tmp_base, leaf_bytes.view_of())
+                        fail e
+                    }
+                }
+                let full_path = "/tmp/${leaf}"
+                return SafeTempDir {
+                    dir: SafeDir { repr: .Os(move sub) }
+                    leaf: move leaf
+                    full_path: move full_path
+                }
+            }
+            .Err(e) => {
+                if e.code == std.os.EEXIST {
+                    continue
+                }
+                fail map_errno(e, "/tmp/${leaf}")
+            }
+        }
+    }
+    fail Error.Io { path: "/tmp", message: "failed to allocate unique private temporary directory" }
+}
+
+priv fn remove_temp_dir_live(move tmp: SafeTempDir) needs { std.os.Libc } {
+    let SafeTempDir { dir, leaf, full_path: _ } = tmp
+    let SafeDir { repr } = dir
+    match move repr {
+        .Os(d) => std.os.DirFd.close_quiet(move d)
+        .Mem(_) => {}
+    }
+    if (try validate_leaf_name(leaf)) is .Err(_) {
+        return
+    }
+    if (try std.os.DirFd.open_dir("/tmp")) is .Ok(tmp_base) {
+        let leaf_bytes = std.bytes.of_str(leaf)
+        let _ = try std.os.DirFd.remove_tree_at_bytes(tmp_base, leaf_bytes.view_of())
+        std.os.DirFd.close_quiet(move tmp_base)
+    }
+}

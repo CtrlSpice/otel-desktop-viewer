@@ -1,0 +1,341 @@
+namespace duckdb_sys
+
+priv struct TermMatchState {
+    io: TokenMatchIO
+    wide_hits: Vec<u8>
+}
+
+priv fn term_match_state_new() -> TermMatchState {
+    TermMatchState {
+        io: TokenMatchIO { matched: 0u64, rem: 0u64 }
+        wide_hits: []
+    }
+}
+
+priv fn tms_reset(mut s: TermMatchState, ct: CompiledTerms) {
+    s.io.matched = 0u64
+    if ct.empty {
+        s.io.rem = 0u64
+        return
+    }
+    let word_count: u64 = ct.word_ends.len()
+    s.io.rem = word_count
+    if ct.wide {
+        s.wide_hits.clear()
+        for _ in 0..word_count {
+            s.wide_hits.push(0u8)
+        }
+    }
+}
+
+priv fn tms_mask(s: TermMatchState, ct: CompiledTerms) -> u64 {
+    if ct.empty {
+        return 0u64
+    }
+    let out: u64 = 0u64
+    if !ct.wide {
+        for i in 0..ct.terms.len() {
+            let term: CompiledTerm = ct.terms.items.get(i).clone()
+            if !term.empty && (s.io.matched & term.word_bits) == term.word_bits {
+                out = out | (1u64 << i)
+            }
+        }
+        return out
+    }
+    for i in 0..ct.terms.len() {
+        let term: CompiledTerm = ct.terms.items.get(i).clone()
+        if term.empty {
+            continue
+        }
+        let ok: bool = for k in 0..term.word_idxs.len() {
+            let idx: u64 = term.word_idxs.items.get(k)
+            if idx >= s.wide_hits.len() || s.wide_hits.items.get(idx) == 0u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            out = out | (1u64 << i)
+        }
+    }
+    out
+}
+
+priv fn tms_match_token_bytes_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    tok: [u8]
+) {
+    if tok.len == 0u64 || io.rem == 0u64 {
+        return
+    }
+    if !wide {
+        let rem_mask: u64 = all_word_mask & (io.matched ^ std.u64.MAX)
+        while rem_mask != 0u64 {
+            let idx: u64 = std.u64.trailing_zeros(rem_mask)
+            rem_mask = rem_mask & ((1u64 << idx) ^ std.u64.MAX)
+            let w: [u8] = word_slice_at(word_bytes, word_ends, idx)
+            let hit: bool = if w.len < 3u64 {
+                bytes_eq(tok, w)
+            } else {
+                bytes_contains(tok, w)
+            }
+            if hit {
+                io.matched = io.matched | (1u64 << idx)
+                io.rem -= 1u64
+            }
+        }
+        return
+    }
+    for idx in 0..word_ends.len {
+        if idx >= wide_hits.len || wide_hits[idx] != 0u8 {
+            continue
+        }
+        let w: [u8] = word_slice_at(word_bytes, word_ends, idx)
+        let hit: bool = if w.len < 3u64 {
+            bytes_eq(tok, w)
+        } else {
+            bytes_contains(tok, w)
+        }
+        if hit {
+            wide_hits[idx] = 1u8
+            io.rem -= 1u64
+            if io.rem == 0u64 {
+                return
+            }
+        }
+    }
+}
+
+priv fn tms_match_ascii_span_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
+    data: [u8]
+    start: u64
+    end: u64
+) {
+    let raw_len: u64 = end - start
+    let n: u64 = if raw_len > MAX_TOKEN_BYTES { MAX_TOKEN_BYTES } else { raw_len }
+    for k in 0..n {
+        let c: u8 = data[start + k]
+        tok_buf[k] = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+    }
+    let slice: [u8] = tok_buf[0..n]
+    tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, slice)
+}
+
+priv fn tms_match_ascii_bytes_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
+    data: [u8]
+) {
+    if data.len == 0u64 || io.rem == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    let n: u64 = data.len
+    while i < n {
+        while i < n && ascii_class_of(data[i]) == CLS_DELIM {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        let has_punct: bool = false
+        while i < n && ascii_class_of(data[i]) != CLS_DELIM {
+            if ascii_class_of(data[i]) != CLS_PLAIN {
+                has_punct = true
+            }
+            i += 1u64
+        }
+        tms_match_ascii_span_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data, start, i)
+        if io.rem == 0u64 {
+            return
+        }
+        if has_punct {
+            let j: u64 = start
+            while j < i {
+                while j < i && ascii_class_of(data[j]) != CLS_PLAIN {
+                    j += 1u64
+                }
+                if j >= i {
+                    break
+                }
+                let p_start: u64 = j
+                while j < i && ascii_class_of(data[j]) == CLS_PLAIN {
+                    j += 1u64
+                }
+                tms_match_ascii_span_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data, p_start, j)
+                if io.rem == 0u64 {
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn tms_match_utf8_text_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    text: str
+) {
+    let lower: str = std.text.lower(text)
+    let b: [u8] = lower
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    while i < n && io.rem > 0u64 {
+        while i < n {
+            let c: u8 = b[i]
+            if c < 0x80u8 {
+                if ascii_class_of(c) != CLS_DELIM {
+                    break
+                }
+                i += 1u64
+                continue
+            }
+            let dec: std.text.Decoded = std.text.decode_char_bounded(lower, i, n)
+            if std.text.is_alphanumeric(dec.c) {
+                break
+            }
+            i += dec.len
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        let has_punct: bool = false
+        while i < n {
+            let c: u8 = b[i]
+            if c < 0x80u8 {
+                let cls: u8 = ascii_class_of(c)
+                if cls == CLS_DELIM {
+                    break
+                }
+                if cls != CLS_PLAIN {
+                    has_punct = true
+                }
+                i += 1u64
+                continue
+            }
+            let dec: std.text.Decoded = std.text.decode_char_bounded(lower, i, n)
+            if !std.text.is_alphanumeric(dec.c) {
+                break
+            }
+            i += dec.len
+        }
+        let tok_end: u64 = if i - start > MAX_TOKEN_BYTES {
+            lower.floor_char_boundary(start + MAX_TOKEN_BYTES)
+        } else {
+            i
+        }
+        if tok_end > start {
+            tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, b[start..tok_end])
+        }
+        if io.rem == 0u64 {
+            return
+        }
+        if has_punct {
+            let j: u64 = start
+            while j < i && io.rem > 0u64 {
+                while j < i {
+                    let c: u8 = b[j]
+                    if c < 0x80u8 {
+                        if ascii_class_of(c) == CLS_PLAIN {
+                            break
+                        }
+                        j += 1u64
+                        continue
+                    }
+                    let dec: std.text.Decoded = std.text.decode_char_bounded(lower, j, i)
+                    if std.text.is_alphanumeric(dec.c) {
+                        break
+                    }
+                    j += dec.len
+                }
+                if j >= i {
+                    break
+                }
+                let p_start: u64 = j
+                while j < i {
+                    let c: u8 = b[j]
+                    if c < 0x80u8 {
+                        if ascii_class_of(c) != CLS_PLAIN {
+                            break
+                        }
+                        j += 1u64
+                        continue
+                    }
+                    let dec: std.text.Decoded = std.text.decode_char_bounded(lower, j, i)
+                    if !std.text.is_alphanumeric(dec.c) {
+                        break
+                    }
+                    j += dec.len
+                }
+                let p_end: u64 = if j - p_start > MAX_TOKEN_BYTES {
+                    lower.floor_char_boundary(p_start + MAX_TOKEN_BYTES)
+                } else {
+                    j
+                }
+                if p_end > p_start {
+                    tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, b[p_start..p_end])
+                }
+                if io.rem == 0u64 {
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn tms_match_text_bytes_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
+    data: [u8]
+) {
+    if data.len == 0u64 || io.rem == 0u64 {
+        return
+    }
+    let is_ascii: bool = for i in 0..data.len {
+        if data[i] >= 0x80u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_ascii {
+        tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data)
+        return
+    }
+    let text = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => {
+            tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, data)
+            return
+        }
+    }
+    tms_match_utf8_text_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, text)
+}

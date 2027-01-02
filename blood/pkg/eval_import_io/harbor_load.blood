@@ -1,0 +1,305 @@
+namespace eval_import_io
+
+priv fn collect_atif_subagent_paths_rec(v: eval_import.EvalValue, mut out: Vec<str>) {
+    match v {
+        .Map(entries) => {
+            for i in 0u64..entries.len() {
+                let e: view eval_import.EvalMapEntry = entries.items.get(i)
+                if e.key == "subagent_trajectory_ref" {
+                    let refs = eval_import.extract_atif_subagent_refs(v)
+                    for ri in 0u64..refs.len() {
+                        if eval_import.opt_string(refs.items.get(ri).field(["trajectory_path", "path"])) is .Some(p) {
+                            out.push(move p)
+                        }
+                    }
+                }
+                collect_atif_subagent_paths_rec(e.value, mut out)
+            }
+        }
+        .Array(items) => {
+            for i in 0u64..items.len() {
+                collect_atif_subagent_paths_rec(items.items.get(i), mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_symlink_free_subpath(
+    base_dir: str
+    rel_path: str
+) -> Option<str> needs { safe_fs.SafeFs } fails { IoImportError } {
+    let parts = std.text.split_views(rel_path, "/")
+    if parts.is_empty() { return .None }
+    let cur_dir = match try safe_fs.SafeFs.open_dir(base_dir) {
+        .Err(safe_fs.Error.NotFound { .. }) => return .None
+        .Err(e) => fail map_safe_fs_err(e, "open subagent base ${base_dir}")
+        .Ok(d) => move d
+    }
+    let cur_path = base_dir.clone()
+    let n = parts.len()
+    for i in 0u64..n {
+        let seg = parts.items.get(i).to_owned()
+        cur_path = std.path.join(cur_path, seg)
+        let st_res = try safe_fs.SafeFs.stat_entry(cur_dir, seg)
+        let st = match st_res {
+            .Err(safe_fs.Error.NotFound { .. }) => {
+                safe_fs.SafeFs.close_dir(move cur_dir)
+                return .None
+            }
+            .Err(e) => {
+                safe_fs.SafeFs.close_dir(move cur_dir)
+                fail map_safe_fs_err(e, "lstat subagent path ${rel_path}")
+            }
+            .Ok(m) => m
+        }
+        if st.kind is .Symlink {
+            safe_fs.SafeFs.close_dir(move cur_dir)
+            fail io_container_err("symlink ${rel_path} is not allowed")
+        }
+        if i + 1u64 == n {
+            safe_fs.SafeFs.close_dir(move cur_dir)
+            if !(st.kind is .File) { return .None }
+            return .Some(move cur_path)
+        }
+        if !(st.kind is .Dir) {
+            safe_fs.SafeFs.close_dir(move cur_dir)
+            return .None
+        }
+        let next_res = try safe_fs.SafeFs.open_subdir(cur_dir, seg)
+        safe_fs.SafeFs.close_dir(move cur_dir)
+        cur_dir = match next_res {
+            .Err(safe_fs.Error.NotFound { .. }) => return .None
+            .Err(e) => fail map_safe_fs_err(e, "open subagent dir ${rel_path}")
+            .Ok(d) => move d
+        }
+    }
+    safe_fs.SafeFs.close_dir(move cur_dir)
+    .None
+}
+
+priv fn load_harbor_subagent_trajs_rec(
+    full_dir: str
+    traj_dir: str
+    cur_traj: eval_import.EvalValue
+    depth: u64
+    mut raw_total: u64
+    mut dec_total: u64
+    mut tracker: HarborReadTracker
+    mut visited: std.SecureMap<str, bool>
+    mut out: Vec<eval_import.HarborSubagentTraj>
+) needs { safe_fs.SafeFs } fails { IoImportError } {
+    if depth >= MAX_HARBOR_SUBAGENT_LOAD_DEPTH { return }
+    let paths: Vec<str> = []
+    collect_atif_subagent_paths_rec(cur_traj, mut paths)
+    for i in 0u64..paths.len() {
+        let raw_ref = paths.items.get(i)
+        let clean_rel = match try { eval_import.sanitize_harbor_subagent_rel_path(raw_ref)? } {
+            .Ok(c) => move c
+            .Err(_) => continue
+        }
+        if visited.contains_str(clean_rel) { continue }
+        let found_path: Option<str> = .None
+        if !traj_dir.is_empty() && traj_dir != "." {
+            found_path = check_symlink_free_subpath(std.path.join(full_dir, traj_dir), clean_rel)?
+        }
+        if found_path is .None {
+            found_path = check_symlink_free_subpath(full_dir, clean_rel)?
+        }
+        let .Some(abs_sub) = found_path else { continue }
+        if visited.contains_str(abs_sub) { continue }
+        visited.insert(clean_rel.clone(), true)
+        visited.insert(abs_sub.clone(), true)
+
+        let rem_dec = if dec_total >= MAX_HARBOR_TRIAL_DECODED_BYTES { 1u64 } else { MAX_HARBOR_TRIAL_DECODED_BYTES - dec_total }
+        let (sub_val, _st, rb, db) = harbor_tracker_read_json(mut tracker, abs_sub, rem_dec)?
+        raw_total += rb
+        if db > MAX_HARBOR_TRIAL_DECODED_BYTES || dec_total > MAX_HARBOR_TRIAL_DECODED_BYTES - db {
+            fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds ${MAX_HARBOR_TRIAL_DECODED_BYTES} bytes" }
+        }
+        dec_total += db
+        out.push(eval_import.HarborSubagentTraj { key: clean_rel.clone(), trajectory: sub_val.clone() })
+        if clean_rel != raw_ref {
+            out.push(eval_import.HarborSubagentTraj { key: raw_ref.clone(), trajectory: sub_val.clone() })
+        }
+        load_harbor_subagent_trajs_rec(full_dir, traj_dir, sub_val, depth + 1u64, mut raw_total, mut dec_total, mut tracker, mut visited, mut out)?
+    }
+}
+
+/// Reads optional `verifier/reward-details.json` directly via `SafeFs` (zero TOCTOU).
+priv fn read_harbor_reward_details(
+    verifier_dir: str
+    cur_trial_dec: u64
+    mut tracker: HarborReadTracker
+) -> (eval_import.EvalValue, u64, u64) needs { safe_fs.SafeFs } {
+    let .Ok(vdir) = try safe_fs.SafeFs.open_dir(verifier_dir) else {
+        return (.Unrecorded, 0u64, 0u64)
+    }
+    defer safe_fs.SafeFs.close_dir(move vdir)
+    let .Ok(file) = try safe_fs.SafeFs.open_regular(vdir, "reward-details.json") else {
+        return (.Unrecorded, 0u64, 0u64)
+    }
+    defer safe_fs.SafeFs.close_file(move file)
+
+    let target = std.path.join(verifier_dir, "reward-details.json")
+    let info = file.meta()
+    let already = tracker.counted_raw.contains_str(target)
+    if info.len > MAX_HARBOR_REWARD_DETAILS_BYTES || (!already && info.len > MAX_HARBOR_TOTAL_ARTIFACT_BYTES - tracker.total_raw) {
+        return (.Unrecorded, 0u64, 0u64)
+    }
+    if cur_trial_dec >= MAX_HARBOR_TRIAL_DECODED_BYTES {
+        return (.Unrecorded, 0u64, 0u64)
+    }
+    let rem_dec = MAX_HARBOR_TRIAL_DECODED_BYTES - cur_trial_dec
+    let raw = match try safe_fs.read_open_file_bounded(file, target, MAX_HARBOR_REWARD_DETAILS_BYTES) {
+        .Ok(d) => move d
+        .Err(_) => return (.Unrecorded, 0u64, 0u64)
+    }
+    let rb = raw.len()
+    let (val, _used) = match try { eval_import.decode_json_eval_value_bounded_with_usage(raw.view_of(), rem_dec, tracker.sip_key)? } {
+        .Ok(v) => move v
+        .Err(_) => return (.Unrecorded, 0u64, 0u64)
+    }
+    let db = val.approx_decoded_bytes()
+    if db > rem_dec || !eval_import.is_harbor_reward_details(val) {
+        return (.Unrecorded, 0u64, 0u64)
+    }
+    if try { harbor_tracker_account_raw(mut tracker, target, rb)? } is .Err(_) {
+        return (.Unrecorded, 0u64, 0u64)
+    }
+    (move val, if already { 0u64 } else { rb }, db)
+}
+
+priv fn remaining_trial_dec_budget(dec_tot: u64) -> u64 fails { IoImportError } {
+    if dec_tot >= MAX_HARBOR_TRIAL_DECODED_BYTES {
+        fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds ${MAX_HARBOR_TRIAL_DECODED_BYTES} bytes" }
+    }
+    MAX_HARBOR_TRIAL_DECODED_BYTES - dec_tot
+}
+
+priv fn charge_trial_dec(mut dec_tot: u64, delta: u64) fails { IoImportError } {
+    if delta > MAX_HARBOR_TRIAL_DECODED_BYTES || dec_tot > MAX_HARBOR_TRIAL_DECODED_BYTES - delta {
+        fail IoImportError.BudgetExceeded { message: "decoded Harbor trial exceeds ${MAX_HARBOR_TRIAL_DECODED_BYTES} bytes" }
+    }
+    dec_tot += delta
+}
+
+priv fn load_harbor_trial_bounded(
+    full_dir: str
+    rel_dir: str
+    dir_name: str
+    entries: std.SecureMap<str, bool>
+    dir_mod_ns: u64
+    mut tracker: HarborReadTracker
+    include_reward_details: bool
+) -> (eval_import.HarborTrialFiles, u64, u64) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let trial = eval_import.HarborTrialFiles {
+        dir_name: dir_name.clone()
+        rel_path: rel_dir.clone()
+        observed_nanos: dir_mod_ns
+    }
+    let raw_tot: u64 = 0u64
+    let dec_tot: u64 = 0u64
+
+    if entries.contains_str("config.json") {
+        let rem = remaining_trial_dec_budget(dec_tot)?
+        match try { harbor_tracker_read_json(mut tracker, std.path.join(full_dir, "config.json"), rem)? } {
+            .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
+            .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/config.json: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
+            .Ok((v, st, rb, db)) => {
+                raw_tot += rb
+                charge_trial_dec(mut dec_tot, db)?
+                if st.modified_ns > trial.observed_nanos { trial.observed_nanos = st.modified_ns }
+                trial.config = move v
+            }
+        }
+    }
+    if entries.contains_str("result.json") {
+        let rem = remaining_trial_dec_budget(dec_tot)?
+        match try { harbor_tracker_read_json(mut tracker, std.path.join(full_dir, "result.json"), rem)? } {
+            .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
+            .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/result.json: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
+            .Ok((v, st, rb, db)) => {
+                raw_tot += rb
+                charge_trial_dec(mut dec_tot, db)?
+                if st.modified_ns > trial.observed_nanos { trial.observed_nanos = st.modified_ns }
+                trial.result = move v
+            }
+        }
+    }
+    let traj_cands: [str; 3] = ["trajectory.json", "agent/trajectory.json", "trajectories/trajectory.json"]
+    let traj_dir: str = ""
+    for ti in 0u64..3u64 {
+        let tc = traj_cands[ti]
+        if entries.contains_str(tc) {
+            let rem = remaining_trial_dec_budget(dec_tot)?
+            match try { harbor_tracker_read_json(mut tracker, std.path.join(full_dir, tc), rem)? } {
+                .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
+                .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/${tc}: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
+                .Ok((v, st, rb, db)) => {
+                    raw_tot += rb
+                    charge_trial_dec(mut dec_tot, db)?
+                    if st.modified_ns > trial.observed_nanos { trial.observed_nanos = st.modified_ns }
+                    trial.trajectory = move v
+                    traj_dir = rel_dir_parent(tc)
+                }
+            }
+            break
+        }
+    }
+    if trial.trajectory.is_recorded() {
+        let visited_sub: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(tracker.sip_key)
+        let subs: Vec<eval_import.HarborSubagentTraj> = []
+        match try {
+            load_harbor_subagent_trajs_rec(full_dir, traj_dir, trial.trajectory, 0u64, mut raw_tot, mut dec_tot, mut tracker, mut visited_sub, mut subs)?
+        } {
+            .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
+            .Err(e) => { trial.row_decode_error = .Some("${rel_dir} subagent trajectory: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
+            .Ok(_) => trial.subagent_trajectories = move subs
+        }
+    }
+    let rj_cands: [str; 2] = ["verifier/reward.json", "reward.json"]
+    for ri in 0u64..2u64 {
+        let rc = rj_cands[ri]
+        if entries.contains_str(rc) {
+            let rem = remaining_trial_dec_budget(dec_tot)?
+            match try { harbor_tracker_read_json(mut tracker, std.path.join(full_dir, rc), rem)? } {
+                .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
+                .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/${rc}: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
+                .Ok((v, st, rb, db)) => {
+                    raw_tot += rb
+                    charge_trial_dec(mut dec_tot, db)?
+                    if st.modified_ns > trial.observed_nanos { trial.observed_nanos = st.modified_ns }
+                    trial.reward_json = move v
+                }
+            }
+            break
+        }
+    }
+    let rt_cands: [str; 2] = ["verifier/reward.txt", "reward.txt"]
+    for ri in 0u64..2u64 {
+        let rc = rt_cands[ri]
+        if entries.contains_str(rc) {
+            match try { harbor_tracker_read_text(mut tracker, std.path.join(full_dir, rc))? } {
+                .Err(IoImportError.BudgetExceeded { message }) => fail IoImportError.BudgetExceeded { message: move message }
+                .Err(e) => { trial.row_decode_error = .Some("${rel_dir}/${rc}: ${e.message()}"); return (move trial, raw_tot, dec_tot) }
+                .Ok((txt, st, rb)) => {
+                    raw_tot += rb
+                    charge_trial_dec(mut dec_tot, txt.len())?
+                    if st.modified_ns > trial.observed_nanos { trial.observed_nanos = st.modified_ns }
+                    trial.reward_text = .Some(move txt)
+                }
+            }
+            break
+        }
+    }
+    if include_reward_details && entries.contains_str("verifier/reward-details.json") {
+        let (rv, rb, db) = read_harbor_reward_details(std.path.join(full_dir, "verifier"), dec_tot, mut tracker)
+        if rv.is_recorded() {
+            trial.reward_details = move rv
+            raw_tot += rb
+            dec_tot += db
+        }
+    }
+    (move trial, raw_tot, dec_tot)
+}

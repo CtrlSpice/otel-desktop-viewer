@@ -1,0 +1,414 @@
+namespace redaction
+
+// ============================================================================
+// 1-Pass Streaming Redactor (@sealed linear proof tokens + reusable scratch)
+// ============================================================================
+// Consumes Unredacted{Logs,Traces,Metrics} linearly, binds the opening `Policy`
+// by zero-copy `view Policy`, and streams one redacted record at a time without
+// allocating intermediate batch-sized Redacted* trees.
+
+/// Failure returned when attempting to mint `RedactProof` before a stream visits all items.
+@derive(Copy, Eq, Show)
+pub enum StreamError {
+    Incomplete {
+        remaining_resources: u64
+        remaining_scopes: u64
+        remaining_items: u64
+    }
+}
+
+/// Unforgeable linear proof minted only when a streaming redactor completes every item.
+@sealed
+pub linear struct RedactProof {
+    priv records_redacted: u64
+}
+
+pub fn RedactProof.consume(move proof: RedactProof) -> u64 {
+    let RedactProof { records_redacted } = move proof
+    records_redacted
+}
+
+/// Consumes an unredacted log batch on an early error path without minting `RedactProof`.
+pub fn abort_unredacted_logs(move raw: UnredactedLogs) {
+    let UnredactedLogs { .. } = move raw
+}
+
+/// Consumes an unredacted trace batch on an early error path without minting `RedactProof`.
+pub fn abort_unredacted_traces(move raw: UnredactedTraces) {
+    let UnredactedTraces { .. } = move raw
+}
+
+/// Consumes an unredacted metric batch on an early error path without minting `RedactProof`.
+pub fn abort_unredacted_metrics(move raw: UnredactedMetrics) {
+    let UnredactedMetrics { .. } = move raw
+}
+
+priv fn empty_redacted_resource() -> RedactedResource {
+    RedactedResource { attributes: RedactedMap { entries: [] }, dropped_attributes_count: 0u32 }
+}
+
+priv fn empty_redacted_scope() -> RedactedScope {
+    RedactedScope { name: "", version: "", attributes: RedactedMap { entries: [] }, dropped_attributes_count: 0u32 }
+}
+
+priv fn empty_redacted_log() -> RedactedLogRecord {
+    RedactedLogRecord {
+        time_unix_nano: ids.TimestampNs.zero(),
+        observed_time_unix_nano: ids.TimestampNs.zero(),
+        severity_number: 0i32,
+        severity_text: "",
+        body: RedactedValue { inner: ValueRepr.Empty },
+        attributes: RedactedMap { entries: [] },
+        dropped_attributes_count: 0u32,
+        flags: 0u32,
+        trace_id: .None,
+        span_id: .None,
+        event_name: "",
+    }
+}
+
+priv fn empty_redacted_span() -> RedactedSpan {
+    RedactedSpan {
+        trace_id: .None,
+        span_id: .None,
+        parent_span_id: .None,
+        trace_state: "",
+        name: "",
+        kind: 0i32,
+        start_time_unix_nano: ids.TimestampNs.zero(),
+        end_time_unix_nano: ids.TimestampNs.zero(),
+        attributes: RedactedMap { entries: [] },
+        dropped_attributes_count: 0u32,
+        events: [],
+        dropped_events_count: 0u32,
+        links: [],
+        dropped_links_count: 0u32,
+        status_code: 0i32,
+        status_message: "",
+        flags: 0u32,
+    }
+}
+
+priv fn empty_raw_resource_logs() -> RawResourceLogs {
+    RawResourceLogs { resource: RawResource.empty(), scope_logs: [], schema_url: "" }
+}
+
+priv fn empty_raw_scope_logs() -> RawScopeLogs {
+    RawScopeLogs { scope: RawScope.empty(), log_records: [], schema_url: "" }
+}
+
+priv fn empty_raw_log_record() -> RawLogRecord {
+    RawLogRecordBuilder.new().build()
+}
+
+priv fn empty_raw_resource_spans() -> RawResourceSpans {
+    RawResourceSpans { resource: RawResource.empty(), scope_spans: [], schema_url: "" }
+}
+
+priv fn empty_raw_scope_spans() -> RawScopeSpans {
+    RawScopeSpans { scope: RawScope.empty(), spans: [], schema_url: "" }
+}
+
+priv fn empty_raw_span() -> RawSpan {
+    RawSpanBuilder.new("").build()
+}
+
+priv fn redact_resource_into(
+    p: Policy
+    move raw: RawResource
+    mut sc: RedactScratch
+    mut dst: RedactedResource
+) {
+    let RawResource { attributes, dropped_attributes_count } = move raw
+    redact_entries_into(p, move attributes, mut sc, 1u64, mut dst.attributes.entries)
+    dst.dropped_attributes_count = dropped_attributes_count
+}
+
+priv fn redact_scope_into(
+    p: Policy
+    move raw: RawScope
+    mut sc: RedactScratch
+    mut dst: RedactedScope
+) {
+    let RawScope { name, version, attributes, dropped_attributes_count } = move raw
+    dst.name = move name
+    dst.version = move version
+    redact_entries_into(p, move attributes, mut sc, 1u64, mut dst.attributes.entries)
+    dst.dropped_attributes_count = dropped_attributes_count
+}
+
+priv fn redact_log_into(
+    p: Policy
+    move raw: RawLogRecord
+    mut sc: RedactScratch
+    mut dst: RedactedLogRecord
+) {
+    let RawLogRecord {
+        time_unix_nano, observed_time_unix_nano, severity_number, severity_text,
+        body, attributes, dropped_attributes_count, flags, trace_id, span_id, event_name,
+    } = move raw
+    redact_entries_into(p, move attributes, mut sc, 1u64, mut dst.attributes.entries)
+    dst.time_unix_nano = time_unix_nano
+    dst.observed_time_unix_nano = observed_time_unix_nano
+    dst.severity_number = severity_number
+    dst.severity_text = move severity_text
+    dst.body = redact_raw_value(p, move body, mut sc, 0u64)
+    dst.dropped_attributes_count = dropped_attributes_count
+    dst.flags = flags
+    dst.trace_id = trace_id
+    dst.span_id = span_id
+    dst.event_name = move event_name
+}
+
+priv fn redact_span_into(
+    p: Policy
+    move raw: RawSpan
+    mut sc: RedactScratch
+    mut dst: RedactedSpan
+) {
+    let RawSpan {
+        trace_id, span_id, parent_span_id, trace_state, name, kind,
+        start_time_unix_nano, end_time_unix_nano, attributes, dropped_attributes_count,
+        events, dropped_events_count, links, dropped_links_count,
+        status_code, status_message: raw_status_msg, flags,
+    } = move raw
+    redact_entries_into(p, move attributes, mut sc, 1u64, mut dst.attributes.entries)
+    let status_message: str = if raw_status_msg.is_empty() {
+        move raw_status_msg
+    } else {
+        match redact_str_raw(p, raw_status_msg, mut sc) {
+            .Some(masked) => move masked
+            .None => move raw_status_msg
+        }
+    }
+    dst.events.clear()
+    dst.events.reserve(events.len())
+    events.drain_with(|move ev: RawEvent| {
+        let RawEvent { name: ev_name, time_unix_nano: ev_ts, attributes: ev_attrs, dropped_attributes_count: ev_dropped } = move ev
+        dst.events.push(RedactedEvent {
+            name: move ev_name,
+            time_unix_nano: ev_ts,
+            attributes: redact_entries(p, move ev_attrs, mut sc, 1u64),
+            dropped_attributes_count: ev_dropped,
+        })
+    })
+    dst.links.clear()
+    dst.links.reserve(links.len())
+    links.drain_with(|move lk: RawLink| {
+        let RawLink { trace_id: lk_tid, span_id: lk_sid, trace_state: lk_ts, attributes: lk_attrs, dropped_attributes_count: lk_dropped, flags: lk_flags } = move lk
+        dst.links.push(RedactedLink {
+            trace_id: lk_tid,
+            span_id: lk_sid,
+            trace_state: move lk_ts,
+            attributes: redact_entries(p, move lk_attrs, mut sc, 1u64),
+            dropped_attributes_count: lk_dropped,
+            flags: lk_flags,
+        })
+    })
+    dst.trace_id = trace_id
+    dst.span_id = span_id
+    dst.parent_span_id = parent_span_id
+    dst.trace_state = move trace_state
+    dst.name = move name
+    dst.kind = kind
+    dst.start_time_unix_nano = start_time_unix_nano
+    dst.end_time_unix_nano = end_time_unix_nano
+    dst.dropped_attributes_count = dropped_attributes_count
+    dst.dropped_events_count = dropped_events_count
+    dst.dropped_links_count = dropped_links_count
+    dst.status_code = status_code
+    dst.status_message = move status_message
+    dst.flags = flags
+}
+
+// --- Shared resource/scope cursor state & completion accounting ---
+
+priv struct StreamCursorState {
+    policy: view Policy
+    sc: RedactScratch
+    cur_raw_res: RawResource
+    cur_res_schema: str
+    cur_raw_scope: RawScope
+    cur_sc_schema: str
+    scratch_res: RedactedResource
+    scratch_scope: RedactedScope
+    records_redacted: u64
+    unvisited_scopes: u64
+    unvisited_items: u64
+}
+
+priv fn new_stream_cursor(p: view Policy) -> StreamCursorState from { p } {
+    StreamCursorState {
+        policy: p
+        sc: new_redact_scratch()
+        cur_raw_res: RawResource.empty()
+        cur_res_schema: ""
+        cur_raw_scope: RawScope.empty()
+        cur_sc_schema: ""
+        scratch_res: empty_redacted_resource()
+        scratch_scope: empty_redacted_scope()
+        records_redacted: 0u64
+        unvisited_scopes: 0u64
+        unvisited_items: 0u64
+    }
+}
+
+priv fn cursor_begin_resource(
+    mut c: StreamCursorState
+    move raw_res: RawResource
+    move schema_url: str
+    rem_scopes: u64
+    rem_items: u64
+) {
+    c.unvisited_scopes += rem_scopes
+    c.unvisited_items += rem_items
+    c.cur_raw_res = move raw_res
+    c.cur_res_schema = move schema_url
+}
+
+priv fn cursor_begin_scope(
+    mut c: StreamCursorState
+    move raw_scope: RawScope
+    move schema_url: str
+    rem_items: u64
+) {
+    c.unvisited_items += rem_items
+    c.cur_raw_scope = move raw_scope
+    c.cur_sc_schema = move schema_url
+}
+
+priv fn cursor_redact_resource(mut c: StreamCursorState) {
+    let raw = std.mem.replace(mut c.cur_raw_res, RawResource.empty())
+    redact_resource_into(c.policy, move raw, mut c.sc, mut c.scratch_res)
+}
+
+priv fn cursor_redact_scope(mut c: StreamCursorState) {
+    let raw = std.mem.replace(mut c.cur_raw_scope, RawScope.empty())
+    redact_scope_into(c.policy, move raw, mut c.sc, mut c.scratch_scope)
+}
+
+priv fn cursor_finish_proof(
+    c: StreamCursorState
+    rem_resources: u64
+    rem_scopes: u64
+    rem_items: u64
+) -> RedactProof fails { StreamError } {
+    let total_scopes = c.unvisited_scopes + rem_scopes
+    let total_items = c.unvisited_items + rem_items
+    if rem_resources != 0u64 || total_scopes != 0u64 || total_items != 0u64 {
+        fail StreamError.Incomplete {
+            remaining_resources: rem_resources
+            remaining_scopes: total_scopes
+            remaining_items: total_items
+        }
+    }
+    RedactProof { records_redacted: c.records_redacted }
+}
+
+// --- 1-Pass Streaming Log Cursor ---
+
+@sealed
+pub linear struct RedactingLogStream {
+    priv cursor: StreamCursorState
+    priv resource_logs: Vec<RawResourceLogs>
+    priv ri: u64
+    priv cur_scopes: Vec<RawScopeLogs>
+    priv si: u64
+    priv cur_records: Vec<RawLogRecord>
+    priv li: u64
+    priv scratch_log: RedactedLogRecord
+}
+
+pub fn Policy.stream_logs(p: view Policy, move raw: UnredactedLogs) -> RedactingLogStream from { p } {
+    let UnredactedLogs { resource_logs } = move raw
+    RedactingLogStream {
+        cursor: new_stream_cursor(p),
+        resource_logs: move resource_logs,
+        ri: 0u64,
+        cur_scopes: [],
+        si: 0u64,
+        cur_records: [],
+        li: 0u64,
+        scratch_log: empty_redacted_log(),
+    }
+}
+
+pub fn RedactingLogStream.next_resource(mut s: RedactingLogStream) -> bool {
+    if s.ri >= s.resource_logs.len() {
+        return false
+    }
+    let rl = s.resource_logs.replace(s.ri, empty_raw_resource_logs()) catch {
+        std.NotFound {} => return false
+    }
+    s.ri += 1u64
+    let RawResourceLogs { resource, scope_logs, schema_url } = move rl
+    let rem_scopes = s.cur_scopes.len() - s.si
+    let rem_items = s.cur_records.len() - s.li
+    cursor_begin_resource(mut s.cursor, move resource, move schema_url, rem_scopes, rem_items)
+    s.cur_scopes = move scope_logs
+    s.si = 0u64
+    s.cur_records = []
+    s.li = 0u64
+    true
+}
+
+pub fn RedactingLogStream.resource_schema_url(s: RedactingLogStream) -> view str { s.cursor.cur_res_schema }
+
+pub fn RedactingLogStream.redact_current_resource(mut s: RedactingLogStream) {
+    cursor_redact_resource(mut s.cursor)
+}
+
+pub fn RedactingLogStream.current_resource(s: RedactingLogStream) -> view RedactedResource { s.cursor.scratch_res }
+
+pub fn RedactingLogStream.next_scope(mut s: RedactingLogStream) -> bool {
+    if s.si >= s.cur_scopes.len() {
+        return false
+    }
+    let sl = s.cur_scopes.replace(s.si, empty_raw_scope_logs()) catch {
+        std.NotFound {} => return false
+    }
+    s.si += 1u64
+    let RawScopeLogs { scope, log_records, schema_url } = move sl
+    let rem_items = s.cur_records.len() - s.li
+    cursor_begin_scope(mut s.cursor, move scope, move schema_url, rem_items)
+    s.cur_records = move log_records
+    s.li = 0u64
+    true
+}
+
+pub fn RedactingLogStream.scope_schema_url(s: RedactingLogStream) -> view str { s.cursor.cur_sc_schema }
+
+pub fn RedactingLogStream.redact_current_scope(mut s: RedactingLogStream) {
+    cursor_redact_scope(mut s.cursor)
+}
+
+pub fn RedactingLogStream.current_scope(s: RedactingLogStream) -> view RedactedScope { s.cursor.scratch_scope }
+
+pub fn RedactingLogStream.next_log(mut s: RedactingLogStream) -> bool {
+    if s.li >= s.cur_records.len() {
+        return false
+    }
+    let raw = s.cur_records.replace(s.li, empty_raw_log_record()) catch {
+        std.NotFound {} => return false
+    }
+    s.li += 1u64
+    redact_log_into(s.cursor.policy, move raw, mut s.cursor.sc, mut s.scratch_log)
+    s.cursor.records_redacted += 1u64
+    true
+}
+
+pub fn RedactingLogStream.current_log(s: RedactingLogStream) -> view RedactedLogRecord { s.scratch_log }
+
+/// Consumes an in-progress stream on an error path without minting `RedactProof`.
+pub fn RedactingLogStream.abort(move s: RedactingLogStream) {
+    let RedactingLogStream { .. } = move s
+}
+
+/// Mints `RedactProof` only after every resource, scope, and log record has been drained.
+pub fn RedactingLogStream.finish(move s: RedactingLogStream) -> RedactProof fails { StreamError } {
+    let rem_res = s.resource_logs.len() - s.ri
+    let rem_sc = s.cur_scopes.len() - s.si
+    let rem_items = s.cur_records.len() - s.li
+    let RedactingLogStream { cursor, .. } = move s
+    cursor_finish_proof(cursor, rem_res, rem_sc, rem_items)?
+}

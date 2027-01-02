@@ -1,0 +1,255 @@
+namespace eval_import
+
+// Pure container magic classification, SQLite schema classification, and archive/subpath
+// traversal sanitization. Exact parity with Go `detect.go` & `containers.go`.
+
+pub const MAX_JSONL_DETECTION_BYTES: u64 = MAX_JSONL_LINE_BYTES * 2u64
+
+pub fn has_sqlite_magic(head: [u8]) -> bool {
+    let magic: [u8] = "SQLite format 3\0"
+    if head.len < magic.len {
+        return false
+    }
+    for i in 0u64..magic.len {
+        if head[i] != magic[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn has_parquet_magic(head: [u8]) -> bool {
+    head.len >= 4u64 && head[0] == 'P' && head[1] == 'A' && head[2] == 'R' && head[3] == '1'
+}
+
+pub fn has_zip_magic(head: [u8]) -> bool {
+    if head.len < 4u64 || head[0] != 'P' || head[1] != 'K' {
+        return false
+    }
+    (head[2] == 0x03u8 && head[3] == 0x04u8)
+        || (head[2] == 0x05u8 && head[3] == 0x06u8)
+        || (head[2] == 0x07u8 && head[3] == 0x08u8)
+}
+
+/// Classifies a SQLite database from its real-table names and columns of `evals` / `samples`.
+pub fn classify_sqlite_schema(
+    has_evals: bool
+    has_eval_results: bool
+    evals_has_legacy_cols: bool
+    has_eval_logs: bool
+    has_samples: bool
+    samples_has_inspect_shape: bool
+) -> SourceFormat fails { ImportError } {
+    if has_evals && (has_eval_results || evals_has_legacy_cols) {
+        return .PromptfooSQLite
+    }
+    if has_eval_logs {
+        return .InspectSQLite
+    }
+    if has_samples && samples_has_inspect_shape {
+        return .InspectSQLite
+    }
+    fail ImportError.InvalidContainer { message: "unrecognized SQLite evaluation schema" }
+}
+
+/// Pure lowercase file extension extraction (including leading '.', or `""`).
+pub fn lowercase_ext(path: str) -> str {
+    let b: [u8] = path
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        let c = b[i]
+        if c == '/' || c == '\\' {
+            return ""
+        }
+        if c == '.' {
+            return ascii_lower(path[i..b.len])
+        }
+    }
+    ""
+}
+
+/// Strips directory prefix and (for regular files) final extension to produce a clean fallback name.
+/// Matches Go `deriveDisplayStem` (preserves dotted directory names like `terminal-bench@2.0`).
+pub fn derive_display_stem_for_path(path: str, is_dir: bool) -> str {
+    let trimmed = path.trim()
+    let b: [u8] = trimmed
+    let end: u64 = b.len
+    while end > 0u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 && b[start - 1u64] != '/' && b[start - 1u64] != '\\' {
+        start -= 1u64
+    }
+    let base = trimmed[start..end]
+    if is_dir {
+        let stem_dir = base.trim()
+        return if stem_dir.is_empty() { "" } else { move stem_dir }
+    }
+    let bb: [u8] = base
+    let dot: Option<u64> = .None
+    let k: u64 = bb.len
+    while k > 0u64 {
+        k -= 1u64
+        if bb[k] == '.' {
+            if k > 0u64 {
+                dot = .Some(k)
+            }
+            break
+        }
+    }
+    let stem = match dot {
+        .Some(d) => base[0..d].trim()
+        .None => base.trim()
+    }
+    stem
+}
+
+/// Strips directory prefix and final extension to produce a clean fallback evaluation name.
+pub fn derive_display_stem(path: str) -> str {
+    let stem = derive_display_stem_for_path(path, false)
+    if stem.is_empty() { "imported-eval" } else { move stem }
+}
+
+/// Normalizes and validates an archive entry path against traversal, absolute paths,
+/// backslashes, Windows drive letters, NUL bytes, and `.` / empty segments.
+/// Exact parity with Go `sanitizeArchiveEntryPath` (`containers.go:136-159`).
+pub fn sanitize_archive_entry_path_kind(raw: str, is_dir: bool) -> str fails { ImportError } {
+    if raw.is_empty() {
+        fail ImportError.InvalidContainer { message: "empty archive entry path" }
+    }
+    let b: [u8] = raw
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == 0u8 || c == '\\' {
+            fail ImportError.InvalidContainer { message: "unsafe archive entry path" }
+        }
+    }
+    if b[0] == '/' {
+        fail ImportError.InvalidContainer { message: "absolute archive entry path is not allowed" }
+    }
+    if b.len >= 2u64 && b[1] == ':' {
+        fail ImportError.InvalidContainer { message: "drive-prefixed archive entry path is not allowed" }
+    }
+    let work: str = if is_dir && raw.ends_with("/") {
+        raw[0u64..(b.len - 1u64)].clone()
+    } else {
+        raw.clone()
+    }
+    if work.is_empty() {
+        fail ImportError.InvalidContainer { message: "unsafe archive directory path" }
+    }
+    let wb: [u8] = work
+    let segs: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..(wb.len + 1u64) {
+        if i == wb.len || wb[i] == '/' {
+            let seg = work[start..i]
+            if seg.is_empty() || seg == "." || seg == ".." {
+                fail ImportError.InvalidContainer { message: "unsafe archive entry path" }
+            }
+            segs.push(seg.clone())
+            start = i + 1u64
+        }
+    }
+    if segs.is_empty() {
+        fail ImportError.InvalidContainer { message: "unsafe archive entry path" }
+    }
+    let out: str = ""
+    for i in 0u64..segs.len() {
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(segs.items.get(i))
+    }
+    out
+}
+
+pub fn sanitize_archive_entry_path(raw: str) -> str fails { ImportError } {
+    sanitize_archive_entry_path_kind(raw, false)?
+}
+
+/// Validates and normalizes a relative Harbor subagent trajectory reference (`subagent_trajectory_ref`),
+/// matching Go `sanitizeHarborSubagentRelPath` (`containers.go:1222`).
+pub fn sanitize_harbor_subagent_rel_path(raw: str) -> str fails { ImportError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ImportError.InvalidContainer { message: "empty subagent trajectory path" }
+    }
+    let tb: [u8] = trimmed
+    for i in 0u64..tb.len {
+        if tb[i] == 0u8 {
+            fail ImportError.InvalidContainer { message: "unsafe subagent trajectory path" }
+        }
+    }
+    if tb[0] == '/' || tb[0] == '\\' {
+        fail ImportError.InvalidContainer { message: "absolute subagent trajectory path is not allowed" }
+    }
+    if tb.len >= 2u64 && tb[1] == ':' {
+        fail ImportError.InvalidContainer { message: "drive-prefixed subagent trajectory path is not allowed" }
+    }
+    let slashed = trimmed.replace("\\", "/")
+    let sb: [u8] = slashed
+    let segs: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..(sb.len + 1u64) {
+        if i == sb.len || sb[i] == '/' {
+            let seg = slashed[start..i]
+            if seg == ".." {
+                if segs.is_empty() {
+                    fail ImportError.InvalidContainer { message: "subagent trajectory path traversal is not allowed" }
+                }
+                let _ = segs.pop() catch { _ => fail ImportError.InvalidContainer { message: "subagent trajectory path traversal is not allowed" } }
+            } else if !seg.is_empty() && seg != "." {
+                segs.push(seg.clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if segs.is_empty() {
+        fail ImportError.InvalidContainer { message: "empty subagent trajectory path" }
+    }
+    let out: str = ""
+    for i in 0u64..segs.len() {
+        let seg = segs.items.get(i)
+        if seg.starts_with(".") {
+            fail ImportError.InvalidContainer { message: "hidden segment in subagent trajectory path is not allowed" }
+        }
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(seg)
+    }
+    out
+}
+
+/// Rejects NUL bytes and `file:` URI schemes on input file paths, matching Go `normalizeSQLitePath`.
+pub fn validate_input_path(raw_path: str) -> str fails { ImportError } {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() {
+        fail ImportError.InvalidContainer { message: "path cannot be empty" }
+    }
+    let b: [u8] = trimmed
+    for i in 0u64..b.len {
+        if b[i] == 0u8 {
+            fail ImportError.InvalidContainer { message: "path contains NUL byte" }
+        }
+    }
+    if b.len >= 5u64 && std.bytes.eq_ignore_ascii_case(b, 0u64, 5u64, "file:") {
+        fail ImportError.InvalidContainer { message: "file: URI paths are not supported" }
+    }
+    trimmed
+}
+
+/// Rejects SQLite URI query strings (`?`) in addition to `validate_input_path`.
+pub fn validate_sqlite_input_path(raw_path: str) -> str fails { ImportError } {
+    let clean = validate_input_path(raw_path)?
+    let b: [u8] = clean
+    for i in 0u64..b.len {
+        if b[i] == '?' {
+            fail ImportError.InvalidContainer { message: "SQLite URI query parameters are not supported" }
+        }
+    }
+    clean
+}

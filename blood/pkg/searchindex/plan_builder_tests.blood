@@ -1,0 +1,371 @@
+namespace searchindex
+
+test "PlanBuilder span with event and link" {
+    let p: redaction.Policy = test_policy()?
+    let tid: ids.TraceId = ids.TraceId.from_hex("0123456789abcdeffedcba9876543210")?
+    let sid: ids.SpanId = ids.SpanId.from_hex("0011223344556677")?
+    let ev_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    ev_attrs.put_str("retry.reason", "timeout")
+    let ev_b: redaction.RawEventBuilder = redaction.RawEventBuilder.new("retry", ids.TimestampNs.from_u64(10))
+    ev_b.with_attributes(ev_attrs.into_raw())
+
+    let lk_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    lk_attrs.put_str("link.kind", "parent")
+    let lk_b: redaction.RawLinkBuilder = redaction.RawLinkBuilder.new(.Some(tid), .Some(sid))
+    lk_b.with_attributes(lk_attrs.into_raw())
+
+    let sp_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    sp_attrs.put_str("http.method", "POST")
+    let sp_b: redaction.RawSpanBuilder = redaction.RawSpanBuilder.new("POST /checkout")
+    sp_b.set_trace_id(.Some(tid))
+    sp_b.set_span_id(.Some(sid))
+    sp_b.set_kind(2)
+    sp_b.set_status(2, "boom")
+    sp_b.with_attributes(sp_attrs.into_raw())
+    sp_b.push_event(ev_b.build())
+    sp_b.push_link(lk_b.build())
+
+    let res_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    res_attrs.put_str("service.name", "api")
+    let ss_b: redaction.RawScopeSpansBuilder = redaction.RawScopeSpansBuilder.new(
+        redaction.RawScope.new("http", "1.0", redaction.RawMap.empty()),
+    )
+    ss_b.push_span(sp_b.build())
+    let rs_b: redaction.RawResourceSpansBuilder = redaction.RawResourceSpansBuilder.new(
+        redaction.RawResource.new(res_attrs.into_raw()),
+    )
+    rs_b.push_scope_spans(ss_b.build())
+    let tb: redaction.TraceBatchBuilder = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+
+    let rt: redaction.RedactedTraces = p.redact_traces(tb.build())
+    let .Some(rs) = rt.resource_spans_at(0) else {
+        std.test.fail_msg("missing rs")
+        return
+    }
+    let .Some(ss) = rs.scope_spans_at(0) else {
+        std.test.fail_msg("missing ss")
+        return
+    }
+    let .Some(sp) = ss.span_at(0) else {
+        std.test.fail_msg("missing sp")
+        return
+    }
+
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rs.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("http", "1.0", "", ss.scope().attributes(), 0)
+    let ev_id: ids.EntityUuid = ids.EntityUuid.from_parts(1, 2)
+    let lk_id: ids.EntityUuid = ids.EntityUuid.from_parts(3, 4)
+
+    let b: PlanBuilder = PlanBuilder.new(false)
+    b.add_resource(res_id, rs.resource())
+    b.add_scope(sc_id, ss.scope())
+    b.add_span(res_id, sc_id, sp, [ev_id], [lk_id])
+    let plan: BatchPlan = b.finish()
+
+    // Owners: resource, scope, span, event, link.
+    assert plan.owners.len() == 5
+    let span_ref: str = "span:span:0123456789abcdeffedcba9876543210:0011223344556677"
+    assert find_owner(plan, span_ref) is .Some(_)
+    let .Some(ev_owner) = find_owner(plan, "span:event:${ev_id.to_uuid()}") else {
+        std.test.fail_msg("missing event")
+        return
+    }
+    assert ev_owner.parent_ref == span_ref
+    let .Some(lk_owner) = find_owner(plan, "span:link:${lk_id.to_uuid()}") else {
+        std.test.fail_msg("missing link")
+        return
+    }
+    assert lk_owner.parent_ref == span_ref
+
+    // Root token for span uses trace_id as root_id with SIGNAL_SPAN.
+    let trace_root: ids.EntityUuid = ids.EntityUuid.from_parts(tid.hi(), tid.lo())
+    assert has_root_token(plan, SIGNAL_SPAN, trace_root, "checkout")
+    assert has_root_token(plan, SIGNAL_SPAN, trace_root, "timeout")
+    assert has_root_token(plan, SIGNAL_SPAN, trace_root, "parent")
+    assert find_token(plan, "checkout") is .Some(_)
+}
+
+test "PlanBuilder log scalar and nested body" {
+    let p: redaction.Policy = test_policy()?
+    let body_map: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    body_map.put_str("msg", "payment failed")
+    body_map.put_int("attempt", 3)
+    let l1_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    l1_b.set_severity(17, "ERROR")
+    l1_b.set_body(redaction.RawValue.map(body_map.into_raw()))
+    l1_b.set_event_name("checkout.error")
+
+    let l2_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    l2_b.set_severity(9, "INFO")
+    l2_b.set_body(redaction.RawValue.str_val("server started"))
+
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(l1_b.build())
+    sl_b.push_log_record(l2_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let rl_sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let .Some(rl) = rl_sealed.resource_logs_at(0) else {
+        std.test.fail_msg("missing rl")
+        return
+    }
+    let .Some(sl) = rl.scope_logs_at(0) else {
+        std.test.fail_msg("missing sl")
+        return
+    }
+    let .Some(l1) = sl.log_record_at(0) else {
+        std.test.fail_msg("missing l1")
+        return
+    }
+    let .Some(l2) = sl.log_record_at(1) else {
+        std.test.fail_msg("missing l2")
+        return
+    }
+
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rl.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sl.scope().attributes(), 0)
+    let log1_id: ids.EntityUuid = ids.EntityUuid.from_parts(10, 1)
+    let log2_id: ids.EntityUuid = ids.EntityUuid.from_parts(10, 2)
+
+    let b: PlanBuilder = PlanBuilder.new(true)
+    b.add_resource(res_id, rl.resource())
+    b.add_scope(sc_id, sl.scope())
+    b.add_log(res_id, sc_id, log1_id, l1)
+    b.add_log(res_id, sc_id, log2_id, l2)
+    let plan: BatchPlan = b.finish()
+    assert plan.append_only_logs
+
+    // Nested map body produces attribute path ["body","msg"] with key ["body","msg"].
+    let .Some(msg_path) = find_path(plan, "log", "[\"body\",\"msg\"]") else {
+        std.test.fail_msg("missing body.msg path")
+        return
+    }
+    assert msg_path.key == "[\"body\",\"msg\"]"
+    assert msg_path.key_text == "msg"
+    assert msg_path.is_attribute
+    assert has_root_token(plan, SIGNAL_LOG, log1_id, "payment")
+    assert has_root_token(plan, SIGNAL_LOG, log1_id, "failed")
+
+    // Scalar body is NOT an attribute path, but IS tokenized into root_tokens.
+    assert find_path(plan, "log", "[\"body\"]") is .None
+    assert has_root_token(plan, SIGNAL_LOG, log2_id, "started")
+}
+
+test "PlanBuilder log empty body tokenizes null" {
+    let p: redaction.Policy = test_policy()?
+    let l_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    l_b.set_body(redaction.RawValue.empty())
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(l_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+    let sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let .Some(rl) = sealed.resource_logs_at(0) else {
+        std.test.fail_msg("missing rl")
+        return
+    }
+    let .Some(sl) = rl.scope_logs_at(0) else {
+        std.test.fail_msg("missing sl")
+        return
+    }
+    let .Some(lr) = sl.log_record_at(0) else {
+        std.test.fail_msg("missing lr")
+        return
+    }
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rl.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sl.scope().attributes(), 0)
+    let log_id: ids.EntityUuid = ids.EntityUuid.from_parts(30, 1)
+    let b: PlanBuilder = PlanBuilder.new(true)
+    b.add_resource(res_id, rl.resource())
+    b.add_scope(sc_id, sl.scope())
+    b.add_log(res_id, sc_id, log_id, lr)
+    let plan: BatchPlan = b.finish()
+    assert find_path(plan, "log", "[\"body\"]") is .None
+    assert has_root_token(plan, SIGNAL_LOG, log_id, "null")
+}
+
+test "PlanBuilder metric record point and exemplar" {
+    let p: redaction.Policy = test_policy()?
+    let meta: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    meta.put_str("owner", "payments")
+    let dp_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    dp_attrs.put_str("region", "ca-central")
+    let ex_attrs: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+    ex_attrs.put_str("trace.tag", "canary")
+
+    let ex_b: redaction.RawExemplarBuilder = redaction.RawExemplarBuilder.new(
+        ids.TimestampNs.from_u64(100),
+        redaction.NumberValue.Int(1),
+    )
+    ex_b.with_filtered_attributes(ex_attrs.into_raw())
+    let dp_b: redaction.RawNumberPointBuilder = redaction.RawNumberPointBuilder.new(
+        ids.TimestampNs.from_u64(100),
+        redaction.NumberValue.Int(5),
+    )
+    dp_b.with_attributes(dp_attrs.into_raw())
+    dp_b.push_exemplar(ex_b.build())
+
+    let m_b: redaction.RawMetricBuilder = redaction.RawMetricBuilder.new("orders.count", "Orders created", "1")
+    m_b.with_metadata(meta.into_raw())
+    let sm_b: redaction.RawScopeMetricsBuilder = redaction.RawScopeMetricsBuilder.new(redaction.RawScope.empty())
+    sm_b.push_metric(m_b.build_sum([dp_b.build()], 2, true))
+    let rm_b: redaction.RawResourceMetricsBuilder = redaction.RawResourceMetricsBuilder.new(redaction.RawResource.empty())
+    rm_b.push_scope_metrics(sm_b.build())
+    let mb: redaction.MetricBatchBuilder = redaction.MetricBatchBuilder.new()
+    mb.push_resource_metrics(rm_b.build())
+
+    let sealed: redaction.RedactedMetrics = p.redact_metrics(mb.build())
+    let .Some(rm) = sealed.resource_metrics_at(0) else {
+        std.test.fail_msg("missing rm")
+        return
+    }
+    let .Some(sm) = rm.scope_metrics_at(0) else {
+        std.test.fail_msg("missing sm")
+        return
+    }
+    let .Some(m) = sm.metric_at(0) else {
+        std.test.fail_msg("missing metric")
+        return
+    }
+    let .Some(dp) = m.number_point_at(0) else {
+        std.test.fail_msg("missing dp")
+        return
+    }
+    let .Some(ex) = dp.exemplar_at(0) else {
+        std.test.fail_msg("missing ex")
+        return
+    }
+
+    let rp: ids.EntityUuid = resource_payload_id(rm.resource().attributes(), 0)
+    let res_id: ids.EntityUuid = resource_id(rp, "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sm.scope().attributes(), 0)
+    let m_id: ids.EntityUuid = metric_id(rp, sc_id, m.name(), m.unit(), "Sum", 2, true)
+    let rec_id: ids.EntityUuid = ids.EntityUuid.from_parts(20, 1)
+    let pt_id: ids.EntityUuid = ids.EntityUuid.from_parts(20, 2)
+    let ex_id: ids.EntityUuid = ids.EntityUuid.from_parts(20, 3)
+
+    let b: PlanBuilder = PlanBuilder.new(false)
+    b.add_resource(res_id, rm.resource())
+    b.add_scope(sc_id, sm.scope())
+    b.add_metric_record(res_id, sc_id, m_id, rec_id, m)
+    b.add_metric_point(m_id, rec_id, pt_id, dp.attributes())
+    b.add_exemplar(m_id, pt_id, ex_id, ex.filtered_attributes())
+    let plan: BatchPlan = b.finish()
+
+    // Metric metadata uses attribute_scope = "metadata".
+    let .Some(meta_path) = find_path(plan, "metric", "[\"metadata\",\"owner\"]") else {
+        std.test.fail_msg("missing metadata path")
+        return
+    }
+    assert meta_path.attribute_scope == "metadata"
+    assert meta_path.key == "owner"
+
+    let .Some(dp_owner) = find_owner(plan, "metric:datapoint:${pt_id.to_uuid()}") else {
+        std.test.fail_msg("missing dp owner")
+        return
+    }
+    assert dp_owner.parent_ref == "metric:record:${rec_id.to_uuid()}"
+    assert dp_owner.resource_ref == "resource:${res_id.to_uuid()}"
+    let .Some(ex_owner) = find_owner(plan, "metric:exemplar:${ex_id.to_uuid()}") else {
+        std.test.fail_msg("missing ex owner")
+        return
+    }
+    assert ex_owner.parent_ref == "metric:datapoint:${pt_id.to_uuid()}"
+
+    assert has_root_token(plan, SIGNAL_METRIC, m_id, "payments")
+    assert has_root_token(plan, SIGNAL_METRIC, m_id, "central")
+    assert has_root_token(plan, SIGNAL_METRIC, m_id, "canary")
+}
+
+test "PathArena handles 25x512-byte nested map keys above 10,000-element array without path-cloning blowup" {
+    let p: redaction.Policy = test_policy()?
+    let elem_count: u64 = 10_000u64
+    let items: Vec<redaction.RawValue> = Vec.with_capacity<redaction.RawValue>(elem_count)
+    for i in 0..elem_count {
+        items.push(redaction.RawValue.int_val(i.to_i64()))
+    }
+    let cur: redaction.RawValue = redaction.RawValue.array(move items)
+    let seg_pad: str = std.text.repeat("k", 508)
+    for d in 0..25 {
+        let mb: redaction.RawMapBuilder = redaction.RawMapBuilder.new()
+        let key: str = "d"
+        std.text.push_u64(mut key, d)
+        key.push("_")
+        key.push(seg_pad)
+        mb.put(key, move cur)
+        cur = redaction.RawValue.map(mb.into_raw())
+    }
+    let lr_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    lr_b.set_body(move cur)
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(lr_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let .Some(rl) = sealed.resource_logs_at(0) else {
+        std.test.fail_msg("missing rl")
+        return
+    }
+    let .Some(sl) = rl.scope_logs_at(0) else {
+        std.test.fail_msg("missing sl")
+        return
+    }
+    let .Some(lr) = sl.log_record_at(0) else {
+        std.test.fail_msg("missing lr")
+        return
+    }
+    let res_id: ids.EntityUuid = resource_id(resource_payload_id(rl.resource().attributes(), 0), "")
+    let sc_id: ids.EntityUuid = scope_id("", "", "", sl.scope().attributes(), 0)
+    let log_id: ids.EntityUuid = ids.EntityUuid.from_parts(40, 1)
+
+    let b: PlanBuilder = PlanBuilder.new(true)
+    b.add_log(res_id, sc_id, log_id, lr)
+    let plan: BatchPlan = b.finish()
+
+    // Root "body" map is depth 1 (not an attribute row); 24 inner maps + 1 array + 10,000 leaf ints = 10,025 attribute paths.
+    assert plan.paths.len() == 10_025u64
+    // Per-owner token cap defaults to 8,192 so 10,000 unique ints never exceed DEFAULT_MAX_TOKENS_PER_OWNER.
+    assert plan.root_tokens.len() <= redaction.DEFAULT_MAX_TOKENS_PER_OWNER
+    assert plan.root_tokens.len() == redaction.DEFAULT_MAX_TOKENS_PER_OWNER
+}
+
+test "PlanBuilder enforces custom max_tokens_per_owner and bounds depth > MAX_VALUE_DEPTH" {
+    let p: redaction.Policy = test_policy()?
+    let big: str = ""
+    for i in 0..500 {
+        if i > 0 {
+            big.push(" ")
+        }
+        big.push("tok")
+        std.text.push_u64(mut big, i)
+    }
+    let lr_b: redaction.RawLogRecordBuilder = redaction.RawLogRecordBuilder.new()
+    lr_b.set_body(redaction.RawValue.str_owned(move big))
+    let sl_b: redaction.RawScopeLogsBuilder = redaction.RawScopeLogsBuilder.new(redaction.RawScope.empty())
+    sl_b.push_log_record(lr_b.build())
+    let rl_b: redaction.RawResourceLogsBuilder = redaction.RawResourceLogsBuilder.new(redaction.RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb: redaction.LogBatchBuilder = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+
+    let sealed: redaction.RedactedLogs = p.redact_logs(lb.build())
+    let lr: view redaction.RedactedLogRecord = sealed.resource_logs_at(0).get()?.scope_logs_at(0).get()?.log_record_at(0).get()?
+    let res_id: ids.EntityUuid = ids.EntityUuid.from_parts(41, 1)
+    let sc_id: ids.EntityUuid = ids.EntityUuid.from_parts(41, 2)
+    let log_id: ids.EntityUuid = ids.EntityUuid.from_parts(41, 3)
+
+    let tight_budget: redaction.IngestBudget = redaction.IngestBudget.new(100, 1000, 32, 16, 64)?
+    let b: PlanBuilder = PlanBuilder.with_budget(true, tight_budget)
+    b.add_log(res_id, sc_id, log_id, lr)
+    let plan: BatchPlan = b.finish()
+    assert plan.root_tokens.len() == 64u64
+}

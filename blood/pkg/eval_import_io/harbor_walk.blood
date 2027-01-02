@@ -1,0 +1,344 @@
+namespace eval_import_io
+
+priv const MAX_HARBOR_SUBAGENT_LOAD_DEPTH: u64 = 8u64
+
+priv struct HarborReadTracker {
+    sip_key: std.crypto.SipKey
+    counted_raw: std.SecureMap<str, u64>
+    total_raw: u64
+}
+
+priv fn harbor_tracker_new(sip_key: std.crypto.SipKey) -> HarborReadTracker {
+    HarborReadTracker {
+        sip_key: sip_key
+        counted_raw: std.SecureMap.with_key<str, u64>(sip_key)
+        total_raw: 0u64
+    }
+}
+
+priv fn harbor_tracker_account_raw(
+    mut t: HarborReadTracker
+    abs_path: str
+    size: u64
+) fails { IoImportError } {
+    if t.counted_raw.contains_str(abs_path) {
+        return
+    }
+    if size > MAX_HARBOR_ARTIFACT_BYTES {
+        fail IoImportError.BudgetExceeded { message: "${abs_path} exceeds ${MAX_HARBOR_ARTIFACT_BYTES} bytes" }
+    }
+    if size > MAX_HARBOR_TOTAL_ARTIFACT_BYTES - t.total_raw {
+        fail IoImportError.BudgetExceeded { message: "Harbor directory exceeds cumulative ${MAX_HARBOR_TOTAL_ARTIFACT_BYTES}-byte artifact limit" }
+    }
+    t.counted_raw.insert(abs_path.clone(), size)
+    t.total_raw += size
+}
+
+/// Reads and decodes a Harbor JSON artifact via `SafeFs` (`O_NOFOLLOW` descriptor, zero TOCTOU).
+priv fn harbor_tracker_read_json(
+    mut t: HarborReadTracker
+    file_path: str
+    max_decoded_bytes: u64
+) -> (eval_import.EvalValue, safe_fs.EntryMeta, u64, u64) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let (file, clean) = open_safe_regular(file_path)?
+    defer safe_fs.SafeFs.close_file(move file)
+    let info = file.meta()
+    harbor_tracker_account_raw(mut t, clean, info.len)?
+    let raw = safe_fs.read_open_file_bounded(file, file_path, MAX_HARBOR_ARTIFACT_BYTES) catch {
+        e => fail map_safe_fs_err(e, "read ${file_path}")
+    }
+    let raw_bytes = raw.len()
+    let decode_cap = if max_decoded_bytes == 0u64 || max_decoded_bytes > MAX_HARBOR_TRIAL_DECODED_BYTES {
+        MAX_HARBOR_TRIAL_DECODED_BYTES
+    } else {
+        max_decoded_bytes
+    }
+    let (val, _used) = eval_import.decode_json_eval_value_bounded_with_usage(
+        raw.view_of(), decode_cap, t.sip_key
+    ) catch { e => fail from_eval_err(e) }
+    let dec_bytes = val.approx_decoded_bytes()
+    if dec_bytes > decode_cap {
+        fail IoImportError.BudgetExceeded { message: "decoded Harbor artifact ${file_path} exceeds ${decode_cap} bytes" }
+    }
+    (move val, info, raw_bytes, dec_bytes)
+}
+
+/// Reads a Harbor text artifact via `SafeFs` (`O_NOFOLLOW` descriptor, zero TOCTOU).
+priv fn harbor_tracker_read_text(
+    mut t: HarborReadTracker
+    file_path: str
+) -> (str, safe_fs.EntryMeta, u64) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let (file, clean) = open_safe_regular(file_path)?
+    defer safe_fs.SafeFs.close_file(move file)
+    let info = file.meta()
+    harbor_tracker_account_raw(mut t, clean, info.len)?
+    let raw = safe_fs.read_open_file_bounded(file, file_path, MAX_HARBOR_ARTIFACT_BYTES) catch {
+        e => fail map_safe_fs_err(e, "read ${file_path}")
+    }
+    let raw_bytes = raw.len()
+    let raw_s = std.bytes.to_str(raw.view_of()) catch {
+        _ => fail io_container_err("invalid UTF-8 in ${file_path}")
+    }
+    let s = raw_s.trim().clone()
+    (move s, info, raw_bytes)
+}
+
+priv fn rel_dir_base(rel: str) -> str {
+    let b: [u8] = rel
+    let i = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' { return rel[(i + 1u64)..b.len].clone() }
+    }
+    rel.clone()
+}
+
+priv fn rel_dir_parent(rel: str) -> str {
+    let b: [u8] = rel
+    let i = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' { return if i == 0u64 { "." } else { rel[0u64..i].clone() } }
+    }
+    "."
+}
+
+priv fn join_abs_rel(abs_root: str, rel: str) -> str {
+    if rel == "." || rel.is_empty() { return abs_root.clone() }
+    std.path.join(abs_root, rel)
+}
+
+priv fn is_harbor_trial_dir(entries: std.SecureMap<str, bool>) -> bool {
+    entries.contains_str("trajectory.json")
+        || entries.contains_str("agent/trajectory.json")
+        || entries.contains_str("trajectories/trajectory.json")
+        || entries.contains_str("verifier/reward.txt")
+        || entries.contains_str("verifier/reward.json")
+        || entries.contains_str("reward.txt")
+        || entries.contains_str("reward.json")
+}
+
+priv struct HarborJobSpec {
+    rel_dir: str
+    trial_rel_dirs: Vec<str>
+}
+
+priv struct HarborTreePlan {
+    raw_root: str
+    abs_root: str
+    root_mod_ns: u64
+    dir_file_slots: std.SecureMap<str, u64>
+    dir_file_arena: Vec<std.SecureMap<str, bool>>
+    dir_mods: std.SecureMap<str, u64>
+    single_root_trial: bool
+    jobs: Vec<HarborJobSpec>
+}
+
+priv fn ensure_dir_file_slot(
+    mut dir_file_slots: std.SecureMap<str, u64>
+    mut dir_file_arena: Vec<std.SecureMap<str, bool>>
+    rel_dir: str
+    sip_key: std.crypto.SipKey
+) -> u64 {
+    match dir_file_slots.get_cloned_str(rel_dir) {
+        .Some(slot) => slot
+        .None => {
+            let slot = dir_file_arena.len()
+            dir_file_slots.insert(rel_dir.clone(), slot)
+            dir_file_arena.push(std.SecureMap.with_key<str, bool>(sip_key))
+            slot
+        }
+    }
+}
+
+priv fn plan_dir_entries_has(plan: HarborTreePlan, rel_dir: str, name: str) -> bool {
+    match plan.dir_file_slots.get_cloned_str(rel_dir) {
+        .Some(slot) => plan.dir_file_arena.items.get(slot).contains_str(name)
+        .None => false
+    }
+}
+
+priv fn plan_dir_entries_ref(plan: HarborTreePlan, rel_dir: str, sip_key: std.crypto.SipKey) -> std.SecureMap<str, bool> {
+    match plan.dir_file_slots.get_cloned_str(rel_dir) {
+        .Some(slot) => plan.dir_file_arena.items.get(slot).clone()
+        .None => std.SecureMap.with_key<str, bool>(sip_key)
+    }
+}
+
+priv fn walk_harbor_dir_rec(
+    cur_dir: safe_fs.SafeDir
+    rel_dir: str
+    sip_key: std.crypto.SipKey
+    mut visited: u64
+    mut dir_file_slots: std.SecureMap<str, u64>
+    mut dir_file_arena: Vec<std.SecureMap<str, bool>>
+    mut dir_mods: std.SecureMap<str, u64>
+) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let dinfo = safe_fs.SafeFs.stat_dir(cur_dir) catch { e => fail map_safe_fs_err(e, "stat ${rel_dir}") }
+    dir_mods.insert(rel_dir.clone(), dinfo.modified_ns)
+    let cur_slot = ensure_dir_file_slot(mut dir_file_slots, mut dir_file_arena, rel_dir, sip_key)
+
+    let entries = safe_fs.SafeFs.list_dir(cur_dir) catch { e => fail map_safe_fs_err(e, "list ${rel_dir}") }
+    for i in 0u64..entries.len() {
+        visited += 1u64
+        if visited > MAX_HARBOR_VISITED_NODES {
+            fail io_container_err("directory exceeds ${MAX_HARBOR_VISITED_NODES} entries")
+        }
+        let name = entries.items.get(i).clone()
+        if name.starts_with(".") { continue }
+        let child_rel = if rel_dir == "." { name.clone() } else { "${rel_dir}/${name}" }
+        let cinfo = safe_fs.SafeFs.stat_entry(cur_dir, name) catch { e => fail map_safe_fs_err(e, "lstat ${child_rel}") }
+        if cinfo.kind is .Symlink {
+            fail io_container_err("symlink ${child_rel} is not allowed")
+        }
+        if cinfo.kind is .Dir {
+            let sub = safe_fs.SafeFs.open_subdir(cur_dir, name) catch { e => fail map_safe_fs_err(e, "open ${child_rel}") }
+            defer safe_fs.SafeFs.close_dir(move sub)
+            walk_harbor_dir_rec(sub, child_rel, sip_key, mut visited, mut dir_file_slots, mut dir_file_arena, mut dir_mods)?
+            continue
+        }
+        if cinfo.kind is .File {
+            dir_file_arena[cur_slot].insert(name.clone(), true)
+            if rel_dir != "." {
+                let parent = rel_dir_parent(rel_dir)
+                let base_d = rel_dir_base(rel_dir)
+                let pslot = ensure_dir_file_slot(mut dir_file_slots, mut dir_file_arena, parent, sip_key)
+                dir_file_arena[pslot].insert("${base_d}/${name}", true)
+            }
+        }
+    }
+}
+
+priv fn plan_harbor_tree(raw_root: str, sip_key: std.crypto.SipKey) -> HarborTreePlan needs { safe_fs.SafeFs, std.sys.Fs } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_root) catch { e => fail from_eval_err(e) }
+    let root_info = safe_fs.SafeFs.stat_path(cleaned) catch { e => fail map_safe_fs_err(e, "lstat ${cleaned}") }
+    if !(root_info.kind is .Dir) {
+        fail io_container_err("${cleaned} is not a directory")
+    }
+    let abs_root = std.path.resolve(cleaned) catch { std.sys.IoError { .. } => cleaned.clone() }
+    let dir_file_slots: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let dir_file_arena: Vec<std.SecureMap<str, bool>> = []
+    let dir_mods: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let visited: u64 = 0u64
+    {
+        let root_dir = safe_fs.SafeFs.open_dir(abs_root) catch { e => fail map_safe_fs_err(e, "open ${cleaned}") }
+        defer safe_fs.SafeFs.close_dir(move root_dir)
+        walk_harbor_dir_rec(root_dir, ".", sip_key, mut visited, mut dir_file_slots, mut dir_file_arena, mut dir_mods)?
+    }
+
+    let trial_dirs: Vec<str> = []
+    let dkeys = dir_file_slots.keys()
+    for i in 0u64..dkeys.len() {
+        let rel = dkeys.items.get(i)
+        if rel == "." { continue }
+        let base = rel_dir_base(rel)
+        if base == "agent" || base == "verifier" || base == "trajectories" || base == "logs" { continue }
+        let .Some(slot) = dir_file_slots.get_cloned_str(rel) else { continue }
+        let fmap: view std.SecureMap<str, bool> = dir_file_arena.items.get(slot)
+        if fmap.contains_str("result.json") || is_harbor_trial_dir(fmap) {
+            trial_dirs.push(rel.clone())
+        }
+    }
+    sort_str_vec(mut trial_dirs)
+
+    let has_descendant: std.SecureMap<str, bool> = std.SecureMap.with_key_and_capacity<str, bool>(sip_key, trial_dirs.len())
+    for i in 0u64..trial_dirs.len() {
+        let anc = rel_dir_parent(trial_dirs.items.get(i))
+        while anc != "." && !anc.is_empty() {
+            if has_descendant.contains_str(anc) { break }
+            has_descendant.insert(anc.clone(), true)
+            anc = rel_dir_parent(anc)
+        }
+    }
+    let filtered: Vec<str> = Vec.with_capacity<str>(trial_dirs.len())
+    for i in 0u64..trial_dirs.len() {
+        let cand = trial_dirs.items.get(i)
+        if !has_descendant.contains_str(cand) { filtered.push(cand.clone()) }
+    }
+
+    let root_has_result = match dir_file_slots.get_cloned_str(".") {
+        .Some(rs) => dir_file_arena.items.get(rs).contains_str("result.json")
+        .None => false
+    }
+    let root_has_config = match dir_file_slots.get_cloned_str(".") {
+        .Some(rs) => dir_file_arena.items.get(rs).contains_str("config.json")
+        .None => false
+    }
+    let root_is_trial = match dir_file_slots.get_cloned_str(".") {
+        .Some(rs) => is_harbor_trial_dir(dir_file_arena.items.get(rs))
+        .None => false
+    }
+
+    if filtered.is_empty() {
+        if !root_has_result && !root_is_trial {
+            fail io_container_err("directory ${raw_root} contains no Harbor trial or job files")
+        }
+        return HarborTreePlan {
+            raw_root: raw_root.clone(), abs_root: move abs_root, root_mod_ns: root_info.modified_ns,
+            dir_file_slots: move dir_file_slots, dir_file_arena: move dir_file_arena, dir_mods: move dir_mods,
+            single_root_trial: true, jobs: []
+        }
+    }
+
+    if root_has_config || root_has_result {
+        return HarborTreePlan {
+            raw_root: raw_root.clone(), abs_root: move abs_root, root_mod_ns: root_info.modified_ns,
+            dir_file_slots: move dir_file_slots, dir_file_arena: move dir_file_arena, dir_mods: move dir_mods,
+            single_root_trial: false, jobs: [HarborJobSpec { rel_dir: ".", trial_rel_dirs: move filtered }]
+        }
+    }
+
+    let job_order: Vec<str> = []
+    let job_slots: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let job_arena: Vec<Vec<str>> = []
+    let all_nested = for i in 0u64..filtered.len() {
+        let rel = filtered.items.get(i)
+        let parent = rel_dir_parent(rel)
+        if parent == "." { break false }
+        let slot = match job_slots.get_cloned_str(parent) {
+            .Some(s) => s
+            .None => {
+                let s = job_arena.len()
+                job_order.push(parent.clone())
+                job_slots.insert(move parent, s)
+                job_arena.push([])
+                s
+            }
+        }
+        job_arena[slot].push(rel.clone())
+    } else {
+        true
+    }
+
+    let any_parent_meta = false
+    if all_nested {
+        for i in 0u64..job_order.len() {
+            let jrel = job_order.items.get(i)
+            if dir_file_slots.get_cloned_str(jrel) is .Some(js) {
+                let jmap: view std.SecureMap<str, bool> = dir_file_arena.items.get(js)
+                if jmap.contains_str("config.json") || jmap.contains_str("result.json") {
+                    any_parent_meta = true
+                    break
+                }
+            }
+        }
+    }
+
+    let jobs: Vec<HarborJobSpec> = []
+    if all_nested && any_parent_meta {
+        for i in 0u64..job_order.len() {
+            let jrel = job_order.items.get(i).clone()
+            let tlist = job_arena.items.get(i).clone()
+            job_arena[i] = []
+            jobs.push(HarborJobSpec { rel_dir: move jrel, trial_rel_dirs: move tlist })
+        }
+    } else {
+        jobs.push(HarborJobSpec { rel_dir: ".", trial_rel_dirs: move filtered })
+    }
+
+    HarborTreePlan {
+        raw_root: raw_root.clone(), abs_root: move abs_root, root_mod_ns: root_info.modified_ns,
+        dir_file_slots: move dir_file_slots, dir_file_arena: move dir_file_arena, dir_mods: move dir_mods,
+        single_root_trial: false, jobs: move jobs
+    }
+}

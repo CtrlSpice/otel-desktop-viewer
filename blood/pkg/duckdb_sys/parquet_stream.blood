@@ -1,0 +1,511 @@
+namespace duckdb_sys
+
+/// Recursive typed DuckDB vector cell used for streaming Parquet imports with explicit
+/// per-chunk decoded byte budgets (avoids materializing entire RLE bombs in RAM).
+@derive(Eq, Show)
+pub enum NestedValue {
+    Null
+    Bool(bool)
+    Int64(i64)
+    UInt64(u64)
+    Float64(f64)
+    Text(str)
+    Blob(Vec<u8>)
+    DateDays(i32)
+    TimestampS(i64)
+    TimestampMs(i64)
+    TimestampUs(i64)
+    TimestampNs(i64)
+    List(Vec<NestedValue>)
+    Struct(Vec<NestedField>)
+    Map(Vec<NestedMapEntry>)
+}
+
+@derive(Eq, Show)
+pub struct NestedField {
+    pub name: str
+    pub value: NestedValue
+}
+
+@derive(Eq, Show)
+pub struct NestedMapEntry {
+    pub key: NestedValue
+    pub value: NestedValue
+}
+
+/// Linear streaming DuckDB query cursor that yields one `DataChunk` at a time.
+/// Must be consumed via `ChunkStream.destroy` (linear handle).
+pub linear struct ChunkStream {
+    priv raw: RawResult
+    priv col_count: u64
+    priv col_names: Vec<str>
+    priv col_types: Vec<u32>
+    priv exhausted: bool
+}
+
+priv const MAX_NESTED_DECODE_DEPTH: u64 = 128u64
+priv const MAX_STREAM_COLUMNS: u64 = 2_048u64
+priv const MAX_STREAM_LIST_ELEMS: u64 = 16_777_216u64
+
+priv fn remaining_decode_budget(used: u64, limit: u64) -> u64 {
+    if limit == 0u64 {
+        return std.u64.MAX
+    }
+    if used >= limit { 0u64 } else { limit - used }
+}
+
+priv fn charge_decode_bytes(
+    mut used: u64
+    limit: u64
+    add: u64
+) fails { DbError } {
+    if limit == 0u64 {
+        return
+    }
+    if add > limit || used > limit - add {
+        fail DbError { message: "decoded bytes exceed limit (${limit})" }
+    }
+    used += add
+}
+
+priv fn read_vec_bytes_bounded(
+    vec: RawVector
+    row: u64
+    mut used_bytes: u64
+    max_bytes: u64
+) -> Vec<u8> needs { RawDuckDb } fails { DbError } {
+    let .Some(vdata) = RawDuckDb.vector_get_data(vec) else {
+        charge_decode_bytes(mut used_bytes, max_bytes, 1u64)?
+        return []
+    }
+    let needed: u64 = RawDuckDb.string_len(vdata, row)
+    if needed == std.u64.MAX {
+        fail DbError { message: "parquet cell byte length overflow" }
+    }
+    // Charge BEFORE allocating cell buffer so oversized VARCHAR/BLOB cells never allocate.
+    charge_decode_bytes(mut used_bytes, max_bytes, needed + 1u64)?
+    if needed == 0u64 {
+        return []
+    }
+    let full: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+    let got: u64 = RawDuckDb.string_copy(vdata, row, mut full.items.slice_mut(0u64, needed))
+    let take: u64 = if got < needed { got } else { needed }
+    if take == needed {
+        return full
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(take)
+    out.push_bytes(full.view_of()[0..take])
+    out
+}
+
+priv fn read_enum_str_bounded(
+    p_opt: Option<std.ffi.MutPtr<u8>>
+    mut used_bytes: u64
+    max_bytes: u64
+) -> str needs { RawDuckDb } fails { DbError } {
+    let .Some(p) = p_opt else {
+        charge_decode_bytes(mut used_bytes, max_bytes, 1u64)?
+        return ""
+    }
+    if p.is_null() {
+        charge_decode_bytes(mut used_bytes, max_bytes, 1u64)?
+        return ""
+    }
+    let needed: u64 = RawDuckDb.cstr_len(p)
+    if needed == std.u64.MAX {
+        RawDuckDb.free(p)
+        fail DbError { message: "parquet enum string length overflow" }
+    }
+    if (try charge_decode_bytes(mut used_bytes, max_bytes, needed + 1u64)) is .Err(e) {
+        RawDuckDb.free(p)
+        fail e
+    }
+    if needed == 0u64 {
+        RawDuckDb.free(p)
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+    let copied: u64 = RawDuckDb.copy_and_free_str(p, mut buf.items.slice_mut(0u64, needed))
+    let take: u64 = if copied < needed { copied } else { needed }
+    std.text.from_utf8_slice(buf.view_of()[0..take]) catch {
+        std.Malformed { .. } => fail DbError { message: "parquet enum value is not valid UTF-8" }
+    }
+}
+
+priv fn bounded_reserve(n: u64) -> u64 {
+    if n > 1024u64 { 1024u64 } else { n }
+}
+
+priv fn decode_vector_nested(
+    vec: RawVector
+    ty: u32
+    idx: u64
+    depth: u64
+    mut used_bytes: u64
+    max_bytes: u64
+) -> NestedValue needs { RawDuckDb } fails { DbError } {
+    if depth > MAX_NESTED_DECODE_DEPTH {
+        fail DbError { message: "nested Parquet value exceeds depth limit" }
+    }
+    if !vec_row_valid(vec, idx) || ty == DUCKDB_TYPE_SQLNULL {
+        charge_decode_bytes(mut used_bytes, max_bytes, 4u64)?
+        return .Null
+    }
+    if ty == DUCKDB_TYPE_BOOLEAN {
+        charge_decode_bytes(mut used_bytes, max_bytes, 1u64)?
+        return .Bool(RawDuckDb.vec_read_i64(vec, ty, idx) != 0i64)
+    }
+    if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+        || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+    {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .Int64(RawDuckDb.vec_read_i64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+        || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+    {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .UInt64(RawDuckDb.vec_read_u64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_FLOAT || ty == DUCKDB_TYPE_DOUBLE {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .Float64(RawDuckDb.vec_read_f64(vec, ty, 0u8, 0u32, idx))
+    }
+    if ty == DUCKDB_TYPE_HUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        let s: str = ""
+        push_i128_dec(mut s, h.upper, h.lower)
+        charge_decode_bytes(mut used_bytes, max_bytes, s.len())?
+        return .Text(move s)
+    }
+    if ty == DUCKDB_TYPE_UHUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        let s: str = ""
+        push_u128_dec(mut s, h.upper.to_u64(), h.lower)
+        charge_decode_bytes(mut used_bytes, max_bytes, s.len())?
+        return .Text(move s)
+    }
+    if ty == DUCKDB_TYPE_DECIMAL {
+        let sc: u8 = 0u8
+        let internal_ty: u32 = DUCKDB_TYPE_INVALID
+        if RawDuckDb.vector_get_column_type(vec) is .Some(lt) {
+            sc = RawDuckDb.decimal_scale(lt)
+            internal_ty = RawDuckDb.decimal_internal_type(lt)
+            destroy_lt(lt)
+        }
+        let f = RawDuckDb.vec_read_f64(vec, ty, sc, internal_ty, idx)
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .Float64(f)
+    }
+    if ty == DUCKDB_TYPE_VARCHAR {
+        let buf = read_vec_bytes_bounded(vec, idx, mut used_bytes, max_bytes)?
+        if buf.is_empty() {
+            return .Text("")
+        }
+        let s = std.text.from_utf8_slice(buf.view_of()) catch {
+            std.Malformed { .. } => fail DbError { message: "parquet string is not valid UTF-8" }
+        }
+        return .Text(move s)
+    }
+    if ty == DUCKDB_TYPE_BLOB {
+        let buf = read_vec_bytes_bounded(vec, idx, mut used_bytes, max_bytes)?
+        return .Blob(move buf)
+    }
+    if ty == DUCKDB_TYPE_ENUM {
+        let .Some(elt) = RawDuckDb.vector_get_column_type(vec) else {
+            return .Null
+        }
+        let it = RawDuckDb.enum_internal_type(elt)
+        let ev_idx = RawDuckDb.vec_read_u64(vec, it, idx)
+        let dict_ptr = RawDuckDb.enum_dictionary_value(elt, ev_idx)
+        destroy_lt(elt)
+        let s = read_enum_str_bounded(dict_ptr, mut used_bytes, max_bytes)?
+        return .Text(move s)
+    }
+    if ty == DUCKDB_TYPE_DATE {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        let d: i32 = RawDuckDb.vec_read_i64(vec, ty, idx).to_i32()
+        return .DateDays(d)
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP_S {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .TimestampS(RawDuckDb.vec_read_i64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP_MS {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .TimestampMs(RawDuckDb.vec_read_i64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP || ty == DUCKDB_TYPE_TIMESTAMP_TZ {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .TimestampUs(RawDuckDb.vec_read_i64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP_NS || ty == DUCKDB_TYPE_TIMESTAMP_TZ_NS {
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        return .TimestampNs(RawDuckDb.vec_read_i64(vec, ty, idx))
+    }
+    if ty == DUCKDB_TYPE_UUID {
+        let out: str = ""
+        format_vector_cell(vec, ty, 0u8, 0u32, idx, mut out)?
+        charge_decode_bytes(mut used_bytes, max_bytes, out.len())?
+        return .Text(move out)
+    }
+    if ty == DUCKDB_TYPE_LIST {
+        let entry: RawListEntry = RawListEntry { offset: 0u64, length: 0u64 }
+        RawDuckDb.vec_read_list_entry(vec, idx, mut entry)
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        if entry.offset > std.u64.MAX - entry.length {
+            fail DbError { message: "parquet list entry offset overflow" }
+        }
+        let rem = remaining_decode_budget(used_bytes, max_bytes)
+        if entry.length > MAX_STREAM_LIST_ELEMS || (max_bytes > 0u64 && entry.length > rem) {
+            fail DbError { message: "parquet list entry length (${entry.length}) exceeds decode budget" }
+        }
+        let .Some(child) = RawDuckDb.list_vector_get_child(vec) else {
+            return .List([])
+        }
+        let cty: u32 = DUCKDB_TYPE_INVALID
+        if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+            cty = RawDuckDb.get_type_id(clt)
+            destroy_lt(clt)
+        }
+        let items: Vec<NestedValue> = Vec.with_capacity<NestedValue>(bounded_reserve(entry.length))
+        for i in 0u64..entry.length {
+            let item = decode_vector_nested(child, cty, entry.offset + i, depth + 1u64, mut used_bytes, max_bytes)?
+            items.push(move item)
+        }
+        return .List(move items)
+    }
+    if ty == DUCKDB_TYPE_ARRAY {
+        let .Some(alt) = RawDuckDb.vector_get_column_type(vec) else {
+            return .List([])
+        }
+        let arr_len: u64 = RawDuckDb.array_type_array_size(alt)
+        destroy_lt(alt)
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        let rem = remaining_decode_budget(used_bytes, max_bytes)
+        if arr_len > MAX_STREAM_LIST_ELEMS || (max_bytes > 0u64 && arr_len > rem) {
+            fail DbError { message: "parquet array length (${arr_len}) exceeds decode budget" }
+        }
+        if arr_len > 0u64 && idx > std.u64.MAX / arr_len {
+            fail DbError { message: "parquet array index offset overflow" }
+        }
+        let base: u64 = idx * arr_len
+        if base > std.u64.MAX - arr_len {
+            fail DbError { message: "parquet array element range overflow" }
+        }
+        let .Some(child) = RawDuckDb.array_vector_get_child(vec) else {
+            return .List([])
+        }
+        let cty: u32 = DUCKDB_TYPE_INVALID
+        if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+            cty = RawDuckDb.get_type_id(clt)
+            destroy_lt(clt)
+        }
+        let items: Vec<NestedValue> = Vec.with_capacity<NestedValue>(bounded_reserve(arr_len))
+        for i in 0u64..arr_len {
+            let item = decode_vector_nested(child, cty, base + i, depth + 1u64, mut used_bytes, max_bytes)?
+            items.push(move item)
+        }
+        return .List(move items)
+    }
+    if ty == DUCKDB_TYPE_MAP {
+        // DuckDB MAP vectors are physically LIST<STRUCT(key, value)>.
+        let entry: RawListEntry = RawListEntry { offset: 0u64, length: 0u64 }
+        RawDuckDb.vec_read_list_entry(vec, idx, mut entry)
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        if entry.offset > std.u64.MAX - entry.length {
+            fail DbError { message: "parquet map entry offset overflow" }
+        }
+        let rem = remaining_decode_budget(used_bytes, max_bytes)
+        if entry.length > MAX_STREAM_LIST_ELEMS || (max_bytes > 0u64 && entry.length > rem / 2u64) {
+            fail DbError { message: "parquet map entry length (${entry.length}) exceeds decode budget" }
+        }
+        let .Some(struct_child) = RawDuckDb.list_vector_get_child(vec) else {
+            return .Map([])
+        }
+        let .Some(kvec) = RawDuckDb.struct_vector_get_child(struct_child, 0u64) else {
+            return .Map([])
+        }
+        let .Some(vvec) = RawDuckDb.struct_vector_get_child(struct_child, 1u64) else {
+            return .Map([])
+        }
+        let kty: u32 = DUCKDB_TYPE_INVALID
+        if RawDuckDb.vector_get_column_type(kvec) is .Some(klt) {
+            kty = RawDuckDb.get_type_id(klt)
+            destroy_lt(klt)
+        }
+        let vty: u32 = DUCKDB_TYPE_INVALID
+        if RawDuckDb.vector_get_column_type(vvec) is .Some(vlt) {
+            vty = RawDuckDb.get_type_id(vlt)
+            destroy_lt(vlt)
+        }
+        let entries: Vec<NestedMapEntry> = Vec.with_capacity<NestedMapEntry>(bounded_reserve(entry.length))
+        for i in 0u64..entry.length {
+            let cidx = entry.offset + i
+            let k = decode_vector_nested(kvec, kty, cidx, depth + 1u64, mut used_bytes, max_bytes)?
+            let v = decode_vector_nested(vvec, vty, cidx, depth + 1u64, mut used_bytes, max_bytes)?
+            entries.push(NestedMapEntry { key: move k, value: move v })
+        }
+        return .Map(move entries)
+    }
+    if ty == DUCKDB_TYPE_STRUCT {
+        let .Some(slt) = RawDuckDb.vector_get_column_type(vec) else {
+            return .Struct([])
+        }
+        let child_count = RawDuckDb.struct_type_child_count(slt)
+        if child_count > MAX_STREAM_COLUMNS {
+            destroy_lt(slt)
+            fail DbError { message: "parquet struct child count (${child_count}) exceeds limit (${MAX_STREAM_COLUMNS})" }
+        }
+        let names: Vec<str> = Vec.with_capacity<str>(child_count)
+        for i in 0u64..child_count {
+            names.push(take_duckdb_err_opt(RawDuckDb.struct_type_child_name(slt, i), ""))
+        }
+        destroy_lt(slt)
+        charge_decode_bytes(mut used_bytes, max_bytes, 8u64)?
+        let fields: Vec<NestedField> = Vec.with_capacity<NestedField>(child_count)
+        for i in 0u64..child_count {
+            let fname = names.items.get(i).clone()
+            charge_decode_bytes(mut used_bytes, max_bytes, fname.len())?
+            let fval: NestedValue = match RawDuckDb.struct_vector_get_child(vec, i) {
+                .None => .Null
+                .Some(child) => {
+                    let cty: u32 = DUCKDB_TYPE_INVALID
+                    if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+                        cty = RawDuckDb.get_type_id(clt)
+                        destroy_lt(clt)
+                    }
+                    decode_vector_nested(child, cty, idx, depth + 1u64, mut used_bytes, max_bytes)?
+                }
+            }
+            fields.push(NestedField { name: move fname, value: move fval })
+        }
+        return .Struct(move fields)
+    }
+    let out: str = ""
+    format_vector_cell(vec, ty, 0u8, 0u32, idx, mut out)?
+    charge_decode_bytes(mut used_bytes, max_bytes, out.len() + 1u64)?
+    .Text(move out)
+}
+
+priv fn stream_init_from_raw(mut raw: RawResult) -> ChunkStream needs { RawDuckDb } fails { DbError } {
+    if RawDuckDb.result_error(mut raw) is .Some(err_cs) {
+        let msg = cstr_to_owned_or(.Some(err_cs), "DuckDB streaming query failed")
+        RawDuckDb.destroy_result(mut raw)
+        fail DbError { message: msg }
+    }
+    let col_count: u64 = RawDuckDb.column_count(mut raw)
+    if col_count > MAX_STREAM_COLUMNS {
+        RawDuckDb.destroy_result(mut raw)
+        fail DbError { message: "streaming query column count (${col_count}) exceeds limit (${MAX_STREAM_COLUMNS})" }
+    }
+    let col_names: Vec<str> = Vec.with_capacity<str>(col_count)
+    let col_types: Vec<u32> = Vec.with_capacity<u32>(col_count)
+    for c in 0u64..col_count {
+        col_names.push(cstr_to_owned_or(RawDuckDb.column_name(mut raw, c), ""))
+        col_types.push(RawDuckDb.column_type(mut raw, c))
+    }
+    ChunkStream {
+        raw: raw
+        col_count: col_count
+        col_names: move col_names
+        col_types: move col_types
+        exhausted: false
+    }
+}
+
+priv fn stream_read_next_chunk(
+    mut stream: ChunkStream
+    mut used_bytes: u64
+    max_bytes: u64
+) -> Option<Vec<Vec<NestedValue>>> needs { RawDuckDb } fails { DbError } {
+    if stream.exhausted {
+        return .None
+    }
+    loop {
+        match RawDuckDb.fetch_chunk(mut stream.raw) {
+            .None => {
+                stream.exhausted = true
+                if RawDuckDb.result_error(mut stream.raw) is .Some(err_cs) {
+                    let msg = cstr_to_owned_or(.Some(err_cs), "DuckDB streaming query failed")
+                    fail DbError { message: msg }
+                }
+                return .None
+            }
+            .Some(ch) => {
+                let sz: u64 = RawDuckDb.data_chunk_get_size(ch)
+                if sz == 0u64 {
+                    destroy_chunk(ch)
+                    continue
+                }
+                let decode_res: Result<Vec<Vec<NestedValue>>, DbError> = try {
+                    let rem_chunk = remaining_decode_budget(used_bytes, max_bytes)
+                    if max_bytes > 0u64 && stream.col_count > 0u64 && sz > rem_chunk / stream.col_count {
+                        fail DbError { message: "decoded bytes exceed limit (${max_bytes})" }
+                    }
+                    let vecs: Vec<Option<RawVector>> = Vec.with_capacity<Option<RawVector>>(stream.col_count)
+                    for c in 0u64..stream.col_count {
+                        vecs.push(RawDuckDb.data_chunk_get_vector(ch, c))
+                    }
+                    let rows: Vec<Vec<NestedValue>> = Vec.with_capacity<Vec<NestedValue>>(bounded_reserve(sz))
+                    for r in 0u64..sz {
+                        let row_vals: Vec<NestedValue> = Vec.with_capacity<NestedValue>(stream.col_count)
+                        for c in 0u64..stream.col_count {
+                            let cell: NestedValue = match vecs.items.get(c) {
+                                .None => {
+                                    charge_decode_bytes(mut used_bytes, max_bytes, 4u64)?
+                                    NestedValue.Null
+                                }
+                                .Some(v) => decode_vector_nested(
+                                    v
+                                    stream.col_types.items.get(c)
+                                    r
+                                    0u64
+                                    mut used_bytes
+                                    max_bytes
+                                )?
+                            }
+                            row_vals.push(move cell)
+                        }
+                        rows.push(move row_vals)
+                    }
+                    rows
+                }
+                destroy_chunk(ch)
+                match decode_res {
+                    .Err(e) => {
+                        stream.exhausted = true
+                        fail e
+                    }
+                    .Ok(rows) => return .Some(move rows)
+                }
+            }
+        }
+    }
+}
+
+pub fn Connection.query_stream(conn: Connection, sql: str) -> ChunkStream needs { DuckDb } fails { DbError } {
+    DuckDb.query_stream(conn, sql)?
+}
+
+pub fn ChunkStream.col_count(stream: ChunkStream) -> u64 needs { DuckDb } {
+    DuckDb.stream_col_count(stream)
+}
+
+pub fn ChunkStream.col_name(stream: ChunkStream, col: u64) -> str needs { DuckDb } {
+    DuckDb.stream_col_name(stream, col)
+}
+
+pub fn ChunkStream.next_chunk(
+    mut stream: ChunkStream
+    mut used_bytes: u64
+    max_bytes: u64
+) -> Option<Vec<Vec<NestedValue>>> needs { DuckDb } fails { DbError } {
+    DuckDb.stream_next_chunk_nested(mut stream, mut used_bytes, max_bytes)?
+}
+
+pub fn ChunkStream.destroy(move stream: ChunkStream) needs { DuckDb } {
+    DuckDb.stream_destroy(move stream)
+}

@@ -1,0 +1,332 @@
+namespace searchindex
+
+priv fn ascii_class_of(b: u8) -> u8 {
+    if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+        return CLS_PLAIN
+    }
+    if b == '_' || b == '.' || b == ':' || b == '/' || b == '?' || b == '=' || b == '&'
+        || b == '%' || b == '#' || b == '@' || b == '+' || b == '~' || b == '-' {
+        return CLS_SEP
+    }
+    CLS_DELIM
+}
+
+priv fn is_unicode_plain_char(c: std.text.Char) -> bool {
+    std.text.is_alphanumeric(c)
+}
+
+priv fn cap_token_bytes(s: str, start: u64, end: u64) -> str {
+    let len: u64 = end - start
+    if len <= MAX_TOKEN_BYTES {
+        return s[start..end].clone()
+    }
+    let cut: u64 = s.floor_char_boundary(start + MAX_TOKEN_BYTES)
+    if cut <= start {
+        return ""
+    }
+    s[start..cut].clone()
+}
+
+priv fn push_unique_token_secure(
+    tok: view str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if tok.is_empty() || out.len() >= max_tokens {
+        return
+    }
+    if !seen.contains_str(tok) {
+        let owned: str = tok.to_owned()
+        seen.insert(owned.clone(), 1u8)
+        out.push(move owned)
+    }
+}
+
+@derive(Copy)
+priv struct WordSpan {
+    start: u64
+    end: u64
+}
+
+priv fn extract_mixed_span(
+    s: str
+    b: [u8]
+    sp: WordSpan
+    max_tokens: u64
+    mut seen: std.SecureMap<str, u8>
+    mut out: Vec<str>
+) {
+    let j: u64 = sp.start
+    while j < sp.end && out.len() < max_tokens {
+        while j < sp.end && ascii_class_of(b[j]) != CLS_PLAIN {
+            j += 1
+        }
+        if j >= sp.end {
+            break
+        }
+        let p_start: u64 = j
+        while j < sp.end && ascii_class_of(b[j]) == CLS_PLAIN {
+            j += 1
+        }
+        let p_end: u64 = if j - p_start > MAX_TOKEN_BYTES { p_start + MAX_TOKEN_BYTES } else { j }
+        push_unique_token_secure(s[p_start..p_end], max_tokens, mut seen, mut out)
+    }
+}
+
+priv fn extract_tokens_lower_ascii_capped(
+    s: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if out.len() >= max_tokens {
+        return
+    }
+    let b: [u8] = s
+    let n: u64 = b.len
+    let stack_mixed: [WordSpan; 16] = [WordSpan { start: 0u64, end: 0u64 }; 16]
+    let stack_len: u64 = 0u64
+    let overflow_mixed: Vec<WordSpan> = []
+    let i: u64 = 0
+    while i < n && out.len() < max_tokens {
+        while i < n && ascii_class_of(b[i]) == CLS_DELIM {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        let has_sep: bool = false
+        let has_plain: bool = false
+        while i < n {
+            let cls: u8 = ascii_class_of(b[i])
+            if cls == CLS_DELIM {
+                break
+            }
+            if cls == CLS_SEP {
+                has_sep = true
+            } else {
+                has_plain = true
+            }
+            i += 1
+        }
+        let end: u64 = i
+        let tok_end: u64 = if end - start > MAX_TOKEN_BYTES { start + MAX_TOKEN_BYTES } else { end }
+        push_unique_token_secure(s[start..tok_end], max_tokens, mut seen, mut out)
+        if has_sep && has_plain && out.len() < max_tokens {
+            let ws = WordSpan { start, end }
+            if stack_len < 16u64 {
+                stack_mixed[stack_len] = ws
+                stack_len += 1u64
+            } else {
+                overflow_mixed.push(ws)
+            }
+        }
+    }
+    for m in 0..stack_len {
+        if out.len() >= max_tokens {
+            break
+        }
+        extract_mixed_span(s, b, stack_mixed[m], max_tokens, mut seen, mut out)
+    }
+    for m in 0..overflow_mixed.len() {
+        if out.len() >= max_tokens {
+            break
+        }
+        extract_mixed_span(s, b, overflow_mixed.items.get(m), max_tokens, mut seen, mut out)
+    }
+}
+
+priv fn extract_tokens_utf8_capped(
+    lower: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if out.len() >= max_tokens {
+        return
+    }
+    let b: [u8] = lower
+    let n: u64 = b.len
+    let mixed: Vec<WordSpan> = []
+    let i: u64 = 0
+    while i < n && out.len() < max_tokens {
+        while i < n {
+            let c: u8 = b[i]
+            if c < 0x80 {
+                if ascii_class_of(c) != CLS_DELIM {
+                    break
+                }
+                i += 1
+                continue
+            }
+            let dec: std.text.Decoded = std.text.decode_char_bounded(lower, i, n)
+            if is_unicode_plain_char(dec.c) {
+                break
+            }
+            i += dec.len
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        let has_sep: bool = false
+        let has_plain: bool = false
+        while i < n {
+            let c: u8 = b[i]
+            if c < 0x80 {
+                let cls: u8 = ascii_class_of(c)
+                if cls == CLS_DELIM {
+                    break
+                }
+                if cls == CLS_SEP {
+                    has_sep = true
+                } else {
+                    has_plain = true
+                }
+                i += 1
+                continue
+            }
+            let dec: std.text.Decoded = std.text.decode_char_bounded(lower, i, n)
+            if !is_unicode_plain_char(dec.c) {
+                break
+            }
+            has_plain = true
+            i += dec.len
+        }
+        let end: u64 = i
+        push_unique_token_secure(cap_token_bytes(lower, start, end), max_tokens, mut seen, mut out)
+        if has_sep && has_plain && out.len() < max_tokens {
+            mixed.push(WordSpan { start, end })
+        }
+    }
+    for m in 0..mixed.len() {
+        if out.len() >= max_tokens {
+            break
+        }
+        let sp: WordSpan = mixed.items.get(m)
+        let j: u64 = sp.start
+        while j < sp.end && out.len() < max_tokens {
+            while j < sp.end {
+                let c: u8 = b[j]
+                if c < 0x80 {
+                    if ascii_class_of(c) == CLS_PLAIN {
+                        break
+                    }
+                    j += 1
+                    continue
+                }
+                let dec: std.text.Decoded = std.text.decode_char_bounded(lower, j, sp.end)
+                if is_unicode_plain_char(dec.c) {
+                    break
+                }
+                j += dec.len
+            }
+            if j >= sp.end {
+                break
+            }
+            let p_start: u64 = j
+            while j < sp.end {
+                let c: u8 = b[j]
+                if c < 0x80 {
+                    if ascii_class_of(c) != CLS_PLAIN {
+                        break
+                    }
+                    j += 1
+                    continue
+                }
+                let dec: std.text.Decoded = std.text.decode_char_bounded(lower, j, sp.end)
+                if !is_unicode_plain_char(dec.c) {
+                    break
+                }
+                j += dec.len
+            }
+            push_unique_token_secure(cap_token_bytes(lower, p_start, j), max_tokens, mut seen, mut out)
+        }
+    }
+}
+
+priv fn extract_tokens_into_capped(
+    text: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    if text.is_empty() || out.len() >= max_tokens {
+        return
+    }
+    let b: [u8] = text
+    let has_upper: bool = false
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c >= 0x80 {
+            let lowered: str = std.text.lower(text)
+            extract_tokens_utf8_capped(lowered, max_tokens, mut seen, mut out)
+            return
+        }
+        if c >= 'A' && c <= 'Z' {
+            has_upper = true
+        }
+    }
+    if has_upper {
+        let lowered: str = std.text.ascii_lower_str(text)
+        extract_tokens_lower_ascii_capped(lowered, max_tokens, mut seen, mut out)
+    } else {
+        extract_tokens_lower_ascii_capped(text, max_tokens, mut seen, mut out)
+    }
+}
+
+// Appends distinct lowercase compound and alphanumeric tokens from text into out,
+// bounded by `max_tokens` (using SipHash-seeded deduplication).
+pub fn extract_tokens_into_secure(
+    text: str,
+    max_tokens: u64,
+    mut seen: std.SecureMap<str, u8>,
+    mut out: Vec<str>,
+) {
+    extract_tokens_into_capped(text, max_tokens, mut seen, mut out)
+}
+
+// Returns distinct lowercase compound and alphanumeric tokens from text.
+pub fn extract_tokens(text: str) -> Vec<str> {
+    if text.is_empty() {
+        return []
+    }
+    let seen: std.SecureMap<str, u8> = std.SecureMap.with_key<str, u8>(default_sip_key())
+    let out: Vec<str> = []
+    extract_tokens_into_capped(text, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, mut seen, mut out)
+    out
+}
+
+// Matches Go texttokens.TokenHash (big-endian u64 prefix of MD5).
+pub fn token_hash(lower_token: str) -> u64 {
+    let bs: [u8] = lower_token
+    ids.md5_prefix_u64_be(bs)
+}
+
+// Matches Go texttokens.SignatureMask (256-bit byte trigram signature).
+pub fn signature_mask(lower_token: str) -> [u64; 4] {
+    let sigs: [u64; 4] = [0; 4]
+    let b: [u8] = lower_token
+    if b.len < 3 {
+        return sigs
+    }
+    let b0: u32 = b[0].to_u32()
+    let b1: u32 = b[1].to_u32()
+    for i in 2..b.len {
+        let b2: u32 = b[i].to_u32()
+        let h1: u32 = ((b0 * 31 + b1) * 31 + b2) & 255
+        let h2: u32 = ((b0 * 131 + b1) * 131 + b2) & 255
+        let w1: u64 = (h1 >> 6).to_u64()
+        let w2: u64 = (h2 >> 6).to_u64()
+        sigs[w1] = sigs[w1] | (1 << (h1 & 63).to_u64())
+        sigs[w2] = sigs[w2] | (1 << (h2 & 63).to_u64())
+        b0 = b1
+        b1 = b2
+    }
+    sigs
+}
+
+// --- Part C: Search Catalogue Plan Types ---
+

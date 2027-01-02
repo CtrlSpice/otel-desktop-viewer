@@ -1,0 +1,358 @@
+namespace eval_import
+
+// Harbor ATIF trajectory & subagent recursive step walker.
+
+priv struct HarborAtifWalkState {
+    out: Vec<RawStepInput>
+    first_ts: Option<u64>
+    last_ts: Option<u64>
+    last_agent_msg: EvalValue
+    next_ordinal: u64
+    sip_key: std.crypto.SipKey
+    subagent_trajs: std.SecureMap<str, EvalValue>
+    active_sub_refs: std.SecureMap<str, bool>
+}
+
+priv fn atif_note_timing(mut w: HarborAtifWalkState, ts: Option<u64>, end_ts: Option<u64>) {
+    if ts is .Some(t) {
+        match w.first_ts {
+            .None => w.first_ts = .Some(t)
+            .Some(ft) => if t < ft { w.first_ts = .Some(t) }
+        }
+    }
+    let step_end: Option<u64> = match end_ts { .Some(e) => .Some(e), .None => ts }
+    if step_end is .Some(se) {
+        match w.last_ts {
+            .None => w.last_ts = .Some(se)
+            .Some(lt) => if se > lt { w.last_ts = .Some(se) }
+        }
+    }
+}
+
+pub fn map_atif_trajectory_steps(
+    traj: EvalValue
+    subagent_list: [HarborSubagentTraj]
+    sip_key: std.crypto.SipKey
+) -> (Vec<RawStepInput>, Option<u64>, Option<u64>, EvalValue) {
+    let sub_map: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(sip_key)
+    for i in 0u64..subagent_list.len {
+        sub_map.insert(subagent_list[i].key.clone(), subagent_list[i].trajectory.clone())
+    }
+    let w = HarborAtifWalkState {
+        out: []
+        first_ts: .None
+        last_ts: .None
+        last_agent_msg: .Unrecorded
+        next_ordinal: 0u64
+        sip_key: sip_key
+        subagent_trajs: move sub_map
+        active_sub_refs: std.SecureMap.with_key<str, bool>(sip_key)
+    }
+    atif_map_trajectory(mut w, traj, "", "", "", .None, true, 0u64)
+    (move w.out, w.first_ts, w.last_ts, move w.last_agent_msg)
+}
+
+priv fn atif_append_subagent(
+    mut w: HarborAtifWalkState
+    ref_v: EvalValue
+    parent_local_key: str
+    key_prefix: str
+    id_prefix: str
+    ref_idx: u64
+    depth: u64
+) {
+    if depth >= MAX_HARBOR_TRAJECTORY_DEPTH { return }
+    let (sub_traj, ref_identity) = resolve_atif_subagent_traj(ref_v, w.subagent_trajs)
+    if !sub_traj.is_recorded() || !(sub_traj.field1("steps") is .Array(_)) { return }
+    if !ref_identity.is_empty() {
+        if w.active_sub_refs.get_cloned_str(ref_identity) ?? false { return }
+        w.active_sub_refs.insert(ref_identity.clone(), true)
+    }
+    let session_label = deref_trim_opt(opt_string(ref_v.field1("session_id")))
+    if session_label.is_empty() {
+        session_label = deref_trim_opt(opt_string(sub_traj.field(["session_id", "trajectory_id"])))
+    }
+    if session_label.is_empty() {
+        session_label = "r${ref_idx}"
+    }
+    let sub_key_prefix = "${key_prefix}sub_${ref_idx}_"
+    let sub_id_prefix = "${id_prefix}sub:${session_label}:"
+    atif_map_trajectory(mut w, sub_traj, sub_key_prefix, sub_id_prefix, parent_local_key, .None, false, depth + 1u64)
+    if !ref_identity.is_empty() {
+        w.active_sub_refs.insert(ref_identity, false)
+    }
+}
+
+priv fn atif_map_trajectory(
+    mut w: HarborAtifWalkState
+    traj: EvalValue
+    key_prefix: str
+    id_prefix: str
+    default_parent_local_key: str
+    default_parent_step_id: Option<str>
+    capture_final_msg: bool
+    depth: u64
+) {
+    let .Some(raw_steps) = traj.field1("steps").as_array() else { return }
+    if raw_steps.is_empty() { return }
+
+    let obs_list: Vec<AtifObsResult> = []
+    let obs_by_call_id: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(w.sip_key)
+    for step_idx in 0u64..raw_steps.len() {
+        let raw_step: view EvalValue = raw_steps.items.get(step_idx)
+        if !(raw_step is .Map(_)) { continue }
+        let src = ascii_lower(deref_trim_opt(opt_string(raw_step.field(["source", "role"]))))
+        let obs_idx: i64 = if src != "agent" && src != "assistant" && src != "model" { step_idx.to_i64() } else { -1i64 }
+        collect_atif_obs_by_id(raw_step.field1("observation"), mut obs_by_call_id, mut obs_list, obs_idx)
+        if src == "tool" || src == "environment" {
+            if opt_string(raw_step.field(["tool_call_id", "source_call_id"])) is .Some(cid) {
+                if !obs_by_call_id.contains_str(cid) {
+                    let parsed = parse_atif_single_obs(raw_step)
+                    parsed.source_call_id = .Some(cid.clone())
+                    parsed.source_step_idx = step_idx.to_i64()
+                    let oi = obs_list.len()
+                    obs_list.push(move parsed)
+                    obs_by_call_id.insert(move cid, oi)
+                }
+            }
+        }
+    }
+
+    let consumed_raw: std.SecureMap<u64, bool> = std.SecureMap.with_key<u64, bool>(w.sip_key)
+    let tool_local_by_call: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(w.sip_key)
+
+    for idx in 0u64..raw_steps.len() {
+        let raw_step: view EvalValue = raw_steps.items.get(idx)
+        if !(raw_step is .Map(_)) { continue }
+        let ts = parse_timestamp_nanos(raw_step.field(["timestamp", "started_at", "start_time"]))
+        let end_ts = parse_timestamp_nanos(raw_step.field(["finished_at", "end_time"]))
+        atif_note_timing(mut w, ts, end_ts)
+
+        let src = ascii_lower(deref_trim_opt(opt_string(raw_step.field(["source", "role"]))))
+        if src == "user" || src == "system" { continue }
+
+        let raw_step_id = extract_atif_step_ref(raw_step, ["step_id", "id"])
+        let step_id_str = qualify_harbor_step_ref(id_prefix, raw_step_id)
+        let exp_parent_id = qualify_harbor_step_ref(id_prefix, extract_atif_step_ref(raw_step, ["parent_step_id", "parentStepID", "parent_id"]))
+
+        let msg = raw_step.non_null_field(["message", "content"])
+        let reasoning = raw_step.non_null_field(["reasoning_content", "thought", "reasoning"])
+        let metrics = raw_step.field(["metrics", "usage"])
+        let tcs_opt = raw_step.field1("tool_calls").as_array()
+        let has_tcs = match tcs_opt { .Some(t) => !t.is_empty(), .None => false }
+        let local_obs = parse_atif_local_obs(raw_step.field1("observation"))
+
+        let is_agent_turn = src == "agent" || src == "assistant" || src == "model"
+            || (src.is_empty() && (msg.is_recorded() || reasoning.is_recorded() || metrics.is_recorded() || has_tcs))
+        if capture_final_msg && is_agent_turn && msg.is_recorded() {
+            w.last_agent_msg = msg.clone()
+        }
+
+        let turn_parent_step_id = exp_parent_id.clone()
+        let turn_parent_local: str = ""
+        if turn_parent_step_id is .None {
+            turn_parent_step_id = default_parent_step_id.clone()
+            turn_parent_local = default_parent_local_key.clone()
+        }
+
+        let model_local_key: str = ""
+        if is_agent_turn && (msg.is_recorded() || reasoning.is_recorded() || metrics.is_recorded() || (tcs_opt is .None) || has_tcs) {
+            let ord = w.next_ordinal
+            w.next_ordinal += 1u64
+            let name = first_string([
+                raw_step.field(["model_name", "model"]),
+                traj.field1("agent").field(["model_name", "model"]),
+                traj.field(["model_name", "model"]),
+            ]) ?? "agent_turn"
+            let in_tok = opt_uint64(metrics.field(["prompt_tokens", "input_tokens", "n_input_tokens"]))
+            let out_tok = opt_uint64(metrics.field(["completion_tokens", "output_tokens", "n_output_tokens"]))
+            let tot_tok = opt_uint64(metrics.field(["total_tokens", "n_total_tokens"]))
+            let (cost, curr) = extract_harbor_cost(metrics)
+            let dur = parse_millis_to_nanos(metrics.field(["latency_ms", "duration_ms"]))
+            if dur is .None { dur = parse_seconds_to_nanos(metrics.field(["duration_sec", "duration_s"])) }
+            if dur is .None { dur = compute_duration(ts, end_ts) }
+
+            let ex_entries: Vec<EvalMapEntry> = []
+            if reasoning.is_recorded() { eval_map_set(mut ex_entries, "reasoning_content", move reasoning) }
+            let cached = metrics.non_null_field(["cached_tokens", "cache_read_tokens"])
+            if cached.is_recorded() { eval_map_set(mut ex_entries, "cached_tokens", move cached) }
+            let ex = raw_step.non_null_field1("extra")
+            if ex.is_recorded() { eval_map_set(mut ex_entries, "extra", move ex) }
+            let step_extras: EvalValue = if ex_entries.is_empty() { .Unrecorded } else { .Map(move ex_entries) }
+            let (sh, sn) = extract_span_link(raw_step.field1("span_id"))
+            model_local_key = "${key_prefix}turn#${idx}"
+
+            w.out.push(RawStepInput {
+                source_step_id: step_id_str.clone()
+                parent_step_id: turn_parent_step_id.clone()
+                local_key: model_local_key.clone()
+                parent_local_key: turn_parent_local.clone()
+                ordinal: .Some(ord)
+                kind: .Some("model")
+                name: .Some(move name)
+                output: move msg
+                observed_timestamp: ts
+                start_time: ts
+                end_time: end_ts
+                duration: dur
+                input_tokens: in_tok
+                output_tokens: out_tok
+                total_tokens: tot_tok
+                cost: cost
+                cost_currency: move curr
+                trace_id: opt_string(raw_step.field1("trace_id"))
+                span_id_hex: move sh
+                span_id: sn
+                extras: move step_extras
+            })
+        }
+
+        if has_tcs {
+            if tcs_opt is .Some(tool_calls) {
+                for tc_idx in 0u64..tool_calls.len() {
+                    let tc: view EvalValue = tool_calls.items.get(tc_idx)
+                    let ord = w.next_ordinal
+                    w.next_ordinal += 1u64
+                    let raw_call_id = clean_optional_id(opt_string(tc.field(["tool_call_id", "id"])))
+                    let call_id = qualify_harbor_step_ref(id_prefix, raw_call_id.clone())
+                    let fn_obj = tc.field1("function")
+                    let tool_name = first_string([tc.field(["function_name", "name", "tool"]), fn_obj.field1("name")])
+                    let args = first_recorded([
+                        tc.non_null_field(["arguments", "input", "args"]),
+                        fn_obj.non_null_field(["arguments", "input"]),
+                    ])
+
+                    let matched_obs: Option<AtifObsResult> = .None
+                    if raw_call_id is .Some(rcid) {
+                        if obs_by_call_id.get_cloned_str(rcid) is .Some(oi) {
+                            obs_list[oi].consumed = true
+                            if obs_list[oi].source_step_idx >= 0i64 {
+                                consumed_raw.insert(obs_list[oi].source_step_idx.to_u64(), true)
+                            }
+                            matched_obs = .Some(obs_list.items.get(oi).clone())
+                        }
+                    }
+                    if (matched_obs is .None) && tc_idx < local_obs.len() && !local_obs.items.get(tc_idx).consumed {
+                        local_obs[tc_idx].consumed = true
+                        matched_obs = .Some(local_obs.items.get(tc_idx).clone())
+                    }
+
+                    let tc_exp_parent = qualify_harbor_step_ref(id_prefix, extract_atif_step_ref(tc, ["parent_step_id", "parentStepID", "parent_id"]))
+                    let tc_parent_id = tc_exp_parent
+                    let tc_parent_local: str = ""
+                    if tc_parent_id is .None {
+                        tc_parent_id = turn_parent_step_id.clone()
+                        tc_parent_local = turn_parent_local.clone()
+                    }
+                    let tc_exp_turn = qualify_harbor_step_ref(id_prefix, extract_atif_step_ref(tc, ["turn_step_id", "turnStepID", "model_step_id", "modelStepID"]))
+                    let tc_turn_local: str = if (tc_exp_turn is .None) && !model_local_key.is_empty() {
+                        model_local_key.clone()
+                    } else {
+                        ""
+                    }
+                    let tool_local_key = "${key_prefix}tool#${idx}#${tc_idx}"
+                    if raw_call_id is .Some(rcid) {
+                        tool_local_by_call.insert(rcid, tool_local_key.clone())
+                    }
+
+                    let step = RawStepInput {
+                        source_step_id: move call_id
+                        parent_step_id: move tc_parent_id
+                        turn_step_id: move tc_exp_turn
+                        local_key: tool_local_key.clone()
+                        parent_local_key: move tc_parent_local
+                        turn_local_key: move tc_turn_local
+                        ordinal: .Some(ord)
+                        kind: .Some("tool")
+                        name: move tool_name
+                        input: move args
+                        observed_timestamp: ts
+                        start_time: ts
+                    }
+                    let sub_refs = extract_atif_subagent_refs(tc)
+                    if matched_obs is .Some(mo) {
+                        step.output = mo.output
+                        step.status = mo.status
+                        step.error_message = mo.err_msg
+                        step.extras = mo.extras
+                        for s_i in 0u64..mo.subagent_refs.len() {
+                            sub_refs.push(mo.subagent_refs.items.get(s_i).clone())
+                        }
+                    }
+                    w.out.push(move step)
+
+                    for r_i in 0u64..sub_refs.len() {
+                        atif_append_subagent(mut w, sub_refs.items.get(r_i), tool_local_key, "${key_prefix}#${idx}#${tc_idx}_", id_prefix, r_i, depth)
+                    }
+                }
+            }
+            continue
+        }
+
+        if src == "environment" || src == "tool" || raw_step.field1("observation").is_recorded() {
+            if consumed_raw.get_cloned(idx) ?? false { continue }
+            let all_consumed = !local_obs.is_empty()
+            for lo_i in 0u64..local_obs.len() {
+                if !local_obs.items.get(lo_i).consumed {
+                    all_consumed = false
+                    break
+                }
+            }
+            if all_consumed { continue }
+            let obs = parse_atif_single_obs(raw_step)
+            if obs.output.is_recorded() || (obs.err_msg is .Some(_)) || !obs.subagent_refs.is_empty() {
+                let ord = w.next_ordinal
+                w.next_ordinal += 1u64
+                let name = opt_string(raw_step.field(["name", "tool_name"])) ?? "observation_${idx + 1u64}"
+                let obs_call_id = clean_optional_id(first_string([
+                    raw_step.field(["tool_call_id", "source_call_id"]),
+                    raw_step.field1("observation").field(["source_call_id", "tool_call_id"]),
+                ]))
+                if obs_call_id is .None {
+                    obs_call_id = clean_optional_id(obs.source_call_id.clone())
+                }
+                let obs_parent_id: Option<str> = .None
+                let obs_parent_local: str = ""
+                if exp_parent_id is .Some(ep) {
+                    obs_parent_id = .Some(move ep)
+                } else if obs_call_id is .Some(ocid) {
+                    match tool_local_by_call.get_cloned_str(ocid) {
+                        .Some(tk) => obs_parent_local = move tk
+                        .None => {
+                            obs_parent_id = default_parent_step_id.clone()
+                            obs_parent_local = default_parent_local_key.clone()
+                        }
+                    }
+                } else {
+                    obs_parent_id = default_parent_step_id.clone()
+                    obs_parent_local = default_parent_local_key.clone()
+                }
+                let obs_exp_turn = qualify_harbor_step_ref(id_prefix, extract_atif_step_ref(raw_step, ["turn_step_id", "turnStepID", "model_step_id", "modelStepID"]))
+                let obs_local_key = "${key_prefix}obs#${idx}"
+                w.out.push(RawStepInput {
+                    source_step_id: move step_id_str
+                    parent_step_id: move obs_parent_id
+                    turn_step_id: move obs_exp_turn
+                    local_key: obs_local_key.clone()
+                    parent_local_key: move obs_parent_local
+                    ordinal: .Some(ord)
+                    kind: .Some("observation")
+                    name: .Some(move name)
+                    status: obs.status
+                    error_message: obs.err_msg
+                    output: obs.output
+                    observed_timestamp: ts
+                    start_time: ts
+                    extras: obs.extras
+                })
+                let sub_refs = extract_atif_subagent_refs(raw_step)
+                for s_i in 0u64..obs.subagent_refs.len() {
+                    sub_refs.push(obs.subagent_refs.items.get(s_i).clone())
+                }
+                for r_i in 0u64..sub_refs.len() {
+                    atif_append_subagent(mut w, sub_refs.items.get(r_i), obs_local_key, "${key_prefix}obs#${idx}_", id_prefix, r_i, depth)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+namespace store_bench
+
+priv fn print_stats(label: str, st: store.StoreBenchStats) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let recs = if st.accepted == 0u64 { 1u64 } else { st.accepted }
+    let ns_per_rec = st.elapsed_ns / recs
+    let recs_per_sec = if st.elapsed_ns == 0u64 { 0u64 } else { (recs * 1_000_000_000u64) / st.elapsed_ns }
+    let allocs_per_rec = st.heap_allocs / recs
+    let bytes_per_rec = st.heap_bytes / recs
+    let copies_per_rec = st.buffer_copies / recs
+    let rss_mb = st.peak_rss_bytes / (1024u64 * 1024u64)
+    let line = "${label}: accepted=${st.accepted} total_ms=${st.elapsed_ns / 1_000_000u64} ns/rec=${ns_per_rec} recs/s=${recs_per_sec} allocs/rec=${allocs_per_rec} bytes/rec=${bytes_per_rec} copies/rec=${copies_per_rec} rss_mb=${rss_mb} [redact_ms=${st.redact_ns / 1_000_000u64} var_ms=${st.variant_encode_ns / 1_000_000u64} sig_ms=${st.signal_write_ns / 1_000_000u64} plan_ms=${st.search_plan_ns / 1_000_000u64} sidx_ms=${st.search_write_ns / 1_000_000u64} commit_ms=${st.commit_ns / 1_000_000u64}]\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+pub fn main() -> u8 {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let args = std.os.args()
+        let mode: str = if args.len() > 0u64 { args[0].clone() } else { "all" }
+        let iters: u64 = if args.len() > 1u64 {
+            std.num.parse_u64(args[1]) ?? 20u64
+        } else {
+            20u64
+        }
+        let warmup: u64 = 3u64
+        try {
+            if mode == "logs" || mode == "all" {
+                let st = store.bench_store_write_logs_64(warmup, iters)?
+                print_stats("bench_store_write_logs_64", st)?
+            }
+            if mode == "spans" || mode == "all" {
+                let st = store.bench_store_write_spans_64(warmup, iters)?
+                print_stats("bench_store_write_spans_64", st)?
+            }
+            if mode == "metrics" || mode == "all" {
+                let st = store.bench_store_write_metrics_64(warmup, iters)?
+                print_stats("bench_store_write_metrics_64", st)?
+            }
+            if mode == "evals" || mode == "all" {
+                let st = store.bench_store_ingest_evals_64(warmup, iters)?
+                print_stats("bench_store_ingest_evals_64", st)?
+            }
+            0u8
+        } catch {
+            store.Error { message, .. } => {
+                std.sys.Stdio.eprintln("store_bench error: ${message}")
+                1u8
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("store_bench io error")
+                1u8
+            }
+        }
+    }
+}

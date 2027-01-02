@@ -1,0 +1,405 @@
+namespace otel_blood_ingest
+
+priv fn format_import_summary_json(s: eval_import_io.ImportSummary) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"format\":")
+    std.json.push_str(mut b, s.format.as_str())
+    b.push_str(",\"experiments\":")
+    b.push_u64(s.experiments)
+    b.push_str(",\"writtenRecords\":")
+    b.push_u64(s.written_records)
+    b.push_str(",\"writtenResults\":")
+    b.push_u64(s.written_results)
+    b.push_str(",\"skippedUnchanged\":")
+    b.push_u64(s.skipped_unchanged)
+    b.push_str(",\"rejectedResults\":")
+    b.push_u64(s.rejected_results)
+    b.push_str(",\"experimentIds\":[")
+    for i in 0u64..s.experiment_ids.len() {
+        if i > 0u64 { b.push_byte(',') }
+        std.json.push_str(mut b, s.experiment_ids.items.get(i).to_uuid())
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+priv fn format_eval_tag_mutation_json(r: store.EvalTagMutationResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"scopeKind\":")
+    std.json.push_str(mut b, r.scope_kind)
+    b.push_str(",\"evaluation\":")
+    std.json.push_str(mut b, r.evaluation)
+    b.push_str(",\"scopeKey\":")
+    std.json.push_str(mut b, r.scope_key)
+    b.push_str(",\"tags\":[")
+    for i in 0u64..r.tags.len() {
+        if i > 0u64 { b.push_byte(',') }
+        std.json.push_str(mut b, r.tags.items.get(i))
+    }
+    b.push_byte(']')
+    if r.tag is .Some(t) {
+        b.push_str(",\"tag\":")
+        std.json.push_str(mut b, t)
+    }
+    b.push_str(",\"updatedAt\":")
+    b.push_i64(r.updated_at)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+priv fn format_eval_note_mutation_json(r: store.EvalNoteMutationResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"scopeKind\":")
+    std.json.push_str(mut b, r.scope_kind)
+    b.push_str(",\"evaluation\":")
+    std.json.push_str(mut b, r.evaluation)
+    b.push_str(",\"scopeKey\":")
+    std.json.push_str(mut b, r.scope_key)
+    b.push_str(",\"note\":")
+    std.json.push_str(mut b, r.note)
+    b.push_str(",\"updatedAt\":")
+    b.push_i64(r.updated_at)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+priv fn format_eval_tag_list_json(tags: [store.EvalTagSummary]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"tags\":[")
+    for i in 0u64..tags.len {
+        if i > 0u64 { b.push_byte(',') }
+        let t = tags[i]
+        b.push_str("{\"tag\":")
+        std.json.push_str(mut b, t.tag)
+        b.push_str(",\"scopeKind\":")
+        std.json.push_str(mut b, t.scope_kind)
+        b.push_str(",\"count\":")
+        b.push_i64(t.count)
+        b.push_str(",\"lastUsedAt\":")
+        b.push_i64(t.last_used_at)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+/// Executes `otel-blood-ingest import <path>... (--db <path> | --sessions-dir <dir>) [--policy <path>] [--ddl-dir <path>] [--display-name <name>] [--record-source-path <path>]`.
+pub fn run_import_subcommand_capture(
+    args: [str]
+) -> (u8, str, str) needs {
+    duckdb_sys.DuckDb
+    safe_fs.SafeFs
+    std.sys.Clock
+    std.sys.Fs
+    std.sys.Random
+    std.sys.Stdio
+} {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let policy_path: Option<str> = .None
+    let display_name: str = ""
+    let record_source_path: Option<str> = .None
+    let paths: Vec<str> = []
+
+    let i: u64 = 0u64
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--policy" {
+                policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
+            } else if a == "--display-name" {
+                display_name = next_flag_value(args, mut i, "--display-name")?
+            } else if a == "--record-source-path" {
+                record_source_path = .Some(next_flag_value(args, mut i, "--record-source-path")?)
+            } else if a == "--json" {
+                // JSON is always emitted
+            } else if a.starts_with("-") {
+                fail cli_err("unknown flag for import: ${a}")
+            } else {
+                paths.push(a.clone())
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+    if paths.is_empty() {
+        return (1u8, "", "error: import requires at least one path")
+    }
+    let target = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let policy = load_policy(policy_path) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+
+    let exit_code: u8 = 0u8
+    let out_lines: Vec<str> = []
+    let err_lines: Vec<str> = []
+    for pi in 0u64..paths.len() {
+        let p = paths.items.get(pi)
+        let opts = eval_import_io.ImportOptions {
+            display_name: if paths.len() == 1u64 { display_name.clone() } else { "" }
+            recorded_source_path: if paths.len() == 1u64 { record_source_path.clone() } else { .None }
+        }
+        match try { eval_import_io.import_path(coord, p, policy, opts)? } {
+            .Ok(summary) => out_lines.push(format_import_summary_json(summary))
+            .Err(e) => {
+                exit_code = 1u8
+                err_lines.push("error: import ${p}: ${e.message()}")
+            }
+        }
+    }
+    session.Coordinator.close(move coord)
+
+    let out_s = std.text.join(out_lines, "\n")
+    let err_s = std.text.join(err_lines, "\n")
+    (exit_code, move out_s, move err_s)
+}
+
+/// Returns `true` when `evals` subcommand arguments invoke a mutation/list subcommand
+/// (`tags`, `tag`, `note`, `delete`) rather than the query/search view.
+priv fn is_evals_mutation_args(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--db" || a == "--sessions-dir" || a == "--ddl-dir" || a == "--policy"
+            || a == "--self-telemetry-endpoint" || a == "--dataset" || a == "--evaluation" || a == "--run"
+            || a == "--run-id" || a == "--case" || a == "--case-id" || a == "--step-id"
+            || a == "--kind" || a == "--limit" || a == "--format"
+        {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        return a == "tags" || a == "tag" || a == "note" || a == "delete"
+    }
+    false
+}
+
+priv fn resolve_cli_annotation_target(
+    run_opt: Option<str>
+    dataset_opt: Option<str>
+    case_opt: Option<str>
+) -> eval_import.AnnotationTarget fails { CliError } {
+    let has_run = run_opt is .Some(_)
+    let has_case = case_opt is .Some(_)
+    let has_dataset = dataset_opt is .Some(_)
+    if has_run && has_case {
+        fail cli_err("cannot combine --run with --case")
+    }
+    if has_run && has_dataset {
+        fail cli_err("cannot combine --run with --dataset")
+    }
+    if !has_run && !has_case {
+        fail cli_err("specify --run <run-id> or --dataset <evaluation> --case <case-key>")
+    }
+    if run_opt is .Some(raw_run) {
+        let trimmed = raw_run.trim()
+        if trimmed.is_empty() {
+            fail cli_err("--run cannot be empty")
+        }
+        let .Some(u) = eval_import.parse_flexible_uuid(trimmed) else {
+            fail cli_err("invalid --run '${raw_run}'")
+        }
+        return eval_import.AnnotationTarget.new(.Experiment, "", u.to_uuid()) catch {
+            e => fail cli_err(e.message())
+        }
+    }
+    let case_key = match case_opt { .Some(c) => c.trim().clone(), .None => "" }
+    if case_key.is_empty() {
+        fail cli_err("--case cannot be empty")
+    }
+    let eval_name = match dataset_opt { .Some(d) => d.trim().clone(), .None => "" }
+    if eval_name.is_empty() {
+        fail cli_err("--case requires a non-empty --dataset")
+    }
+    eval_import.AnnotationTarget.new(.Case, eval_name, case_key) catch {
+        e => fail cli_err(e.message())
+    }
+}
+
+/// Executes `evals tags`, `evals tag add/remove`, `evals note`, and `evals delete`.
+pub fn run_evals_mutation_capture(
+    args: [str]
+) -> (u8, str, str) needs {
+    duckdb_sys.DuckDb
+    std.sys.Clock
+    std.sys.Fs
+    std.sys.Random
+} {
+    let db_path: str = ""
+    let sessions_dir: str = ""
+    let ddl_dir_opt: Option<str> = .None
+    let policy_path: Option<str> = .None
+    let run_opt: Option<str> = .None
+    let dataset_opt: Option<str> = .None
+    let case_opt: Option<str> = .None
+    let clear_flag: bool = false
+    let pos: Vec<str> = []
+
+    let i: u64 = 0u64
+    let parse_res: Result<(), CliError> = try {
+        while i < args.len {
+            let a = args[i]
+            if a == "--db" {
+                db_path = next_flag_value(args, mut i, "--db")?
+            } else if a == "--sessions-dir" {
+                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
+            } else if a == "--ddl-dir" {
+                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
+            } else if a == "--policy" {
+                policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
+            } else if a == "--run" || a == "--run-id" {
+                run_opt = .Some(next_flag_value(args, mut i, a)?)
+            } else if a == "--dataset" || a == "--evaluation" {
+                dataset_opt = .Some(next_flag_value(args, mut i, a)?)
+            } else if a == "--case" {
+                case_opt = .Some(next_flag_value(args, mut i, "--case")?)
+            } else if a == "--clear" {
+                clear_flag = true
+            } else if a == "--json" {
+                // JSON is always emitted
+            } else if a.starts_with("-") {
+                fail cli_err("unknown flag for evals: ${a}")
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+    }
+    if parse_res is .Err(e) {
+        return (1u8, "", "error: ${e.message}")
+    }
+    if pos.is_empty() {
+        return (1u8, "", "error: missing evals subcommand")
+    }
+    let target_db = resolve_db_target(db_path, sessions_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let policy = load_policy(policy_path) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+    let coord = open_target_coordinator(target_db, ddl_dir) catch {
+        e => return (1u8, "", "error: ${e.message}")
+    }
+
+    let action = pos.items.get(0u64).clone()
+    let outcome: (u8, str, str) = if action == "tags" {
+        let ev = dataset_opt ?? ""
+        match try { coord.list_eval_tags(ev)? } {
+            .Ok(tags) => (0u8, format_eval_tag_list_json(tags.view_of()), "")
+            .Err(e) => (1u8, "", "error: list eval tags failed: ${e}")
+        }
+    } else if action == "tag" {
+        if pos.len() < 3u64 {
+            (1u8, "", "error: usage: evals tag <add|remove> <tag> (--run <id> | --dataset <eval> --case <key>)")
+        } else {
+            let sub = pos.items.get(1u64)
+            let raw_tag = pos.items.get(2u64)
+            match try { resolve_cli_annotation_target(run_opt, dataset_opt, case_opt)? } {
+                .Err(e) => (1u8, "", "error: ${e.message}")
+                .Ok(t) => {
+                    if sub == "add" {
+                        match try { eval_import.seal_eval_tag(policy, eval_import.UnredactedEvalTag.from_str(raw_tag))? } {
+                            .Err(e) => (1u8, "", "error: ${e.message()}")
+                            .Ok(sealed) => match try { coord.add_eval_tag(t, sealed)? } {
+                                .Ok((res, _gen)) => (0u8, format_eval_tag_mutation_json(res), "")
+                                .Err(e) => (1u8, "", "error: add eval tag failed: ${e}")
+                            }
+                        }
+                    } else if sub == "remove" {
+                        match try { eval_import.seal_eval_tag_removal(policy, eval_import.UnredactedEvalTag.from_str(raw_tag))? } {
+                            .Err(e) => (1u8, "", "error: ${e.message()}")
+                            .Ok(rem) => match try { coord.remove_eval_tag(t, rem)? } {
+                                .Ok((res, _gen)) => (0u8, format_eval_tag_mutation_json(res), "")
+                                .Err(e) => (1u8, "", "error: remove eval tag failed: ${e}")
+                            }
+                        }
+                    } else {
+                        (1u8, "", "error: unknown evals tag action '${sub}' (expected add or remove)")
+                    }
+                }
+            }
+        }
+    } else if action == "note" {
+        let has_text = pos.len() >= 2u64
+        if clear_flag && has_text {
+            (1u8, "", "error: cannot combine --clear with note text")
+        } else if !clear_flag && !has_text {
+            (1u8, "", "error: provide note text or pass --clear")
+        } else {
+            let note_raw = if clear_flag { "" } else { pos.items.get(1u64).clone() }
+            if !clear_flag && note_raw.trim().is_empty() {
+                (1u8, "", "error: note text cannot be empty (pass --clear to remove a note)")
+            } else {
+                match try { resolve_cli_annotation_target(run_opt, dataset_opt, case_opt)? } {
+                    .Err(e) => (1u8, "", "error: ${e.message}")
+                    .Ok(t) => match try { eval_import.seal_eval_note(policy, eval_import.UnredactedEvalNote.from_str(note_raw))? } {
+                        .Err(e) => (1u8, "", "error: ${e.message()}")
+                        .Ok(sealed) => match try { coord.set_eval_note(t, sealed)? } {
+                            .Ok((res, _gen)) => (0u8, format_eval_note_mutation_json(res), "")
+                            .Err(e) => (1u8, "", "error: set eval note failed: ${e}")
+                        }
+                    }
+                }
+            }
+        }
+    } else if action == "delete" {
+        let run_ids: Vec<str> = []
+        if run_opt is .Some(r) { run_ids.push(move r) }
+        for pi in 1u64..pos.len() { run_ids.push(pos.items.get(pi).clone()) }
+        if run_ids.is_empty() {
+            (1u8, "", "error: evals delete requires --run <id> or positional run ID(s)")
+        } else if run_ids.len() == 1u64 {
+            let rid = run_ids.items.get(0u64).clone()
+            match try { coord.delete_eval_run(rid)? } {
+                .Ok((deleted, gen)) => {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("{\"deleted\":")
+                    b.push_str(if deleted { "true" } else { "false" })
+                    b.push_str(",\"runId\":")
+                    std.json.push_str(mut b, rid)
+                    b.push_str(",\"commitGen\":")
+                    b.push_u64(gen.value())
+                    b.push_byte('}')
+                    (0u8, b.into_str_lossy(), "")
+                }
+                .Err(e) => (1u8, "", "error: delete eval run failed: ${e}")
+            }
+        } else {
+            match try { coord.delete_eval_experiments(run_ids.view_of())? } {
+                .Ok((deleted_count, gen)) => {
+                    let deleted_str = if deleted_count > 0u64 { "true" } else { "false" }
+                    (0u8, "{\"deleted\":${deleted_str},\"count\":${deleted_count},\"commitGen\":${gen.value()}}", "")
+                }
+                .Err(e) => (1u8, "", "error: delete eval experiments failed: ${e}")
+            }
+        }
+    } else {
+        (1u8, "", "error: unknown evals subcommand '${action}'")
+    }
+
+    session.Coordinator.close(move coord)
+    outcome
+}

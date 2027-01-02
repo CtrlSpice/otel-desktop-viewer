@@ -1,0 +1,286 @@
+namespace store
+
+/// Maximum Result rows packed into one `eval_records` batch row (matching Go `MaxResultsPerRecord`).
+pub const MAX_EVAL_RESULTS_PER_RECORD: u64 = 512u64
+
+/// Maximum Grade elements per `eval_records` row so nullable list appenders stay within `MAX_APPEND_LIST_ELEMS`.
+priv const MAX_EVAL_GRADES_PER_RECORD: u64 = 16_384u64
+
+/// Outcome of persisting one `eval_import.PreparedEvalBatch`.
+@derive(Copy, Eq, Show)
+pub struct EvalIngestOutcome {
+    pub experiment_id: ids.EntityUuid
+    pub written_records: u64
+    pub written_results: u64
+    pub skipped_unchanged: u64
+    pub rejected_results: u64
+}
+
+priv const STRIP_SUPERSEDED_ELEMENTS_SQL: str = "with latest_exp as (\n    select max(received_order) as max_order\n    from eval_records\n    where id = ?::uuid\n),\nwinning_cases as (\n    select record_id, list(case_id) as case_ids\n    from (\n        select record_id, case_id\n        from (\n            select record_id, received_order, (unnest(cases)).id as case_id\n            from eval_records\n            where id = ?::uuid\n        ) raw_cases\n        qualify row_number() over(partition by case_id order by received_order desc) = 1\n    ) latest_cases\n    group by record_id\n),\nwinning_results as (\n    select record_id, list(result_id) as result_ids\n    from (\n        select record_id, result_id\n        from (\n            select record_id, received_order, (unnest(results)).id as result_id\n            from eval_records\n            where id = ?::uuid\n        ) raw_results\n        qualify row_number() over(partition by result_id order by received_order desc) = 1\n    ) latest_results\n    group by record_id\n),\nstale_rows as (\n    select old_er.record_id,\n           coalesce(wc.case_ids, []::uuid[]) as keep_case_ids,\n           coalesce(wr.result_ids, []::uuid[]) as keep_result_ids\n    from eval_records old_er\n    join latest_exp le on old_er.received_order < le.max_order\n    left join winning_cases wc on wc.record_id = old_er.record_id\n    left join winning_results wr on wr.record_id = old_er.record_id\n    where old_er.id = ?::uuid\n)\nupdate eval_records as er\nset summary_grades = list_filter(er.summary_grades, lambda _: false),\n    cases = list_filter(er.cases, lambda c: list_contains(sr.keep_case_ids, c.id)),\n    results = list_filter(er.results, lambda r: list_contains(sr.keep_result_ids, r.id)),\n    grades = list_filter(er.grades, lambda g: list_contains(sr.keep_result_ids, g.result_id))\nfrom stale_rows sr\nwhere er.record_id = sr.record_id"
+
+priv const PRUNE_SUPERSEDED_RECORDS_SQL: str = "delete from eval_records\nwhere id = ?::uuid\n  and record_id not in (\n      select record_id from (\n          select record_id\n          from eval_records\n          where id = ?::uuid\n          qualify row_number() over(partition by id order by received_order desc) = 1\n      ) latest_exp\n      union\n      select record_id from (\n          select record_id\n          from (\n              select record_id, received_order, unnest(cases) as c\n              from eval_records\n              where id = ?::uuid\n          ) raw_cases\n          qualify row_number() over(partition by c.id order by received_order desc) = 1\n      ) latest_cases\n      union\n      select record_id from (\n          select record_id\n          from (\n              select record_id, received_order, unnest(results) as r\n              from eval_records\n              where id = ?::uuid\n          ) raw_results\n          qualify row_number() over(partition by r.id order by received_order desc) = 1\n      ) latest_results\n  )"
+
+priv fn exec_bound_uuid4(
+    conn: duckdb_sys.Connection
+    sql: str
+    u: str
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Statement.destroy(move stmt)
+    stmt.bind_str(1u64, u) catch { e => fail map_db_err(e) }
+    stmt.bind_str(2u64, u) catch { e => fail map_db_err(e) }
+    stmt.bind_str(3u64, u) catch { e => fail map_db_err(e) }
+    stmt.bind_str(4u64, u) catch { e => fail map_db_err(e) }
+    stmt.exec() catch { e => fail map_db_err(e) }
+}
+
+priv fn delete_steps_for_result_ids(
+    conn: duckdb_sys.Connection
+    exp_uuid: str
+    result_ids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if result_ids.len == 0u64 { return }
+    let exp_q = std.bytes.Bytes.with_capacity(48u64)
+    push_sql_quoted(mut exp_q, exp_uuid)
+    let exp_lit = exp_q.to_str() catch { _ => fail Error { message: "exp uuid quote error" } }
+    exec_sql_uuid_in(
+        conn
+        "delete from eval_step_payloads where experiment_id = ${exp_lit}::uuid and step_id in (select id from eval_step_rows where experiment_id = ${exp_lit}::uuid and result_id in ("
+        "))"
+        result_ids
+    )?
+    exec_sql_uuid_in(
+        conn
+        "delete from eval_step_rows where experiment_id = ${exp_lit}::uuid and result_id in ("
+        ")"
+        result_ids
+    )?
+}
+
+priv fn unique_cases_for_results(
+    results: [EffectiveResult]
+    sip_key: std.crypto.SipKey
+) -> Vec<EffectiveCase> {
+    let seen: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
+    let out: Vec<EffectiveCase> = Vec.with_capacity<EffectiveCase>(results.len)
+    for i in 0u64..results.len {
+        let cid = results[i].case_id
+        if !seen.contains(cid) {
+            seen.insert(cid, true)
+            out.push(results[i].case_item.clone())
+        }
+    }
+    out
+}
+
+/// Persists a redacted, prepared evaluation batch into DuckDB inside one atomic transaction with
+/// exact Go `IngestExperiment` parity and zero TEMP staging tables.
+pub fn Store.ingest_eval_batch(
+    s: Store
+    move batch: eval_import.PreparedEvalBatch
+) -> EvalIngestOutcome needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ugen = make_uuid_gen()
+    let sip_key = next_sip_key(mut ugen)?
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Connection.disconnect(move conn)
+
+    let exp = effective_experiment_from_prepared(batch.experiment())
+    let raw_results = batch.results()
+    let all_results: Vec<EffectiveResult> = Vec.with_capacity<EffectiveResult>(raw_results.len)
+    for i in 0u64..raw_results.len {
+        all_results.push(effective_result_from_prepared(raw_results[i]))
+    }
+    let skipped_count: u64 = batch.skipped().len
+    let had_any_raw_results = !all_results.is_empty() || skipped_count > 0u64
+
+    let exp_id = exp.id
+    let exp_uuid = exp_id.to_uuid()
+    let exp_ref = "experiment:experiment:${exp_uuid}"
+    let existing = load_existing_eval_catalogue(conn, exp_id, sip_key)?
+    let had_prior = existing.had_prior
+
+    if existing.fingerprints.contains_str(exp_ref) {
+        if load_stored_experiment_state(conn, exp_id, sip_key)? is .Some((stored_exp, stored_cases)) {
+            apply_stored_state_effective(mut exp, mut all_results, stored_exp, stored_cases)?
+        }
+    }
+
+    let outcome = EvalIngestOutcome {
+        experiment_id: exp_id
+        written_records: 0u64
+        written_results: 0u64
+        skipped_unchanged: 0u64
+        rejected_results: 0u64
+    }
+
+    let header_changed = is_eval_header_changed(exp, existing)
+    let changed_planned: Vec<EffectiveCase> = []
+    for i in 0u64..exp.planned_cases.len() {
+        let pc: view EffectiveCase = exp.planned_cases.items.get(i)
+        if is_eval_case_changed(pc, existing) {
+            changed_planned.push(pc.to_owned())
+        }
+    }
+
+    let slice: Vec<EffectiveResult> = if !had_prior {
+        move all_results
+    } else {
+        let filtered: Vec<EffectiveResult> = Vec.with_capacity<EffectiveResult>(all_results.len())
+        for i in 0u64..all_results.len() {
+            let r: view EffectiveResult = all_results.items.get(i)
+            if !is_eval_result_changed(r, existing) && !is_eval_case_changed(r.case_item, existing) {
+                outcome.skipped_unchanged += 1u64
+                continue
+            }
+            filtered.push(r.to_owned())
+        }
+        move filtered
+    }
+
+    let skip_empty_failed = !had_prior && had_any_raw_results && slice.is_empty() && changed_planned.is_empty() && exp.summary_grades.is_empty()
+    let will_write_records = !slice.is_empty() || (!skip_empty_failed && (!changed_planned.is_empty() || header_changed))
+    if !will_write_records && skipped_count == 0u64 {
+        return outcome
+    }
+
+    conn_exec(conn, "begin transaction")?
+    let tx_res: Result<(u64, u64, u64), Error> = try {
+        let written_recs: u64 = 0u64
+        let written_res: u64 = 0u64
+        let rejected_res: u64 = 0u64
+
+        if will_write_records {
+            let seen_case: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
+            let planned_idx: u64 = 0u64
+
+            if !slice.is_empty() {
+                let slice_view = slice.view_of()
+                let start: u64 = 0u64
+                while start < slice_view.len {
+                    let limit = if start + MAX_EVAL_RESULTS_PER_RECORD < slice_view.len {
+                        start + MAX_EVAL_RESULTS_PER_RECORD
+                    } else {
+                        slice_view.len
+                    }
+                    let end = start
+                    let chunk_grades: u64 = 0u64
+                    while end < limit {
+                        let gcount = slice_view[end].grades.len()
+                        if end > start && chunk_grades + gcount > MAX_EVAL_GRADES_PER_RECORD {
+                            break
+                        }
+                        chunk_grades += gcount
+                        end += 1u64
+                    }
+                    let chunk_view = slice_view[start..end]
+                    let chunk_cases = unique_cases_for_results(chunk_view, sip_key)
+                    let chunk_case_set: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
+                    for ci in 0u64..chunk_cases.len() {
+                        let cid = chunk_cases.items.get(ci).id
+                        chunk_case_set.insert(cid, true)
+                        seen_case.insert(cid, true)
+                    }
+                    while planned_idx < changed_planned.len() && chunk_cases.len() < MAX_EVAL_RESULTS_PER_RECORD {
+                        let pc = changed_planned.items.get(planned_idx).clone()
+                        planned_idx += 1u64
+                        let pcid = pc.id
+                        if seen_case.contains(pcid) || chunk_case_set.contains(pcid) {
+                            continue
+                        }
+                        chunk_case_set.insert(pcid, true)
+                        seen_case.insert(pcid, true)
+                        chunk_cases.push(move pc)
+                    }
+                    let rec_id = next_uuid(mut ugen)?
+                    insert_eval_record(conn, exp, rec_id, chunk_cases.view_of(), chunk_view)?
+                    written_recs += 1u64
+                    start = end
+                }
+                written_res = slice_view.len
+            }
+
+            let remaining_cases: Vec<EffectiveCase> = []
+            for i in planned_idx..changed_planned.len() {
+                let pc: view EffectiveCase = changed_planned.items.get(i)
+                if !seen_case.contains(pc.id) {
+                    seen_case.insert(pc.id, true)
+                    remaining_cases.push(pc.to_owned())
+                }
+            }
+            if !remaining_cases.is_empty() {
+                let rem_view = remaining_cases.view_of()
+                let start: u64 = 0u64
+                while start < rem_view.len {
+                    let end = if start + MAX_EVAL_RESULTS_PER_RECORD < rem_view.len {
+                        start + MAX_EVAL_RESULTS_PER_RECORD
+                    } else {
+                        rem_view.len
+                    }
+                    let rec_id = next_uuid(mut ugen)?
+                    insert_eval_record(conn, exp, rec_id, rem_view[start..end], [])?
+                    written_recs += 1u64
+                    start = end
+                }
+            } else if written_recs == 0u64 && header_changed && !skip_empty_failed {
+                let rec_id = next_uuid(mut ugen)?
+                insert_eval_record(conn, exp, rec_id, [], [])?
+                written_recs += 1u64
+            }
+
+            if !slice.is_empty() {
+                let slice_view = slice.view_of()
+                if had_prior {
+                    let rids: Vec<str> = Vec.with_capacity<str>(slice_view.len)
+                    for i in 0u64..slice_view.len {
+                        rids.push(slice_view[i].id.to_uuid())
+                    }
+                    delete_steps_for_result_ids(conn, exp_uuid, rids.view_of())?
+                }
+                insert_eval_steps(conn, exp_id, slice_view)?
+            }
+
+            if written_recs > 0u64 {
+                if had_prior || written_recs > 1u64 {
+                    exec_bound_uuid4(conn, STRIP_SUPERSEDED_ELEMENTS_SQL, exp_uuid)?
+                    exec_bound_uuid4(conn, PRUNE_SUPERSEDED_RECORDS_SQL, exp_uuid)?
+                }
+
+                let (plan, has_updated) = collect_eval_catalogue_plan(move exp, move changed_planned, move slice, existing, sip_key)
+                write_eval_search_plan(conn, plan)?
+
+                let stale_ids: Vec<i64> = []
+                if had_prior && !existing.owner_ids.is_empty() {
+                    let (sids, _srefs) = find_stale_eval_owner_ids(conn, exp_id, existing.owner_ids, sip_key)?
+                    stale_ids = move sids
+                    if !stale_ids.is_empty() {
+                        delete_search_owners_by_ids(conn, stale_ids.view_of())?
+                    }
+                }
+                if had_prior && (has_updated || !stale_ids.is_empty()) {
+                    rebuild_experiment_root_tokens(conn, exp_id, sip_key)?
+                }
+            }
+        }
+
+        if skipped_count > 0u64 {
+            record_eval_rejection_conn(conn, "eval_refused", skipped_count)?
+            rejected_res = skipped_count
+        }
+
+        conn_exec(conn, "commit")?
+        (written_recs, written_res, rejected_res)
+    }
+
+    match tx_res {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "rollback")
+            fail e
+        }
+        .Ok((wrecs, wres, rres)) => {
+            outcome.written_records = wrecs
+            outcome.written_results = wres
+            outcome.rejected_results = rres
+            outcome
+        }
+    }
+}

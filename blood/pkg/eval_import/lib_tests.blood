@@ -1,0 +1,344 @@
+namespace eval_import
+
+// Zero-allocation budget check on pure hot-leaf predicates (ONLY on test-only helper).
+@budget(max_heap_allocs: 0)
+priv fn check_pure_leaf_predicates() -> bool {
+    let ok1 = is_finite_f64(0.0) && is_finite_f64(-42.5)
+        && !is_finite_f64(make_nan_f64())
+        && !is_finite_f64(make_pos_inf_f64())
+        && !is_finite_f64(make_neg_inf_f64())
+    let ok2 = has_parquet_magic([0x50u8, 0x41u8, 0x52u8, 0x31u8])
+        && !has_parquet_magic([0x50u8, 0x41u8, 0x52u8, 0x32u8])
+    let ok3 = has_zip_magic([0x50u8, 0x4Bu8, 0x03u8, 0x04u8])
+        && !has_zip_magic([0x50u8, 0x4Bu8, 0x00u8, 0x00u8])
+    let sq: [u8; 16] = [
+        0x53u8, 0x51u8, 0x4Cu8, 0x69u8, 0x74u8, 0x65u8, 0x20u8, 0x66u8,
+        0x6Fu8, 0x72u8, 0x6Du8, 0x61u8, 0x74u8, 0x20u8, 0x33u8, 0x00u8,
+    ]
+    let ok4 = has_sqlite_magic(sq) && !has_sqlite_magic([0x53u8, 0x51u8, 0x4Cu8])
+    ok1 && ok2 && ok3 && ok4
+}
+
+test "budget: pure detection magic and finite float checks allocate zero heap" {
+    assert check_pure_leaf_predicates()
+}
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+    ])
+}
+
+test "detect: all JSON, JSONL, SQLite, Parquet, ZIP, and Harbor formats" {
+    let k = test_sip_key()
+    let otlp_b: [u8] = "{\"resourceSpans\": []}"
+    assert detect_json_bytes_format(otlp_b, ".json", k)? == .Otlp
+
+    let pf_b: [u8] = "{\"evalId\":\"e1\",\"results\":{\"results\":[]}}"
+    assert detect_json_bytes_format(pf_b, ".json", k)? == .PromptfooJSON
+
+    let insp_b: [u8] = "{\"version\":2,\"eval\":{\"task\":\"math\"},\"samples\":[]}"
+    assert detect_json_bytes_format(insp_b, ".json", k)? == .InspectJSON
+
+    let harb_b: [u8] = "{\"schema_version\":\"ATIF-v1.2\",\"steps\":[]}"
+    assert detect_json_bytes_format(harb_b, ".json", k)? == .HarborFile
+
+    let gen_env_b: [u8] = "{\"evaluation\":\"bench\",\"results\":[{\"input\":\"hi\",\"output\":\"yo\"}]}"
+    assert detect_json_bytes_format(gen_env_b, ".json", k)? == .GenericJSON
+    let gen_arr_b: [u8] = "[{\"input\":\"a\",\"output\":\"b\"}]"
+    assert detect_json_bytes_format(gen_arr_b, ".json", k)? == .GenericJSON
+
+    let unk_b: [u8] = "{\"foo\":1,\"bar\":2}"
+    assert detect_json_bytes_format(unk_b, ".json", k)? == .UnknownJSON
+
+    let pf_l: [u8] = "{\"prompt\":\"p1\",\"provider\":\"openai\",\"vars\":{},\"response\":{}}\n"
+    assert detect_json_bytes_format(pf_l, ".jsonl", k)? == .PromptfooJSONL
+    let gen_l: [u8] = "{\"input\":\"x\",\"output\":\"y\",\"score\":1}\n"
+    assert detect_json_bytes_format(gen_l, ".jsonl", k)? == .GenericJSONL
+    let otlp_l: [u8] = "{\"resourceLogs\":[]}\n"
+    assert detect_json_bytes_format(otlp_l, ".jsonl", k)? == .Otlp
+
+    assert classify_sqlite_schema(true, true, false, false, false, false)? == .PromptfooSQLite
+    assert classify_sqlite_schema(false, false, false, true, true, true)? == .InspectSQLite
+    assert (try classify_sqlite_schema(false, false, false, false, false, false)) is .Err(_)
+
+    assert SourceFormat.Otlp.as_str() == "otlp"
+    assert SourceFormat.HarborDir.as_str() == "harbor_dir"
+    assert SourceFormat.HarborFile.as_str() == "harbor_file"
+    assert SourceFormat.PromptfooSQLite.as_str() == "promptfoo_sqlite"
+    assert SourceFormat.PromptfooJSON.as_str() == "promptfoo_json"
+    assert SourceFormat.PromptfooJSONL.as_str() == "promptfoo_jsonl"
+    assert SourceFormat.InspectArchive.as_str() == "inspect_archive"
+    assert SourceFormat.InspectSQLite.as_str() == "inspect_sqlite"
+    assert SourceFormat.InspectJSON.as_str() == "inspect_json"
+    assert SourceFormat.Parquet.as_str() == "parquet"
+    assert SourceFormat.GenericJSON.as_str() == "generic_json"
+    assert SourceFormat.GenericJSONL.as_str() == "generic_jsonl"
+    assert SourceFormat.UnknownJSON.as_str() == "unknown_json"
+}
+
+test "detect: archive entry path hardening blocks traversal, dot/empty segments, absolute paths, drive letters, and NUL" {
+    assert sanitize_archive_entry_path("samples/s1.json")? == "samples/s1.json"
+    assert sanitize_archive_entry_path_kind("samples/", true)? == "samples"
+    assert sanitize_harbor_subagent_rel_path("./sub.json")? == "sub.json"
+    assert (try sanitize_archive_entry_path("./header.json")) is .Err(_)
+    assert (try sanitize_archive_entry_path("samples//s1.json")) is .Err(_)
+    assert (try sanitize_archive_entry_path("samples/./s1.json")) is .Err(_)
+    assert (try sanitize_archive_entry_path_kind("/", true)) is .Err(_)
+    assert (try sanitize_archive_entry_path("../escape.json")) is .Err(_)
+    assert (try sanitize_archive_entry_path("samples/../../etc/passwd")) is .Err(_)
+    assert (try sanitize_archive_entry_path("/etc/passwd")) is .Err(_)
+    assert (try sanitize_archive_entry_path("\\windows\\system32")) is .Err(_)
+    assert (try sanitize_archive_entry_path("C:evil.json")) is .Err(_)
+    assert (try sanitize_archive_entry_path("a\0b.json")) is .Err(_)
+    assert (try sanitize_archive_entry_path("")) is .Err(_)
+}
+
+test "identity: deterministic UUIDs and pre-redaction raw ID stability" {
+    let id1 = experiment_id("generic", .Some("run-secret-123"), "bench", "bench", .Some("gpt-4"), .None, .None)
+    let id2 = experiment_id("generic", .Some("run-secret-123"), "bench", "bench", .Some("gpt-4"), .None, .None)
+    let id3 = experiment_id("generic", .Some("run-other-456"), "bench", "bench", .Some("gpt-4"), .None, .None)
+    assert id1 == id2
+    assert id1 != id3
+
+    let policy = redaction.Policy.default()?
+    let secret = "Bearer top-secret-token-999"
+    let batch = RawEvalBatch {
+        evaluation: "bench"
+        name: "run ${secret}"
+        source: "generic"
+        source_eval_id: .Some("eval-${secret}")
+        observed_timestamp: 1_700_000_000_000_000_000u64
+        results: [
+            RawResultInput {
+                case_input: RawCaseInput {
+                    source_case_id: .Some("case-${secret}")
+                    input: .String("prompt with ${secret}")
+                }
+                output: .String("answer ${secret}")
+                grades: [
+                    RawGradeInput {
+                        name: .Some("acc")
+                        score: .Some(1.0)
+                        passed: .Some(true)
+                        explanation: .Some("leaked ${secret}")
+                    }
+                ]
+            }
+        ]
+    }
+    let prepared = prepare_eval_batch(
+        policy
+        UnredactedEvalBatch.wrap(move batch)
+        1_700_000_000_000_000_000u64
+        redaction.IngestBudget.default()
+        test_sip_key()
+    )?
+
+    let expected_exp_id = experiment_id("generic", .Some("eval-${secret}"), "bench", "run ${secret}", .None, .None, .None)
+    assert prepared.experiment.id == expected_exp_id
+    assert prepared.experiment.name.as_str() == "run ****"
+    assert prepared.experiment.source_eval_id is .Some(se) && se.as_str() == "eval-****"
+    assert prepared.results.len() == 1u64
+    let expected_case_id = case_id(.Some("case-${secret}"), .String("prompt with ${secret}"), .Unrecorded)?
+    assert prepared.results.items.get(0u64).case_id == expected_case_id
+    assert prepared.results.items.get(0u64).case_item.source_case_id is .Some(sc) && sc.as_str() == "case-****"
+    assert prepared.results.items.get(0u64).grades.items.get(0u64).explanation is .Some(ex) && ex.as_str() == "leaked ****"
+}
+
+test "time_parse: ISO-8601, epoch units, overflow safety, traceparent" {
+    let iso = parse_timestamp_nanos(.String("2025-01-02T03:04:05.123456789Z"))
+    assert iso is .Some(t) && t == 1_735_787_045_123_456_789u64
+
+    let sec = parse_timestamp_nanos(.Int64(1_700_000_000i64))
+    assert sec is .Some(t) && t == 1_700_000_000_000_000_000u64
+
+    let ms = parse_timestamp_nanos(.Int64(1_700_000_000_123i64))
+    assert ms is .Some(t) && t == 1_700_000_000_123_000_000u64
+
+    assert parse_timestamp_nanos(.Int64(-10i64)) is .None
+    assert parse_timestamp_nanos(.Float64(make_nan_f64())) is .None
+    assert parse_timestamp_nanos(.Float64(1.0e30)) is .None
+
+    let (tid, sid) = parse_w3c_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    assert tid is .Some(t) && t == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert sid is .Some(s) && s == "00f067aa0ba902b7"
+    let (bad_tid, bad_sid) = parse_w3c_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+    assert bad_tid is .Some(_) && bad_sid is .Some(_)
+    assert normalize_trace_id(bad_tid)? is .None
+    assert (try normalize_trace_id(.Some("not-a-valid-trace-id"))) is .Err(_)
+}
+
+test "mapper_tabular: envelope, single row, last-valid-wins dedupe, NaN rejection" {
+    let k = test_sip_key()
+    let policy = redaction.Policy.default()?
+    let doc = decode_json_str_eval_value("{\"evaluation\":\"qa\",\"model\":\"m1\",\"results\":[{\"case_id\":\"c1\",\"input\":\"q1\",\"output\":\"first\",\"score\":0.5},{\"case_id\":\"c1\",\"input\":\"q1\",\"output\":\"second\",\"score\":1.0}]}", k)?
+    let batches = map_generic_json_document(doc, "qa.json", .Some("qa.json"), 1000u64, k)?
+    assert batches.len() == 1u64
+    let prep = prepare_eval_batch(
+        policy
+        UnredactedEvalBatch.wrap(batches.items.get(0u64).clone())
+        1000u64
+        redaction.IngestBudget.default()
+        k
+    )?
+    assert prep.results.len() == 1u64
+    assert prep.results.items.get(0u64).grades.items.get(0u64).score is .Some(sc) && sc == 1.0
+
+    let nan_batch = RawEvalBatch {
+        evaluation: "qa"
+        name: "qa"
+        source: "generic"
+        results: [
+            RawResultInput {
+                case_input: RawCaseInput { source_case_id: .Some("bad"), input: .String("x") }
+                grades: [RawGradeInput { name: .Some("g"), score: .Some(make_nan_f64()) }]
+            },
+            RawResultInput {
+                case_input: RawCaseInput { source_case_id: .Some("ok"), input: .String("y") }
+                grades: [RawGradeInput { name: .Some("g"), score: .Some(0.75) }]
+            },
+        ]
+    }
+    let prep2 = prepare_eval_batch(
+        policy
+        UnredactedEvalBatch.wrap(move nan_batch)
+        1000u64
+        redaction.IngestBudget.default()
+        k
+    )?
+    assert prep2.results.len() == 1u64
+    assert prep2.skipped.len() == 1u64
+}
+
+test "mapper_promptfoo: v3 results, failureReason, and legacy table" {
+    let k = test_sip_key()
+    let raw = "{\"evalId\":\"pf-1\",\"config\":{\"description\":\"pf-bench\"},\"results\":{\"results\":[{\"promptIdx\":0,\"promptId\":\"p1\",\"provider\":\"openai:gpt-4\",\"testIdx\":0,\"vars\":{\"q\":\"2+2\"},\"response\":{\"output\":\"4\",\"tokenUsage\":{\"prompt\":5,\"completion\":2,\"total\":7}},\"success\":true,\"score\":1.0,\"latencyMs\":42},{\"promptIdx\":0,\"promptId\":\"p1\",\"provider\":\"openai:gpt-4\",\"testIdx\":1,\"vars\":{\"q\":\"fail\"},\"failureReason\":2,\"error\":\"timeout\"}]}}"
+    let doc = decode_json_str_eval_value(raw, k)?
+    let batches = map_promptfoo_document(doc, "pf", .Some("pf.json"), 2000u64, k)?
+    assert batches.len() == 1u64
+    assert batches.items.get(0u64).evaluation == "pf-bench"
+    assert batches.items.get(0u64).results.len() == 2u64
+    assert batches.items.get(0u64).results.items.get(1u64).status is .Some(st) && st == "error"
+}
+
+test "mapper_inspect: header, samples, attachment resolution, and 3-pass step links" {
+    let k = test_sip_key()
+    let policy = redaction.Policy.default()?
+    let raw = "{\"version\":2,\"status\":\"success\",\"eval\":{\"eval_id\":\"ie-1\",\"task\":\"gsm\",\"model\":\"claude\",\"created\":\"2025-01-01T00:00:00Z\"},\"samples\":[{\"id\":\"s1\",\"epoch\":1,\"input\":\"attachment://a1\",\"target\":\"42\",\"output\":{\"completion\":\"42\"},\"attachments\":{\"a1\":\"What is 6*7?\"},\"scores\":{\"match\":{\"value\":\"C\",\"explanation\":\"exact\"}},\"events\":[{\"event\":\"span_begin\",\"id\":\"sp1\",\"name\":\"solve\",\"timestamp\":\"2025-01-01T00:00:01Z\"},{\"event\":\"model\",\"uuid\":\"m1\",\"span_id\":\"sp1\",\"model\":\"claude\",\"timestamp\":\"2025-01-01T00:00:02Z\"},{\"event\":\"tool\",\"uuid\":\"t1\",\"parent_id\":\"m1\",\"function\":\"calc\",\"timestamp\":\"2025-01-01T00:00:03Z\"}]}]}"
+    let doc = decode_json_str_eval_value(raw, k)?
+    let batch = map_inspect_document(doc, "run", .Some("run.json"), 3000u64, k)?
+    assert batch.evaluation == "gsm"
+    assert batch.results.len() == 1u64
+    assert batch.results.items.get(0u64).case_input.input.as_str() is .Some(inp) && inp == "What is 6*7?"
+    let prep = prepare_eval_batch(
+        policy
+        UnredactedEvalBatch.wrap(move batch)
+        3000u64
+        redaction.IngestBudget.default()
+        k
+    )?
+    assert prep.results.len() == 1u64
+    let steps = prep.results.items.get(0u64).steps
+    assert steps.len() == 3u64
+    let span_uuid = steps.items.get(0u64).id
+    let model_uuid = steps.items.get(1u64).id
+    let tool_step = steps.items.get(2u64)
+    assert tool_step.turn_step_id is .Some(StepLink.Uuid(u)) && u == model_uuid
+    assert tool_step.parent_step_id is .Some(StepLink.Uuid(u)) && u == span_uuid
+}
+
+test "mapper_harbor: trial bundle with ATIF trajectory and reward" {
+    let k = test_sip_key()
+    let res_v = decode_json_str_eval_value("{\"trial_name\":\"t1\",\"task_name\":\"fix-bug\",\"agent_info\":{\"name\":\"swe\",\"model_info\":{\"name\":\"gpt-4\"}},\"verifier_result\":{\"rewards\":{\"reward\":1.0}}}", k)?
+    let traj_v = decode_json_str_eval_value("{\"schema_version\":\"ATIF-v1.2\",\"steps\":[{\"step_id\":1,\"source\":\"agent\",\"message\":\"thinking\",\"tool_calls\":[{\"id\":\"tc1\",\"function_name\":\"bash\",\"arguments\":{\"cmd\":\"ls\"}}],\"observation\":{\"results\":[{\"source_call_id\":\"tc1\",\"content\":\"ok\"}]}}]}", k)?
+    let bundle = HarborJobBundle {
+        root_name: "harbor-job"
+        observed_nanos: 4000u64
+        trials: [
+            HarborTrialFiles {
+                dir_name: "t1"
+                rel_path: "t1"
+                observed_nanos: 4000u64
+                result: move res_v
+                trajectory: move traj_v
+            }
+        ]
+    }
+    let batches = map_harbor_bundle(bundle, .Some("/tmp/harbor-job"), k)?
+    assert batches.len() == 1u64
+    assert batches.items.get(0u64).source == "harbor"
+    assert batches.items.get(0u64).results.len() == 1u64
+    assert batches.items.get(0u64).results.items.get(0u64).steps.len() >= 2u64
+}
+
+test "annotations: tag normalization (incl. Unicode Greek/Cyrillic/Latin), validation, note sealing, and redaction" {
+    let policy = redaction.Policy.default()?
+
+    assert normalize_eval_tag("  High   Priority  ")? == "high priority"
+    assert normalize_eval_tag("ΑΒΓΔ Ω")? == "αβγδ ω"
+    assert normalize_eval_tag("ПРИВЕТ ЁЖ")? == "привет ёж"
+    assert normalize_eval_tag("ÉÀÜÑ ČĎŁŽ")? == "éàüñ čďłž"
+    assert (try normalize_eval_tag("   ")) is .Err(_)
+    assert (try normalize_eval_tag("bad\ntab")) is .Err(_)
+    assert (try normalize_eval_tag("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) is .Err(_)
+    assert normalize_eval_tag("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?.len() == 48u64
+
+    let sealed_tag = seal_eval_tag(policy, UnredactedEvalTag.from_str("Tag Bearer secret-token-42"))?
+    assert sealed_tag.as_str() == "tag ****"
+
+    let sealed_note = seal_eval_note(policy, UnredactedEvalNote.from_str("  line1\r\nBearer secret-token-99  "))?
+    assert sealed_note.as_str() == "line1\r\n****"
+    assert !sealed_note.is_empty()
+
+    let cleared = seal_eval_note(policy, UnredactedEvalNote.from_str("   \t  "))?
+    assert cleared.is_empty()
+}
+
+test "prepare_eval_batch: IngestBudget item cap applies to summary_grades, result grades, and steps" {
+    let policy = redaction.Policy.default()?
+    let k = test_sip_key()
+    let tight = redaction.IngestBudget.new(2u64, 1000u64, 16u64, 64u64, 256u64)?
+
+    // 3 summary_grades exceeds max_items=2 -> BudgetExceeded
+    let b_sg = RawEvalBatch {
+        evaluation: "cap-sg", name: "r1", source: "generic"
+        summary_grades: [
+            RawGradeInput { name: .Some("g0"), score: .Some(1.0) },
+            RawGradeInput { name: .Some("g1"), score: .Some(1.0) },
+            RawGradeInput { name: .Some("g2"), score: .Some(1.0) },
+        ]
+    }
+    assert (try prepare_eval_batch(policy, UnredactedEvalBatch.wrap(move b_sg), 1000u64, tight, k)) is .Err(ImportError.BudgetExceeded { .. })
+
+    // 1 result + 2 grades = 3 items > max_items=2 -> fatal BudgetExceeded (not demoted to skipped row!)
+    let b_gr = RawEvalBatch {
+        evaluation: "cap-gr", name: "r1", source: "generic"
+        results: [
+            RawResultInput {
+                case_input: RawCaseInput { source_case_id: .Some("c1"), input: .String("q") }
+                grades: [
+                    RawGradeInput { name: .Some("g0"), score: .Some(1.0) },
+                    RawGradeInput { name: .Some("g1"), score: .Some(1.0) },
+                ]
+            }
+        ]
+    }
+    assert (try prepare_eval_batch(policy, UnredactedEvalBatch.wrap(move b_gr), 1000u64, tight, k)) is .Err(ImportError.BudgetExceeded { .. })
+
+    // 1 result + 2 steps = 3 items > max_items=2 -> fatal BudgetExceeded
+    let b_st = RawEvalBatch {
+        evaluation: "cap-st", name: "r1", source: "generic"
+        results: [
+            RawResultInput {
+                case_input: RawCaseInput { source_case_id: .Some("c1"), input: .String("q") }
+                steps: [
+                    RawStepInput { source_step_id: .Some("s0"), kind: .Some("model") },
+                    RawStepInput { source_step_id: .Some("s1"), kind: .Some("tool") },
+                ]
+            }
+        ]
+    }
+    assert (try prepare_eval_batch(policy, UnredactedEvalBatch.wrap(move b_st), 1000u64, tight, k)) is .Err(ImportError.BudgetExceeded { .. })
+}

@@ -1,0 +1,354 @@
+namespace eval_import_io
+
+priv const SQLITE_PAGE_SIZE: u64 = 1_024u64
+priv const MAX_PROMPTFOO_SQLITE_EVAL_ROWS: u64 = 10_000u64
+priv const MAX_PROMPTFOO_SQLITE_DISTINCT_GROUPS: u64 = 10_000u64
+priv const MAX_INSPECT_SQLITE_LOG_ROWS: u64 = 10_000u64
+priv const MAX_SQLITE_HEADER_JSON_BYTES: u64 = 67_108_864u64 // 64 MiB
+priv const MAX_SQLITE_ROW_JSON_BYTES: u64 = 67_108_864u64 // 64 MiB
+
+/// Linear handle owning an opened read-only `bsqlite.Database` (in-memory via `open_memory_with_key`
+/// when no non-empty `-wal`/`-journal` sidecar is present, or backed by a private `0700` `SafeTempDir`).
+priv linear struct OpenedSqlite {
+    db: bsqlite.Database
+    stage_dir: Option<safe_fs.SafeTempDir>
+}
+
+priv fn close_opened_sqlite(move s: OpenedSqlite) needs { safe_fs.SafeFs, std.sys.Fs } {
+    let OpenedSqlite { db, stage_dir } = s
+    bsqlite.Database.close(move db)
+    match move stage_dir {
+        .Some(tmp) => safe_fs.SafeFs.remove_temp_dir(move tmp)
+        .None => {}
+    }
+}
+
+priv fn check_sqlite_sidecar(
+    parent_dir: safe_fs.SafeDir
+    leaf_name: str
+    suffix: str
+) -> u64 needs { safe_fs.SafeFs } fails { IoImportError } {
+    let side_name = "${leaf_name}${suffix}"
+    match try safe_fs.SafeFs.stat_entry(parent_dir, side_name) {
+        .Err(safe_fs.Error.NotFound { .. }) => 0u64
+        .Err(e) => fail map_safe_fs_err(e, "stat sqlite sidecar ${side_name}")
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                fail io_container_err("non-regular SQLite ${suffix} sidecar")
+            }
+            st.len
+        }
+    }
+}
+
+priv fn stage_sqlite_sidecar(
+    parent_dir: safe_fs.SafeDir
+    leaf_name: str
+    suffix: str
+    dst_dir: safe_fs.SafeDir
+    dst_name: str
+    mut total_copied: u64
+) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let side_name = "${leaf_name}${suffix}"
+    let side_file = match try safe_fs.SafeFs.open_regular(parent_dir, side_name) {
+        .Err(safe_fs.Error.NotFound { .. }) => return
+        .Err(e) => fail map_safe_fs_err(e, "open sqlite sidecar ${side_name}")
+        .Ok(f) => move f
+    }
+    defer safe_fs.SafeFs.close_file(move side_file)
+    let smeta = side_file.meta()
+    if smeta.len == 0u64 {
+        return
+    }
+    if total_copied >= MAX_SQLITE_FILE_BYTES || smeta.len > MAX_SQLITE_FILE_BYTES - total_copied {
+        fail io_container_err("SQLite database and ${suffix} sidecar exceed ${MAX_SQLITE_FILE_BYTES} bytes")
+    }
+    let rem = MAX_SQLITE_FILE_BYTES - total_copied
+    let (dst_file, copied) = safe_fs.SafeFs.copy_to_private(side_file, dst_dir, dst_name, rem) catch {
+        e => fail map_safe_fs_err(e, "stage SQLite ${suffix} sidecar")
+    }
+    safe_fs.SafeFs.close_file(move dst_file)
+    total_copied += copied
+}
+
+/// Opens an already-verified `SafeFile` SQLite database directly in memory via `bsqlite`'s
+/// `open_memory_with_key` (zero temp files) when no non-empty `-wal`/`-journal` sidecar exists,
+/// and falls back to `SafeTempDir` staging only when a verified regular `-wal` or `-journal`
+/// sidecar requires WAL/journal recovery. Always rejects non-regular/symlink sidecars upfront.
+priv fn open_sqlite_from_file(
+    parent_dir: safe_fs.SafeDir
+    leaf_name: str
+    file: safe_fs.SafeFile
+    label: str
+    sip_key: std.crypto.SipKey
+) -> OpenedSqlite needs { safe_fs.SafeFs, std.sys.Fs } fails { IoImportError } {
+    let head = safe_fs.SafeFs.read_at(file, 0u64, 16u64) catch { e => fail map_safe_fs_err(e, "read ${label}") }
+    if !eval_import.has_sqlite_magic(head.view_of()) {
+        fail io_container_err("${label} does not have a valid SQLite header")
+    }
+    let info = file.meta()
+    if info.len > MAX_SQLITE_FILE_BYTES {
+        fail io_container_err("SQLite database exceeds ${MAX_SQLITE_FILE_BYTES} bytes")
+    }
+
+    let _shm_len = check_sqlite_sidecar(parent_dir, leaf_name, "-shm")?
+    let wal_len = check_sqlite_sidecar(parent_dir, leaf_name, "-wal")?
+    let jrn_len = check_sqlite_sidecar(parent_dir, leaf_name, "-journal")?
+
+    // Fast path: load directly from bounded regular bytes in memory (0 temp dirs, 0 disk copies).
+    if wal_len == 0u64 && jrn_len == 0u64 {
+        let bytes = safe_fs.read_open_file_bounded(file, label, MAX_SQLITE_FILE_BYTES) catch {
+            e => fail map_safe_fs_err(e, "read SQLite ${label}")
+        }
+        let db = bsqlite.Database.open_memory_with_key(bytes.view_of(), .Reader, sip_key) catch {
+            e => fail io_container_err("open SQLite ${label}: ${bsqlite.error_text(e)}")
+        }
+        let probe = try {
+            let _ = db.query("select count(*) from sqlite_schema") catch {
+                e => fail io_container_err("probe SQLite schema ${label}: ${bsqlite.error_text(e)}")
+            }
+        }
+        if probe is .Err(e) {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+        return OpenedSqlite { db: move db, stage_dir: .None }
+    }
+
+    // WAL/journal recovery path: stream verified descriptors into a private 0700 SafeTempDir.
+    let stage = safe_fs.SafeFs.create_temp_dir("blood_eval_sql") catch {
+        e => fail map_safe_fs_err(e, "create SQLite staging dir")
+    }
+    let staged_db_path = "${stage.path()}/db.sqlite"
+    let prep_res: Result<(), IoImportError> = try {
+        let (dst_file, total_copied) = safe_fs.SafeFs.copy_to_private(file, stage.dir(), "db.sqlite", MAX_SQLITE_FILE_BYTES) catch {
+            e => fail map_safe_fs_err(e, "stage SQLite database")
+        }
+        safe_fs.SafeFs.close_file(move dst_file)
+        if wal_len > 0u64 {
+            stage_sqlite_sidecar(parent_dir, leaf_name, "-wal", stage.dir(), "db.sqlite-wal", mut total_copied)?
+        }
+        if jrn_len > 0u64 {
+            stage_sqlite_sidecar(parent_dir, leaf_name, "-journal", stage.dir(), "db.sqlite-journal", mut total_copied)?
+        }
+    }
+    if prep_res is .Err(e) {
+        safe_fs.SafeFs.remove_temp_dir(move stage)
+        fail e
+    }
+    let db = bsqlite.Database.open_with_key(staged_db_path, sip_key) catch {
+        e => {
+            safe_fs.SafeFs.remove_temp_dir(move stage)
+            fail io_container_err("open SQLite ${label}: ${bsqlite.error_text(e)}")
+        }
+    }
+    let probe = try {
+        let _ = db.query("select count(*) from sqlite_schema") catch {
+            e => fail io_container_err("probe SQLite schema ${label}: ${bsqlite.error_text(e)}")
+        }
+    }
+    if probe is .Err(e) {
+        bsqlite.Database.close(move db)
+        safe_fs.SafeFs.remove_temp_dir(move stage)
+        fail e
+    }
+    OpenedSqlite { db: move db, stage_dir: .Some(move stage) }
+}
+
+priv fn open_sqlite_path(
+    raw_path: str
+    sip_key: std.crypto.SipKey
+) -> (OpenedSqlite, safe_fs.EntryMeta) needs { safe_fs.SafeFs, std.sys.Fs } fails { IoImportError } {
+    let cleaned = eval_import.validate_sqlite_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    let (parent_path, leaf_name) = safe_fs.split_parent_and_leaf(cleaned) catch { e => fail map_safe_fs_err(e, "split ${cleaned}") }
+    let parent_dir = safe_fs.SafeFs.open_dir(parent_path) catch { e => fail map_safe_fs_err(e, "open parent ${cleaned}") }
+    defer safe_fs.SafeFs.close_dir(move parent_dir)
+    let file = safe_fs.SafeFs.open_regular(parent_dir, leaf_name) catch { e => fail map_safe_fs_err(e, "open ${cleaned}") }
+    defer safe_fs.SafeFs.close_file(move file)
+    let meta = file.meta()
+    let opened = open_sqlite_from_file(parent_dir, leaf_name, file, cleaned, sip_key)?
+    (move opened, meta)
+}
+
+priv fn safe_f64_to_i64(f: f64) -> Option<i64> {
+    if !eval_import.is_finite_f64(f) { return .None }
+    if f < -9223372036854775808.0 || f >= 9223372036854775808.0 { return .None }
+    .Some(f.to_i64())
+}
+
+priv fn bsqlite_cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Null => .None
+        .Text(_) => v.as_str()
+        .Blob(b) => match try { std.bytes.to_str(b.view_of())? } {
+            .Ok(s) => .Some(move s)
+            .Err(_) => .None
+        }
+        .Int(n) => .Some("${n}")
+        .Real(f) => .Some("${f}")
+    }
+}
+
+priv fn bsqlite_cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Int(n) => .Some(n)
+        .Real(f) => safe_f64_to_i64(f)
+        .Text(_) => match v.as_str() {
+            .Some(s) => {
+                let tb: [u8] = s.trim()
+                let at: u64 = 0u64
+                let p: Option<i64> = try { std.bytes.parse_i64(tb, 10u8, mut at)? }
+                if p is .Some(n) { if at == tb.len { return .Some(n) } }
+                .None
+            }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn bsqlite_cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Real(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        .Text(_) => match v.as_str() {
+            .Some(s) => try { std.num.parse_f64(s.trim())? }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn bsqlite_cell_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<bool> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Int(n) => .Some(n != 0i64)
+        .Real(f) => .Some(f != 0.0)
+        .Text(_) => match v.as_str() {
+            .Some(s) => {
+                let t = s.trim()
+                if t == "true" || t == "TRUE" || t == "True" || t == "1" { .Some(true) }
+                else if t == "false" || t == "FALSE" || t == "False" || t == "0" { .Some(false) }
+                else { .None }
+            }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn bsqlite_cell_timestamp(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Null => .None
+        .Int(n) => if n <= 0i64 { .None } else { eval_import.epoch_int_to_nanos(n.to_u64()) }
+        .Real(f) => eval_import.epoch_float_to_nanos(f)
+        .Text(_) => match v.as_str() {
+            .Some(s) => eval_import.parse_timestamp_nanos(.String(move s))
+            .None => .None
+        }
+        .Blob(b) => match try { std.bytes.to_str(b.view_of())? } {
+            .Ok(s) => eval_import.parse_timestamp_nanos(.String(move s))
+            .Err(_) => .None
+        }
+    }
+}
+
+priv fn bsqlite_cell_sample_id_key(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rs.cell(row, col) else { return "" }
+    match v {
+        .Null => ""
+        .Int(n) => "${n}"
+        .Real(f) => {
+            if safe_f64_to_i64(f) is .Some(i) { if i.to_f64() == f { return "${i}" } }
+            "${f}"
+        }
+        .Text(_) => match v.as_str() { .Some(s) => s.trim().clone(), .None => "" }
+        .Blob(b) => match try { std.bytes.to_str(b.view_of())? } {
+            .Ok(s) => s.trim().clone()
+            .Err(_) => ""
+        }
+    }
+}
+
+priv fn bsqlite_cell_sample_id_val(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<eval_import.EvalValue> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Null => .None
+        .Int(n) => .Some(.Int64(n))
+        .Real(f) => {
+            if safe_f64_to_i64(f) is .Some(i) { if i.to_f64() == f { return .Some(.Int64(i)) } }
+            .Some(.Float64(f))
+        }
+        .Text(_) => match v.as_str() { .Some(s) => .Some(.String(move s)), .None => .None }
+        .Blob(b) => match try { std.bytes.to_str(b.view_of())? } {
+            .Ok(s) => {
+                let tb: [u8] = s.trim()
+                let at: u64 = 0u64
+                let iv: Option<i64> = try { std.bytes.parse_i64(tb, 10u8, mut at)? }
+                if iv is .Some(n) { if at == tb.len { return .Some(.Int64(n)) } }
+                .Some(.String(move s))
+            }
+            .Err(_) => .None
+        }
+    }
+}
+
+priv fn bsqlite_cell_strict_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    v.as_i64()
+}
+
+priv fn detect_sqlite_format_on_db(
+    mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
+) -> eval_import.SourceFormat needs { std.sys.Fs } fails { IoImportError } {
+    let tables = sqlite_table_names(mut db, sip_key)?
+    let has_evals = tables.contains_str("evals")
+    let has_eval_results = tables.contains_str("eval_results")
+    let evals_legacy = false
+    if has_evals {
+        let ecols = sqlite_table_columns(mut db, "evals", sip_key)?
+        evals_legacy = ecols.contains_str("results") || ecols.contains_str("config") || ecols.contains_str("prompts")
+    }
+    let has_eval_logs = tables.contains_str("eval_logs")
+    let has_samples = tables.contains_str("samples")
+    let samples_inspect_shape = false
+    if has_samples {
+        let scols = sqlite_table_columns(mut db, "samples", sip_key)?
+        samples_inspect_shape = scols.contains_str("epoch") || scols.contains_str("scores") || scols.contains_str("data") || scols.contains_str("summary")
+    }
+    eval_import.classify_sqlite_schema(
+        has_evals
+        has_eval_results
+        evals_legacy
+        has_eval_logs
+        has_samples
+        samples_inspect_shape
+    ) catch { e => fail from_eval_err(e) }
+}
+
+priv fn detect_sqlite_format_from_file(
+    parent_dir: safe_fs.SafeDir
+    leaf_name: str
+    file: safe_fs.SafeFile
+    label: str
+    sip_key: std.crypto.SipKey
+) -> eval_import.SourceFormat needs { safe_fs.SafeFs, std.sys.Fs } fails { IoImportError } {
+    let opened = open_sqlite_from_file(parent_dir, leaf_name, file, label, sip_key)?
+    defer close_opened_sqlite(move opened)
+    detect_sqlite_format_on_db(mut opened.db, sip_key)?
+}
+
+/// Classifies an external SQLite database into `PromptfooSQLite` or `InspectSQLite`.
+pub fn detect_sqlite_format(
+    raw_path: str
+) -> eval_import.SourceFormat needs { safe_fs.SafeFs, std.sys.Fs, std.sys.Random } fails { IoImportError } {
+    let sip_key = random_sip_key()?
+    let (opened, _meta) = open_sqlite_path(raw_path, sip_key)?
+    defer close_opened_sqlite(move opened)
+    detect_sqlite_format_on_db(mut opened.db, sip_key)?
+}

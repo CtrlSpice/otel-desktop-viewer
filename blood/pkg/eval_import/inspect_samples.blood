@@ -1,0 +1,243 @@
+namespace eval_import
+
+// Inspect AI sample, score, and deduplication-key mapping.
+
+pub fn map_inspect_sample(
+    sample: EvalValue
+    external_events: [EvalValue]
+    fallback_ordinal: u64
+    default_obs: u64
+    sip_key: std.crypto.SipKey
+) -> RawResultInput {
+    if !(sample is .Map(_)) {
+        return RawResultInput {
+            ordinal: .Some(fallback_ordinal)
+            row_error: .Some("Inspect sample must be a JSON object")
+        }
+    }
+    let source_case_id: Option<str> = .None
+    let case_ordinal: Option<u64> = .None
+    let id_val = sample.field1("id")
+    match id_val {
+        .String(_) => source_case_id = clean_optional_id(opt_string(id_val))
+        .Int64(_) => case_ordinal = opt_uint64(id_val)
+        .Uint64(_) => case_ordinal = opt_uint64(id_val)
+        .Float64(_) => case_ordinal = opt_uint64(id_val)
+        _ => {}
+    }
+
+    let case_input = RawCaseInput {
+        source_case_id: move source_case_id
+        ordinal: case_ordinal
+        input: sample.non_null_field1("input")
+        target: sample.non_null_field1("target")
+        metadata: sample.non_null_field1("metadata")
+    }
+
+    let repeat_idx: Option<u64> = match opt_uint64(sample.field1("epoch")) {
+        .Some(ep) => .Some(if ep >= 1u64 { ep - 1u64 } else { 0u64 })
+        .None => .None
+    }
+    let source_result_id = clean_optional_id(opt_string(sample.field1("uuid")))
+
+    let out_obj = sample.field1("output")
+    let output_val: EvalValue = if out_obj is .Map(_) {
+        first_recorded([out_obj.non_null_field1("completion"), out_obj.clone()])
+    } else if out_obj.is_recorded() && !out_obj.is_null() {
+        out_obj.clone()
+    } else {
+        .Unrecorded
+    }
+
+    let err_obj = sample.non_null_field1("error")
+    let err_msg: Option<str> = if err_obj is .Map(_) {
+        first_string([err_obj.field1("message"), err_obj.field1("traceback")])
+    } else {
+        opt_string(err_obj)
+    }
+
+    let grades = extract_inspect_sample_grades(sample)
+    let status: Option<str> = if err_msg is .Some(_) {
+        .Some("error")
+    } else if opt_string(sample.field1("limit")) is .Some(lim) {
+        .Some("limit_${lim}")
+    } else {
+        let found_pass: Option<bool> = .None
+        for i in 0u64..grades.len() {
+            if grades.items.get(i).passed is .Some(p) {
+                found_pass = .Some(p)
+                break
+            }
+        }
+        match found_pass {
+            .Some(true) => .Some("passed")
+            .Some(false) => .Some("failed")
+            .None => .Some("completed")
+        }
+    }
+
+    let dur = parse_seconds_to_nanos(first_recorded([sample.non_null_field1("total_time"), sample.non_null_field1("working_time")]))
+    let (in_tok, out_tok, tot_tok, cost, cost_curr) = sum_inspect_model_usage(sample.field1("model_usage"))
+    if (in_tok is .None) && (out_tok is .None) && (out_obj is .Map(_)) {
+        let usage = out_obj.field1("usage")
+        in_tok = opt_uint64(usage.field1("input_tokens"))
+        out_tok = opt_uint64(usage.field1("output_tokens"))
+        tot_tok = opt_uint64(usage.field1("total_tokens"))
+    }
+    if cost is .None { cost = opt_float64(sample.field1("cost")) }
+    if cost_curr is .None { cost_curr = opt_string(sample.field(["cost_currency", "currency"])) }
+
+    let events_owned: Vec<EvalValue> = match sample.field1("events").as_array() {
+        .Some(se) => if !se.is_empty() { move se } else {
+            let v: Vec<EvalValue> = Vec.with_capacity<EvalValue>(external_events.len)
+            for i in 0u64..external_events.len { v.push(external_events[i].clone()) }
+            v
+        }
+        .None => {
+            let v: Vec<EvalValue> = Vec.with_capacity<EvalValue>(external_events.len)
+            for i in 0u64..external_events.len { v.push(external_events[i].clone()) }
+            v
+        }
+    }
+    let (steps, first_ts, last_ts) = extract_inspect_steps(events_owned.view_of(), sample.field1("messages"), sip_key)
+    if dur is .None { dur = compute_duration(first_ts, last_ts) }
+    let obs_opt: Option<u64> = match last_ts {
+        .Some(lt) => .Some(lt)
+        .None => if default_obs > 0u64 { .Some(default_obs) } else { .None }
+    }
+
+    let trace_id = first_string([
+        sample.field1("trace_id"),
+        sample.field1("metadata").field(["trace_id", "otel_trace_id"]),
+    ])
+    let (span_hex, span_num) = extract_span_link(first_recorded([
+        sample.non_null_field1("span_id"),
+        sample.field1("metadata").non_null_field(["span_id", "otel_span_id"]),
+    ]))
+
+    let extra_entries: Vec<EvalMapEntry> = []
+    let ex_keys: [str; 5] = ["sandbox", "files", "setup", "limit", "working_time"]
+    for i in 0u64..5u64 {
+        let v = sample.non_null_field1(ex_keys[i])
+        if v.is_recorded() { eval_map_set(mut extra_entries, ex_keys[i], move v) }
+    }
+    let extras: EvalValue = if extra_entries.is_empty() { .Unrecorded } else { .Map(move extra_entries) }
+    let ord = case_ordinal ?? fallback_ordinal
+
+    RawResultInput {
+        case_input: move case_input
+        source_result_id: move source_result_id
+        repeat_index: repeat_idx
+        ordinal: .Some(ord)
+        status: move status
+        error_message: move err_msg
+        output: move output_val
+        observed_timestamp: obs_opt
+        start_time: first_ts
+        end_time: last_ts
+        duration: dur
+        input_tokens: in_tok
+        output_tokens: out_tok
+        total_tokens: tot_tok
+        cost: cost
+        cost_currency: move cost_curr
+        trace_id: move trace_id
+        span_id_hex: move span_hex
+        span_id: span_num
+        extras: move extras
+        grades: move grades
+        steps: move steps
+    }
+}
+
+priv fn extract_inspect_sample_grades(sample: EvalValue) -> Vec<RawGradeInput> {
+    let grades: Vec<RawGradeInput> = []
+    if sample.field1("scores").as_map() is .Some(smap) {
+        let indices = sorted_unique_eval_map_indices(smap.view_of())
+        for i in 0u64..indices.len() {
+            let e: view EvalMapEntry = smap.items.get(indices.items.get(i))
+            if parse_inspect_score_entry(e.key, e.value) is .Some(g) {
+                grades.push(move g)
+            }
+        }
+        return grades
+    }
+    let legacy = sample.non_null_field1("score")
+    if legacy.is_recorded() {
+        if parse_inspect_score_entry("score", legacy) is .Some(g) {
+            grades.push(move g)
+        }
+    }
+    grades
+}
+
+priv fn parse_inspect_score_entry(scorer_name: str, entry: EvalValue) -> Option<RawGradeInput> {
+    if !entry.is_recorded() || entry.is_null() { return .None }
+    if !(entry is .Map(_)) {
+        let (sc, ps) = interpret_inspect_score_scalar(entry)
+        if (sc is .None) && (ps is .None) { return .None }
+        return .Some(RawGradeInput {
+            name: .Some(scorer_name.clone())
+            grader: .Some(scorer_name.clone())
+            passed: ps
+            score: sc
+        })
+    }
+    let raw_val = entry.field1("value")
+    let (sc, ps) = interpret_inspect_score_scalar(raw_val)
+    if opt_bool(entry.field(["passed", "pass"])) is .Some(ep) { ps = .Some(ep) }
+    let explanation = opt_string(entry.field1("explanation"))
+    let extra_entries: Vec<EvalMapEntry> = []
+    let ex_keys: [str; 3] = ["answer", "metadata", "value"]
+    for i in 0u64..3u64 {
+        let k = ex_keys[i]
+        let v = entry.non_null_field1(k)
+        if !v.is_recorded() { continue }
+        if k == "value" && ((sc is .Some(_)) || (ps is .None)) && !(v is .Map(_)) && !(v is .String(_)) {
+            continue
+        }
+        eval_map_set(mut extra_entries, k, move v)
+    }
+    let extras: EvalValue = if extra_entries.is_empty() { .Unrecorded } else { .Map(move extra_entries) }
+    .Some(RawGradeInput {
+        name: .Some(scorer_name.clone())
+        grader: .Some(scorer_name.clone())
+        passed: ps
+        score: sc
+        explanation: move explanation
+        extras: move extras
+    })
+}
+
+priv fn interpret_inspect_score_scalar(v: EvalValue) -> (Option<f64>, Option<bool>) {
+    if !v.is_recorded() || v.is_null() { return (.None, .None) }
+    if v.as_bool() is .Some(b) { return (.None, .Some(b)) }
+    if v.as_float64() is .Some(f) { return (.Some(f), .None) }
+    if v.as_str() is .Some(s) {
+        let upper = ascii_upper(s.trim())
+        if upper == "C" || upper == "CORRECT" || upper == "PASS" || upper == "PASSED" || upper == "TRUE" {
+            return (.None, .Some(true))
+        }
+        if upper == "I" || upper == "INCORRECT" || upper == "FAIL" || upper == "FAILED" || upper == "FALSE" {
+            return (.None, .Some(false))
+        }
+        let parsed: Option<f64> = try { std.num.parse_f64(s.trim())? }
+        if parsed is .Some(f) { return (.Some(f), .None) }
+    }
+    (.None, .None)
+}
+
+pub fn inspect_sample_dedup_key(sample: EvalValue) -> str {
+    let id_val = sample.field1("id")
+    let id_part: str = match id_val {
+        .String(s) => "s:${s}"
+        .Uint64(u) => "u:${u}"
+        .Int64(n) => if n >= 0i64 { "u:${n}" } else { "i:${n}" }
+        _ => match id_val.as_uint64() {
+            .Some(u) => "u:${u}"
+            .None => return ""
+        }
+    }
+    let epoch: i64 = sample.field1("epoch").as_int64() ?? 1i64
+    "${id_part}#${epoch}"
+}

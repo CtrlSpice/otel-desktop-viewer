@@ -1,0 +1,161 @@
+namespace eval_import
+
+// Validation, redaction sealing helpers, and search catalogue `EvalSearchObject` builders.
+
+priv fn validate_str_utf8(label: str, v: str) fails { ImportError } {
+    if !is_valid_utf8_str(v) {
+        fail ImportError.InvalidUtf8 { message: "${label}: invalid UTF-8" }
+    }
+}
+
+priv fn validate_opt_utf8(label: str, v: Option<str>) fails { ImportError } {
+    if v is .Some(s) {
+        validate_str_utf8(label, s)?
+    }
+}
+
+priv fn validate_opt_finite(label: str, v: Option<f64>) fails { ImportError } {
+    if v is .Some(f) {
+        if !is_finite_f64(f) {
+            fail ImportError.NonFiniteFloat { message: "${label}: non-finite floating-point value is not supported" }
+        }
+    }
+}
+
+priv fn seal_string(p: redaction.Policy, raw: str) -> StoredString {
+    let rt = p.redact_text(redaction.UnredactedText.from_str(raw))
+    StoredString.from_redacted(rt)
+}
+
+priv fn seal_opt_string(p: redaction.Policy, raw: Option<str>) -> Option<StoredString> {
+    match raw {
+        .None => .None
+        .Some(s) => .Some(seal_string(p, s))
+    }
+}
+
+priv fn seal_trimmed_string(p: redaction.Policy, raw: str) -> (StoredString, bool) {
+    let sealed = seal_string(p, raw)
+    match sealed.trimmed() {
+        .Some(t) => (move t, false)
+        .None => (StoredString { text: "" }, true)
+    }
+}
+
+priv fn seal_clean_optional_id(p: redaction.Policy, raw: Option<str>) -> Option<StoredString> {
+    let .Some(s) = raw else { return .None }
+    let (trimmed, empty) = seal_trimmed_string(p, s)
+    if empty { .None } else { .Some(move trimmed) }
+}
+
+pub fn build_experiment_search_obj(exp: PreparedExperiment) -> searchindex.EvalSearchObject fails { ImportError } {
+    let root_key = exp.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new("experiment:experiment:${root_key}", "experiment", exp.id, root_key, "")
+    obj.add_str("evaluation", exp.evaluation.text)
+    obj.add_str("name", exp.name.text)
+    obj.add_str("source", exp.source.text)
+    if exp.source_eval_id is .Some(s) { obj.add_str("source_eval_id", s.text) }
+    if exp.source_path is .Some(s) { obj.add_str("source_path", s.text) }
+    if exp.model is .Some(s) { obj.add_str("model", s.text) }
+    if exp.agent is .Some(s) { obj.add_str("agent", s.text) }
+    if exp.prompt_variant is .Some(s) { obj.add_str("prompt_variant", s.text) }
+    obj.add_u64("observed_timestamp", exp.observed_timestamp)
+    if exp.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if exp.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if exp.duration is .Some(v) { obj.add_u64("duration", v) }
+    if exp.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if exp.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if exp.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if exp.cost is .Some(v) { obj.add_f64("cost", v) }
+    if exp.cost_currency is .Some(s) { obj.add_str("cost_currency", s.text) }
+    if exp.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if exp.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if exp.config_bytes is .Some(bs) {
+        if obj.add_native_document("config", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index config: ${e}" }
+        }
+    }
+    if exp.metadata_bytes is .Some(bs) {
+        if obj.add_native_document("metadata", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index metadata: ${e}" }
+        }
+    }
+    obj
+}
+
+pub fn build_case_search_obj(exp_id: ids.EntityUuid, exp_ref: str, c: PreparedCase) -> searchindex.EvalSearchObject fails { ImportError } {
+    let rec_key = "${exp_id.to_uuid()}:${c.id.to_uuid()}"
+    let obj = searchindex.EvalSearchObject.new("experiment:case:${rec_key}", "case", exp_id, rec_key, exp_ref)
+    if c.source_case_id is .Some(s) { obj.add_str("source_case_id", s.text) }
+    if c.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if c.name is .Some(s) { obj.add_str("name", s.text) }
+    if c.input_bytes is .Some(bs) {
+        if obj.add_native_document("input", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index case input: ${e}" }
+        }
+    }
+    if c.target_bytes is .Some(bs) {
+        if obj.add_native_document("target", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index case target: ${e}" }
+        }
+    }
+    if c.metadata_bytes is .Some(bs) {
+        if obj.add_native_document("metadata", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index case metadata: ${e}" }
+        }
+    }
+    obj
+}
+
+pub fn build_grade_search_obj(exp_id: ids.EntityUuid, parent_ref: str, g: PreparedGrade) -> searchindex.EvalSearchObject fails { ImportError } {
+    let rec_key = g.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new("experiment:grade:${rec_key}", "grade", exp_id, rec_key, parent_ref)
+    if g.source_grade_id is .Some(s) { obj.add_str("source_grade_id", s.text) }
+    if g.name is .Some(s) { obj.add_str("name", s.text) }
+    if g.grader is .Some(s) { obj.add_str("grader", s.text) }
+    if g.passed is .Some(b) { obj.add_bool("passed", b) }
+    if g.score is .Some(v) { obj.add_f64("score", v) }
+    if g.explanation is .Some(s) { obj.add_str("explanation", s.text) }
+    if g.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if g.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if g.observed_timestamp is .Some(v) { obj.add_u64("observed_timestamp", v) }
+    if g.extras_bytes is .Some(bs) {
+        if obj.add_native_document("extras", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index grade extras: ${e}" }
+        }
+    }
+    obj
+}
+
+pub fn build_result_search_obj(exp_id: ids.EntityUuid, case_ref: str, r: PreparedResult) -> searchindex.EvalSearchObject fails { ImportError } {
+    let res_key = r.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new("experiment:result:${res_key}", "result", exp_id, res_key, case_ref)
+    obj.add_str("case_id", r.case_id.to_uuid())
+    if r.source_result_id is .Some(s) { obj.add_str("source_result_id", s.text) }
+    if r.repeat_index is .Some(v) { obj.add_u64("repeat_index", v) }
+    if r.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if r.status is .Some(s) { obj.add_str("status", s.text) }
+    if r.error_message is .Some(s) { obj.add_str("error_message", s.text) }
+    obj.add_u64("observed_timestamp", r.observed_timestamp)
+    if r.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if r.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if r.duration is .Some(v) { obj.add_u64("duration", v) }
+    if r.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if r.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if r.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if r.cost is .Some(v) { obj.add_f64("cost", v) }
+    if r.cost_currency is .Some(s) { obj.add_str("cost_currency", s.text) }
+    if r.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if r.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if r.output_bytes is .Some(bs) {
+        if obj.add_native_document("output", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index result output: ${e}" }
+        }
+    }
+    if r.extras_bytes is .Some(bs) {
+        if obj.add_native_document("extras", bs.view_of()) is .Err(e) {
+            fail ImportError.InvalidContainer { message: "index result extras: ${e}" }
+        }
+    }
+    obj
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "store_bench"
+    deps: [
+        Dep { name: "duckdb_sys", allow_ffi: true }
+        Dep { name: "store", allow_ffi: true }
+    ]
+}

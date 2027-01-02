@@ -220,11 +220,11 @@ test "OTLP method routing, grpc-encoding parity with http.h2, status mapping, an
     assert http.h2.grpc_encoding(b"identity") == http.h2.GrpcEncoding.Identity
     assert http.h2.grpc_encoding(b"gzip") == http.h2.GrpcEncoding.Gzip
     assert http.h2.grpc_encoding(b"snappy") == http.h2.GrpcEncoding.Unsupported
-    assert http.h2.grpc_content_type(b"application/grpc", http.h2.GrpcContentTypeMode.StrictBaseSemi) == http.h2.GrpcContentType.Grpc
-    assert http.h2.grpc_content_type(b"application/grpc+proto", http.h2.GrpcContentTypeMode.StrictBaseSemi) == http.h2.GrpcContentType.GrpcProto
-    assert http.h2.grpc_content_type(b"application/json", http.h2.GrpcContentTypeMode.StrictBaseSemi) == http.h2.GrpcContentType.Unsupported
-    assert http.h2.grpc_accepts_gzip(b"identity,gzip")
-    assert !http.h2.grpc_accepts_gzip(b"identity")
+    assert http.h2.grpc_content_type(b"application/grpc") == http.h2.GrpcContentType.Grpc
+    assert http.h2.grpc_content_type(b"application/grpc+proto") == http.h2.GrpcContentType.GrpcProto
+    assert http.h2.grpc_content_type(b"application/json") == http.h2.GrpcContentType.Unsupported
+    assert http.h2.grpc_accepts_encoding(b"identity,gzip", .Gzip)
+    assert !http.h2.grpc_accepts_encoding(b"identity", .Gzip)
     assert http.h2.grpc_timeout_ns(b"5S") == .Some(5_000_000_000)
     assert http.h2.grpc_timeout_ns(b"250m") == .Some(250_000_000)
     assert http.h2.grpc_timeout_ns(b"bad") is .None
@@ -340,7 +340,7 @@ test "verify properties for gRPC framing, bounded gzip, percent-encoding, and ro
         match http.h2.grpc_encoding(token) {
             .Identity => ours_is_id
             .Gzip => ours_is_gz
-            .Unsupported => !ours_is_id && !ours_is_gz
+            .Deflate | .Zstd | .Unsupported => !ours_is_id && !ours_is_gz
         }
     }
 }
@@ -538,6 +538,18 @@ priv layer FakeTelemetrySink(shared: std.sync.Shared<FakeSinkState>): ingest.Tel
             fail ingest.SinkError.ShuttingDown
         }
         ingest.SubmitReport { accepted: point_count, rejected: 0 }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with(shared) { st => st.policy.clone() }
+        let red = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: red.records_len(), rejected: 0 }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with(shared) { st => st.policy.clone() }
+        let red = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: red.records_len(), rejected: 0 }
     }
 
     fn record_rejection(sample: ingest.RejectionSample) {
@@ -1237,11 +1249,14 @@ priv fn build_1byte_data_burst() -> Vec<u8> {
     out
 }
 
-priv fn make_test_conn(h2_cfg: http.H2Config, sip_key: std.crypto.SipKey, opened_ns: u64) -> ConnEntry {
+priv fn make_test_conn(h2_cfg: http.H2Config, sip_key: std.crypto.SipKey, opened_ns: u64) -> ConnEntry fails { std.sys.IoError } {
     let tx = std.bytes.Bytes.new()
     let h2 = http.H2Conn.open_with_key(http.H2Role.Server, h2_cfg, sip_key, mut tx)
+    let .Some(fd) = std.os.Fd.virtual(1u32) else {
+        fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "virtual_test_fd")
+    }
     ConnEntry {
-        fd: -1
+        fd: move fd
         interest: std.sys.Interest.empty()
         rx: std.bytes.Bytes.new()
         proto: ConnProto {
@@ -1251,6 +1266,11 @@ priv fn make_test_conn(h2_cfg: http.H2Config, sip_key: std.crypto.SipKey, opened
             last_meaningful_ns: opened_ns
         }
     }
+}
+
+priv fn drop_test_conn(move c: ConnEntry) {
+    let ConnEntry { fd, .. } = move c
+    let _ = std.os.into_raw(move fd)
 }
 
 test "global_rx_bytes enforces cap across unparsed c.rx and c.pending across connections" {
@@ -1283,7 +1303,7 @@ test "global_rx_bytes enforces cap across unparsed c.rx and c.pending across con
             sip_key: sip_key
             config: cfg.clone()
         }
-        defer { let _closed = poll_close_quiet(mut r.poll) }
+        defer close_reactor(move r)
 
         let work_ch = std.sync.Channel.new<GrpcWorkItem>(8)
         let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
@@ -1292,8 +1312,10 @@ test "global_rx_bytes enforces cap across unparsed c.rx and c.pending across con
 
         let burst1 = build_1byte_data_burst()
         let burst2 = build_1byte_data_burst()
-        let c1 = make_test_conn(h2_cfg, sip_key, 1_000)
-        let c2 = make_test_conn(h2_cfg, sip_key, 1_000)
+        let c1 = make_test_conn(h2_cfg, sip_key, 1_000)?
+        defer drop_test_conn(move c1)
+        let c2 = make_test_conn(h2_cfg, sip_key, 1_000)?
+        defer drop_test_conn(move c2)
         let off1: u64 = 0
         let off2: u64 = 0
         let saw_combined_unparsed_and_pending = false
@@ -1373,7 +1395,7 @@ test "Slowloris body-drip without grpc-timeout is terminated at read_body_ms" {
             sip_key: sip_key
             config: cfg.clone()
         }
-        defer { let _closed = poll_close_quiet(mut r.poll) }
+        defer close_reactor(move r)
 
         let work_ch = std.sync.Channel.new<GrpcWorkItem>(4)
         let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
@@ -1381,7 +1403,8 @@ test "Slowloris body-drip without grpc-timeout is terminated at read_body_ms" {
         defer std.sync.Channel.release(move work_ch)
 
         let t0: u64 = 10_000_000_000
-        let conn = make_test_conn(h2_cfg, sip_key, t0)
+        let conn = make_test_conn(h2_cfg, sip_key, t0)?
+        defer drop_test_conn(move conn)
         let cw = std.bytes.Bytes.new()
         let cli = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cw)
         let sid = cli.open_stream(make_grpc_client_headers(4317, PATH_TRACE_EXPORT, .None), false, mut cw)?
@@ -1501,7 +1524,7 @@ test "Slowloris body-drip without grpc-timeout is terminated at read_body_ms" {
                     let _ = try { std.sys.Poll.wait(mut cli_poll, mut ready, .Some(25_000_000))? }
                     let _ = try { client.send_data(sid, one, false, mut cwire)? }
                     let _ = try { flush_client_wire(fd, mut cwire)? }
-                    let got = match fd_recv_nonblocking(fd.borrow().raw_fd(), mut rx, 16_384) {
+                    let got = match fd_recv_nonblocking(fd, mut rx, 16_384) {
                         .Moved { n } => n
                         _ => 0
                     }
@@ -1536,9 +1559,6 @@ test "slow-read TX trickle does not reset tx_pending_since_ns and closes at writ
         defer std.sys.Net.close_quiet(move peer)
         std.sys.Net.set_nonblocking(peer, true)?
 
-        let srv_fd = std.sys.Net.accept_nonblocking(listener)?
-        let raw_srv = std.os.into_raw(move srv_fd)
-
         let cfg = ServerConfig { write_ms: 150 }
         let h2_cfg = build_h2_config(cfg)
         let sip_key = std.crypto.SipKey.random()?
@@ -1554,12 +1574,13 @@ test "slow-read TX trickle does not reset tx_pending_since_ns and closes at writ
             sip_key: sip_key
             config: cfg.clone()
         }
-        defer { let _closed = poll_close_quiet(mut r.poll) }
+        defer close_reactor(move r)
 
+        let srv_fd = std.sys.Net.accept_nonblocking(listener)?
         let tx = std.bytes.Bytes.new()
         let h2 = http.H2Conn.open_with_key(http.H2Role.Server, h2_cfg, sip_key, mut tx)
         let entry = ConnEntry {
-            fd: raw_srv
+            fd: move srv_fd
             interest: std.sys.Interest.empty()
             rx: std.bytes.Bytes.new()
             proto: ConnProto {
@@ -1589,7 +1610,12 @@ test "slow-read TX trickle does not reset tx_pending_since_ns and closes at writ
 
         // Peer trickles out 16 KiB -> partial send succeeds, but tx_pending_since_ns MUST stay at t0!
         let sink_buf = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_upto(peer, mut sink_buf, 16_384)?
+        let trickle_res = try { std.sys.Net.recv_upto(peer, mut sink_buf, 16_384)? }
+        if trickle_res is .Err(e) {
+            let ConnEntry { fd: cleanup_fd, .. } = move entry
+            std.sys.Net.close_quiet(move cleanup_fd)
+            fail e
+        }
         flush_conn_tx(mut entry, t0 + 50_000_000)
         assert entry.proto.tx_sent < entry.proto.tx.len()
         assert entry.proto.tx_pending_since_ns == .Some(t0)
@@ -1620,7 +1646,7 @@ test "slow-read TX trickle does not reset tx_pending_since_ns and closes at writ
         assert entry.proto.tx_pending_since_ns == .Some(t0)
 
         // Register slot in Reactor and run sweep_deadlines before and after write_ms (150ms).
-        r.slots.push(.Some(move entry))
+        r.slots.push_linear(.Some(move entry))
         r.gens.push(1)
         r.open_conns = 1
         sweep_deadlines(mut r, false, t0 + 100_000_000)
@@ -1652,26 +1678,15 @@ test "rejected DATA streams emit no premature WINDOW_UPDATE, work overload recor
             sip_key: sip_key
             config: cfg.clone()
         }
-        defer { let _closed = poll_close_quiet(mut r.poll) }
+        defer close_reactor(move r)
 
         let work_ch = std.sync.Channel.new<GrpcWorkItem>(1)
         let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move queued_bytes)
         defer std.sync.Channel.release(move work_ch)
 
-        let tx = std.bytes.Bytes.new()
-        let h2 = http.H2Conn.open_with_key(http.H2Role.Server, h2_cfg, sip_key, mut tx)
-        let conn = ConnEntry {
-            fd: -1
-            interest: std.sys.Interest.empty()
-            rx: std.bytes.Bytes.new()
-            proto: ConnProto {
-                h2: move h2
-                tx: move tx
-                opened_ns: 1_000
-                last_meaningful_ns: 1_000
-            }
-        }
+        let conn = make_test_conn(h2_cfg, sip_key, 1_000)?
+        defer drop_test_conn(move conn)
 
         let cw = std.bytes.Bytes.new()
         let cli = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cw)

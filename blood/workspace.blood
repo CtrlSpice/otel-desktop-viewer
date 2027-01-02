@@ -1,8 +1,10 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
         "pkg/duckdb_sys"
         "pkg/ids"
+        "pkg/decompress"
+        "pkg/safe_fs"
         "pkg/hostguard"
         "pkg/signals"
         "pkg/self_telemetry"
@@ -10,9 +12,11 @@ Workspace {
         "pkg/redaction"
         "pkg/variant"
         "pkg/searchindex"
+        "pkg/eval_import"
         "pkg/ingest"
         "pkg/store"
         "pkg/session"
+        "pkg/eval_import_io"
         "pkg/query"
         "pkg/mcp_server"
         "pkg/coalescer"
@@ -22,10 +26,10 @@ Workspace {
         "pkg/query_ast"
         "pkg/shell_state"
         "app/otel_blood_ingest"
+        "app/store_bench"
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

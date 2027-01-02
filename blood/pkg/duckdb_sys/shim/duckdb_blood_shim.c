@@ -33,6 +33,13 @@ duckdb_data_chunk duckdb_shim_fetch_chunk(duckdb_result *res) {
     return duckdb_fetch_chunk(*res);
 }
 
+uint64_t duckdb_shim_cstr_len(const char *str) {
+    if (str == NULL) {
+        return 0;
+    }
+    return (uint64_t)strlen(str);
+}
+
 uint64_t duckdb_shim_copy_and_free_str(char *str, uint8_t *out, size_t cap) {
     if (str == NULL) {
         return 0;

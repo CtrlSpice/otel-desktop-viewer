@@ -1,0 +1,332 @@
+namespace store
+
+priv struct PreStagedSpanRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    pi: u64
+    key: SpanKey
+    trace_id: ids.TraceId
+    span_id: ids.SpanId
+    res_local_id: u32
+    sc_local_id: u32
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    ev_start: u64
+    ev_len: u64
+    lk_start: u64
+    lk_len: u64
+    ev_ids: Vec<ids.EntityUuid>
+    lk_ids: Vec<ids.EntityUuid>
+    span: StagedSpan
+}
+
+priv struct PreStagedLogRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    li: u64
+    log_id: ids.EntityUuid
+    res_local_id: u32
+    sc_local_id: u32
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    log: StagedLog
+}
+
+priv struct PreStagedMetricRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    mi: u64
+    res_local_id: u32
+    sc_local_id: u32
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    accepted_points: u64
+    point_ids: Vec<ids.EntityUuid>
+    point_src_indices: Vec<u64>
+}
+
+@derive(Copy)
+priv struct PreStagedContextRef {
+    caller_idx: u64
+    ri: u64
+    si: u64
+    is_trace: bool
+    is_log: bool
+    id: ids.EntityUuid
+}
+
+priv struct PreparedMixedBatch {
+    only_logs: bool
+    sip_key: std.crypto.SipKey
+    candidate_keys: Vec<SpanKey>
+    res_rows: Vec<StagedResource>
+    res_refs: Vec<PreStagedContextRef>
+    sc_rows: Vec<StagedScope>
+    sc_refs: Vec<PreStagedContextRef>
+    spans: Vec<PreStagedSpanRef>
+    events: Vec<StagedEvent>
+    links: Vec<StagedLink>
+    logs: Vec<PreStagedLogRef>
+    metric_refs: Vec<PreStagedMetricRef>
+    metric_records: Vec<StagedMetricRecord>
+    metric_points: Vec<StagedMetricPoint>
+    exemplars: Vec<StagedExemplar>
+    evals: Vec<StagedEvalSignalRow>
+    outcomes: Vec<CallerOutcome>
+    variant_encode_ns: u64
+    search_plan_ns: u64
+}
+
+priv fn add_rejected(mut outcomes: Vec<CallerOutcome>, caller_idx: u64, n: u64) {
+    let prev = outcomes.items.get(caller_idx)
+    outcomes.items.set(caller_idx, CallerOutcome { accepted: prev.accepted, rejected: prev.rejected + n })
+}
+
+priv fn add_accepted(mut outcomes: Vec<CallerOutcome>, caller_idx: u64, n: u64) {
+    let prev = outcomes.items.get(caller_idx)
+    outcomes.items.set(caller_idx, CallerOutcome { accepted: prev.accepted + n, rejected: prev.rejected })
+}
+
+priv fn record_variant_rejection(
+    mut ring: ingest.RejectionRing
+    signal: ingest.SignalKind
+    err: variant.Error
+) {
+    match err {
+        variant.Error.MetadataTooLarge { size } => {
+            ring.push(ingest.RejectionSample.OversizedVariant { signal: signal, bytes: size })
+        }
+        variant.Error.ValueTooLarge { size } => {
+            ring.push(ingest.RejectionSample.OversizedVariant { signal: signal, bytes: size })
+        }
+        variant.Error.DepthExceeded { .. } => {
+            ring.push(ingest.RejectionSample.BudgetExceeded { signal: signal })
+        }
+    }
+}
+
+priv fn encode_map_try(
+    mut enc: variant.Encoder
+    m: redaction.RedactedMap
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Result<Vec<u8>, variant.Error> {
+    let t0 = std.perf.now_ns()
+    let res = try { enc.encode_map_into(m, mut vbuf)? }
+    variant_encode_ns += std.perf.now_ns() - t0
+    match res {
+        .Ok(_) => {
+            let blob: Vec<u8> = []
+            blob.push_bytes(vbuf.as_blob())
+            .Ok(move blob)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn encode_value_try(
+    mut enc: variant.Encoder
+    v: redaction.RedactedValue
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Result<Vec<u8>, variant.Error> {
+    let t0 = std.perf.now_ns()
+    let res = try { enc.encode_value_into(v, mut vbuf)? }
+    variant_encode_ns += std.perf.now_ns() - t0
+    match res {
+        .Ok(_) => {
+            let blob: Vec<u8> = []
+            blob.push_bytes(vbuf.as_blob())
+            .Ok(move blob)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn intern_resource_pre(
+    mut ctx_stager: ContextStager
+    mut res_refs: Vec<PreStagedContextRef>
+    caller_idx: u64
+    ri: u64
+    is_trace: bool
+    is_log: bool
+    res: redaction.RedactedResource
+    schema_url: str
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Result<(u32, ids.EntityUuid, ids.EntityUuid), variant.Error> {
+    let payload_id = searchindex.resource_payload_id_with_key(
+        res.attributes()
+        res.dropped_attributes_count()
+        ctx_stager.sip_key
+    )
+    let res_id = searchindex.resource_id(payload_id, schema_url)
+    if ctx_stager.res_map.get_cloned(res_id) is .Some(local_id) {
+        return .Ok((local_id, res_id, payload_id))
+    }
+    let blob = match encode_map_try(mut enc, res.attributes(), mut vbuf, mut variant_encode_ns) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let local_id = ctx_stager.next_res
+    ctx_stager.next_res += 1
+    ctx_stager.res_map.insert(res_id, local_id)
+    ctx_stager.res_rows.push(StagedResource {
+        local_id: local_id
+        id_str: res_id.to_uuid()
+        payload_id_str: payload_id.to_uuid()
+        schema_url: schema_url.clone()
+        attrs_blob: move blob
+        dropped: res.dropped_attributes_count()
+    })
+    res_refs.push(PreStagedContextRef {
+        caller_idx: caller_idx
+        ri: ri
+        si: 0
+        is_trace: is_trace
+        is_log: is_log
+        id: res_id
+    })
+    .Ok((local_id, res_id, payload_id))
+}
+
+priv fn intern_scope_pre(
+    mut ctx_stager: ContextStager
+    mut sc_refs: Vec<PreStagedContextRef>
+    caller_idx: u64
+    ri: u64
+    si: u64
+    is_trace: bool
+    is_log: bool
+    sc: redaction.RedactedScope
+    schema_url: str
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+) -> Result<(u32, ids.EntityUuid), variant.Error> {
+    let sc_id = searchindex.scope_id_with_key(
+        sc.name()
+        sc.version()
+        schema_url
+        sc.attributes()
+        sc.dropped_attributes_count()
+        ctx_stager.sip_key
+    )
+    if ctx_stager.sc_map.get_cloned(sc_id) is .Some(local_id) {
+        return .Ok((local_id, sc_id))
+    }
+    let blob = match encode_map_try(mut enc, sc.attributes(), mut vbuf, mut variant_encode_ns) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let local_id = ctx_stager.next_sc
+    ctx_stager.next_sc += 1
+    ctx_stager.sc_map.insert(sc_id, local_id)
+    ctx_stager.sc_rows.push(StagedScope {
+        local_id: local_id
+        id_str: sc_id.to_uuid()
+        name: sc.name().to_owned()
+        version: sc.version().to_owned()
+        schema_url: schema_url.clone()
+        attrs_blob: move blob
+        dropped: sc.dropped_attributes_count()
+    })
+    sc_refs.push(PreStagedContextRef {
+        caller_idx: caller_idx
+        ri: ri
+        si: si
+        is_trace: is_trace
+        is_log: is_log
+        id: sc_id
+    })
+    .Ok((local_id, sc_id))
+}
+
+priv fn truncate_vec<T>(mut v: Vec<T>, target_len: u64) {
+    while v.len() > target_len {
+        let popped = try { v.pop()? }
+        match popped {
+            .Ok(_) => {}
+            .Err(std.NotFound { .. }) => break
+        }
+    }
+}
+
+priv fn stage_exemplars_pre(
+    exemplars_len: u64
+    metric_id_str: str
+    point_id_str: str
+    get_ex: (u64) -> Option<view redaction.RedactedExemplar>
+    mut ugen: UuidGen
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut variant_encode_ns: u64
+    mut ex_buf: Vec<StagedExemplar>
+) -> Option<variant.Error> needs { std.sys.Random } fails { Error } {
+    let saved_len = ex_buf.len()
+    for ei in 0..exemplars_len {
+        let .Some(ex) = get_ex(ei) else { continue }
+        let f_attrs = match encode_map_try(mut enc, ex.filtered_attributes(), mut vbuf, mut variant_encode_ns) {
+            .Ok(b) => b
+            .Err(ve) => {
+                truncate_vec(mut ex_buf, saved_len)
+                return .Some(ve)
+            }
+        }
+        let ex_id = next_uuid(mut ugen)?
+        let (dbl_opt, int_opt): (Option<f64>, Option<i64>) = match ex.value() {
+            .Double(v) => (.Some(v), .None)
+            .Int(v) => (.None, .Some(v))
+            .Empty => (.None, .None)
+        }
+        let tid_opt: Option<str> = match ex.trace_id() {
+            .Some(tid) => .Some(tid.to_uuid())
+            .None => .None
+        }
+        let sid_opt: Option<u64> = match ex.span_id() {
+            .Some(sid) => .Some(sid.to_u64())
+            .None => .None
+        }
+        ex_buf.push(StagedExemplar {
+            id_str: ex_id.to_uuid()
+            metric_datapoint_id_str: point_id_str.clone()
+            metric_id_str: metric_id_str.clone()
+            exemplar_ordinal: ei.to_u32()
+            timestamp: ex.time_unix_nano().as_u64()
+            double_value: dbl_opt
+            int_value: int_opt
+            trace_uuid: move tid_opt
+            span_id: sid_opt
+            attrs_blob: move f_attrs
+        })
+    }
+    .None
+}
+
+priv struct PreStageState {
+    variant_encode_ns: u64
+    search_plan_ns: u64
+    ugen: UuidGen
+    sip_key: std.crypto.SipKey
+    candidate_keys: Vec<SpanKey>
+    seen_keys: std.SecureMap<SpanKey, u8>
+    ctx_stager: ContextStager
+    res_refs: Vec<PreStagedContextRef>
+    sc_refs: Vec<PreStagedContextRef>
+    enc: variant.Encoder
+    vbuf: variant.EncodedVariantBuf
+    spans: Vec<PreStagedSpanRef>
+    events: Vec<StagedEvent>
+    links: Vec<StagedLink>
+    logs: Vec<PreStagedLogRef>
+    metric_refs: Vec<PreStagedMetricRef>
+    metric_records: Vec<StagedMetricRecord>
+    metric_points: Vec<StagedMetricPoint>
+    exemplars: Vec<StagedExemplar>
+    evals: Vec<StagedEvalSignalRow>
+    outcomes: Vec<CallerOutcome>
+}

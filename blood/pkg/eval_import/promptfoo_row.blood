@@ -1,0 +1,407 @@
+namespace eval_import
+
+// Promptfoo per-result row, grade, and tool-call / turn step extraction.
+
+pub fn map_promptfoo_result_row(
+    row: EvalValue
+    default_ordinal: u64
+    prompt_metas: [PromptfooPromptMeta]
+    default_obs: u64
+    sip_key: std.crypto.SipKey
+) -> (PromptfooGroupKey, RawResultInput) {
+    if !(row is .Map(_)) {
+        return (
+            PromptfooGroupKey { model: "", prompt_variant: "" },
+            RawResultInput {
+                ordinal: .Some(default_ordinal)
+                row_error: .Some("Promptfoo result row must be an object")
+            }
+        )
+    }
+
+    let prompt_idx = opt_uint64(row.field(["promptIdx", "prompt_idx"]))
+    let matched_idx = match_promptfoo_meta_idx(row, prompt_idx, prompt_metas)
+    let model = extract_promptfoo_provider_label(row.field1("provider"))
+    if model.is_empty() {
+        if matched_idx is .Some(mi) {
+            model = prompt_metas[mi].provider.clone()
+        }
+    }
+    let prompt_variant = extract_promptfoo_variant_label(
+        row.field1("prompt"),
+        row.field(["promptId", "prompt_id"]),
+        prompt_idx,
+        matched_idx,
+        prompt_metas
+    )
+    let group_key = PromptfooGroupKey { model: move model, prompt_variant: move prompt_variant }
+
+    let test_case = row.field(["testCase", "test", "test_case"])
+    let vars = first_recorded([row.non_null_field1("vars"), test_case.non_null_field1("vars")])
+    let prompt_field = row.field1("prompt")
+    let input_val = vars
+    if !input_val.is_recorded() {
+        if prompt_field is .Map(_) {
+            input_val = first_recorded([prompt_field.non_null_field(["raw", "label"])])
+        } else if prompt_field.is_recorded() && !prompt_field.is_null() {
+            input_val = prompt_field
+        }
+    }
+
+    let target_val = extract_promptfoo_expected_target(test_case)
+    let case_id_str = first_string([
+        test_case.field1("metadata").field(["id", "case_id", "task_id"]),
+        test_case.field1("id"),
+    ])
+    let test_ord = opt_uint64(row.field(["testIdx", "test_idx"])) ?? default_ordinal
+    let case_ordinal: Option<u64> = if case_id_str is .None { .Some(test_ord) } else { .None }
+    let case_name = opt_string(test_case.field(["description", "name"]))
+    let case_meta = test_case.non_null_field(["metadata", "options"])
+
+    let case_input = RawCaseInput {
+        source_case_id: clean_optional_id(case_id_str)
+        ordinal: case_ordinal
+        name: move case_name
+        input: move input_val
+        target: move target_val
+        metadata: move case_meta
+    }
+
+    let source_result_id = clean_optional_id(opt_string(row.field1("id")))
+    let resp = row.field1("response")
+    let output_val: EvalValue = if resp is .Map(_) {
+        resp.non_null_field(["output", "text", "content"])
+    } else if resp.is_recorded() && !resp.is_null() {
+        resp.clone()
+    } else {
+        .Unrecorded
+    }
+    if !output_val.is_recorded() {
+        output_val = row.non_null_field1("output")
+    }
+
+    let dur = parse_millis_to_nanos(first_recorded([
+        row.non_null_field(["latencyMs", "latency_ms"]),
+        resp.non_null_field(["latencyMs", "latency_ms"]),
+    ]))
+
+    let tok_usage = first_recorded([
+        resp.non_null_field(["tokenUsage", "token_usage"]),
+        row.non_null_field(["tokenUsage", "token_usage"]),
+    ])
+    let in_tok = opt_uint64(tok_usage.field(["prompt", "input", "promptTokens", "input_tokens"]))
+    let out_tok = opt_uint64(tok_usage.field(["completion", "output", "completionTokens", "output_tokens"]))
+    let tot_tok = opt_uint64(tok_usage.field(["total", "totalTokens", "total_tokens"]))
+
+    let cost = opt_float64(first_recorded([row.non_null_field1("cost"), resp.non_null_field1("cost")]))
+    let cost_currency: Option<str> = match cost {
+        .None => .None
+        .Some(_) => match opt_string(row.field(["costCurrency", "cost_currency", "currency"])) {
+            .Some(c) => .Some(move c)
+            .None => .Some("USD")
+        }
+    }
+
+    let err_msg = first_string([row.field1("error"), resp.field1("error")])
+    let success = opt_bool(row.field1("success"))
+    let failure_reason_opt = row.field(["failureReason", "failure_reason"]).as_int64()
+    let is_assertion_failure = match failure_reason_opt { .Some(fr) => fr == 1i64, .None => false }
+    let is_error_reason = match failure_reason_opt { .Some(fr) => fr == 2i64, .None => false }
+
+    let status: Option<str> = if is_error_reason {
+        .Some("error")
+    } else if is_assertion_failure {
+        .Some("failed")
+    } else if (err_msg is .Some(_)) && !(success is .Some(true)) {
+        .Some("error")
+    } else if success is .Some(ok) {
+        .Some(if ok { "passed" } else { "failed" })
+    } else {
+        .Some("completed")
+    }
+
+    let grades = extract_promptfoo_grades(row, sip_key)
+    let steps = extract_promptfoo_steps(resp, row, sip_key)
+
+    let row_meta = row.field1("metadata")
+    let resp_meta = resp.field1("metadata")
+    let trace_id = first_string([
+        row.field(["traceId", "trace_id"]),
+        row_meta.field(["traceId", "trace_id"]),
+        resp_meta.field(["traceId", "trace_id"]),
+    ])
+    let (span_hex, span_num) = extract_span_link(first_recorded([
+        row.non_null_field(["spanId", "span_id"]),
+        row_meta.non_null_field(["spanId", "span_id"]),
+        resp_meta.non_null_field(["spanId", "span_id"]),
+    ]))
+    if trace_id is .None {
+        if first_string([row_meta.field1("traceparent"), resp_meta.field1("traceparent")]) is .Some(tp) {
+            let (tid, sid) = parse_w3c_traceparent(tp)
+            trace_id = move tid
+            if (span_hex is .None) && (span_num is .None) {
+                span_hex = move sid
+            }
+        }
+    }
+
+    let obs_opt = parse_timestamp_nanos(row.field(["createdAt", "timestamp"]))
+    if (obs_opt is .None) && default_obs > 0u64 {
+        obs_opt = .Some(default_obs)
+    }
+
+    let extra_entries: Vec<EvalMapEntry> = []
+    if row_meta.is_recorded() && !row_meta.is_null() {
+        eval_map_set(mut extra_entries, "metadata", row_meta)
+    }
+    if tok_usage.non_null_field(["cached", "numRequests"]).is_recorded() {
+        eval_map_set(mut extra_entries, "token_usage_details", tok_usage)
+    }
+    if resp.non_null_field1("guardrails").is_recorded() {
+        eval_map_set(mut extra_entries, "guardrails", resp.non_null_field1("guardrails"))
+    }
+
+    if is_assertion_failure {
+        if err_msg is .Some(em) {
+            let placed = false
+            if !grades.is_empty() {
+                if grades[0].name is .Some(gn) {
+                    if gn == "overall" && (grades[0].explanation is .None) {
+                        grades[0].explanation = .Some(em.clone())
+                        placed = true
+                    }
+                }
+            }
+            let same_as_first = if !grades.is_empty() {
+                match grades[0].explanation {
+                    .Some(ge) => ge == em
+                    .None => false
+                }
+            } else {
+                false
+            }
+            if !placed && !same_as_first {
+                eval_map_set(mut extra_entries, "assertion_error", EvalValue.string(em))
+            }
+            err_msg = .None
+        }
+    }
+    let extras: EvalValue = if extra_entries.is_empty() { .Unrecorded } else { .Map(move extra_entries) }
+
+    (
+        move group_key,
+        RawResultInput {
+            case_input: move case_input
+            source_result_id: move source_result_id
+            ordinal: .Some(test_ord)
+            status: move status
+            error_message: move err_msg
+            output: move output_val
+            observed_timestamp: obs_opt
+            duration: dur
+            input_tokens: in_tok
+            output_tokens: out_tok
+            total_tokens: tot_tok
+            cost: cost
+            cost_currency: move cost_currency
+            trace_id: move trace_id
+            span_id_hex: move span_hex
+            span_id: span_num
+            extras: move extras
+            grades: move grades
+            steps: move steps
+        }
+    )
+}
+
+priv fn extract_promptfoo_grades(row: EvalValue, sip_key: std.crypto.SipKey) -> Vec<RawGradeInput> {
+    let grades: Vec<RawGradeInput> = []
+    let grading = row.field(["gradingResult", "grading_result"])
+    let top_score = opt_float64(first_recorded([grading.non_null_field1("score"), row.non_null_field1("score")]))
+    let top_pass = opt_bool(first_recorded([grading.non_null_field1("pass"), row.non_null_field1("success")]))
+    let top_reason = opt_string(grading.field1("reason"))
+
+    if (grading is .Map(_)) || (top_score is .Some(_)) || (top_pass is .Some(_)) {
+        let grader = opt_string(grading.field1("assertion").field1("type"))
+        let extras: EvalValue = if grading is .Map(_) {
+            let tok = grading.non_null_field1("tokensUsed")
+            if tok.is_recorded() {
+                EvalValue.map([EvalMapEntry { key: "tokensUsed", value: move tok }])
+            } else {
+                .Unrecorded
+            }
+        } else {
+            .Unrecorded
+        }
+        grades.push(RawGradeInput {
+            name: .Some("overall")
+            grader: move grader
+            passed: top_pass
+            score: top_score
+            explanation: move top_reason
+            extras: move extras
+        })
+    }
+
+    let emitted: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    if grading.field1("componentResults").as_array() is .Some(comps) {
+        for idx in 0u64..comps.len() {
+            let comp: view EvalValue = comps.items.get(idx)
+            let assertion = comp.field1("assertion")
+            let grader = opt_string(assertion.field1("type"))
+            let metric_name = opt_string(assertion.field1("metric"))
+            let resolved_name: Option<str> = match metric_name {
+                .Some(mn) => { emitted.insert(mn.clone(), true); .Some(move mn) }
+                .None => match grader { .Some(g) => .Some(g.clone()), .None => .Some("assertion_${idx + 1u64}") }
+            }
+            grades.push(RawGradeInput {
+                name: move resolved_name
+                grader: move grader
+                passed: opt_bool(comp.field1("pass"))
+                score: opt_float64(comp.field1("score"))
+                explanation: opt_string(comp.field1("reason"))
+            })
+        }
+    }
+
+    let named_val = first_recorded([row.non_null_field(["namedScores", "named_scores"]), grading.non_null_field1("namedScores")])
+    if named_val.as_map() is .Some(named) {
+        let indices = sorted_unique_eval_map_indices(named.view_of())
+        for i in 0u64..indices.len() {
+            let e: view EvalMapEntry = named.items.get(indices.items.get(i))
+            if emitted.contains_str(e.key) { continue }
+            if opt_float64(e.value) is .Some(s) {
+                grades.push(RawGradeInput { name: .Some(e.key.clone()), score: .Some(s) })
+            }
+        }
+    }
+    grades
+}
+
+priv fn extract_promptfoo_steps(resp: EvalValue, row: EvalValue, sip_key: std.crypto.SipKey) -> Vec<RawStepInput> {
+    let raw_calls_val = first_recorded([
+        resp.field(["toolCalls", "tool_calls", "functionCall"]),
+        row.field(["toolCalls", "tool_calls"]),
+    ])
+    if raw_calls_val.as_array() is .Some(raw_calls) {
+        if !raw_calls.is_empty() {
+            let steps: Vec<RawStepInput> = Vec.with_capacity<RawStepInput>(raw_calls.len())
+            for i in 0u64..raw_calls.len() {
+                let tc: view EvalValue = raw_calls.items.get(i)
+                let fn_obj = tc.field1("function")
+                steps.push(RawStepInput {
+                    source_step_id: clean_optional_id(opt_string(tc.field(["id", "tool_call_id"])))
+                    parent_step_id: clean_optional_id(opt_string(tc.field(["parent_step_id", "parentStepID", "parent_id", "parentId"])))
+                    turn_step_id: clean_optional_id(opt_string(tc.field(["turn_step_id", "turnStepID", "model_step_id", "modelStepID"])))
+                    ordinal: .Some(i)
+                    kind: .Some("tool")
+                    name: first_string([tc.field1("name"), fn_obj.field1("name")])
+                    input: first_recorded([tc.non_null_field(["arguments", "args", "input"]), fn_obj.non_null_field1("arguments")])
+                    output: tc.non_null_field(["output", "result"])
+                })
+            }
+            return steps
+        }
+    }
+
+    let turns_val = first_recorded([
+        resp.non_null_field(["turns", "messages"]),
+        row.non_null_field(["turns", "messages"]),
+        row.field1("metadata").non_null_field(["turns", "messages"]),
+    ])
+    let .Some(turns) = turns_val.as_array() else { return [] }
+    if turns.is_empty() { return [] }
+
+    let has_assistant_tool_calls = false
+    let tool_outputs: std.SecureMap<str, EvalValue> = std.SecureMap.with_key<str, EvalValue>(sip_key)
+    let tool_errors: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    for i in 0u64..turns.len() {
+        let msg: view EvalValue = turns.items.get(i)
+        if !(msg is .Map(_)) { continue }
+        let role = ascii_lower(deref_trim_opt(opt_string(msg.field(["role", "source"]))))
+        if role == "tool" {
+            if clean_optional_id(opt_string(msg.field(["tool_call_id", "toolCallId", "id"]))) is .Some(cid) {
+                let out = msg.non_null_field(["content", "output", "result"])
+                if out.is_recorded() { tool_outputs.insert(cid.clone(), move out) }
+                if opt_string(msg.field1("error")) is .Some(em) { tool_errors.insert(cid.clone(), move em) }
+            }
+            continue
+        }
+        if role == "assistant" || role == "model" || (role.is_empty() && msg.field(["toolCalls", "tool_calls"]).is_recorded()) {
+            if msg.field(["toolCalls", "tool_calls"]).as_array() is .Some(tcs) {
+                if !tcs.is_empty() { has_assistant_tool_calls = true }
+            }
+        }
+    }
+    if !has_assistant_tool_calls { return [] }
+
+    let steps: Vec<RawStepInput> = []
+    let ord: u64 = 0u64
+    for turn_idx in 0u64..turns.len() {
+        let msg: view EvalValue = turns.items.get(turn_idx)
+        if !(msg is .Map(_)) { continue }
+        let role = ascii_lower(deref_trim_opt(opt_string(msg.field(["role", "source"]))))
+        if role == "user" || role == "system" || role == "tool" { continue }
+        let tcs_opt = msg.field(["toolCalls", "tool_calls"]).as_array()
+        let has_tc = match tcs_opt { .Some(t) => !t.is_empty(), .None => false }
+        let content = msg.non_null_field(["content", "output", "text", "message"])
+        if !content.is_recorded() && !has_tc { continue }
+
+        let model_ord = ord
+        ord += 1u64
+        let model_local_key = "promptfoo:turn:${turn_idx}"
+        let msg_parent = clean_optional_id(opt_string(msg.field(["parent_step_id", "parentStepID", "parent_id", "parentId"])))
+        let model_name = opt_string(msg.field1("model"))
+        if model_name is .None {
+            model_name = opt_non_empty(extract_promptfoo_provider_label(row.field1("provider")))
+        }
+        steps.push(RawStepInput {
+            source_step_id: clean_optional_id(opt_string(msg.field(["source_step_id", "step_id", "id"])))
+            parent_step_id: msg_parent.clone()
+            local_key: model_local_key.clone()
+            ordinal: .Some(model_ord)
+            kind: .Some("model")
+            name: move model_name
+            output: move content
+        })
+
+        if tcs_opt is .Some(tcs) {
+            for j in 0u64..tcs.len() {
+                let tc: view EvalValue = tcs.items.get(j)
+                let tool_ord = ord
+                ord += 1u64
+                let fn_obj = tc.field1("function")
+                let name = first_string([tc.field1("name"), fn_obj.field1("name")])
+                let args = first_recorded([tc.non_null_field(["arguments", "args", "input"]), fn_obj.non_null_field1("arguments")])
+                let out = tc.non_null_field(["output", "result"])
+                let call_id = clean_optional_id(opt_string(tc.field(["id", "tool_call_id"])))
+                let err_msg: Option<str> = .None
+                if call_id is .Some(cid) {
+                    if !out.is_recorded() {
+                        if tool_outputs.get_cloned_str(cid) is .Some(to) { out = move to }
+                    }
+                    err_msg = tool_errors.get_cloned_str(cid)
+                }
+                let status: Option<str> = if err_msg is .Some(_) { .Some("error") } else if out.is_recorded() { .Some("ok") } else { .None }
+                let exp_parent = clean_optional_id(opt_string(tc.field(["parent_step_id", "parentStepID", "parent_id", "parentId"])))
+                if exp_parent is .None { exp_parent = msg_parent.clone() }
+                let exp_turn = clean_optional_id(opt_string(tc.field(["turn_step_id", "turnStepID", "model_step_id", "modelStepID"])))
+                let turn_local_key: str = if exp_turn is .None { model_local_key.clone() } else { "" }
+                steps.push(RawStepInput {
+                    source_step_id: move call_id
+                    parent_step_id: move exp_parent
+                    turn_step_id: move exp_turn
+                    turn_local_key: move turn_local_key
+                    ordinal: .Some(tool_ord)
+                    kind: .Some("tool")
+                    name: move name
+                    status: move status
+                    error_message: move err_msg
+                    input: move args
+                    output: move out
+                })
+            }
+        }
+    }
+    steps
+}

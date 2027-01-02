@@ -1,0 +1,322 @@
+namespace duckdb_sys
+
+pub fn Database.open(path: str) -> Database needs { DuckDb } fails { DbError } {
+    DuckDb.open(path)?
+}
+
+pub fn Database.open_memory() -> Database needs { DuckDb } fails { DbError } {
+    DuckDb.open(":memory:")?
+}
+
+pub fn Database.close(move db: Database) needs { DuckDb } {
+    DuckDb.close(move db)
+}
+
+pub fn ResultSet.row_count(res: ResultSet) -> u64 needs { DuckDb } {
+    DuckDb.res_row_count(res)
+}
+
+pub fn ResultSet.col_count(res: ResultSet) -> u64 needs { DuckDb } {
+    DuckDb.res_col_count(res)
+}
+
+pub fn ResultSet.col_name(res: ResultSet, col: u64) -> str needs { DuckDb } {
+    DuckDb.res_col_name(res, col)
+}
+
+pub fn ResultSet.col_type_name(res: ResultSet, col: u64) -> str needs { DuckDb } {
+    DuckDb.res_col_type_name(res, col)
+}
+
+pub fn ResultSet.is_null(res: ResultSet, col: u64, row: u64) -> bool needs { DuckDb } {
+    DuckDb.res_is_null(res, col, row)
+}
+
+pub fn ResultSet.get_str(res: ResultSet, col: u64, row: u64) -> str needs { DuckDb } fails { DbError } {
+    DuckDb.res_get_str(res, col, row)?
+}
+
+pub fn ResultSet.get_blob(res: ResultSet, col: u64, row: u64) -> Vec<u8> needs { DuckDb } {
+    DuckDb.res_get_blob(res, col, row)
+}
+
+pub fn ResultSet.get_i64(res: ResultSet, col: u64, row: u64) -> i64 needs { DuckDb } {
+    DuckDb.res_get_i64(res, col, row)
+}
+
+pub fn ResultSet.get_u64(res: ResultSet, col: u64, row: u64) -> u64 needs { DuckDb } {
+    DuckDb.res_get_u64(res, col, row)
+}
+
+pub fn ResultSet.get_f64(res: ResultSet, col: u64, row: u64) -> f64 needs { DuckDb } {
+    DuckDb.res_get_f64(res, col, row)
+}
+
+pub fn ResultSet.get_bool(res: ResultSet, col: u64, row: u64) -> bool needs { DuckDb } {
+    DuckDb.res_get_bool(res, col, row)
+}
+
+pub fn ResultSet.get_uuid_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> needs { DuckDb } {
+    DuckDb.res_get_uuid_parts(res, col, row)
+}
+
+pub fn ResultSet.get_u128_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> needs { DuckDb } {
+    DuckDb.res_get_u128_parts(res, col, row)
+}
+
+pub fn ResultSet.get_i128_parts(res: ResultSet, col: u64, row: u64) -> Option<(i64, u64)> needs { DuckDb } {
+    DuckDb.res_get_i128_parts(res, col, row)
+}
+
+pub fn ResultSet.get_u64_list(res: ResultSet, col: u64, row: u64) -> Vec<u64> needs { DuckDb } {
+    DuckDb.res_get_u64_list(res, col, row)
+}
+
+pub fn ResultSet.get_f64_list(res: ResultSet, col: u64, row: u64) -> Vec<f64> needs { DuckDb } {
+    DuckDb.res_get_f64_list(res, col, row)
+}
+
+pub fn ResultSet.get_variant_parts(res: ResultSet, col: u64, row: u64) -> Option<(Vec<u8>, Vec<u8>)> needs { DuckDb } {
+    DuckDb.res_get_variant_parts(res, col, row)
+}
+
+pub fn ResultSet.get_cell(res: ResultSet, col: u64, row: u64) -> CellValue needs { DuckDb } fails { DbError } {
+    DuckDb.res_get_cell(res, col, row)?
+}
+
+pub fn ResultSet.destroy(move res: ResultSet) needs { DuckDb } {
+    DuckDb.res_destroy(move res)
+}
+
+pub fn Statement.clear_bindings(stmt: Statement) needs { DuckDb } fails { DbError } {
+    DuckDb.stmt_clear_bindings(stmt)?
+}
+
+pub fn Statement.bind_null(stmt: Statement, idx: u64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_null(stmt, idx)?
+}
+
+pub fn Statement.bind_bool(stmt: Statement, idx: u64, val: bool) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_bool(stmt, idx, val)?
+}
+
+pub fn Statement.bind_u8(stmt: Statement, idx: u64, val: u8) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_u8(stmt, idx, val)?
+}
+
+pub fn Statement.bind_i32(stmt: Statement, idx: u64, val: i32) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_i32(stmt, idx, val)?
+}
+
+pub fn Statement.bind_u32(stmt: Statement, idx: u64, val: u32) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_u32(stmt, idx, val)?
+}
+
+pub fn Statement.bind_i64(stmt: Statement, idx: u64, val: i64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_i64(stmt, idx, val)?
+}
+
+pub fn Statement.bind_u64(stmt: Statement, idx: u64, val: u64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_u64(stmt, idx, val)?
+}
+
+pub fn Statement.bind_f64(stmt: Statement, idx: u64, val: f64) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_f64(stmt, idx, val)?
+}
+
+pub fn Statement.bind_str(stmt: Statement, idx: u64, val: str) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_str(stmt, idx, val)?
+}
+
+pub fn Statement.bind_blob(stmt: Statement, idx: u64, data: [u8]) needs { DuckDb } fails { DbError } {
+    DuckDb.bind_blob(stmt, idx, data)?
+}
+
+pub fn Statement.exec(stmt: Statement) needs { DuckDb } fails { DbError } {
+    DuckDb.stmt_exec(stmt)?
+}
+
+pub fn Statement.query(stmt: Statement) -> ResultSet needs { DuckDb } fails { DbError } {
+    DuckDb.stmt_query(stmt)?
+}
+
+pub fn Statement.destroy(move stmt: Statement) needs { DuckDb } {
+    DuckDb.stmt_destroy(move stmt)
+}
+
+pub fn Appender.begin_row(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.append_begin_row(app)?
+}
+
+pub fn Appender.end_row(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.append_end_row(app)?
+}
+
+pub fn Appender.append_null(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.append_null(app)?
+}
+
+pub fn Appender.append_bool(app: Appender, val: bool) needs { DuckDb } fails { DbError } {
+    DuckDb.append_bool(app, val)?
+}
+
+pub fn Appender.append_u8(app: Appender, val: u8) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u8(app, val)?
+}
+
+pub fn Appender.append_i32(app: Appender, val: i32) needs { DuckDb } fails { DbError } {
+    DuckDb.append_i32(app, val)?
+}
+
+pub fn Appender.append_u32(app: Appender, val: u32) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u32(app, val)?
+}
+
+pub fn Appender.append_i64(app: Appender, val: i64) needs { DuckDb } fails { DbError } {
+    DuckDb.append_i64(app, val)?
+}
+
+pub fn Appender.append_u64(app: Appender, val: u64) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u64(app, val)?
+}
+
+pub fn Appender.append_f64(app: Appender, val: f64) needs { DuckDb } fails { DbError } {
+    DuckDb.append_f64(app, val)?
+}
+
+pub fn Appender.append_str(app: Appender, val: str) needs { DuckDb } fails { DbError } {
+    DuckDb.append_str(app, val)?
+}
+
+pub fn Appender.append_blob(app: Appender, data: [u8]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_blob(app, data)?
+}
+
+pub fn Appender.append_bool_list(app: Appender, vals: [bool]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_bool_list(app, vals)?
+}
+
+pub fn Appender.append_u32_list(app: Appender, vals: [u32]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u32_list(app, vals)?
+}
+
+pub fn Appender.append_u64_list(app: Appender, vals: [u64]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_u64_list(app, vals)?
+}
+
+pub fn Appender.append_f64_list(app: Appender, vals: [f64]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_f64_list(app, vals)?
+}
+
+pub fn Appender.append_str_list(app: Appender, vals: [str]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_str_list(app, vals)?
+}
+
+pub fn Appender.append_blob_list(app: Appender, vals: [Vec<u8>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_blob_list(app, vals)?
+}
+
+pub fn Appender.append_opt_bool_list(app: Appender, vals: [Option<bool>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_bool_list(app, vals)?
+}
+
+pub fn Appender.append_opt_u64_list(app: Appender, vals: [Option<u64>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_u64_list(app, vals)?
+}
+
+pub fn Appender.append_opt_f64_list(app: Appender, vals: [Option<f64>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_f64_list(app, vals)?
+}
+
+pub fn Appender.append_opt_str_list(app: Appender, vals: [Option<str>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_str_list(app, vals)?
+}
+
+pub fn Appender.append_opt_blob_list(app: Appender, vals: [Option<Vec<u8>>]) needs { DuckDb } fails { DbError } {
+    DuckDb.append_opt_blob_list(app, vals)?
+}
+
+pub fn Appender.flush(app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.appender_flush(app)?
+}
+
+pub fn Appender.close(move app: Appender) needs { DuckDb } fails { DbError } {
+    DuckDb.appender_close(move app)?
+}
+
+pub fn Appender.close_quiet(move app: Appender) needs { DuckDb } {
+    DuckDb.appender_close_quiet(move app)
+}
+
+pub fn Connection.connect(db: Database) -> Connection needs { DuckDb } fails { DbError } {
+    DuckDb.connect(db)?
+}
+
+pub fn Connection.disconnect(move conn: Connection) needs { DuckDb } {
+    DuckDb.disconnect(move conn)
+}
+
+pub fn Connection.exec(conn: Connection, sql: str) needs { DuckDb } fails { DbError } {
+    DuckDb.exec(conn, sql)?
+}
+
+pub fn Connection.query(conn: Connection, sql: str) -> ResultSet needs { DuckDb } fails { DbError } {
+    DuckDb.query(conn, sql)?
+}
+
+pub fn Connection.query_readonly(conn: Connection, sql: str, max_rows: u64) -> (ResultSet, bool) needs { DuckDb } fails { DbError } {
+    DuckDb.query_readonly(conn, sql, max_rows)?
+}
+
+pub fn Connection.query_i64(conn: Connection, sql: str) -> Option<i64> needs { DuckDb } fails { DbError } {
+    let res = conn.query(sql)?
+    defer ResultSet.destroy(move res)
+    if res.row_count() == 0 || res.col_count() == 0 || res.is_null(0, 0) {
+        return .None
+    }
+    .Some(res.get_i64(0, 0))
+}
+
+pub fn Connection.query_u64(conn: Connection, sql: str) -> Option<u64> needs { DuckDb } fails { DbError } {
+    let res = conn.query(sql)?
+    defer ResultSet.destroy(move res)
+    if res.row_count() == 0 || res.col_count() == 0 || res.is_null(0, 0) {
+        return .None
+    }
+    .Some(res.get_u64(0, 0))
+}
+
+pub fn Connection.query_str(conn: Connection, sql: str) -> Option<str> needs { DuckDb } fails { DbError } {
+    let res = conn.query(sql)?
+    defer ResultSet.destroy(move res)
+    if res.row_count() == 0 || res.col_count() == 0 || res.is_null(0, 0) {
+        return .None
+    }
+    .Some(res.get_str(0, 0)?)
+}
+
+pub fn Connection.prepare(conn: Connection, sql: str) -> Statement needs { DuckDb } fails { DbError } {
+    DuckDb.prepare(conn, sql)?
+}
+
+pub fn Connection.appender_create_query(
+    conn: Connection
+    sql: str
+    col_types: [ColType]
+    table_name: str
+    col_names: [str]
+) -> Appender needs { DuckDb } fails { DbError } {
+    DuckDb.appender_create_query(conn, sql, col_types, table_name, col_names)?
+}
+
+pub fn Connection.appender_create(
+    conn: Connection
+    schema: str
+    table: str
+) -> Appender needs { DuckDb } fails { DbError } {
+    DuckDb.appender_create(conn, schema, table)?
+}
+
+pub fn Connection.register_otel_udfs(conn: Connection) needs { DuckDb } fails { DbError } {
+    DuckDb.register_otel_udfs(conn)?
+}

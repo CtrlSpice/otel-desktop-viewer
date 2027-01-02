@@ -1,0 +1,195 @@
+namespace eval_import
+
+// Harbor ATIF observation parsing and subagent reference resolution helpers.
+
+priv struct AtifObsResult {
+    output: EvalValue
+    status: Option<str>
+    err_msg: Option<str>
+    extras: EvalValue
+    subagent_refs: Vec<EvalValue>
+    source_call_id: Option<str>
+    source_step_idx: i64
+    consumed: bool
+}
+
+priv fn extract_atif_step_ref(v: EvalValue, keys: [str]) -> Option<str> {
+    let field = v.field(keys)
+    if clean_optional_id(opt_string(field)) is .Some(s) {
+        return .Some(move s)
+    }
+    if field.as_int64() is .Some(i) {
+        return .Some("step_${i}")
+    }
+    .None
+}
+
+priv fn qualify_harbor_step_ref(prefix: str, r: Option<str>) -> Option<str> {
+    match r {
+        .None => .None
+        .Some(s) => if prefix.is_empty() { .Some(s.clone()) } else { .Some("${prefix}${s}") }
+    }
+}
+
+pub fn extract_atif_subagent_refs(v: EvalValue) -> Vec<EvalValue> {
+    let ref_val = v.field1("subagent_trajectory_ref")
+    if !ref_val.is_recorded() || ref_val.is_null() { return [] }
+    if ref_val is .Map(_) {
+        return [move ref_val]
+    }
+    if ref_val.as_array() is .Some(items) {
+        let refs: Vec<EvalValue> = []
+        for i in 0u64..items.len() {
+            let item: view EvalValue = items.items.get(i)
+            if item is .Map(_) { refs.push(item.to_owned()) }
+        }
+        return refs
+    }
+    []
+}
+
+priv fn resolve_atif_subagent_traj(
+    ref_v: EvalValue
+    sub_trajs: std.SecureMap<str, EvalValue>
+) -> (EvalValue, str) {
+    if !(ref_v is .Map(_)) { return (.Unrecorded, "") }
+    let session_id = deref_trim_opt(opt_string(ref_v.field1("session_id")))
+    if ref_v.field1("steps") is .Array(_) {
+        return (ref_v.clone(), move session_id)
+    }
+    let nested = ref_v.field1("trajectory")
+    if (nested is .Map(_)) && (nested.field1("steps") is .Array(_)) {
+        return (move nested, move session_id)
+    }
+    if opt_string(ref_v.field(["trajectory_path", "path"])) is .Some(raw_path) {
+        if sub_trajs.get_cloned_str(raw_path) is .Some(traj) {
+            return (move traj, move raw_path)
+        }
+        let slashed = raw_path.replace("\\", "/").trim()
+        if sub_trajs.get_cloned_str(slashed) is .Some(traj) {
+            return (move traj, move slashed)
+        }
+        if try { sanitize_harbor_subagent_rel_path(raw_path)? } is .Ok(clean_rel) {
+            if sub_trajs.get_cloned_str(clean_rel) is .Some(traj) {
+                return (move traj, move clean_rel)
+            }
+        }
+        return (.Unrecorded, move raw_path)
+    }
+    (.Unrecorded, move session_id)
+}
+
+priv fn collect_atif_obs_by_id(
+    obs_val: EvalValue
+    mut dest: std.SecureMap<str, u64>
+    mut obs_list: Vec<AtifObsResult>
+    step_idx: i64
+) {
+    if !(obs_val is .Map(_)) { return }
+    if obs_val.field1("results").as_array() is .Some(results) {
+        for i in 0u64..results.len() {
+            let item: view EvalValue = results.items.get(i)
+            if opt_string(item.field(["source_call_id", "tool_call_id", "id"])) is .Some(id) {
+                if !dest.contains_str(id) {
+                    let parsed = parse_atif_single_obs(item)
+                    parsed.source_call_id = .Some(id.clone())
+                    parsed.source_step_idx = step_idx
+                    let oi = obs_list.len()
+                    obs_list.push(move parsed)
+                    dest.insert(move id, oi)
+                }
+            }
+        }
+    } else if opt_string(obs_val.field(["source_call_id", "tool_call_id", "id"])) is .Some(id) {
+        if !dest.contains_str(id) {
+            let parsed = parse_atif_single_obs(obs_val)
+            parsed.source_call_id = .Some(id.clone())
+            parsed.source_step_idx = step_idx
+            let oi = obs_list.len()
+            obs_list.push(move parsed)
+            dest.insert(move id, oi)
+        }
+    }
+}
+
+priv fn parse_atif_local_obs(obs_val: EvalValue) -> Vec<AtifObsResult> {
+    if !obs_val.is_recorded() || obs_val.is_null() { return [] }
+    if obs_val.field1("results").as_array() is .Some(results) {
+        let out: Vec<AtifObsResult> = Vec.with_capacity<AtifObsResult>(results.len())
+        for i in 0u64..results.len() {
+            out.push(parse_atif_single_obs(results.items.get(i)))
+        }
+        return out
+    }
+    [parse_atif_single_obs(obs_val)]
+}
+
+priv fn parse_atif_single_obs(v: EvalValue) -> AtifObsResult {
+    if !(v is .Map(_)) {
+        return AtifObsResult {
+            output: v.clone()
+            status: .None
+            err_msg: .None
+            extras: .Unrecorded
+            subagent_refs: []
+            source_call_id: .None
+            source_step_idx: -1i64
+            consumed: false
+        }
+    }
+    let nested = v.non_null_field1("observation")
+    if nested.is_recorded() && !v.field(["content", "output", "stdout"]).is_recorded() {
+        let local = parse_atif_local_obs(nested)
+        if !local.is_empty() {
+            let res = local.items.get(0u64).clone()
+            if res.subagent_refs.is_empty() {
+                res.subagent_refs = extract_atif_subagent_refs(v)
+            }
+            return res
+        }
+    }
+    let output = v.non_null_field(["content", "output", "result", "message", "stdout"])
+    let status: Option<str> = .None
+    let err_msg: Option<str> = .None
+    if opt_bool(v.field1("is_error")) is .Some(is_err) {
+        if is_err {
+            status = .Some("error")
+            err_msg = first_string([v.field(["error", "stderr", "content", "output"])])
+        } else {
+            status = .Some("ok")
+        }
+    }
+    if v.field(["exit_code", "returncode"]).as_int64() is .Some(ec) {
+        if ec != 0i64 {
+            status = .Some("error")
+            if err_msg is .None {
+                err_msg = opt_string(v.field(["stderr", "error"]))
+            }
+        } else if status is .None {
+            status = .Some("ok")
+        }
+    }
+    if err_msg is .None {
+        if opt_string(v.field(["error", "error_message"])) is .Some(e) {
+            err_msg = .Some(move e)
+            if status is .None { status = .Some("error") }
+        }
+    }
+    let extras: EvalValue = match v.as_map() {
+        .Some(m) => copy_eval_map_without(m.view_of(), [
+            "source_call_id", "tool_call_id", "id", "content", "output",
+            "result", "message", "is_error", "error", "error_message",
+        ])
+        .None => .Unrecorded
+    }
+    AtifObsResult {
+        output: move output
+        status: move status
+        err_msg: move err_msg
+        extras: move extras
+        subagent_refs: extract_atif_subagent_refs(v)
+        source_call_id: clean_optional_id(opt_string(v.field(["source_call_id", "tool_call_id"])))
+        source_step_idx: -1i64
+        consumed: false
+    }
+}

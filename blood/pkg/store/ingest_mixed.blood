@@ -3,128 +3,194 @@ namespace store
 priv fn write_mixed_batch_inner(
     conn: duckdb_sys.Connection
     batches: [SignalBatch]
-    precreated_temps: bool
-    mut touched: u32
+    mut ring: ingest.RejectionRing
 ) -> (searchindex.BatchPlan, u64, u64, Vec<CallerOutcome>, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let variant_encode_ns: u64 = 0
+    let signal_write_ns: u64 = 0
     let search_plan_ns: u64 = 0
 
     let only_logs: bool = true
+    let has_traces: bool = false
+    let has_logs: bool = false
+    let has_metrics: bool = false
+    let has_evals: bool = false
+    let has_events: bool = false
+    let has_links: bool = false
     let candidate_keys: Vec<SpanKey> = []
     for bi in 0..batches.len {
         let batch: view SignalBatch = batches[bi]
         match batch {
             .Traces(traces) => {
                 only_logs = false
-                collect_span_candidates(traces, mut candidate_keys)
+                has_traces = true
+                let (ev, lk) = collect_span_candidates(traces, mut candidate_keys)
+                if ev { has_events = true }
+                if lk { has_links = true }
             }
-            .Logs(_) => {}
+            .Logs(_) => {
+                has_logs = true
+            }
             .Metrics(_) => {
                 only_logs = false
+                has_metrics = true
+            }
+            .Evals(_) => {
+                only_logs = false
+                has_evals = true
             }
         }
     }
 
     let ugen = make_uuid_gen()
     let sip_key = next_sip_key(mut ugen)?
-    let existing_keys = load_existing_span_keys(conn, candidate_keys, precreated_temps, sip_key, mut touched)?
+    let t_dedup = std.perf.now_ns()
+    let existing_keys = load_existing_span_keys(conn, candidate_keys, sip_key)?
+    signal_write_ns += std.perf.now_ns() - t_dedup
+
     let seen_keys = std.SecureMap.with_key<SpanKey, u8>(sip_key)
     let ctx_stager = make_context_stager(sip_key)
     let enc = variant.Encoder.with_sip_key(sip_key)
     let vbuf = variant.EncodedVariantBuf.new()
+    let list_sc = make_span_list_scratch()
     let plan_builder = searchindex.PlanBuilder.with_options(only_logs, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
-    let spans_buf: Vec<StagedSpan> = []
-    let events_buf: Vec<StagedEvent> = []
-    let links_buf: Vec<StagedLink> = []
-    let logs_buf: Vec<StagedLog> = []
-    let rec_buf: Vec<StagedMetricRecord> = []
-    let pts_buf: Vec<StagedMetricPoint> = []
-    let ex_buf: Vec<StagedExemplar> = []
-
-    let outcomes: Vec<CallerOutcome> = Vec.with_capacity(batches.len)
+    let outcomes: Vec<CallerOutcome> = Vec.filled<CallerOutcome>(batches.len, CallerOutcome { accepted: 0, rejected: 0 })
     let total_accepted: u64 = 0
     let total_rejected: u64 = 0
 
-    for bi in 0..batches.len {
-        let batch: view SignalBatch = batches[bi]
-        match batch {
-            .Traces(traces) => {
-                let (acc, rej) = stage_traces_into(
-                    traces
-                    existing_keys
-                    mut seen_keys
-                    mut ctx_stager
-                    mut enc
-                    mut vbuf
-                    mut ugen
-                    mut plan_builder
-                    mut spans_buf
-                    mut events_buf
-                    mut links_buf
-                    mut variant_encode_ns
-                    mut search_plan_ns
-                )?
-                outcomes.push(CallerOutcome { accepted: acc, rejected: rej })
-                total_accepted += acc
-                total_rejected += rej
+    if has_traces {
+        let t_o = std.perf.now_ns()
+        let sapp = open_spans_query_appender(conn, has_events, has_links)?
+        signal_write_ns += std.perf.now_ns() - t_o
+        let tr_res = try {
+            for bi in 0..batches.len {
+                if batches[bi] is .Traces(traces) {
+                    let (acc, rej) = stream_traces_to_appender(
+                        traces, sapp, has_events, has_links, existing_keys, mut seen_keys,
+                        mut ctx_stager, mut enc, mut vbuf, mut list_sc, mut ugen, mut plan_builder,
+                        mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                    )?
+                    outcomes.items.set(bi, CallerOutcome { accepted: acc, rejected: rej })
+                    total_accepted += acc
+                    total_rejected += rej
+                }
             }
-            .Logs(logs) => {
-                let acc = stage_logs_into(
-                    logs
-                    mut ctx_stager
-                    mut enc
-                    mut vbuf
-                    mut ugen
-                    mut plan_builder
-                    mut logs_buf
-                    mut variant_encode_ns
-                    mut search_plan_ns
-                )?
-                outcomes.push(CallerOutcome { accepted: acc, rejected: 0 })
-                total_accepted += acc
+        }
+        match tr_res {
+            .Err(e) => {
+                app_close_quiet(move sapp)
+                fail e
             }
-            .Metrics(metrics) => {
-                let (acc, rej) = stage_metrics_into(
-                    metrics
-                    mut ctx_stager
-                    mut enc
-                    mut vbuf
-                    mut ugen
-                    mut plan_builder
-                    mut rec_buf
-                    mut pts_buf
-                    mut ex_buf
-                    mut variant_encode_ns
-                    mut search_plan_ns
-                )?
-                outcomes.push(CallerOutcome { accepted: acc, rejected: rej })
-                total_accepted += acc
-                total_rejected += rej
+            .Ok(_) => {
+                let t_c = std.perf.now_ns()
+                app_close(move sapp)?
+                signal_write_ns += std.perf.now_ns() - t_c
             }
         }
     }
 
-    let t_write_start = std.perf.now_ns()
-    if spans_buf.len() > 0 || logs_buf.len() > 0 || rec_buf.len() > 0 {
-        let write_res = try {
-            flush_context_tables(ctx_stager, conn, precreated_temps, mut touched)?
-            if spans_buf.len() > 0 {
-                flush_staged_spans(conn, spans_buf, events_buf, links_buf, precreated_temps, mut touched)?
-            }
-            if logs_buf.len() > 0 {
-                flush_staged_logs(conn, logs_buf, precreated_temps, mut touched)?
-            }
-            if rec_buf.len() > 0 {
-                flush_staged_metrics(conn, rec_buf, pts_buf, ex_buf, precreated_temps, mut touched)?
+    if has_logs {
+        let t_o = std.perf.now_ns()
+        let lapp = open_logs_query_appender(conn)?
+        signal_write_ns += std.perf.now_ns() - t_o
+        let lg_res = try {
+            for bi in 0..batches.len {
+                if batches[bi] is .Logs(logs) {
+                    let acc = stream_logs_to_appender(
+                        logs, lapp, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
+                        mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                    )?
+                    outcomes.items.set(bi, CallerOutcome { accepted: acc, rejected: 0 })
+                    total_accepted += acc
+                }
             }
         }
-        match write_res {
-            .Err(e) => fail e
-            .Ok(_) => {}
+        match lg_res {
+            .Err(e) => {
+                app_close_quiet(move lapp)
+                fail e
+            }
+            .Ok(_) => {
+                let t_c = std.perf.now_ns()
+                app_close(move lapp)?
+                signal_write_ns += std.perf.now_ns() - t_c
+            }
         }
     }
-    let signal_write_ns = std.perf.now_ns() - t_write_start
+
+    if has_metrics {
+        let t_o = std.perf.now_ns()
+        let mapp = open_metric_records_query_appender(conn)?
+        let papp = match try open_metric_points_query_appender(conn) {
+            .Ok(a) => move a
+            .Err(e) => { app_close_quiet(move mapp); fail e }
+        }
+        let eapp = match try open_exemplars_query_appender(conn) {
+            .Ok(a) => move a
+            .Err(e) => { app_close_quiet(move papp); app_close_quiet(move mapp); fail e }
+        }
+        signal_write_ns += std.perf.now_ns() - t_o
+        let mt_res = try {
+            for bi in 0..batches.len {
+                if batches[bi] is .Metrics(metrics) {
+                    let (acc, rej) = stream_metrics_to_appenders(
+                        metrics, mapp, papp, eapp, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
+                        mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                    )?
+                    outcomes.items.set(bi, CallerOutcome { accepted: acc, rejected: rej })
+                    total_accepted += acc
+                    total_rejected += rej
+                }
+            }
+        }
+        match mt_res {
+            .Err(e) => {
+                app_close_quiet(move eapp)
+                app_close_quiet(move papp)
+                app_close_quiet(move mapp)
+                fail e
+            }
+            .Ok(_) => {
+                let t_c = std.perf.now_ns()
+                let c1 = try app_close(move mapp)
+                if c1 is .Err(e) { app_close_quiet(move papp); app_close_quiet(move eapp); fail e }
+                let c2 = try app_close(move papp)
+                if c2 is .Err(e) { app_close_quiet(move eapp); fail e }
+                app_close(move eapp)?
+                signal_write_ns += std.perf.now_ns() - t_c
+            }
+        }
+    }
+
+    if has_evals {
+        let t_o = std.perf.now_ns()
+        let eapp = open_eval_record_query_appender(conn, false, false, false, false)?
+        signal_write_ns += std.perf.now_ns() - t_o
+        let ev_res = try {
+            for bi in 0..batches.len {
+                if batches[bi] is .Evals(evals) {
+                    let (acc, rej) = stream_evals_to_appender(
+                        evals, eapp, mut enc, mut vbuf, mut ugen, mut plan_builder, mut ring,
+                        mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                    )?
+                    outcomes.items.set(bi, CallerOutcome { accepted: acc, rejected: rej })
+                    total_accepted += acc
+                    total_rejected += rej
+                }
+            }
+        }
+        match ev_res {
+            .Err(e) => {
+                app_close_quiet(move eapp)
+                fail e
+            }
+            .Ok(_) => {
+                let t_c = std.perf.now_ns()
+                app_close(move eapp)?
+                signal_write_ns += std.perf.now_ns() - t_c
+            }
+        }
+    }
 
     let t_plan_finish = std.perf.now_ns()
     let plan = plan_builder.finish()
@@ -145,25 +211,37 @@ priv fn write_mixed_batch_inner(
     )
 }
 
-pub fn OpenTx.write_mixed_batch(
+pub fn OpenTx.write_mixed_batch_with_ring(
     move tx: OpenTx
     batches: [SignalBatch]
+    mut ring: ingest.RejectionRing
 ) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let OpenTx { conn } = tx
-    let touched: u32 = 0u32
-    let res = try { write_mixed_batch_inner(conn, batches, false, mut touched)? }
+    let batch_ring = ingest.RejectionRing.new(ring.epoch())
+    let res = try { write_mixed_batch_inner(conn, batches, mut batch_ring)? }
     match res {
         .Err(e) => {
             rollback_and_disconnect(move conn)
             fail e
         }
-        .Ok((plan, accepted, rejected, outcomes, timings)) => SignalWrittenTx {
-            conn: move conn
-            plan: move plan
-            accepted: accepted
-            rejected: rejected
-            caller_outcomes: move outcomes
-            timings: timings
+        .Ok((plan, accepted, rejected, outcomes, timings)) => {
+            ring.merge_from(batch_ring)
+            SignalWrittenTx {
+                conn: move conn
+                plan: move plan
+                accepted: accepted
+                rejected: rejected
+                caller_outcomes: move outcomes
+                timings: timings
+            }
         }
     }
+}
+
+pub fn OpenTx.write_mixed_batch(
+    move tx: OpenTx
+    batches: [SignalBatch]
+) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let local_ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+    OpenTx.write_mixed_batch_with_ring(move tx, batches, mut local_ring)?
 }

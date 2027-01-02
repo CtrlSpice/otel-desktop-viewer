@@ -1,0 +1,368 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) Inspect AI document, header, and attachment resolver.
+// Exact 100% parity with Go `desktopexporter/internal/store/evals/mapper_inspect.go`.
+
+pub fn map_inspect_document(
+    doc: EvalValue
+    file_stem: str
+    source_path: Option<str>
+    observed_nanos: u64
+    sip_key: std.crypto.SipKey
+) -> RawEvalBatch fails { ImportError } {
+    let header = parse_inspect_header(doc, file_stem, source_path, observed_nanos)?
+    let reductions = doc.field1("reductions")
+    if reductions is .Array(_) {
+        merge_inspect_reductions_metadata(mut header, move reductions)
+    }
+    if doc.field1("samples").as_array() is .Some(samples) {
+        let results: Vec<RawResultInput> = Vec.with_capacity<RawResultInput>(samples.len())
+        let run_budget: i64 = MAX_INSPECT_ARCHIVE_ATTACHMENT_BYTES.to_i64()
+        let empty_att: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+        for idx in 0u64..samples.len() {
+            let s: view EvalValue = samples.items.get(idx)
+            if !(s is .Map(_)) {
+                results.push(RawResultInput {
+                    ordinal: .Some(idx)
+                    row_error: .Some("Inspect sample must be a JSON object")
+                })
+                continue
+            }
+            let att_res = try {
+                resolve_inspect_sample_attachments(s.clone(), empty_att, [], mut run_budget, sip_key)?
+            }
+            match att_res {
+                .Err(e) => {
+                    if run_budget < 0i64 {
+                        fail ImportError.InvalidContainer { message: e.message() }
+                    }
+                    results.push(RawResultInput {
+                        ordinal: .Some(idx)
+                        row_error: .Some(e.message())
+                    })
+                }
+                .Ok((resolved_sample, _)) => {
+                    results.push(map_inspect_sample(resolved_sample, [], idx, header.observed_timestamp, sip_key))
+                }
+            }
+        }
+        header.results = move results
+    }
+    header
+}
+
+pub fn derive_inspect_stem_identity(file_stem: str) -> (str, Option<str>) {
+    let trimmed = file_stem.trim()
+    if trimmed.is_empty() {
+        return ("inspect_ai", .None)
+    }
+    let parts: Vec<str> = []
+    let b: [u8] = trimmed
+    let start: u64 = 0u64
+    for i in 0u64..b.len {
+        if b[i] == '_' {
+            parts.push(trimmed[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(trimmed[start..b.len].clone())
+    if parts.len() >= 3u64 && parts.items.get(0u64).contains("T") {
+        let id = parts.items.get(parts.len() - 1u64).clone()
+        let task: str = ""
+        for i in 1u64..(parts.len() - 1u64) {
+            if i > 1u64 { task.push("_") }
+            task.push(parts.items.get(i))
+        }
+        if !task.is_empty() {
+            return (move task, clean_optional_id(.Some(move id)))
+        }
+    }
+    (move trimmed, .None)
+}
+
+/// Resolves `attachment://<id>` references within strict per-sample (32 MiB) and per-run (256 MiB)
+/// budgets and strips the raw `attachments` dictionary from `sample`.
+/// Borrows `external_attachments` directly without cloning so large attachment tables stay `O(sample_size)`.
+pub fn resolve_inspect_sample_attachments(
+    sample: EvalValue
+    external_attachments: std.SecureMap<str, str>
+    external_events: [EvalValue]
+    mut remaining_run_budget: i64
+    sip_key: std.crypto.SipKey
+) -> (EvalValue, Vec<EvalValue>) fails { ImportError } {
+    if !(sample is .Map(_)) {
+        let evs: Vec<EvalValue> = Vec.with_capacity<EvalValue>(external_events.len)
+        for i in 0u64..external_events.len { evs.push(external_events[i].clone()) }
+        return (sample.clone(), move evs)
+    }
+    let local_attachments: Option<std.SecureMap<str, str>> = .None
+    let has_any_att = !external_attachments.is_empty()
+    let cleaned_entries: Vec<EvalMapEntry> = []
+    if sample.as_map() is .Some(smap) {
+        let dict_bytes: i64 = 0i64
+        for i in 0u64..smap.len() {
+            let e: view EvalMapEntry = smap.items.get(i)
+            if e.key == "attachments" {
+                if e.value.as_map() is .Some(amap) {
+                    if !amap.is_empty() {
+                        let lmap: std.SecureMap<str, str> = match move local_attachments {
+                            .Some(m) => move m
+                            .None => std.SecureMap.with_key_and_capacity<str, str>(sip_key, amap.len())
+                        }
+                        for j in 0u64..amap.len() {
+                            let ae: view EvalMapEntry = amap.items.get(j)
+                            if ae.value.as_str() is .Some(s) {
+                                dict_bytes += ae.key.len().to_i64() + s.len().to_i64()
+                                if dict_bytes > MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES.to_i64() {
+                                    fail ImportError.BudgetExceeded { message: "sample attachments exceed ${MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES} bytes" }
+                                }
+                                lmap.insert(ae.key.clone(), move s)
+                                has_any_att = true
+                            }
+                        }
+                        local_attachments = .Some(move lmap)
+                    }
+                }
+            } else {
+                cleaned_entries.push(e.to_owned())
+            }
+        }
+    }
+    let cleaned_sample = EvalValue.map(move cleaned_entries)
+    if !has_any_att {
+        let evs: Vec<EvalValue> = Vec.with_capacity<EvalValue>(external_events.len)
+        for i in 0u64..external_events.len { evs.push(external_events[i].clone()) }
+        return (move cleaned_sample, move evs)
+    }
+    let sample_budget: i64 = MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES.to_i64()
+    let resolved_sample = resolve_att_bounded(cleaned_sample, local_attachments, external_attachments, mut sample_budget, mut remaining_run_budget, 0u64)?
+    let resolved_events: Vec<EvalValue> = Vec.with_capacity<EvalValue>(external_events.len)
+    for i in 0u64..external_events.len {
+        resolved_events.push(resolve_att_bounded(external_events[i], local_attachments, external_attachments, mut sample_budget, mut remaining_run_budget, 0u64)?)
+    }
+    (move resolved_sample, move resolved_events)
+}
+
+priv fn lookup_inspect_attachment(
+    local_attachments: Option<std.SecureMap<str, str>>
+    external_attachments: std.SecureMap<str, str>
+    att_id: str
+) -> Option<str> {
+    if local_attachments is .Some(lmap) {
+        if lmap.get_cloned_str(att_id) is .Some(v) {
+            return .Some(move v)
+        }
+    }
+    external_attachments.get_cloned_str(att_id)
+}
+
+priv fn resolve_att_bounded(
+    v: EvalValue
+    local_attachments: Option<std.SecureMap<str, str>>
+    external_attachments: std.SecureMap<str, str>
+    mut sample_budget: i64
+    mut run_budget: i64
+    depth: u64
+) -> EvalValue fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "Inspect attachment resolution exceeded depth limit" }
+    }
+    match v {
+        .String(s) => {
+            if s.starts_with("attachment://") {
+                let att_id = s[13..s.len()]
+                if lookup_inspect_attachment(local_attachments, external_attachments, att_id) is .Some(resolved) {
+                    let sz = resolved.len().to_i64()
+                    sample_budget -= sz
+                    if sample_budget < 0i64 {
+                        fail ImportError.BudgetExceeded { message: "expanded Inspect sample attachments exceed ${MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES} bytes" }
+                    }
+                    run_budget -= sz
+                    if run_budget < 0i64 {
+                        fail ImportError.BudgetExceeded { message: "expanded Inspect archive attachments exceed ${MAX_INSPECT_ARCHIVE_ATTACHMENT_BYTES} bytes" }
+                    }
+                    return .String(move resolved)
+                }
+            }
+            .String(s.clone())
+        }
+        .Array(items) => {
+            let out: Vec<EvalValue> = Vec.with_capacity<EvalValue>(items.len())
+            for i in 0u64..items.len() {
+                out.push(resolve_att_bounded(items.items.get(i), local_attachments, external_attachments, mut sample_budget, mut run_budget, depth + 1u64)?)
+            }
+            .Array(move out)
+        }
+        .Map(entries) => {
+            let out: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(entries.len())
+            for i in 0u64..entries.len() {
+                let e: view EvalMapEntry = entries.items.get(i)
+                let rv = resolve_att_bounded(e.value, local_attachments, external_attachments, mut sample_budget, mut run_budget, depth + 1u64)?
+                out.push(EvalMapEntry { key: e.key.clone(), value: move rv })
+            }
+            .Map(move out)
+        }
+        _ => v.clone()
+    }
+}
+
+pub fn parse_inspect_header(
+    doc: EvalValue
+    file_stem: str
+    source_path: Option<str>
+    default_obs: u64
+) -> RawEvalBatch fails { ImportError } {
+    if !(doc is .Map(_)) {
+        fail ImportError.InvalidContainer { message: "Inspect header must be a JSON object" }
+    }
+    let eval_obj = doc.field1("eval")
+    if !(eval_obj is .Map(_)) {
+        fail ImportError.InvalidContainer { message: "Inspect header missing eval section" }
+    }
+
+    let task = first_string([eval_obj.field1("task"), eval_obj.field1("dataset").field1("name")])
+    let evaluation = match task {
+        .Some(t) => move t
+        .None => if file_stem.trim().is_empty() { "inspect_ai" } else { file_stem.clone() }
+    }
+    if evaluation.trim().is_empty() { evaluation = "inspect_ai" }
+
+    let eval_id = clean_optional_id(first_string([eval_obj.field1("eval_id"), eval_obj.field1("run_id")]))
+    let model = opt_string(eval_obj.field1("model"))
+    let plan_obj = doc.field1("plan")
+    let agent = first_string([eval_obj.field1("solver"), plan_obj.field1("name")])
+
+    let name = evaluation.clone()
+    if model is .Some(m) {
+        if !m.is_empty() && !name.contains(m) {
+            name = "${evaluation} (${m})"
+        }
+    }
+
+    let stats = doc.field1("stats")
+    let start = parse_timestamp_nanos(first_recorded([stats.non_null_field1("started_at"), eval_obj.non_null_field1("created")]))
+    let end = parse_timestamp_nanos(stats.non_null_field1("completed_at"))
+    let dur = compute_duration(start, end)
+
+    let obs: u64 = default_obs
+    if end is .Some(e) {
+        if e > 0u64 { obs = e }
+    } else if start is .Some(s) {
+        if s > 0u64 { obs = s }
+    }
+
+    let (in_tok, out_tok, tot_tok, cost, cost_curr_raw) = sum_inspect_model_usage(stats.field1("model_usage"))
+    let cost_curr: Option<str> = match cost_curr_raw {
+        .Some(c) => .Some(move c)
+        .None => opt_string(stats.field(["cost_currency", "currency"]))
+    }
+    let summary_grades = extract_inspect_summary_grades(doc.field1("results"))
+
+    let cfg_entries: Vec<EvalMapEntry> = []
+    let cfg_keys: [str; 4] = ["config", "model_args", "task_args", "model_generate_config"]
+    for i in 0u64..4u64 {
+        let v = eval_obj.non_null_field1(cfg_keys[i])
+        if v.is_recorded() { eval_map_set(mut cfg_entries, cfg_keys[i], move v) }
+    }
+    if plan_obj.is_recorded() && !plan_obj.is_null() {
+        eval_map_set(mut cfg_entries, "plan", move plan_obj)
+    }
+    let cfg_val: EvalValue = if cfg_entries.is_empty() { .Unrecorded } else { .Map(move cfg_entries) }
+
+    let meta_entries: Vec<EvalMapEntry> = []
+    let doc_meta_keys: [str; 5] = ["status", "version", "error", "git", "Revision"]
+    for i in 0u64..5u64 {
+        let v = doc.non_null_field1(doc_meta_keys[i])
+        if v.is_recorded() { eval_map_set(mut meta_entries, doc_meta_keys[i], move v) }
+    }
+    let eval_meta_keys: [str; 6] = ["task_id", "task_version", "run_id", "dataset", "packages", "metadata"]
+    for i in 0u64..6u64 {
+        let v = eval_obj.non_null_field1(eval_meta_keys[i])
+        if v.is_recorded() { eval_map_set(mut meta_entries, eval_meta_keys[i], move v) }
+    }
+    let meta_val: EvalValue = if meta_entries.is_empty() { .Unrecorded } else { .Map(move meta_entries) }
+
+    RawEvalBatch {
+        evaluation: move evaluation
+        name: move name
+        source: "inspect_ai"
+        source_eval_id: move eval_id
+        source_path: source_path.clone()
+        model: move model
+        agent: move agent
+        config: move cfg_val
+        metadata: move meta_val
+        observed_timestamp: obs
+        start_time: start
+        end_time: end
+        duration: dur
+        input_tokens: in_tok
+        output_tokens: out_tok
+        total_tokens: tot_tok
+        cost: cost
+        cost_currency: move cost_curr
+        summary_grades: move summary_grades
+    }
+}
+
+pub fn merge_inspect_reductions_metadata(mut header: RawEvalBatch, move reductions: EvalValue) {
+    if !reductions.is_recorded() || reductions.is_null() { return }
+    let meta_entries: Vec<EvalMapEntry> = header.metadata.as_map() ?? []
+    eval_map_set(mut meta_entries, "reductions", move reductions)
+    header.metadata = .Map(move meta_entries)
+}
+
+priv fn sum_inspect_model_usage(usage_val: EvalValue) -> (Option<u64>, Option<u64>, Option<u64>, Option<f64>, Option<str>) {
+    let .Some(m) = usage_val.as_map() else { return (.None, .None, .None, .None, .None) }
+    if m.is_empty() { return (.None, .None, .None, .None, .None) }
+    let indices = sorted_unique_eval_map_indices(m.view_of())
+    let sum_in: u64 = 0u64
+    let sum_out: u64 = 0u64
+    let sum_tot: u64 = 0u64
+    let has_in = false
+    let has_out = false
+    let has_tot = false
+    let sum_cost: f64 = 0.0
+    let has_cost = false
+    let curr: Option<str> = .None
+
+    for i in 0u64..indices.len() {
+        let entry: view EvalValue = m.items.get(indices.items.get(i)).value
+        if !(entry is .Map(_)) { continue }
+        if opt_uint64(entry.field1("input_tokens")) is .Some(u) { sum_in = sum_in.saturating_add(u); has_in = true }
+        if opt_uint64(entry.field1("output_tokens")) is .Some(u) { sum_out = sum_out.saturating_add(u); has_out = true }
+        if opt_uint64(entry.field1("total_tokens")) is .Some(u) { sum_tot = sum_tot.saturating_add(u); has_tot = true }
+        if opt_float64(entry.field(["cost", "total_cost"])) is .Some(c) { sum_cost += c; has_cost = true }
+        if curr is .None { curr = opt_string(entry.field(["cost_currency", "currency"])) }
+    }
+    (
+        if has_in { .Some(sum_in) } else { .None },
+        if has_out { .Some(sum_out) } else { .None },
+        if has_tot { .Some(sum_tot) } else { .None },
+        if has_cost { .Some(sum_cost) } else { .None },
+        move curr
+    )
+}
+
+priv fn extract_inspect_summary_grades(results_val: EvalValue) -> Vec<RawGradeInput> {
+    let .Some(scores_arr) = results_val.field1("scores").as_array() else { return [] }
+    let grades: Vec<RawGradeInput> = []
+    for i in 0u64..scores_arr.len() {
+        let se: view EvalValue = scores_arr.items.get(i)
+        let scorer_name = first_string([se.field1("name"), se.field1("scorer")])
+        let .Some(metrics_map) = se.field1("metrics").as_map() else { continue }
+        let indices = sorted_unique_eval_map_indices(metrics_map.view_of())
+        for j in 0u64..indices.len() {
+            let me: view EvalMapEntry = metrics_map.items.get(indices.items.get(j))
+            let .Some(sc) = opt_float64(me.value.field1("value")) else { continue }
+            if !is_finite_f64(sc) { continue }
+            let mname = opt_string(me.value.field1("name")) ?? me.key.clone()
+            grades.push(RawGradeInput {
+                name: .Some(move mname)
+                grader: scorer_name.clone()
+                score: .Some(sc)
+            })
+        }
+    }
+    grades
+}

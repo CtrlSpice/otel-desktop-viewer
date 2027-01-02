@@ -1,0 +1,465 @@
+namespace eval_import
+
+// Streaming JSON / JSONL Schema Classifier (exact Go `detectJSONStreamFormat`).
+
+@derive(Copy, Eq)
+priv enum JsonFieldShape {
+    Absent
+    Null
+    Bool
+    Number
+    String
+    Array
+    Object
+}
+
+priv struct JsonObjSummary {
+    has_otlp_wrapper: bool
+    fields: std.SecureMap<str, JsonFieldShape>
+    results_children: std.SecureMap<str, JsonFieldShape>
+    eval_non_null: std.SecureMap<str, bool>
+    version_int: i64
+    has_version_int: bool
+    schema_version_upper: str
+}
+
+priv fn new_json_obj_summary(k: std.crypto.SipKey) -> JsonObjSummary {
+    JsonObjSummary {
+        has_otlp_wrapper: false
+        fields: std.SecureMap.with_key<str, JsonFieldShape>(k)
+        results_children: std.SecureMap.with_key<str, JsonFieldShape>(k)
+        eval_non_null: std.SecureMap.with_key<str, bool>(k)
+        version_int: 0i64
+        has_version_int: false
+        schema_version_upper: ""
+    }
+}
+
+priv fn is_otlp_wrapper_key(k: str) -> bool {
+    k == "resourceSpans" || k == "resourceLogs" || k == "resourceMetrics" || k == "resourceProfiles"
+}
+
+priv fn shape_of_kind(k: std.json.Kind) -> JsonFieldShape {
+    match k {
+        .Null => .Null
+        .Bool => .Bool
+        .Number => .Number
+        .Str => .String
+        .Array => .Array
+        .Object => .Object
+    }
+}
+
+priv fn scan_shallow_children(
+    mut p: std.json.Pull
+    mut dst: std.SecureMap<str, JsonFieldShape>
+) fails { ImportError } {
+    p.enter_object() catch {
+        e => fail ImportError.InvalidContainer { message: "invalid nested JSON object: ${e.format()}" }
+    }
+    let scratch = std.bytes.Bytes.new()
+    loop {
+        let next_k = p.next_field_key_bytes(mut scratch) catch {
+            e => fail ImportError.InvalidContainer { message: "invalid nested JSON key: ${e.format()}" }
+        }
+        match next_k {
+            .None => break
+            .Some(kb) => {
+                let key = std.text.from_utf8_slice(kb) catch {
+                    std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "invalid UTF-8 in nested JSON key" }
+                }
+                let vk = p.peek_kind() catch {
+                    e => fail ImportError.InvalidContainer { message: "invalid nested JSON value: ${e.format()}" }
+                }
+                p.skip_value() catch {
+                    e => fail ImportError.InvalidContainer { message: "invalid nested JSON value: ${e.format()}" }
+                }
+                dst.insert(move key, shape_of_kind(vk))
+            }
+        }
+    }
+}
+
+priv fn scan_shallow_non_null(
+    mut p: std.json.Pull
+    mut dst: std.SecureMap<str, bool>
+) fails { ImportError } {
+    p.enter_object() catch {
+        e => fail ImportError.InvalidContainer { message: "invalid nested JSON object: ${e.format()}" }
+    }
+    let scratch = std.bytes.Bytes.new()
+    loop {
+        let next_k = p.next_field_key_bytes(mut scratch) catch {
+            e => fail ImportError.InvalidContainer { message: "invalid nested JSON key: ${e.format()}" }
+        }
+        match next_k {
+            .None => break
+            .Some(kb) => {
+                let key = std.text.from_utf8_slice(kb) catch {
+                    std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "invalid UTF-8 in nested JSON key" }
+                }
+                let vk = p.peek_kind() catch {
+                    e => fail ImportError.InvalidContainer { message: "invalid nested JSON value: ${e.format()}" }
+                }
+                p.skip_value() catch {
+                    e => fail ImportError.InvalidContainer { message: "invalid nested JSON value: ${e.format()}" }
+                }
+                if !(vk is .Null) {
+                    dst.insert(move key, true)
+                }
+            }
+        }
+    }
+}
+
+priv fn scan_json_obj_summary(
+    mut p: std.json.Pull
+    stop_on_otlp: bool
+    sip_key: std.crypto.SipKey
+) -> JsonObjSummary fails { ImportError } {
+    p.enter_object() catch {
+        e => fail ImportError.InvalidContainer { message: "invalid JSON object: ${e.format()}" }
+    }
+    let s = new_json_obj_summary(sip_key)
+    let scratch = std.bytes.Bytes.new()
+    loop {
+        let next_k = p.next_field_key_bytes(mut scratch) catch {
+            e => fail ImportError.InvalidContainer { message: "invalid JSON object key: ${e.format()}" }
+        }
+        match next_k {
+            .None => break
+            .Some(kb) => {
+                let key = std.text.from_utf8_slice(kb) catch {
+                    std.Malformed { .. } => fail ImportError.InvalidUtf8 { message: "invalid UTF-8 in JSON key" }
+                }
+                if is_otlp_wrapper_key(key) {
+                    s.has_otlp_wrapper = true
+                    if stop_on_otlp {
+                        return s
+                    }
+                }
+                let vk = p.peek_kind() catch {
+                    e => fail ImportError.InvalidContainer { message: "invalid JSON value: ${e.format()}" }
+                }
+                if key == "version" && vk is .Number {
+                    let raw_num = p.read_raw() catch {
+                        e => fail ImportError.InvalidContainer { message: "invalid version value: ${e.format()}" }
+                    }
+                    let at: u64 = 0u64
+                    let parsed_i: Option<i64> = try { std.bytes.parse_i64(raw_num, 10u8, mut at)? }
+                    if parsed_i is .Some(iv) {
+                        if at == raw_num.len {
+                            s.version_int = iv
+                            s.has_version_int = true
+                        }
+                    }
+                    s.fields.insert(move key, .Number)
+                } else if key == "schema_version" && vk is .Str {
+                    let sv = p.read_str() catch {
+                        e => fail ImportError.InvalidContainer { message: "invalid schema_version value: ${e.format()}" }
+                    }
+                    let trimmed = sv.trim()
+                    let capped = if trimmed.len() > 16u64 { trimmed[0..16].clone() } else { trimmed.clone() }
+                    s.schema_version_upper = ascii_upper(capped)
+                    s.fields.insert(move key, .String)
+                } else if key == "results" && vk is .Object {
+                    scan_shallow_children(mut p, mut s.results_children)?
+                    s.fields.insert(move key, .Object)
+                } else if key == "eval" && vk is .Object {
+                    scan_shallow_non_null(mut p, mut s.eval_non_null)?
+                    s.fields.insert(move key, .Object)
+                } else {
+                    p.skip_value() catch {
+                        e => fail ImportError.InvalidContainer { message: "invalid JSON value: ${e.format()}" }
+                    }
+                    s.fields.insert(move key, shape_of_kind(vk))
+                }
+            }
+        }
+    }
+    s
+}
+
+priv fn summary_field(s: JsonObjSummary, key: str) -> JsonFieldShape {
+    s.fields.get_cloned_str(key) ?? .Absent
+}
+
+priv fn summary_has_recorded(s: JsonObjSummary, keys: [str]) -> bool {
+    for i in 0u64..keys.len {
+        if !(summary_field(s, keys[i]) is .Absent) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn summary_has_non_null(s: JsonObjSummary, key: str) -> bool {
+    let sh = summary_field(s, key)
+    !(sh is .Absent) && !(sh is .Null)
+}
+
+priv fn looks_like_promptfoo_doc_summary(s: JsonObjSummary) -> bool {
+    if summary_has_non_null(s, "evalId") && !(summary_field(s, "results") is .Absent) {
+        return true
+    }
+    if summary_field(s, "results") is .Object {
+        let rc_res = s.results_children.get_cloned_str("results") ?? .Absent
+        let rc_prompts = s.results_children.get_cloned_str("prompts") ?? .Absent
+        let rc_ver = s.results_children.get_cloned_str("version") ?? .Absent
+        let rc_stats = s.results_children.get_cloned_str("stats") ?? .Absent
+        let rc_table = s.results_children.get_cloned_str("table") ?? .Absent
+        if (rc_res is .Array) && (!(rc_prompts is .Absent) || !(rc_ver is .Absent) || !(rc_stats is .Absent)) {
+            return true
+        }
+        if (rc_table is .Object) && (!(rc_ver is .Absent) || !(rc_stats is .Absent)) {
+            return true
+        }
+    }
+    if (summary_field(s, "results") is .Array)
+        && ((summary_field(s, "prompts") is .Array) || (summary_field(s, "table") is .Object))
+    {
+        if s.has_version_int && (s.version_int == 2i64 || s.version_int == 3i64) {
+            return true
+        }
+        if (summary_field(s, "stats") is .Object) && (summary_field(s, "prompts") is .Array) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn looks_like_promptfoo_row_summary(s: JsonObjSummary) -> bool {
+    if summary_field(s, "gradingResult") is .Object {
+        return true
+    }
+    if !(summary_field(s, "provider") is .Absent)
+        && !(summary_field(s, "prompt") is .Absent)
+        && summary_has_recorded(s, ["vars", "testCase", "namedScores", "latencyMs"])
+    {
+        return true
+    }
+    false
+}
+
+priv fn looks_like_inspect_doc_summary(s: JsonObjSummary) -> bool {
+    if !(summary_field(s, "eval") is .Object) {
+        return false
+    }
+    let has_eval_id = (s.eval_non_null.get_cloned_str("eval_id") ?? false)
+        || (s.eval_non_null.get_cloned_str("task") ?? false)
+        || (s.eval_non_null.get_cloned_str("task_id") ?? false)
+    if !has_eval_id {
+        return false
+    }
+    summary_has_recorded(s, ["samples", "results", "stats", "plan", "reductions"])
+}
+
+priv fn looks_like_harbor_summary(s: JsonObjSummary) -> bool {
+    if s.schema_version_upper.starts_with("ATIF") {
+        return true
+    }
+    if summary_has_non_null(s, "trajectory_id") && (summary_field(s, "steps") is .Array) {
+        return true
+    }
+    if summary_has_non_null(s, "session_id")
+        && (summary_field(s, "steps") is .Array)
+        && !(summary_field(s, "agent") is .Absent)
+    {
+        return true
+    }
+    if summary_has_non_null(s, "task_name")
+        && summary_has_recorded(s, ["verifier_result", "agent_result", "trial_name", "exception_info"])
+    {
+        return true
+    }
+    false
+}
+
+priv fn looks_like_generic_eval_summary(s: JsonObjSummary) -> bool {
+    summary_has_recorded(s, [
+        "evaluation", "experiment", "cases", "results", "rows", "data", "summary_grades",
+        "input", "prompt", "question", "messages", "query",
+        "output", "completion", "answer", "prediction",
+        "target", "expected", "ground_truth",
+        "score", "scores", "grades", "passed",
+    ])
+}
+
+/// Pure helper matching Go `looksLikeHarborDocument`.
+pub fn looks_like_harbor_document(doc: EvalValue) -> bool {
+    if doc.field1("schema_version").as_str() is .Some(sv) {
+        if ascii_upper(sv.trim()).starts_with("ATIF") {
+            return true
+        }
+    }
+    if doc.non_null_field1("trajectory_id").is_recorded() && (doc.field1("steps") is .Array(_)) {
+        return true
+    }
+    if doc.non_null_field1("session_id").is_recorded()
+        && (doc.field1("steps") is .Array(_))
+        && doc.field1("agent").is_recorded()
+    {
+        return true
+    }
+    if doc.non_null_field1("task_name").is_recorded()
+        && doc.field(["verifier_result", "agent_result", "trial_name", "exception_info"]).is_recorded()
+    {
+        return true
+    }
+    false
+}
+
+/// Pure helper matching Go `looksLikePromptfooDocument`.
+pub fn looks_like_promptfoo_document(doc: EvalValue) -> bool {
+    if doc.non_null_field1("evalId").is_recorded() && doc.field1("results").is_recorded() {
+        return true
+    }
+    let res = doc.field1("results")
+    if res is .Map(_) {
+        if (res.field1("results") is .Array(_))
+            && (res.field1("prompts").is_recorded() || res.field1("version").is_recorded() || res.field1("stats").is_recorded())
+        {
+            return true
+        }
+        if (res.field1("table") is .Map(_))
+            && (res.field1("version").is_recorded() || res.field1("stats").is_recorded())
+        {
+            return true
+        }
+    }
+    if (res is .Array(_)) && ((doc.field1("prompts") is .Array(_)) || (doc.field1("table") is .Map(_))) {
+        if doc.field1("version").as_int64() is .Some(v) {
+            if v == 2i64 || v == 3i64 {
+                return true
+            }
+        }
+        if (doc.field1("stats") is .Map(_)) && (doc.field1("prompts") is .Array(_)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure helper matching Go `looksLikeGenericEvalObject`.
+pub fn looks_like_generic_eval_object(doc: EvalValue) -> bool {
+    doc.field([
+        "evaluation", "experiment", "cases", "results", "rows", "data", "summary_grades",
+        "input", "prompt", "question", "messages", "query",
+        "output", "completion", "answer", "prediction",
+        "target", "expected", "ground_truth",
+        "score", "scores", "grades", "passed",
+    ]).is_recorded()
+}
+
+/// Returns `true` when the stripped JSON byte slice starts with `[`, `false` for `{`.
+pub fn peek_json_root_is_array(raw: [u8]) -> bool fails { ImportError } {
+    let trimmed = strip_utf8_bom(raw)
+    let p = std.json.Pull.new(trimmed)
+    let kind = p.peek_kind() catch {
+        e => fail ImportError.InvalidContainer { message: "invalid JSON: ${e.format()}" }
+    }
+    match kind {
+        .Array => true
+        .Object => false
+        _ => fail ImportError.InvalidContainer { message: "JSON root must be an object or array" }
+    }
+}
+
+priv fn drain_json_array_and_check_eof(mut p: std.json.Pull) fails { ImportError } {
+    loop {
+        let nk = p.next_elem_kind() catch {
+            e => fail ImportError.InvalidContainer { message: "invalid JSON array element: ${e.format()}" }
+        }
+        match nk {
+            .None => break
+            .Some(_) => p.skip_value() catch {
+                e => fail ImportError.InvalidContainer { message: "invalid JSON array element: ${e.format()}" }
+            }
+        }
+    }
+    let trailing = p.next_doc() catch {
+        e => fail ImportError.InvalidContainer { message: "unexpected trailing data after JSON array: ${e.format()}" }
+    }
+    if trailing is .Some(_) {
+        fail ImportError.InvalidContainer { message: "unexpected trailing data after JSON array" }
+    }
+}
+
+/// Classifies a JSON or JSONL byte buffer into its exact Go `SourceFormat`.
+/// Exact parity with Go `detectJSONStreamFormatBounded`.
+pub fn detect_json_bytes_format(raw: [u8], ext: str, sip_key: std.crypto.SipKey) -> SourceFormat fails { ImportError } {
+    let body = strip_utf8_bom(raw)
+    let p = std.json.Pull.new(body)
+    let root_kind = p.peek_kind() catch {
+        e => fail ImportError.InvalidContainer { message: "invalid JSON: ${e.format()}" }
+    }
+    match root_kind {
+        .Array => {
+            p.enter_array() catch {
+                e => fail ImportError.InvalidContainer { message: "invalid JSON array: ${e.format()}" }
+            }
+            let first = p.next_elem_kind() catch {
+                e => fail ImportError.InvalidContainer { message: "invalid JSON array element: ${e.format()}" }
+            }
+            match first {
+                .None => {
+                    let trailing = p.next_doc() catch {
+                        e => fail ImportError.InvalidContainer { message: "unexpected trailing data after JSON array: ${e.format()}" }
+                    }
+                    if trailing is .Some(_) {
+                        fail ImportError.InvalidContainer { message: "unexpected trailing data after JSON array" }
+                    }
+                    .UnknownJSON
+                }
+                .Some(ek) => {
+                    if !(ek is .Object) {
+                        p.skip_value() catch {
+                            e => fail ImportError.InvalidContainer { message: "invalid JSON array element: ${e.format()}" }
+                        }
+                        drain_json_array_and_check_eof(mut p)?
+                        return .UnknownJSON
+                    }
+                    let elem_sum = scan_json_obj_summary(mut p, false, sip_key)?
+                    if !elem_sum.has_otlp_wrapper
+                        && (looks_like_generic_eval_summary(elem_sum)
+                            || looks_like_promptfoo_row_summary(elem_sum)
+                            || looks_like_harbor_summary(elem_sum))
+                    {
+                        return .GenericJSON
+                    }
+                    drain_json_array_and_check_eof(mut p)?
+                    .UnknownJSON
+                }
+            }
+        }
+        .Object => {
+            let summary = scan_json_obj_summary(mut p, true, sip_key)?
+            if summary.has_otlp_wrapper {
+                return .Otlp
+            }
+            let second_doc = p.next_doc() catch {
+                e => fail ImportError.InvalidContainer { message: "invalid trailing JSON token: ${e.format()}" }
+            }
+            let has_second_root = second_doc is .Some(_)
+            let is_jsonl = has_second_root || ext == ".jsonl" || ext == ".ndjson"
+            if is_jsonl {
+                if looks_like_promptfoo_row_summary(summary) || looks_like_promptfoo_doc_summary(summary) {
+                    return .PromptfooJSONL
+                }
+                if looks_like_generic_eval_summary(summary)
+                    || looks_like_harbor_summary(summary)
+                    || looks_like_inspect_doc_summary(summary)
+                {
+                    return .GenericJSONL
+                }
+                return .UnknownJSON
+            }
+            if looks_like_promptfoo_doc_summary(summary) { return .PromptfooJSON }
+            if looks_like_inspect_doc_summary(summary) { return .InspectJSON }
+            if looks_like_harbor_summary(summary) { return .HarborFile }
+            if looks_like_generic_eval_summary(summary) { return .GenericJSON }
+            .UnknownJSON
+        }
+        _ => fail ImportError.InvalidContainer { message: "JSON root must be an object or array" }
+    }
+}

@@ -1,0 +1,309 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) limits, format classification, domain errors,
+// float predicates, `EvalValue` core, and `EvalMapBuilder`.
+
+// Shared container and streaming limits matching Go `desktopexporter/internal/store/evals/containers.go`.
+pub const MAX_SINGLE_JSON_FILE_BYTES: u64 = 268_435_456u64 // 256 MiB
+pub const MAX_JSONL_LINE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000u64
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const MAX_PARQUET_COLUMNS: u64 = 2048u64
+pub const MAX_PARQUET_UNCOMPRESSED_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+pub const MAX_HARBOR_VISITED_NODES: u64 = 50_000u64
+pub const MAX_HARBOR_TRAJECTORY_DEPTH: u64 = 8u64
+pub const MAX_HARBOR_REWARD_DETAILS_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_INSPECT_SAMPLE_ATTACHMENT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_INSPECT_ARCHIVE_ATTACHMENT_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const MAX_SQLITE_ATTACHMENT_ROWS: u64 = 50_000u64
+pub const MAX_SQLITE_ATTACHMENT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_SQLITE_EVENT_ROWS: u64 = 200_000u64
+pub const MAX_SQLITE_EVENT_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const IMPORT_BATCH_CHUNK_SIZE: u64 = 512u64
+
+pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
+priv const POS_INF_BITS: u64 = 0x7ff0_0000_0000_0000u64
+priv const NEG_INF_BITS: u64 = 0xfff0_0000_0000_0000u64
+priv const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000u64
+priv const ABS_BITS_MASK: u64 = 0x7fff_ffff_ffff_ffffu64
+
+/// The 13 container and schema formats classified by Go `evals.DetectPathFormat`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceFormat {
+    Otlp
+    HarborDir
+    HarborFile
+    PromptfooSQLite
+    PromptfooJSON
+    PromptfooJSONL
+    InspectArchive
+    InspectSQLite
+    InspectJSON
+    Parquet
+    GenericJSON
+    GenericJSONL
+    UnknownJSON
+}
+
+pub fn SourceFormat.as_str(f: SourceFormat) -> str {
+    match f {
+        .Otlp => "otlp"
+        .HarborDir => "harbor_dir"
+        .HarborFile => "harbor_file"
+        .PromptfooSQLite => "promptfoo_sqlite"
+        .PromptfooJSON => "promptfoo_json"
+        .PromptfooJSONL => "promptfoo_jsonl"
+        .InspectArchive => "inspect_archive"
+        .InspectSQLite => "inspect_sqlite"
+        .InspectJSON => "inspect_json"
+        .Parquet => "parquet"
+        .GenericJSON => "generic_json"
+        .GenericJSONL => "generic_jsonl"
+        .UnknownJSON => "unknown_json"
+    }
+}
+
+pub fn SourceFormat.is_evals_format(f: SourceFormat) -> bool {
+    match f {
+        .Otlp => false
+        .UnknownJSON => false
+        _ => true
+    }
+}
+
+/// Typed domain failure across detection, container decoding, mapping, preparation, and annotations.
+@derive(Eq, Show)
+pub enum ImportError {
+    InvalidContainer { message: str }
+    UnsupportedFormat { format: str, message: str }
+    NonFiniteFloat { message: str }
+    InvalidUtf8 { message: str }
+    UnrecordedContainerItem { message: str }
+    BudgetExceeded { message: str }
+    InvalidAnnotation { message: str }
+    RowInvalid { message: str }
+}
+
+pub fn ImportError.message(e: ImportError) -> str {
+    match e {
+        .InvalidContainer { message } => message.clone()
+        .UnsupportedFormat { message, .. } => message.clone()
+        .NonFiniteFloat { message } => message.clone()
+        .InvalidUtf8 { message } => message.clone()
+        .UnrecordedContainerItem { message } => message.clone()
+        .BudgetExceeded { message } => message.clone()
+        .InvalidAnnotation { message } => message.clone()
+        .RowInvalid { message } => message.clone()
+    }
+}
+
+pub fn is_finite_f64(v: f64) -> bool {
+    let bits: u64 = std.f64.to_bits(v)
+    (bits & ABS_BITS_MASK) < POS_INF_BITS
+}
+
+pub fn is_nan_f64(v: f64) -> bool {
+    let bits: u64 = std.f64.to_bits(v)
+    (bits & ABS_BITS_MASK) > POS_INF_BITS
+}
+
+pub fn make_nan_f64() -> f64 { std.f64.from_bits(CANONICAL_NAN_BITS) }
+pub fn make_pos_inf_f64() -> f64 { std.f64.from_bits(POS_INF_BITS) }
+pub fn make_neg_inf_f64() -> f64 { std.f64.from_bits(NEG_INF_BITS) }
+
+// ============================================================================
+// EvalValue — typed Evals Variant payload matching Go `evals.Value`
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct EvalMapEntry {
+    pub key: str
+    pub value: EvalValue
+}
+
+@derive(Eq, Show)
+pub enum EvalValue {
+    Unrecorded
+    Null
+    String(str)
+    Bool(bool)
+    Int64(i64)
+    Uint64(u64)
+    Float64(f64)
+    Bytes(Vec<u8>)
+    Array(Vec<EvalValue>)
+    Map(Vec<EvalMapEntry>)
+}
+
+pub fn EvalValue.unrecorded() -> EvalValue { .Unrecorded }
+pub fn EvalValue.null() -> EvalValue { .Null }
+pub fn EvalValue.string(s: str) -> EvalValue { .String(s.clone()) }
+pub fn EvalValue.string_owned(move s: str) -> EvalValue { .String(move s) }
+pub fn EvalValue.bool_val(b: bool) -> EvalValue { .Bool(b) }
+pub fn EvalValue.int64(n: i64) -> EvalValue { .Int64(n) }
+pub fn EvalValue.float64(f: f64) -> EvalValue { .Float64(f) }
+pub fn EvalValue.bytes_val(move b: Vec<u8>) -> EvalValue { .Bytes(move b) }
+pub fn EvalValue.array(move items: Vec<EvalValue>) -> EvalValue { .Array(move items) }
+pub fn EvalValue.map(move entries: Vec<EvalMapEntry>) -> EvalValue { .Map(move entries) }
+
+/// Matches Go `Uint64Value(u)`: values `<= i64::MAX` store as `Int64`, larger values as `Uint64`.
+pub fn EvalValue.uint64(u: u64) -> EvalValue {
+    if u <= 9_223_372_036_854_775_807u64 {
+        .Int64(u.to_i64())
+    } else {
+        .Uint64(u)
+    }
+}
+
+pub fn EvalValue.is_recorded(v: EvalValue) -> bool { !(v is .Unrecorded) }
+pub fn EvalValue.is_null(v: EvalValue) -> bool { v is .Null }
+
+pub fn EvalValue.as_str(v: EvalValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_bool(v: EvalValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_int64(v: EvalValue) -> Option<i64> {
+    match v {
+        .Int64(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_float64(v: EvalValue) -> Option<f64> {
+    match v {
+        .Float64(f) => .Some(f)
+        .Int64(n) => .Some(n.to_f64())
+        .Uint64(u) => .Some(u.to_f64())
+        _ => .None
+    }
+}
+
+pub const FLOAT_TWO_POW_64: f64 = 18446744073709551616.0
+
+pub fn EvalValue.as_uint64(v: EvalValue) -> Option<u64> {
+    match v {
+        .Int64(n) => if n < 0i64 { .None } else { .Some(n.to_u64()) }
+        .Uint64(u) => .Some(u)
+        .Float64(f) => {
+            if !is_finite_f64(f) || f < 0.0 || f >= FLOAT_TWO_POW_64 {
+                return .None
+            }
+            let u: u64 = f.to_u64()
+            if u.to_f64() != f {
+                return .None
+            }
+            .Some(u)
+        }
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_array(v: EvalValue) -> Option<Vec<EvalValue>> {
+    match v {
+        .Array(items) => {
+            let out: Vec<EvalValue> = Vec.with_capacity<EvalValue>(items.len())
+            for i in 0u64..items.len() {
+                out.push(items.items.get(i).clone())
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+pub fn EvalValue.as_map(v: EvalValue) -> Option<Vec<EvalMapEntry>> {
+    match v {
+        .Map(entries) => {
+            let out: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(entries.len())
+            for i in 0u64..entries.len() {
+                out.push(entries.items.get(i).clone())
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// Inserts or replaces `key` in a `Vec<EvalMapEntry>` (last-write-wins, matching Go `map[string]Value`).
+/// For large dynamic maps, use `EvalMapBuilder` to avoid `O(N^2)` linear scans.
+pub fn eval_map_set(mut entries: Vec<EvalMapEntry>, key: str, move val: EvalValue) {
+    for i in 0u64..entries.len() {
+        if entries.items.get(i).key == key {
+            entries[i] = EvalMapEntry { key: key.clone(), value: move val }
+            return
+        }
+    }
+    entries.push(EvalMapEntry { key: key.clone(), value: move val })
+}
+
+priv const EVAL_MAP_INDEX_THRESHOLD: u64 = 32u64
+
+/// Incremental last-write-wins builder for `Vec<EvalMapEntry>` that stays allocation-free
+/// for small objects (< 32 keys) and upgrades to an `O(1)` keyed `SecureMap` index for large objects.
+pub struct EvalMapBuilder {
+    priv entries: Vec<EvalMapEntry>
+    priv use_index: bool
+    priv index: std.SecureMap<str, u64>
+}
+
+pub fn EvalMapBuilder.new(sip_key: std.crypto.SipKey) -> EvalMapBuilder {
+    EvalMapBuilder {
+        entries: []
+        use_index: false
+        index: std.SecureMap.with_key_and_capacity<str, u64>(sip_key, 0u64)
+    }
+}
+
+pub fn EvalMapBuilder.with_capacity(cap: u64, sip_key: std.crypto.SipKey) -> EvalMapBuilder {
+    let init_cap = if cap > 1024u64 { 1024u64 } else { cap }
+    EvalMapBuilder {
+        entries: Vec.with_capacity<EvalMapEntry>(init_cap)
+        use_index: false
+        index: std.SecureMap.with_key_and_capacity<str, u64>(sip_key, 0u64)
+    }
+}
+
+pub fn EvalMapBuilder.set(mut b: EvalMapBuilder, key: str, move val: EvalValue) {
+    if b.use_index {
+        match b.index.get_cloned_str(key) {
+            .Some(pos) => {
+                b.entries[pos] = EvalMapEntry { key: key.clone(), value: move val }
+            }
+            .None => {
+                let pos = b.entries.len()
+                b.index.insert(key.clone(), pos)
+                b.entries.push(EvalMapEntry { key: key.clone(), value: move val })
+            }
+        }
+        return
+    }
+    for i in 0u64..b.entries.len() {
+        if b.entries.items.get(i).key == key {
+            b.entries[i] = EvalMapEntry { key: key.clone(), value: move val }
+            return
+        }
+    }
+    b.entries.push(EvalMapEntry { key: key.clone(), value: move val })
+    if b.entries.len() >= EVAL_MAP_INDEX_THRESHOLD {
+        for i in 0u64..b.entries.len() {
+            b.index.insert(b.entries.items.get(i).key.clone(), i)
+        }
+        b.use_index = true
+    }
+}
+
+pub fn EvalMapBuilder.finish(move b: EvalMapBuilder) -> Vec<EvalMapEntry> {
+    let EvalMapBuilder { entries, .. } = move b
+    move entries
+}

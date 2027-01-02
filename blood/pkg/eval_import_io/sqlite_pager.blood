@@ -1,0 +1,479 @@
+namespace eval_import_io
+
+priv fn clone_owned_val(v: bsqlite.OwnedVal) -> bsqlite.OwnedVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Real(f) => .Real(f)
+        .Text(b) => bsqlite.OwnedVal.Text(b.view_of().to_vec())
+        .Blob(b) => bsqlite.OwnedVal.Blob(b.view_of().to_vec())
+    }
+}
+
+priv fn cmp_u8_slices(a: [u8], b: [u8]) -> std.Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0u64..n {
+        if a[i] < b[i] { return std.Ordering.Less }
+        if a[i] > b[i] { return std.Ordering.Greater }
+    }
+    if a.len < b.len { std.Ordering.Less }
+    else if a.len > b.len { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn sqlite_val_rank(v: bsqlite.OwnedVal) -> u8 {
+    match v {
+        .Null => 0u8
+        .Int(_) | .Real(_) => 1u8
+        .Text(_) => 2u8
+        .Blob(_) => 3u8
+    }
+}
+
+priv fn cmp_i64_f64(i: i64, f: f64) -> std.Ordering {
+    if eval_import.is_nan_f64(f) { return std.Ordering.Greater }
+    if f < -9223372036854775808.0 { return std.Ordering.Greater }
+    if f >= 9223372036854775808.0 { return std.Ordering.Less }
+    let fi = f.to_i64()
+    let fif = fi.to_f64()
+    if f > fif {
+        if i <= fi { std.Ordering.Less } else { std.Ordering.Greater }
+    } else if f < fif {
+        if i < fi { std.Ordering.Less } else { std.Ordering.Greater }
+    } else {
+        if i < fi { std.Ordering.Less }
+        else if i > fi { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+}
+
+priv fn cmp_sqlite_owned_val(a: bsqlite.OwnedVal, b: bsqlite.OwnedVal) -> std.Ordering {
+    let ra = sqlite_val_rank(a)
+    let rb = sqlite_val_rank(b)
+    if ra < rb { return std.Ordering.Less }
+    if ra > rb { return std.Ordering.Greater }
+    match (a, b) {
+        (.Null, .Null) => std.Ordering.Equal
+        (.Int(x), .Int(y)) => {
+            if x < y { std.Ordering.Less }
+            else if x > y { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        (.Real(x), .Real(y)) => {
+            if x < y { std.Ordering.Less }
+            else if x > y { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        (.Int(x), .Real(y)) => cmp_i64_f64(x, y)
+        (.Real(x), .Int(y)) => match cmp_i64_f64(y, x) {
+            .Less => std.Ordering.Greater
+            .Greater => std.Ordering.Less
+            .Equal => std.Ordering.Equal
+        }
+        (.Text(x), .Text(y)) => cmp_u8_slices(x.view_of(), y.view_of())
+        (.Blob(x), .Blob(y)) => cmp_u8_slices(x.view_of(), y.view_of())
+        _ => std.Ordering.Equal
+    }
+}
+
+priv fn cmp_sqlite_tuple(a: [bsqlite.OwnedVal], b: [bsqlite.OwnedVal]) -> std.Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0u64..n {
+        let ord = cmp_sqlite_owned_val(a[i], b[i])
+        if !(ord is .Equal) { return ord }
+    }
+    std.Ordering.Equal
+}
+
+priv fn str_contains_nul(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if b[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn skip_sql_ws_and_comments(b: [u8], pos_in: u64) -> u64 {
+    let pos = pos_in
+    loop {
+        while pos < b.len && (b[pos] == ' ' || b[pos] == '\t' || b[pos] == '\r' || b[pos] == '\n' || b[pos] == 0x0Bu8 || b[pos] == 0x0Cu8) {
+            pos += 1u64
+        }
+        if pos + 1u64 < b.len && b[pos] == '-' && b[pos + 1u64] == '-' {
+            pos += 2u64
+            while pos < b.len && b[pos] != '\n' { pos += 1u64 }
+            continue
+        }
+        if pos + 1u64 < b.len && b[pos] == '/' && b[pos + 1u64] == '*' {
+            pos += 2u64
+            while pos + 1u64 < b.len && !(b[pos] == '*' && b[pos + 1u64] == '/') { pos += 1u64 }
+            if pos + 1u64 < b.len { pos += 2u64 } else { pos = b.len }
+            continue
+        }
+        break
+    }
+    pos
+}
+
+priv fn next_sql_ident_lower(b: [u8], pos_in: u64) -> (str, u64) {
+    let pos = skip_sql_ws_and_comments(b, pos_in)
+    let start = pos
+    while pos < b.len {
+        let c = b[pos]
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !is_alnum { break }
+        pos += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(pos - start)
+    for i in start..pos {
+        let c = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    (out.into_str_lossy(), pos)
+}
+
+/// Allowlists non-empty `sqlite_schema` `type = 'table'` DDL to match
+/// `CREATE [TEMP|TEMPORARY] TABLE` (excluding `VIRTUAL` and any other non-ordinary DDL).
+priv fn is_ordinary_table_ddl(sql: str) -> bool {
+    if str_contains_nul(sql) { return false }
+    if sql.is_empty() { return true }
+    let b: [u8] = sql
+    let (w1, p1) = next_sql_ident_lower(b, 0u64)
+    if w1 != "create" { return false }
+    let (w2, p2) = next_sql_ident_lower(b, p1)
+    let w_kind = if w2 == "temp" || w2 == "temporary" {
+        let (w3, _) = next_sql_ident_lower(b, p2)
+        move w3
+    } else {
+        move w2
+    }
+    w_kind == "table"
+}
+
+/// Returns ordinary non-virtual B-tree table names in `sqlite_schema` (rejecting NUL names and virtual tables).
+priv fn sqlite_table_names(
+    mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
+) -> std.SecureMap<str, bool> needs { std.sys.Fs } fails { IoImportError } {
+    let rs = db.query("select name, coalesce(sql, '') from sqlite_schema where type = 'table' and coalesce(rootpage, 0) > 0") catch {
+        e => fail io_container_err("query sqlite_schema: ${bsqlite.error_text(e)}")
+    }
+    let out: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    for r in 0u64..rs.len() {
+        let .Some(name) = bsqlite_cell_str(rs, r, 0u64) else { continue }
+        if name.is_empty() || str_contains_nul(name) { continue }
+        let ddl = bsqlite_cell_str(rs, r, 1u64) ?? ""
+        if !is_ordinary_table_ddl(ddl) { continue }
+        out.insert(move name, true)
+    }
+    out
+}
+
+/// Returns existing column names for a verified non-virtual table name.
+priv fn sqlite_table_columns(
+    mut db: bsqlite.Database
+    table_name: str
+    sip_key: std.crypto.SipKey
+) -> std.SecureMap<str, bool> needs { std.sys.Fs } fails { IoImportError } {
+    if str_contains_nul(table_name) {
+        fail io_container_err("invalid SQLite table name containing NUL byte")
+    }
+    let escaped = table_name.replace("\"", "\"\"")
+    let rs = db.query("pragma table_info(\"${escaped}\")") catch {
+        e => fail io_container_err("inspect columns of ${table_name}: ${bsqlite.error_text(e)}")
+    }
+    let out: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    for r in 0u64..rs.len() {
+        if bsqlite_cell_str(rs, r, 1u64) is .Some(col_name) {
+            if !str_contains_nul(col_name) {
+                out.insert(move col_name, true)
+            }
+        }
+    }
+    out
+}
+
+priv fn ascii_contains_sub(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if hb.len < nb.len { return false }
+    let limit = hb.len - nb.len + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..nb.len {
+            let hc = hb[i + j]
+            let hlo = if hc >= 'A' && hc <= 'Z' { hc + 32u8 } else { hc }
+            if hlo != nb[j] { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Inspects `table_name`'s declared columns case-insensitively and returns an unshadowed hidden
+/// integer rowid alias from `["rowid", "_rowid_", "oid"]`, or `.None`.
+priv fn sqlite_rowid_alias(
+    mut db: bsqlite.Database
+    table_name: str
+) -> Option<str> needs { std.sys.Fs } {
+    if str_contains_nul(table_name) { return .None }
+    let escaped = table_name.replace("\"", "\"\"")
+    let info_rs = match try { db.query("pragma table_info(\"${escaped}\")")? } {
+        .Ok(rs) => move rs
+        .Err(_) => return .None
+    }
+    let shadow_rowid = false
+    let shadow_u_rowid = false
+    let shadow_oid = false
+    for r in 0u64..info_rs.len() {
+        if bsqlite_cell_str(info_rs, r, 1u64) is .Some(cname) {
+            let lo = eval_import.ascii_lower(cname)
+            if lo == "rowid" { shadow_rowid = true }
+            else if lo == "_rowid_" { shadow_u_rowid = true }
+            else if lo == "oid" { shadow_oid = true }
+        }
+    }
+    let candidates: [str; 3] = ["rowid", "_rowid_", "oid"]
+    let shadowed: [bool; 3] = [shadow_rowid, shadow_u_rowid, shadow_oid]
+    for i in 0u64..3u64 {
+        if shadowed[i] { continue }
+        let alias = candidates[i]
+        match try { db.query("select typeof(${alias}) from \"${escaped}\" limit 1")? } {
+            .Ok(probe) => {
+                if probe.is_empty() { return .Some(alias.clone()) }
+                if bsqlite_cell_str(probe, 0u64, 0u64) == .Some("integer") {
+                    return .Some(alias.clone())
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Checks whether a table column has SQLite `INTEGER` declared affinity (contains `INT`).
+priv fn sqlite_col_has_int_affinity(
+    mut db: bsqlite.Database
+    table_name: str
+    col_name: str
+) -> bool needs { std.sys.Fs } {
+    if str_contains_nul(table_name) { return false }
+    let escaped = table_name.replace("\"", "\"\"")
+    let info_rs = match try { db.query("pragma table_info(\"${escaped}\")")? } {
+        .Ok(rs) => move rs
+        .Err(_) => return false
+    }
+    let want = eval_import.ascii_lower(col_name)
+    for r in 0u64..info_rs.len() {
+        if bsqlite_cell_str(info_rs, r, 1u64) is .Some(cname) {
+            if eval_import.ascii_lower(cname) == want {
+                let decl = bsqlite_cell_str(info_rs, r, 2u64) ?? ""
+                return ascii_contains_sub(decl, "int")
+            }
+        }
+    }
+    false
+}
+
+priv enum SqlitePageCursor {
+    KeysetStart { alias: str }
+    KeysetAfter { alias: str, last_rowid: i64 }
+    Offset { next_offset: u64 }
+}
+
+/// Shared keyset-or-offset single-table SQLite paginator enforcing strict monotonic progress.
+priv struct SqliteTablePager {
+    table_escaped: str
+    select_exprs: str
+    rowid_col_idx: u64
+    page_size: u64
+    label: str
+    cursor: SqlitePageCursor
+    done: bool
+}
+
+priv fn sqlite_table_pager_open(
+    mut db: bsqlite.Database
+    table: str
+    select_exprs: str
+    select_col_count: u64
+    page_size: u64
+    label: str
+) -> SqliteTablePager needs { std.sys.Fs } fails { IoImportError } {
+    if str_contains_nul(table) {
+        fail io_container_err("invalid SQLite table name containing NUL byte")
+    }
+    let cursor = match sqlite_rowid_alias(mut db, table) {
+        .Some(alias) => SqlitePageCursor.KeysetStart { alias: move alias }
+        .None => SqlitePageCursor.Offset { next_offset: 0u64 }
+    }
+    SqliteTablePager {
+        table_escaped: table.replace("\"", "\"\"")
+        select_exprs: select_exprs.clone()
+        rowid_col_idx: select_col_count
+        page_size: page_size
+        label: label.clone()
+        cursor: move cursor
+        done: false
+    }
+}
+
+priv fn sqlite_table_pager_next_page(
+    mut p: SqliteTablePager
+    mut db: bsqlite.Database
+) -> Option<bsqlite.RowSet> needs { std.sys.Fs } fails { IoImportError } {
+    if p.done { return .None }
+    let rs = match p.cursor {
+        .KeysetStart { alias } => {
+            db.query("select ${p.select_exprs}, ${alias} from \"${p.table_escaped}\" order by ${alias} asc limit ${p.page_size}") catch {
+                e => fail io_container_err("query ${p.label}: ${bsqlite.error_text(e)}")
+            }
+        }
+        .KeysetAfter { alias, last_rowid } => {
+            db.query_params(
+                "select ${p.select_exprs}, ${alias} from \"${p.table_escaped}\" where ${alias} > ? order by ${alias} asc limit ${p.page_size}"
+                [bsqlite.OwnedVal.Int(last_rowid)]
+            ) catch {
+                e => fail io_container_err("query ${p.label}: ${bsqlite.error_text(e)}")
+            }
+        }
+        .Offset { next_offset } => {
+            db.query("select ${p.select_exprs} from \"${p.table_escaped}\" limit ${p.page_size} offset ${next_offset}") catch {
+                e => fail io_container_err("query ${p.label}: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+    if rs.is_empty() {
+        p.done = true
+        return .None
+    }
+    let hit_max_rowid = false
+    let next_cursor: SqlitePageCursor = match p.cursor {
+        .KeysetStart { alias } => {
+            let prev: i64 = 0i64
+            for r in 0u64..rs.len() {
+                let .Some(cur) = bsqlite_cell_strict_i64(rs, r, p.rowid_col_idx) else {
+                    fail io_container_err("${p.label}: non-integer keyset rowid")
+                }
+                if r > 0u64 && cur <= prev {
+                    fail io_container_err("${p.label}: keyset rowid failed to strictly advance")
+                }
+                prev = cur
+            }
+            if prev == std.i64.MAX { hit_max_rowid = true }
+            SqlitePageCursor.KeysetAfter { alias: alias.clone(), last_rowid: prev }
+        }
+        .KeysetAfter { alias, last_rowid } => {
+            let prev = last_rowid
+            for r in 0u64..rs.len() {
+                let .Some(cur) = bsqlite_cell_strict_i64(rs, r, p.rowid_col_idx) else {
+                    fail io_container_err("${p.label}: non-integer keyset rowid")
+                }
+                if cur <= prev {
+                    fail io_container_err("${p.label}: keyset rowid failed to strictly advance")
+                }
+                prev = cur
+            }
+            if prev == std.i64.MAX { hit_max_rowid = true }
+            SqlitePageCursor.KeysetAfter { alias: alias.clone(), last_rowid: prev }
+        }
+        .Offset { next_offset } => SqlitePageCursor.Offset { next_offset: next_offset + rs.len() }
+    }
+    p.cursor = move next_cursor
+    if hit_max_rowid || rs.len() < p.page_size { p.done = true }
+    .Some(move rs)
+}
+
+/// Builds a NULL-safe, affinity-safe SQL predicate expressing `(cols[0], ...) > (cursor[0], ...)`.
+priv fn build_sqlite_tuple_after_clause(
+    cols: [str]
+    col_int_aff: [bool]
+    cursor: [bsqlite.OwnedVal]
+    mut params: Vec<bsqlite.OwnedVal>
+) -> str {
+    let clause: str = "("
+    for i in 0u64..cols.len {
+        if i > 0u64 { clause.push(" or ") }
+        clause.push("(")
+        for j in 0u64..i {
+            let col_j = cols[j]
+            match cursor[j] {
+                .Null => clause.push("${col_j} is null")
+                .Int(n) => {
+                    if col_int_aff[j] { clause.push("${col_j} = ?") } else { clause.push("+${col_j} = ?") }
+                    params.push(bsqlite.OwnedVal.Int(n))
+                }
+                other => {
+                    clause.push("+${col_j} = ?")
+                    params.push(clone_owned_val(other))
+                }
+            }
+            clause.push(" and ")
+        }
+        let col_i = cols[i]
+        match cursor[i] {
+            .Null => clause.push("${col_i} is not null")
+            .Int(n) => {
+                if col_int_aff[i] { clause.push("${col_i} > ?") } else { clause.push("+${col_i} > ?") }
+                params.push(bsqlite.OwnedVal.Int(n))
+            }
+            other => {
+                clause.push("+${col_i} > ?")
+                params.push(clone_owned_val(other))
+            }
+        }
+        clause.push(")")
+    }
+    clause.push(")")
+    clause
+}
+
+priv fn first_present_col(cols: std.SecureMap<str, bool>, candidates: [str]) -> str {
+    for i in 0u64..candidates.len {
+        if cols.contains_str(candidates[i]) { return candidates[i].clone() }
+    }
+    ""
+}
+
+priv fn col_or_null(cols: std.SecureMap<str, bool>, candidates: [str]) -> str {
+    let c = first_present_col(cols, candidates)
+    if c.is_empty() { "null" } else { c }
+}
+
+priv fn decode_loose_json_or_str(raw_opt: Option<str>, max_bytes: u64, sip_key: std.crypto.SipKey) -> eval_import.EvalValue {
+    let .Some(s) = raw_opt else { return .Unrecorded }
+    if s.trim().is_empty() { return .Unrecorded }
+    if s.len() > max_bytes { return .String(s.clone()) }
+    match try { eval_import.decode_json_str_eval_value_bounded(s, max_bytes * 2u64, sip_key)? } {
+        .Ok(v) => move v
+        .Err(_) => .String(s.clone())
+    }
+}
+
+priv fn parse_sqlite_json_col(
+    mut entries: Vec<eval_import.EvalMapEntry>
+    key: str
+    raw_opt: Option<str>
+    allow_plain_text: bool
+    max_bytes: u64
+    sip_key: std.crypto.SipKey
+) fails { IoImportError } {
+    let .Some(s) = raw_opt else { return }
+    if s.trim().is_empty() { return }
+    if s.len() > max_bytes {
+        fail IoImportError.BudgetExceeded { message: "SQLite column ${key} exceeds ${max_bytes} bytes" }
+    }
+    match try { eval_import.decode_json_str_eval_value_bounded(s, max_bytes * 2u64, sip_key)? } {
+        .Ok(v) => eval_import.eval_map_set(mut entries, key, move v)
+        .Err(e) => {
+            if e is .BudgetExceeded { .. } { fail from_eval_err(e) }
+            if allow_plain_text {
+                eval_import.eval_map_set(mut entries, key, .String(s.clone()))
+            } else {
+                fail io_container_err("${key}: ${e.message()}")
+            }
+        }
+    }
+}

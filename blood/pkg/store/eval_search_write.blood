@@ -1,0 +1,392 @@
+namespace store
+
+// Zero-TEMP mutable search catalogue write, chunked IN(...) dictionary GC,
+// and stale eval owner cleanup (exact Go `searchindex` parity).
+
+priv const EVAL_SQL_IN_CHUNK: u64 = 512u64
+
+priv fn push_sql_i64_list(mut buf: std.bytes.Bytes, vals: [i64], start: u64, end: u64) {
+    for i in start..end {
+        if i > start { buf.push_byte(',') }
+        buf.push_i64(vals[i])
+    }
+}
+
+priv fn push_sql_uuid_list(mut buf: std.bytes.Bytes, uuids: [str], start: u64, end: u64) {
+    for i in start..end {
+        if i > start { buf.push_byte(',') }
+        push_sql_quoted(mut buf, uuids[i])
+        buf.push_str("::uuid")
+    }
+}
+
+priv fn push_sql_str_list(mut buf: std.bytes.Bytes, strs: [str], start: u64, end: u64) {
+    for i in start..end {
+        if i > start { buf.push_byte(',') }
+        push_sql_quoted(mut buf, strs[i])
+    }
+}
+
+priv fn exec_sql_i64_in(
+    conn: duckdb_sys.Connection
+    prefix: str
+    suffix: str
+    vals: [i64]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if vals.len == 0u64 { return }
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < vals.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < vals.len { offset + EVAL_SQL_IN_CHUNK } else { vals.len }
+        buf.clear()
+        buf.push_str(prefix)
+        push_sql_i64_list(mut buf, vals, offset, end)
+        buf.push_str(suffix)
+        let sql = buf.to_str() catch { _ => fail Error { message: "i64 IN SQL UTF-8 error" } }
+        conn_exec(conn, sql)?
+        offset = end
+    }
+}
+
+priv fn exec_sql_uuid_in(
+    conn: duckdb_sys.Connection
+    prefix: str
+    suffix: str
+    uuids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if uuids.len == 0u64 { return }
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < uuids.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < uuids.len { offset + EVAL_SQL_IN_CHUNK } else { uuids.len }
+        buf.clear()
+        buf.push_str(prefix)
+        push_sql_uuid_list(mut buf, uuids, offset, end)
+        buf.push_str(suffix)
+        let sql = buf.to_str() catch { _ => fail Error { message: "uuid IN SQL UTF-8 error" } }
+        conn_exec(conn, sql)?
+        offset = end
+    }
+}
+
+priv fn exec_sql_str_in(
+    conn: duckdb_sys.Connection
+    prefix: str
+    suffix: str
+    strs: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if strs.len == 0u64 { return }
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < strs.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < strs.len { offset + EVAL_SQL_IN_CHUNK } else { strs.len }
+        buf.clear()
+        buf.push_str(prefix)
+        push_sql_str_list(mut buf, strs, offset, end)
+        buf.push_str(suffix)
+        let sql = buf.to_str() catch { _ => fail Error { message: "str IN SQL UTF-8 error" } }
+        conn_exec(conn, sql)?
+        offset = end
+    }
+}
+
+priv fn query_cand_pairs_for_owners(
+    conn: duckdb_sys.Connection
+    owner_ids: [i64]
+) -> (Vec<i64>, Vec<i64>) needs { duckdb_sys.DuckDb } fails { Error } {
+    let seen_p: Set<i64> = Set.new<i64>()
+    let seen_v: Set<i64> = Set.new<i64>()
+    let cand_p: Vec<i64> = []
+    let cand_v: Vec<i64> = []
+    if owner_ids.len == 0u64 {
+        return (move cand_p, move cand_v)
+    }
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < owner_ids.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < owner_ids.len { offset + EVAL_SQL_IN_CHUNK } else { owner_ids.len }
+        buf.clear()
+        buf.push_str("select distinct path_id, value_id from search_postings where owner_id in (")
+        push_sql_i64_list(mut buf, owner_ids, offset, end)
+        buf.push_byte(')')
+        let sql = buf.to_str() catch { _ => fail Error { message: "cand pairs SQL UTF-8 error" } }
+        let rs = conn_query(conn, sql)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            if !rs.is_null(0u64, r) {
+                let pid = rs.get_i64(0u64, r)
+                if seen_p.insert(pid) { cand_p.push(pid) }
+            }
+            if !rs.is_null(1u64, r) {
+                let vid = rs.get_i64(1u64, r)
+                if seen_v.insert(vid) { cand_v.push(vid) }
+            }
+        }
+        offset = end
+    }
+    (move cand_p, move cand_v)
+}
+
+priv fn prune_dict_ids_no_temp(
+    conn: duckdb_sys.Connection
+    cand_ids: [i64]
+    posting_table: str
+    posting_col: str
+    dict_table: str
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if cand_ids.len == 0u64 { return }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let offset: u64 = 0u64
+    while offset < cand_ids.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < cand_ids.len { offset + EVAL_SQL_IN_CHUNK } else { cand_ids.len }
+        buf.clear()
+        buf.push_str("with live as materialized (select distinct ")
+        buf.push_str(posting_col)
+        buf.push_str(" as id from ")
+        buf.push_str(posting_table)
+        buf.push_str(" where ")
+        buf.push_str(posting_col)
+        buf.push_str(" in (")
+        push_sql_i64_list(mut buf, cand_ids, offset, end)
+        buf.push_str(")) delete from ")
+        buf.push_str(dict_table)
+        buf.push_str(" where id in (")
+        push_sql_i64_list(mut buf, cand_ids, offset, end)
+        buf.push_str(") and not exists (select 1 from live where live.id = ")
+        buf.push_str(dict_table)
+        buf.push_str(".id)")
+        let sql = buf.to_str() catch { _ => fail Error { message: "prune dict SQL UTF-8 error" } }
+        conn_exec(conn, sql)?
+        offset = end
+    }
+}
+
+priv fn consider_eval_search_obj_owned(
+    move o: searchindex.EvalSearchObject
+    existing: ExistingEvalCatalogue
+    mut seen_refs: std.SecureMap<str, u8>
+    mut pb: searchindex.PlanBuilder
+    mut has_updated: bool
+) {
+    if seen_refs.contains_str(o.ref_key) {
+        return
+    }
+    seen_refs.insert(o.ref_key.clone(), 1u8)
+    if existing.fingerprints.get_view_str(o.ref_key) is .Some(prev_fp) {
+        if prev_fp == o.fingerprint() {
+            return
+        }
+        has_updated = true
+    }
+    pb.add_eval_object_owned(move o)
+}
+
+priv fn collect_eval_catalogue_plan(
+    move exp: EffectiveExperiment
+    move cases: Vec<EffectiveCase>
+    move results: Vec<EffectiveResult>
+    existing: ExistingEvalCatalogue
+    sip_key: std.crypto.SipKey
+) -> (searchindex.BatchPlan, bool) {
+    let seen_refs: std.SecureMap<str, u8> = std.SecureMap.with_key<str, u8>(sip_key)
+    let pb = searchindex.PlanBuilder.with_options(false, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
+    let has_updated = false
+
+    consider_eval_search_obj_owned(move exp.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+    exp.summary_grades.drain_with(|move g: EffectiveGrade| {
+        consider_eval_search_obj_owned(move g.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+    })
+    cases.drain_with(|move c: EffectiveCase| {
+        consider_eval_search_obj_owned(move c.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+    })
+    results.drain_with(|move r: EffectiveResult| {
+        consider_eval_search_obj_owned(move r.case_item.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+        consider_eval_search_obj_owned(move r.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+        r.grades.drain_with(|move g: eval_import.PreparedGrade| {
+            consider_eval_search_obj_owned(g.into_search_obj(), existing, mut seen_refs, mut pb, mut has_updated)
+        })
+        r.steps.drain_with(|move s: eval_import.PreparedStep| {
+            consider_eval_search_obj_owned(s.into_search_obj(), existing, mut seen_refs, mut pb, mut has_updated)
+        })
+    })
+    (pb.finish(), has_updated)
+}
+
+priv fn load_existing_eval_owner_fps(
+    conn: duckdb_sys.Connection
+    owners: [searchindex.OwnerRow]
+) -> (Map<str, i64>, Map<str, str>) needs { duckdb_sys.DuckDb } fails { Error } {
+    let id_map: Map<str, i64> = Map.new<str, i64>()
+    let fp_map: Map<str, str> = Map.new<str, str>()
+    if owners.len == 0u64 {
+        return (move id_map, move fp_map)
+    }
+    let sql_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < owners.len {
+        let end = if offset + OWNER_REF_CHUNK_SIZE < owners.len { offset + OWNER_REF_CHUNK_SIZE } else { owners.len }
+        sql_buf.clear()
+        sql_buf.push_str("select id, ref, fingerprint from search_owners where ref in (")
+        for i in offset..end {
+            if i > offset { sql_buf.push_byte(',') }
+            let o: view searchindex.OwnerRow = owners[i]
+            push_sql_quoted(mut sql_buf, o.ref_key)
+        }
+        sql_buf.push_byte(')')
+        let sql = sql_buf.to_str() catch { _ => fail Error { message: "owner fp lookup UTF-8 error" } }
+        let rs = conn_query(conn, sql)?
+        let read_res = try {
+            for r in 0u64..rs.row_count() {
+                if !rs.is_null(0u64, r) && !rs.is_null(1u64, r) && !rs.is_null(2u64, r) {
+                    let oid = rs.get_i64(0u64, r)
+                    let ref_s = rs.get_str(1u64, r) catch { e => fail map_db_err(e) }
+                    let fp_s = rs.get_str(2u64, r) catch { e => fail map_db_err(e) }
+                    id_map.insert(ref_s.clone(), oid)
+                    fp_map.insert(move ref_s, move fp_s)
+                }
+            }
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        if read_res is .Err(e) { fail e }
+        offset = end
+    }
+    (move id_map, move fp_map)
+}
+
+priv fn upsert_eval_search_owners(
+    conn: duckdb_sys.Connection
+    owners: [searchindex.OwnerRow]
+    incoming_mask: [bool]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let app = conn_appender_create_query(
+        conn
+        "insert into search_owners (ref, signal, owner, root_key, record_key, parent_ref, resource_ref, scope_ref, fingerprint) select ref, signal, owner, root_key, record_key, nullif(parent_ref, ''), nullif(resource_ref, ''), nullif(scope_ref, ''), fingerprint from appended_data on conflict(ref) do update set signal = excluded.signal, owner = excluded.owner, root_key = excluded.root_key, record_key = excluded.record_key, parent_ref = excluded.parent_ref, resource_ref = excluded.resource_ref, scope_ref = excluded.scope_ref, fingerprint = excluded.fingerprint"
+        [.Varchar, .Varchar, .Varchar, .Varchar, .Varchar, .Varchar, .Varchar, .Varchar, .Varchar]
+        "appended_data"
+        ["ref", "signal", "owner", "root_key", "record_key", "parent_ref", "resource_ref", "scope_ref", "fingerprint"]
+    )?
+    let fill = try {
+        for i in 0u64..owners.len {
+            if !incoming_mask[i] { continue }
+            let o: view searchindex.OwnerRow = owners[i]
+            app.begin_row() catch { e => fail map_db_err(e) }
+            app.append_str(o.ref_key) catch { e => fail map_db_err(e) }
+            app.append_str(o.signal) catch { e => fail map_db_err(e) }
+            app.append_str(o.owner) catch { e => fail map_db_err(e) }
+            app.append_str(o.root_key) catch { e => fail map_db_err(e) }
+            app.append_str(o.record_key) catch { e => fail map_db_err(e) }
+            app.append_str(o.parent_ref) catch { e => fail map_db_err(e) }
+            app.append_str(o.resource_ref) catch { e => fail map_db_err(e) }
+            app.append_str(o.scope_ref) catch { e => fail map_db_err(e) }
+            app.append_str(o.fingerprint) catch { e => fail map_db_err(e) }
+            app.end_row() catch { e => fail map_db_err(e) }
+        }
+    }
+    match fill {
+        .Err(e) => { app_close_quiet(move app); fail e }
+        .Ok(_) => app_close(move app)?
+    }
+}
+
+priv fn write_eval_search_plan(
+    conn: duckdb_sys.Connection
+    plan: searchindex.BatchPlan
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if plan.owners.is_empty() { return }
+    let (existing_ids, existing_fps) = load_existing_eval_owner_fps(conn, plan.owners.view_of())?
+    let incoming_mask: Vec<bool> = Vec.with_capacity<bool>(plan.owners.len())
+    let updated_old_ids: Vec<i64> = []
+    let incoming_count: u64 = 0u64
+
+    for i in 0u64..plan.owners.len() {
+        let o: view searchindex.OwnerRow = plan.owners.items.get(i)
+        match existing_fps.get_view(o.ref_key) {
+            .Some(prev_fp) => {
+                if prev_fp == o.fingerprint {
+                    incoming_mask.push(false)
+                } else {
+                    incoming_mask.push(true)
+                    incoming_count += 1u64
+                    if existing_ids.get_cloned(o.ref_key) is .Some(old_id) {
+                        updated_old_ids.push(old_id)
+                    }
+                }
+            }
+            .None => {
+                incoming_mask.push(true)
+                incoming_count += 1u64
+            }
+        }
+    }
+
+    let (cand_paths, cand_vals) = query_cand_pairs_for_owners(conn, updated_old_ids.view_of())?
+    if !updated_old_ids.is_empty() {
+        exec_sql_i64_in(conn, "delete from search_postings where owner_id in (", ")", updated_old_ids.view_of())?
+    }
+
+    if incoming_count > 0u64 {
+        upsert_eval_search_owners(conn, plan.owners.view_of(), incoming_mask.view_of())?
+        insert_search_postings(conn, plan, incoming_mask.view_of(), incoming_count)?
+    }
+
+    if !plan.root_tokens.is_empty() {
+        let empty_uuids: Set<ids.EntityUuid> = Set.new<ids.EntityUuid>()
+        insert_search_tokens(conn, plan, empty_uuids, Set.new<ids.EntityUuid>())?
+    }
+
+    prune_dict_ids_no_temp(conn, cand_paths.view_of(), "search_postings", "path_id", "search_paths")?
+    prune_dict_ids_no_temp(conn, cand_vals.view_of(), "search_postings", "value_id", "search_values")?
+}
+
+priv fn delete_search_owners_by_ids(
+    conn: duckdb_sys.Connection
+    owner_ids: [i64]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if owner_ids.len == 0u64 { return }
+    let (cand_paths, cand_vals) = query_cand_pairs_for_owners(conn, owner_ids)?
+    exec_sql_i64_in(conn, "delete from search_postings where owner_id in (", ")", owner_ids)?
+    exec_sql_i64_in(conn, "delete from search_owners where id in (", ")", owner_ids)?
+    prune_dict_ids_no_temp(conn, cand_paths.view_of(), "search_postings", "path_id", "search_paths")?
+    prune_dict_ids_no_temp(conn, cand_vals.view_of(), "search_postings", "value_id", "search_values")?
+}
+
+priv fn find_stale_eval_owner_ids(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    prior_owner_ids: std.SecureMap<str, i64>
+    sip_key: std.crypto.SipKey
+) -> (Vec<i64>, Vec<str>) needs { duckdb_sys.DuckDb } fails { Error } {
+    if prior_owner_ids.is_empty() {
+        return ([], [])
+    }
+    let exp_uuid = exp_id.to_uuid()
+    let q = "${eval_refs_for_experiment_sql()} select ref from refs"
+    let surviving: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    {
+        let stmt = conn.prepare(q) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move stmt)
+        stmt.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            if !rs.is_null(0u64, r) {
+                let s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+                surviving.insert(move s, true)
+            }
+        }
+    }
+
+    let stale_ids: Vec<i64> = []
+    let stale_refs: Vec<str> = []
+    let pkeys = prior_owner_ids.keys()
+    for i in 0u64..pkeys.len() {
+        let ref_s = pkeys.items.get(i)
+        if !surviving.contains_str(ref_s) {
+            if prior_owner_ids.get_cloned_str(ref_s) is .Some(oid) {
+                stale_ids.push(oid)
+                stale_refs.push(ref_s.clone())
+            }
+        }
+    }
+    (move stale_ids, move stale_refs)
+}

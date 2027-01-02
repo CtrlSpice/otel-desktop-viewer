@@ -1,0 +1,294 @@
+namespace store
+
+// Zero-TEMP root-token deletion and rebuild for updated or deleted eval experiments.
+
+priv fn non_empty_variant_parts_sql(col: str) -> str {
+    let empty_check = "${col} is null or (variant_type(${col}) = 'OBJECT' and len(variant_keys(${col})) = 0)"
+    let parts = "variant_to_parquet_variant(variant_normalize(${col}))::struct(metadata blob, value blob)"
+    "case when ${empty_check} then null::blob else (${parts}).metadata end, case when ${empty_check} then null::blob else (${parts}).value end"
+}
+
+priv fn add_eval_text_tokens_for_root(
+    text: str
+    mut unique_tokens: std.SecureMap<str, u8>
+    mut unique_list: Vec<str>
+) {
+    if text.is_empty() { return }
+    let toks = searchindex.extract_tokens(text)
+    for i in 0u64..toks.len() {
+        let tok = toks.items.get(i)
+        if !unique_tokens.contains_str(tok) {
+            let owned = tok.clone()
+            unique_tokens.insert(owned.clone(), 1u8)
+            unique_list.push(move owned)
+        }
+    }
+}
+
+priv fn add_eval_variant_tokens_for_root(
+    meta: [u8]
+    val: [u8]
+    mut unique_tokens: std.SecureMap<str, u8>
+    mut unique_list: Vec<str>
+) fails { Error } {
+    if meta.len == 0u64 && val.len == 0u64 { return }
+    let texts: Vec<str> = []
+    match duckdb_sys.variant_collect_texts(meta, val, true, mut texts) {
+        .Ok(_) => {}
+        .Err(e) => fail Error { message: "rebuild experiment variant tokens: ${e}" }
+    }
+    for i in 0u64..texts.len() {
+        add_eval_text_tokens_for_root(texts.items.get(i), mut unique_tokens, mut unique_list)
+    }
+}
+
+priv fn scan_opt_root_str_token(
+    rs: duckdb_sys.ResultSet
+    col: u64
+    row: u64
+    mut unique_tokens: std.SecureMap<str, u8>
+    mut unique_list: Vec<str>
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(col, row) { return }
+    let s = rs.get_str(col, row) catch { e => fail map_db_err(e) }
+    if !s.is_empty() {
+        add_eval_text_tokens_for_root(s, mut unique_tokens, mut unique_list)
+    }
+}
+
+priv fn scan_opt_root_f64_token(
+    rs: duckdb_sys.ResultSet
+    col: u64
+    row: u64
+    mut unique_tokens: std.SecureMap<str, u8>
+    mut unique_list: Vec<str>
+) needs { duckdb_sys.DuckDb } {
+    if rs.is_null(col, row) { return }
+    let f = rs.get_f64(col, row)
+    add_eval_text_tokens_for_root(searchindex.format_go_float_g(f), mut unique_tokens, mut unique_list)
+}
+
+priv fn scan_opt_root_variant_token(
+    rs: duckdb_sys.ResultSet
+    meta_col: u64
+    val_col: u64
+    row: u64
+    mut unique_tokens: std.SecureMap<str, u8>
+    mut unique_list: Vec<str>
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if rs.is_null(meta_col, row) && rs.is_null(val_col, row) { return }
+    let meta = if rs.is_null(meta_col, row) { [] } else { rs.get_blob(meta_col, row) }
+    let val = if rs.is_null(val_col, row) { [] } else { rs.get_blob(val_col, row) }
+    add_eval_variant_tokens_for_root(meta.view_of(), val.view_of(), mut unique_tokens, mut unique_list)?
+}
+
+priv fn query_cand_token_ids_for_roots(
+    conn: duckdb_sys.Connection
+    sig_u64: u64
+    root_uuids: [str]
+) -> Vec<i64> needs { duckdb_sys.DuckDb } fails { Error } {
+    let seen: Set<i64> = Set.new<i64>()
+    let out: Vec<i64> = []
+    if root_uuids.len == 0u64 { return out }
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < root_uuids.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < root_uuids.len { offset + EVAL_SQL_IN_CHUNK } else { root_uuids.len }
+        buf.clear()
+        buf.push_str("select distinct token_id from search_token_postings where signal = ")
+        buf.push_u64(sig_u64)
+        buf.push_str("::utinyint and root_id in (")
+        push_sql_uuid_list(mut buf, root_uuids, offset, end)
+        buf.push_byte(')')
+        let sql = buf.to_str() catch { _ => fail Error { message: "cand token SQL UTF-8 error" } }
+        let rs = conn_query(conn, sql)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            if !rs.is_null(0u64, r) {
+                let tid = rs.get_i64(0u64, r)
+                if seen.insert(tid) { out.push(tid) }
+            }
+        }
+        offset = end
+    }
+    out
+}
+
+priv fn delete_eval_root_token_postings(
+    conn: duckdb_sys.Connection
+    sig_u64: u64
+    root_uuids: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    if root_uuids.len == 0u64 { return }
+    let cand_tokens = query_cand_token_ids_for_roots(conn, sig_u64, root_uuids)?
+    exec_sql_uuid_in(
+        conn
+        "delete from search_token_postings where signal = ${sig_u64}::utinyint and root_id in ("
+        ")"
+        root_uuids
+    )?
+    prune_dict_ids_no_temp(conn, cand_tokens.view_of(), "search_token_postings", "token_id", "search_tokens")?
+}
+
+priv fn replace_experiment_root_tokens(
+    conn: duckdb_sys.Connection
+    exp_uuid: str
+    unique_list: [str]
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let sig_u64 = searchindex.SIGNAL_EXPERIMENT.to_u64()
+    let roots: Vec<str> = [exp_uuid.clone()]
+    let cand_tokens = query_cand_token_ids_for_roots(conn, sig_u64, roots.view_of())?
+    exec_sql_uuid_in(
+        conn
+        "delete from search_token_postings where signal = ${sig_u64}::utinyint and root_id in ("
+        ")"
+        roots.view_of()
+    )?
+
+    if unique_list.len > 0u64 {
+        let tapp = conn_appender_create_query(
+            conn
+            "insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) select s.token_hash, s.token_len, s.sig0, s.sig1, s.sig2, s.sig3, s.token from appended_data s where not exists (select 1 from search_tokens t where t.token_hash = s.token_hash and t.token = s.token)"
+            [.UInt64, .UInt32, .UInt64, .UInt64, .UInt64, .UInt64, .Varchar]
+            "appended_data"
+            ["token_hash", "token_len", "sig0", "sig1", "sig2", "sig3", "token"]
+        )?
+        let tfill = try {
+            for i in 0u64..unique_list.len {
+                let tok = unique_list[i]
+                let h = searchindex.token_hash(tok)
+                let sig = searchindex.signature_mask(tok)
+                tapp.begin_row() catch { e => fail map_db_err(e) }
+                tapp.append_u64(h) catch { e => fail map_db_err(e) }
+                tapp.append_u32(tok.len().to_u32()) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[0]) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[1]) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[2]) catch { e => fail map_db_err(e) }
+                tapp.append_u64(sig[3]) catch { e => fail map_db_err(e) }
+                tapp.append_str(tok) catch { e => fail map_db_err(e) }
+                tapp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match tfill {
+            .Err(e) => { app_close_quiet(move tapp); fail e }
+            .Ok(_) => app_close(move tapp)?
+        }
+
+        let papp = conn_appender_create_query(
+            conn
+            "insert into search_token_postings (signal, root_id, token_id) select ${sig_u64}::utinyint, p.root_id::uuid, t.id from appended_data p join search_tokens t on t.token_hash = p.token_hash and t.token = p.token"
+            [.Varchar, .UInt64, .Varchar]
+            "appended_data"
+            ["root_id", "token_hash", "token"]
+        )?
+        let pfill = try {
+            for i in 0u64..unique_list.len {
+                let tok = unique_list[i]
+                papp.begin_row() catch { e => fail map_db_err(e) }
+                papp.append_str(exp_uuid) catch { e => fail map_db_err(e) }
+                papp.append_u64(searchindex.token_hash(tok)) catch { e => fail map_db_err(e) }
+                papp.append_str(tok) catch { e => fail map_db_err(e) }
+                papp.end_row() catch { e => fail map_db_err(e) }
+            }
+        }
+        match pfill {
+            .Err(e) => { app_close_quiet(move papp); fail e }
+            .Ok(_) => app_close(move papp)?
+        }
+    }
+
+    prune_dict_ids_no_temp(conn, cand_tokens.view_of(), "search_token_postings", "token_id", "search_tokens")?
+}
+
+priv fn rebuild_experiment_root_tokens(
+    conn: duckdb_sys.Connection
+    exp_id: ids.EntityUuid
+    sip_key: std.crypto.SipKey
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let exp_uuid = exp_id.to_uuid()
+    let unique_tokens: std.SecureMap<str, u8> = std.SecureMap.with_key<str, u8>(sip_key)
+    let unique_list: Vec<str> = []
+
+    let q1 = "select evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant, observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar, input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency, trace_id::varchar, span_id::varchar, ${non_empty_variant_parts_sql("config")}, ${non_empty_variant_parts_sql("metadata")} from eval_experiments where id = ?::uuid"
+    {
+        let s1 = conn.prepare(q1) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move s1)
+        s1.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s1.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        let str_cols: [u64; 18] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 16u64, 17u64, 18u64]
+        for r in 0u64..rs.row_count() {
+            for ci in 0u64..18u64 { scan_opt_root_str_token(rs, str_cols[ci], r, mut unique_tokens, mut unique_list)? }
+            scan_opt_root_f64_token(rs, 15u64, r, mut unique_tokens, mut unique_list)
+            scan_opt_root_variant_token(rs, 19u64, 20u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_variant_token(rs, 21u64, 22u64, r, mut unique_tokens, mut unique_list)?
+        }
+    }
+
+    let q2 = "select source_case_id, ordinal::varchar, name, ${non_empty_variant_parts_sql("input")}, ${non_empty_variant_parts_sql("target")}, ${non_empty_variant_parts_sql("metadata")} from eval_cases where experiment_id = ?::uuid"
+    {
+        let s2 = conn.prepare(q2) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move s2)
+        s2.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s2.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            scan_opt_root_str_token(rs, 0u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_str_token(rs, 1u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_str_token(rs, 2u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_variant_token(rs, 3u64, 4u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_variant_token(rs, 5u64, 6u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_variant_token(rs, 7u64, 8u64, r, mut unique_tokens, mut unique_list)?
+        }
+    }
+
+    let q3 = "select case_id::varchar, source_result_id, repeat_index::varchar, ordinal::varchar, status, error_message, observed_timestamp::varchar, start_time::varchar, end_time::varchar, duration::varchar, input_tokens::varchar, output_tokens::varchar, total_tokens::varchar, cost, cost_currency, trace_id::varchar, span_id::varchar, ${non_empty_variant_parts_sql("output")}, ${non_empty_variant_parts_sql("extras")} from eval_results where experiment_id = ?::uuid"
+    {
+        let s3 = conn.prepare(q3) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move s3)
+        s3.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s3.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        let str_cols: [u64; 16] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 14u64, 15u64, 16u64]
+        for r in 0u64..rs.row_count() {
+            for ci in 0u64..16u64 { scan_opt_root_str_token(rs, str_cols[ci], r, mut unique_tokens, mut unique_list)? }
+            scan_opt_root_f64_token(rs, 13u64, r, mut unique_tokens, mut unique_list)
+            scan_opt_root_variant_token(rs, 17u64, 18u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_variant_token(rs, 19u64, 20u64, r, mut unique_tokens, mut unique_list)?
+        }
+    }
+
+    let q4 = "select source_grade_id, name, grader, passed::varchar, score, explanation, trace_id::varchar, span_id::varchar, observed_timestamp::varchar, ${non_empty_variant_parts_sql("extras")} from eval_grades where experiment_id = ?::uuid"
+    {
+        let s4 = conn.prepare(q4) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move s4)
+        s4.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s4.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        let str_cols: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 7u64, 8u64]
+        for r in 0u64..rs.row_count() {
+            for ci in 0u64..8u64 { scan_opt_root_str_token(rs, str_cols[ci], r, mut unique_tokens, mut unique_list)? }
+            scan_opt_root_f64_token(rs, 4u64, r, mut unique_tokens, mut unique_list)
+            scan_opt_root_variant_token(rs, 9u64, 10u64, r, mut unique_tokens, mut unique_list)?
+        }
+    }
+
+    let q5 = "select s.source_step_id, s.ordinal::varchar, s.kind, s.name, s.status, s.error_message, s.observed_timestamp::varchar, s.start_time::varchar, s.end_time::varchar, s.duration::varchar, s.input_tokens::varchar, s.output_tokens::varchar, s.total_tokens::varchar, s.cost, s.cost_currency, s.trace_id::varchar, s.span_id::varchar, ${non_empty_variant_parts_sql("p.input")}, ${non_empty_variant_parts_sql("p.output")}, ${non_empty_variant_parts_sql("p.extras")} from eval_step_rows s left join eval_step_payloads p on p.experiment_id = s.experiment_id and p.step_id = s.id where s.experiment_id = ?::uuid"
+    {
+        let s5 = conn.prepare(q5) catch { e => fail map_db_err(e) }
+        defer duckdb_sys.Statement.destroy(move s5)
+        s5.bind_str(1u64, exp_uuid) catch { e => fail map_db_err(e) }
+        let rs = s5.query() catch { e => fail map_db_err(e) }
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        let str_cols: [u64; 16] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 14u64, 15u64, 16u64]
+        for r in 0u64..rs.row_count() {
+            for ci in 0u64..16u64 { scan_opt_root_str_token(rs, str_cols[ci], r, mut unique_tokens, mut unique_list)? }
+            scan_opt_root_f64_token(rs, 13u64, r, mut unique_tokens, mut unique_list)
+            scan_opt_root_variant_token(rs, 17u64, 18u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_variant_token(rs, 19u64, 20u64, r, mut unique_tokens, mut unique_list)?
+            scan_opt_root_variant_token(rs, 21u64, 22u64, r, mut unique_tokens, mut unique_list)?
+        }
+    }
+
+    replace_experiment_root_tokens(conn, exp_uuid, unique_list.view_of())?
+}

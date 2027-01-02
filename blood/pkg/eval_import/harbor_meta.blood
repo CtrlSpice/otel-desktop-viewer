@@ -1,0 +1,267 @@
+namespace eval_import
+
+// Harbor metadata, timing, cost, summary grades, and case input extractors.
+
+pub fn extract_harbor_agent_model(result: EvalValue, config: EvalValue, trajectory: EvalValue) -> (str, str) {
+    let agent: str = ""
+    let model: str = ""
+
+    let ai = result.field1("agent_info")
+    if opt_string(ai.field(["name", "agent_name"])) is .Some(s) { agent = move s }
+    if opt_string(ai.field1("model_info").field(["name", "id"])) is .Some(s) { model = move s }
+    if model.is_empty() {
+        if opt_string(ai.field(["model_name", "model"])) is .Some(s) { model = move s }
+    }
+    if agent.is_empty() {
+        if opt_string(result.field1("agent_name")) is .Some(s) { agent = move s }
+        else if opt_string(result.field1("agent")) is .Some(s) { agent = move s }
+    }
+    if model.is_empty() {
+        if opt_string(result.field(["model_name", "model"])) is .Some(s) { model = move s }
+    }
+
+    let cfg_ag = config.field1("agent")
+    let cfg_agents = config.field1("agents").as_array()
+    if agent.is_empty() {
+        if opt_string(cfg_ag) is .Some(s) { agent = move s }
+        else if opt_string(cfg_ag.field(["name", "import_path"])) is .Some(s) { agent = move s }
+        else if cfg_agents is .Some(arr) {
+            if !arr.is_empty() {
+                if opt_string(arr.items.get(0u64).field1("name")) is .Some(s) { agent = move s }
+            }
+        }
+    }
+    if model.is_empty() {
+        if opt_string(cfg_ag.field(["model_name", "model"])) is .Some(s) { model = move s }
+        else if opt_string(config.field(["model_name", "model"])) is .Some(s) { model = move s }
+        else if cfg_agents is .Some(arr) {
+            if !arr.is_empty() {
+                if opt_string(arr.items.get(0u64).field(["model_name", "model"])) is .Some(s) { model = move s }
+            }
+        }
+    }
+
+    let traj_ag = trajectory.field1("agent")
+    if agent.is_empty() {
+        if opt_string(traj_ag) is .Some(s) { agent = move s }
+        else if opt_string(traj_ag.field1("name")) is .Some(s) { agent = move s }
+    }
+    if model.is_empty() {
+        if opt_string(traj_ag.field(["model_name", "model"])) is .Some(s) { model = move s }
+        else if opt_string(trajectory.field(["model_name", "model"])) is .Some(s) { model = move s }
+    }
+    (move agent, move model)
+}
+
+pub fn extract_harbor_job_metadata(job_result: EvalValue) -> EvalValue {
+    if !(job_result is .Map(_)) { return .Unrecorded }
+    let entries: Vec<EvalMapEntry> = []
+    let keys: [str; 6] = ["stats", "metrics", "n_total_trials", "n_completed_trials", "n_errors", "metadata"]
+    for i in 0u64..6u64 {
+        let v = job_result.non_null_field1(keys[i])
+        if v.is_recorded() { eval_map_set(mut entries, keys[i], move v) }
+    }
+    if entries.is_empty() { .Unrecorded } else { .Map(move entries) }
+}
+
+priv fn is_harbor_count_key(k: str) -> bool {
+    let lower = ascii_lower(k.trim())
+    if lower.starts_with("n_") { return true }
+    lower == "trials" || lower == "total_trials" || lower == "completed_trials"
+        || lower == "errors" || lower == "count" || lower == "total"
+}
+
+priv fn append_harbor_finite_summary_grade(
+    raw_name: str
+    val: EvalValue
+    mut seen: std.SecureMap<str, bool>
+    mut grades: Vec<RawGradeInput>
+) {
+    let trimmed = raw_name.trim()
+    if trimmed.is_empty() || is_harbor_count_key(trimmed) || seen.contains_str(trimmed) {
+        return
+    }
+    let .Some(sc) = opt_float64(val) else { return }
+    if !is_finite_f64(sc) { return }
+    seen.insert(trimmed.clone(), true)
+    grades.push(RawGradeInput { name: .Some(move trimmed), score: .Some(sc) })
+}
+
+pub fn extract_harbor_summary_grades(job_result: EvalValue, sip_key: std.crypto.SipKey) -> Vec<RawGradeInput> {
+    if !(job_result is .Map(_)) { return [] }
+    let grades: Vec<RawGradeInput> = []
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    let stats = job_result.field(["stats", "metrics"])
+    if stats.as_map() is .Some(m) {
+        let indices = sorted_unique_eval_map_indices(m.view_of())
+        for i in 0u64..indices.len() {
+            let e: view EvalMapEntry = m.items.get(indices.items.get(i))
+            if e.key == "evals" { continue }
+            append_harbor_finite_summary_grade(e.key, e.value, mut seen, mut grades)
+        }
+        if eval_map_get(m.view_of(), "evals").as_map() is .Some(evals_map) {
+            let e_indices = sorted_unique_eval_map_indices(evals_map.view_of())
+            let multi_eval = e_indices.len() > 1u64
+            for i in 0u64..e_indices.len() {
+                let ee: view EvalMapEntry = evals_map.items.get(e_indices.items.get(i))
+                let prefix = if multi_eval { "${ee.key}/" } else { "" }
+                let mval = ee.value.field1("metrics")
+                if mval.as_map() is .Some(mm) {
+                    let mi = sorted_unique_eval_map_indices(mm.view_of())
+                    for j in 0u64..mi.len() {
+                        let me: view EvalMapEntry = mm.items.get(mi.items.get(j))
+                        append_harbor_finite_summary_grade("${prefix}${me.key}", me.value, mut seen, mut grades)
+                    }
+                } else if mval.as_array() is .Some(marr) {
+                    for j in 0u64..marr.len() {
+                        let item: view EvalValue = marr.items.get(j)
+                        let .Some(im) = item.as_map() else { continue }
+                        if opt_string(item.field(["name", "metric"])) is .Some(en) {
+                            append_harbor_finite_summary_grade("${prefix}${en}", item.field(["value", "score"]), mut seen, mut grades)
+                            continue
+                        }
+                        let ii = sorted_unique_eval_map_indices(im.view_of())
+                        for k in 0u64..ii.len() {
+                            let me: view EvalMapEntry = im.items.get(ii.items.get(k))
+                            append_harbor_finite_summary_grade("${prefix}${me.key}", me.value, mut seen, mut grades)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if opt_float64(job_result.field(["mean_reward", "pass_rate", "accuracy"])) is .Some(mr) {
+        if is_finite_f64(mr) {
+            append_harbor_finite_summary_grade("mean_reward", EvalValue.float64(mr), mut seen, mut grades)
+        }
+    }
+    grades
+}
+
+pub fn apply_harbor_header_totals(mut exp: RawEvalBatch, job_result: EvalValue) {
+    if !(job_result is .Map(_)) { return }
+    exp.input_tokens = opt_uint64(job_result.field(["n_input_tokens", "input_tokens", "total_input_tokens"]))
+    exp.output_tokens = opt_uint64(job_result.field(["n_output_tokens", "output_tokens", "total_output_tokens"]))
+    exp.total_tokens = opt_uint64(job_result.field(["n_total_tokens", "total_tokens"]))
+    let (cost, curr) = extract_harbor_cost(job_result)
+    exp.cost = cost
+    exp.cost_currency = move curr
+    exp.trace_id = opt_string(job_result.field(["trace_id", "otel_trace_id"]))
+    let (sh, sn) = extract_span_link(job_result.field(["span_id", "otel_span_id"]))
+    exp.span_id_hex = move sh
+    exp.span_id = sn
+}
+
+pub fn extract_harbor_timing(v: EvalValue) -> (Option<u64>, Option<u64>, Option<u64>) {
+    if !(v is .Map(_)) { return (.None, .None, .None) }
+    let start = parse_timestamp_nanos(v.field(["started_at", "start_time", "created_at"]))
+    let end = parse_timestamp_nanos(v.field(["finished_at", "completed_at", "end_time"]))
+    let dur = opt_uint64(v.field1("duration_ns"))
+    if dur is .None { dur = parse_millis_to_nanos(v.field(["duration_ms", "latency_ms"])) }
+    if dur is .None { dur = parse_seconds_to_nanos(v.field(["duration_sec", "duration_s", "duration"])) }
+    if dur is .None { dur = compute_duration(start, end) }
+    (start, end, dur)
+}
+
+pub fn extract_harbor_cost(v: EvalValue) -> (Option<f64>, Option<str>) {
+    if !(v is .Map(_)) { return (.None, .None) }
+    let usd = v.non_null_field(["cost_usd", "total_cost_usd"])
+    if usd.is_recorded() {
+        if opt_float64(usd) is .Some(c) {
+            return (.Some(c), .Some("USD"))
+        }
+    }
+    let raw = v.non_null_field(["cost", "total_cost"])
+    if raw.is_recorded() {
+        if opt_float64(raw) is .Some(c) {
+            return (.Some(c), opt_string(v.field(["cost_currency", "currency"])))
+        }
+    }
+    (.None, .None)
+}
+
+pub fn harbor_trial_sort_key(rel_path: str, dir_name: str) -> str {
+    let t = rel_path.trim()
+    if !t.is_empty() && t != "." { return t }
+    dir_name.trim()
+}
+
+pub fn strip_harbor_trial_suffix(dir_name: str) -> str {
+    let trimmed = dir_name.trim()
+    let b: [u8] = trimmed
+    let last_dunder: Option<u64> = .None
+    if b.len >= 2u64 {
+        for i in 0u64..(b.len - 1u64) {
+            if b[i] == '_' && b[i + 1u64] == '_' {
+                last_dunder = .Some(i)
+            }
+        }
+    }
+    match last_dunder {
+        .Some(idx) => if idx > 0u64 { trimmed[0..idx].clone() } else { move trimmed }
+        .None => move trimmed
+    }
+}
+
+pub fn extract_harbor_case_input(
+    res: EvalValue
+    cfg: EvalValue
+    traj: EvalValue
+    dir_name: str
+) -> (RawCaseInput, bool) {
+    let task_name = opt_string(res.field(["task_name", "task_id", "problem_id"]))
+    if task_name is .None {
+        task_name = opt_string(cfg.field(["task_name", "task_id", "problem_id"]))
+    }
+    if task_name is .None {
+        task_name = opt_string(traj.field(["extra", "metadata"]).field(["task_name", "task_id", "problem_id"]))
+    }
+    if task_name is .None && !dir_name.trim().is_empty() {
+        let stripped = strip_harbor_trial_suffix(dir_name)
+        if !stripped.is_empty() {
+            task_name = .Some(move stripped)
+        }
+    }
+    let explicit_input = first_recorded([
+        res.non_null_field(["instruction", "prompt", "input", "task_instruction"]),
+        cfg.non_null_field(["instruction", "prompt", "input", "task_instruction"]),
+    ])
+    let has_explicit = explicit_input.is_recorded()
+    let input_val = if has_explicit { move explicit_input } else { extract_first_atif_user_prompt(traj) }
+    let target_val = first_recorded([
+        res.non_null_field(["target", "expected", "ground_truth"]),
+        cfg.non_null_field(["target", "expected", "ground_truth"]),
+    ])
+    let case_meta = extract_harbor_case_metadata(res, cfg, traj)
+    (
+        RawCaseInput {
+            source_case_id: clean_optional_id(task_name.clone())
+            name: move task_name
+            input: move input_val
+            target: move target_val
+            metadata: move case_meta
+        },
+        has_explicit
+    )
+}
+
+priv fn extract_harbor_case_metadata(res: EvalValue, cfg: EvalValue, traj: EvalValue) -> EvalValue {
+    let entries: Vec<EvalMapEntry> = []
+    let seen: [bool; 7] = [false; 7]
+    let srcs: [EvalValue; 3] = [cfg.clone(), res.clone(), traj.field(["extra", "metadata"])]
+    let keys: [str; 7] = ["difficulty", "category", "domain", "tags", "environment", "task_metadata", "orca_category"]
+    for s_i in 0u64..3u64 {
+        let src = srcs[s_i]
+        if !(src is .Map(_)) { continue }
+        for k_i in 0u64..7u64 {
+            if seen[k_i] { continue }
+            let k = keys[k_i]
+            let v = src.non_null_field1(k)
+            if v.is_recorded() {
+                seen[k_i] = true
+                entries.push(EvalMapEntry { key: k.clone(), value: move v })
+            }
+        }
+    }
+    if entries.is_empty() { .Unrecorded } else { .Map(move entries) }
+}

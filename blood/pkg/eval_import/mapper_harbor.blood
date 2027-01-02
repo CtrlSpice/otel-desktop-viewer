@@ -1,0 +1,373 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) Harbor job bundle & standalone ATIF trajectory mapper.
+// Exact 100% parity with Go `desktopexporter/internal/store/evals/mapper_harbor.go`.
+
+pub struct HarborTrialFiles {
+    pub dir_name: str = ""
+    pub rel_path: str = ""
+    pub observed_nanos: u64 = 0u64
+    pub result: EvalValue = .Unrecorded
+    pub config: EvalValue = .Unrecorded
+    pub trajectory: EvalValue = .Unrecorded
+    pub subagent_trajectories: Vec<HarborSubagentTraj> = []
+    pub reward_json: EvalValue = .Unrecorded
+    pub reward_text: Option<str> = .None
+    pub reward_details: EvalValue = .Unrecorded
+    pub row_decode_error: Option<str> = .None
+}
+
+pub struct HarborSubagentTraj {
+    pub key: str
+    pub trajectory: EvalValue
+}
+
+pub struct HarborJobBundle {
+    pub root_name: str = ""
+    pub observed_nanos: u64 = 0u64
+    pub job_result: EvalValue = .Unrecorded
+    pub job_config: EvalValue = .Unrecorded
+    pub trials: Vec<HarborTrialFiles> = []
+}
+
+@derive(Eq, Hash, Show)
+pub struct HarborGroupKey {
+    pub agent: str
+    pub model: str
+}
+
+impl std.SipHash for HarborGroupKey {
+    fn sip_hash(x: HarborGroupKey, key: std.crypto.SipKey) -> u64 {
+        let h = std.crypto.Sha256.new()
+        let sep: [u8; 1] = [0u8]
+        h.update(x.agent)
+        h.update(sep)
+        h.update(x.model)
+        key.hash13(h.finish())
+    }
+}
+
+pub fn looks_like_harbor_trial(trial: HarborTrialFiles) -> bool {
+    if (trial.reward_text is .Some(_)) || trial.reward_json.is_recorded() {
+        return true
+    }
+    if trial.trajectory.is_recorded()
+        && (looks_like_harbor_document(trial.trajectory) || (trial.trajectory.field1("steps") is .Array(_)))
+    {
+        return true
+    }
+    if trial.result.is_recorded() {
+        if looks_like_harbor_document(trial.result) {
+            return true
+        }
+        if trial.result.field([
+            "reward", "rewards", "verifier_result", "agent_result",
+            "task_name", "trial_name", "agent_info",
+        ]).is_recorded() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn map_harbor_single_document(
+    doc: EvalValue
+    file_stem: str
+    source_path: Option<str>
+    observed_nanos: u64
+    sip_key: std.crypto.SipKey
+) -> Vec<RawEvalBatch> fails { ImportError } {
+    if !(doc is .Map(_)) {
+        fail ImportError.InvalidContainer { message: "Harbor JSON document must be an object" }
+    }
+    let trial = if doc.field1("steps") is .Array(_) {
+        HarborTrialFiles {
+            dir_name: file_stem.clone()
+            rel_path: "."
+            observed_nanos: observed_nanos
+            trajectory: doc.clone()
+        }
+    } else {
+        HarborTrialFiles {
+            dir_name: file_stem.clone()
+            rel_path: "."
+            observed_nanos: observed_nanos
+            result: doc.clone()
+        }
+    }
+    let bundle = HarborJobBundle {
+        root_name: file_stem.clone()
+        observed_nanos: observed_nanos
+        trials: [move trial]
+    }
+    map_harbor_bundle(bundle, source_path, sip_key)?
+}
+
+pub fn map_harbor_bundle(
+    bundle: HarborJobBundle
+    source_path: Option<str>
+    sip_key: std.crypto.SipKey
+) -> Vec<RawEvalBatch> fails { ImportError } {
+    if bundle.trials.is_empty() && !bundle.job_result.is_recorded() && !bundle.job_config.is_recorded() {
+        fail ImportError.InvalidContainer { message: "empty Harbor bundle" }
+    }
+
+    let evaluation = extract_harbor_evaluation(bundle)
+    let base_name = extract_harbor_job_name(bundle, evaluation)
+    let job_eval_id = extract_harbor_job_id(bundle)
+    let job_config = bundle.job_config.clone()
+    let job_meta = extract_harbor_job_metadata(bundle.job_result)
+    let (job_start, job_end, job_dur) = extract_harbor_timing(bundle.job_result)
+    let job_summary_grades = extract_harbor_summary_grades(bundle.job_result, sip_key)
+
+    if bundle.trials.is_empty() {
+        let (agent, model) = extract_harbor_agent_model(bundle.job_result, bundle.job_config, .Unrecorded)
+        let exp = RawEvalBatch {
+            evaluation: move evaluation
+            name: move base_name
+            source: "harbor"
+            source_eval_id: move job_eval_id
+            source_path: source_path.clone()
+            model: opt_non_empty(model)
+            agent: opt_non_empty(agent)
+            config: move job_config
+            metadata: move job_meta
+            observed_timestamp: bundle.observed_nanos
+            start_time: job_start
+            end_time: job_end
+            duration: job_dur
+            summary_grades: move job_summary_grades
+        }
+        apply_harbor_header_totals(mut exp, bundle.job_result)
+        return [move exp]
+    }
+
+    let (job_def_agent, job_def_model) = extract_harbor_agent_model(bundle.job_result, bundle.job_config, .Unrecorded)
+
+    let group_order: Vec<HarborGroupKey> = []
+    let group_idx_map: std.SecureMap<HarborGroupKey, u64> = std.SecureMap.with_key<HarborGroupKey, u64>(sip_key)
+    // Store (trial_index_in_bundle, mapped_idx_opt) per group
+    let group_trial_indices: Vec<Vec<(u64, Option<u64>)>> = []
+    let mapped_results: Vec<RawResultInput> = []
+    let case_records: Vec<HarborCaseRecord> = []
+
+    for t_idx in 0u64..bundle.trials.len() {
+        let trial: view HarborTrialFiles = bundle.trials.items.get(t_idx)
+        if trial.row_decode_error is .Some(_) {
+            let key = if !group_order.is_empty() {
+                group_order.items.get(0u64).clone()
+            } else {
+                HarborGroupKey { agent: job_def_agent.clone(), model: job_def_model.clone() }
+            }
+            let gidx: u64 = match group_idx_map.get_cloned(key) {
+                .Some(gi) => gi
+                .None => {
+                    let gi = group_trial_indices.len()
+                    group_idx_map.insert(key.clone(), gi)
+                    group_order.push(move key)
+                    group_trial_indices.push([])
+                    gi
+                }
+            }
+            group_trial_indices[gidx].push((t_idx, .None))
+            continue
+        }
+        let (ag, mo) = extract_harbor_agent_model(trial.result, trial.config, trial.trajectory)
+        let eff_ag = if ag.is_empty() { job_def_agent.clone() } else { move ag }
+        let eff_mo = if mo.is_empty() { job_def_model.clone() } else { move mo }
+        let key = HarborGroupKey { agent: move eff_ag, model: move eff_mo }
+        let gidx: u64 = match group_idx_map.get_cloned(key) {
+            .Some(gi) => gi
+            .None => {
+                let gi = group_trial_indices.len()
+                group_idx_map.insert(key.clone(), gi)
+                group_order.push(move key)
+                group_trial_indices.push([])
+                gi
+            }
+        }
+        let ord_in_group = group_trial_indices[gidx].len()
+        let (case_input, has_explicit) = extract_harbor_case_input(trial.result, trial.config, trial.trajectory, trial.dir_name)
+        let res = map_harbor_trial_with_case(trial, case_input.clone(), ord_in_group, sip_key)
+        let midx = mapped_results.len()
+        case_records.push(HarborCaseRecord {
+            case_input: case_input.clone()
+            task_checksum: deref_trim_opt(opt_string(trial.result.field1("task_checksum")))
+            has_explicit_input: has_explicit
+            sort_key: harbor_trial_sort_key(trial.rel_path, trial.dir_name)
+            orig_idx: midx
+        })
+        mapped_results.push(move res)
+        group_trial_indices[gidx].push((t_idx, .Some(midx)))
+    }
+
+    reconcile_harbor_case_records(mut case_records, sip_key)
+    for i in 0u64..case_records.len() {
+        mapped_results[i].case_input = case_records.items.get(i).case_input.clone()
+    }
+
+    let multi_group = group_order.len() > 1u64
+    let batches: Vec<RawEvalBatch> = Vec.with_capacity<RawEvalBatch>(group_order.len())
+    for gidx in 0u64..group_order.len() {
+        let key: view HarborGroupKey = group_order.items.get(gidx)
+        let members: view Vec<(u64, Option<u64>)> = group_trial_indices.items.get(gidx)
+        let exp_name = base_name.clone()
+        if multi_group {
+            let suffix = trim_slashes("${key.agent}/${key.model}").trim()
+            if !suffix.is_empty() {
+                exp_name = "${base_name} (${suffix})"
+            }
+        }
+        let exp_eval_id = job_eval_id.clone()
+        let exp_config = job_config.clone()
+        if bundle.trials.len() == 1u64 && !exp_config.is_recorded() {
+            exp_config = bundle.trials.items.get(0u64).config.clone()
+        }
+        if (exp_eval_id is .None) && bundle.trials.len() == 1u64 {
+            exp_eval_id = extract_single_harbor_trial_eval_id(bundle.trials.items.get(0u64))
+        }
+
+        let obs = bundle.observed_nanos
+        let results: Vec<RawResultInput> = Vec.with_capacity<RawResultInput>(members.len())
+        let min_start: Option<u64> = .None
+        let max_end: Option<u64> = .None
+        for m_i in 0u64..members.len() {
+            let (t_idx, midx_opt) = members.items.get(m_i)
+            let trial: view HarborTrialFiles = bundle.trials.items.get(t_idx)
+            if trial.observed_nanos > obs {
+                obs = trial.observed_nanos
+            }
+            match midx_opt {
+                .None => {
+                    results.push(RawResultInput {
+                        ordinal: .Some(m_i)
+                        row_error: trial.row_decode_error.clone()
+                    })
+                }
+                .Some(midx) => {
+                    let res = mapped_results.items.get(midx).clone()
+                    if res.start_time is .Some(st) {
+                        match min_start {
+                            .None => min_start = .Some(st)
+                            .Some(ms) => if st < ms { min_start = .Some(st) }
+                        }
+                    }
+                    if res.end_time is .Some(en) {
+                        match max_end {
+                            .None => max_end = .Some(en)
+                            .Some(me) => if en > me { max_end = .Some(en) }
+                        }
+                    }
+                    results.push(move res)
+                }
+            }
+        }
+
+        let start: Option<u64> = match job_start { .Some(s) => .Some(s), .None => min_start }
+        let end: Option<u64> = match job_end { .Some(e) => .Some(e), .None => max_end }
+        let dur: Option<u64> = match job_dur { .Some(d) => .Some(d), .None => compute_duration(start, end) }
+        let sgrades: Vec<RawGradeInput> = if !multi_group { job_summary_grades.clone() } else { [] }
+
+        let exp = RawEvalBatch {
+            evaluation: evaluation.clone()
+            name: move exp_name
+            source: "harbor"
+            source_eval_id: move exp_eval_id
+            source_path: source_path.clone()
+            model: opt_non_empty(key.model)
+            agent: opt_non_empty(key.agent)
+            config: move exp_config
+            metadata: job_meta.clone()
+            observed_timestamp: obs
+            start_time: start
+            end_time: end
+            duration: dur
+            summary_grades: move sgrades
+            results: move results
+        }
+        if !multi_group {
+            apply_harbor_header_totals(mut exp, bundle.job_result)
+        }
+        batches.push(move exp)
+    }
+    batches
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && b[start] == '/' { start += 1u64 }
+    while end > start && b[end - 1u64] == '/' { end -= 1u64 }
+    s[start..end].clone()
+}
+
+pub fn extract_harbor_evaluation(bundle: HarborJobBundle) -> str {
+    if bundle.job_config.is_recorded() {
+        let ds = extract_dataset_name(bundle.job_config)
+        if !ds.is_empty() { return ds }
+    }
+    if bundle.job_result.is_recorded() {
+        let ds = extract_dataset_name(bundle.job_result)
+        if !ds.is_empty() { return ds }
+    }
+    for i in 0u64..bundle.trials.len() {
+        let t: view HarborTrialFiles = bundle.trials.items.get(i)
+        let d1 = extract_dataset_name(t.config)
+        if !d1.is_empty() { return d1 }
+        let d2 = extract_dataset_name(t.result)
+        if !d2.is_empty() { return d2 }
+        let d3 = extract_dataset_name(t.trajectory.field(["extra", "metadata"]))
+        if !d3.is_empty() { return d3 }
+    }
+    if bundle.trials.len() == 1u64 {
+        if opt_string(bundle.trials.items.get(0u64).result.field(["task_name", "benchmark", "suite"])) is .Some(tn) {
+            return tn
+        }
+    }
+    let rn = bundle.root_name.trim()
+    if !rn.is_empty() { return rn }
+    "harbor"
+}
+
+pub fn extract_dataset_name(v: EvalValue) -> str {
+    if !(v is .Map(_)) { return "" }
+    if opt_string(v.field(["dataset_name", "benchmark", "suite", "evaluation"])) is .Some(s) {
+        return s
+    }
+    let ds = v.field1("dataset")
+    if opt_string(ds) is .Some(s) { return s }
+    if ds is .Map(_) {
+        if opt_string(ds.field(["name", "id", "dataset_name"])) is .Some(s) { return s }
+    }
+    if v.field1("datasets").as_array() is .Some(arr) {
+        if !arr.is_empty() {
+            let first: view EvalValue = arr.items.get(0u64)
+            if opt_string(first) is .Some(s) { return s }
+            if opt_string(first.field(["name", "id", "path"])) is .Some(s) { return s }
+        }
+    }
+    ""
+}
+
+pub fn extract_harbor_job_name(bundle: HarborJobBundle, fallback: str) -> str {
+    if opt_string(bundle.job_result.field(["job_name", "name"])) is .Some(s) { return s }
+    if opt_string(bundle.job_config.field(["job_name", "name"])) is .Some(s) { return s }
+    let rn = bundle.root_name.trim()
+    if !rn.is_empty() { return rn }
+    fallback.clone()
+}
+
+pub fn extract_harbor_job_id(bundle: HarborJobBundle) -> Option<str> {
+    if clean_optional_id(opt_string(bundle.job_result.field(["id", "job_id", "run_id"]))) is .Some(id) {
+        return .Some(move id)
+    }
+    clean_optional_id(opt_string(bundle.job_config.field(["id", "job_id", "run_id"])))
+}
+
+pub fn extract_single_harbor_trial_eval_id(t: HarborTrialFiles) -> Option<str> {
+    if clean_optional_id(opt_string(t.result.field(["id", "trial_id", "trial_name", "run_id"]))) is .Some(id) {
+        return .Some(move id)
+    }
+    clean_optional_id(opt_string(t.trajectory.field(["trajectory_id", "session_id"])))
+}

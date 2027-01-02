@@ -1,0 +1,147 @@
+namespace store
+
+// Zero-TEMP atomic deletion of eval runs and experiment batches with full search GC.
+
+priv fn collect_eval_owner_ids_for_experiments(
+    conn: duckdb_sys.Connection
+    canonical_ids: [str]
+) -> Vec<i64> needs { duckdb_sys.DuckDb } fails { Error } {
+    let out: Vec<i64> = []
+    if canonical_ids.len == 0u64 { return out }
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < canonical_ids.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < canonical_ids.len { offset + EVAL_SQL_IN_CHUNK } else { canonical_ids.len }
+        buf.clear()
+        buf.push_str("select id from search_owners where signal = 'experiment' and try_cast(root_key as uuid) in (")
+        push_sql_uuid_list(mut buf, canonical_ids, offset, end)
+        buf.push_byte(')')
+        let sql = buf.to_str() catch { _ => fail Error { message: "collect eval owners UTF-8 error" } }
+        let rs = conn_query(conn, sql)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            if !rs.is_null(0u64, r) {
+                out.push(rs.get_i64(0u64, r))
+            }
+        }
+        offset = end
+    }
+    out
+}
+
+priv fn count_existing_eval_experiments(
+    conn: duckdb_sys.Connection
+    unique_ids: [str]
+) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    let total: u64 = 0u64
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let offset: u64 = 0u64
+    while offset < unique_ids.len {
+        let end = if offset + EVAL_SQL_IN_CHUNK < unique_ids.len { offset + EVAL_SQL_IN_CHUNK } else { unique_ids.len }
+        buf.clear()
+        buf.push_str("select count(distinct id)::ubigint from eval_records where id in (")
+        push_sql_uuid_list(mut buf, unique_ids, offset, end)
+        buf.push_byte(')')
+        let sql = buf.to_str() catch { _ => fail Error { message: "count eval experiments UTF-8 error" } }
+        total += conn_query_u64(conn, sql)? ?? 0u64
+        offset = end
+    }
+    total
+}
+
+priv fn exec_delete_str1(
+    conn: duckdb_sys.Connection
+    sql: str
+    arg: str
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Statement.destroy(move stmt)
+    stmt.bind_str(1u64, arg) catch { e => fail map_db_err(e) }
+    stmt.exec() catch { e => fail map_db_err(e) }
+}
+
+/// Deletes one Run (`experiment_id`) from `eval_records`, flat step tables, experiment annotations,
+/// `search_owners`/`search_postings`/`search_paths`/`search_values`, and `search_token_postings`/`search_tokens`
+/// atomically with zero TEMP tables. Returns `true` when at least one `eval_records` row was removed.
+pub fn Store.delete_eval_run(
+    s: Store
+    run_id: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let .Some(parsed) = eval_import.parse_flexible_uuid(run_id) else {
+        fail Error { message: "invalid evaluation run ID \"${run_id}\"" }
+    }
+    let canonical = parsed.to_uuid()
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Connection.disconnect(move conn)
+
+    conn_exec(conn, "begin transaction")?
+    let inner = try {
+        let roots: Vec<str> = [canonical.clone()]
+        let owner_ids = collect_eval_owner_ids_for_experiments(conn, roots.view_of())?
+        let before = query_exists_str1(conn, "select 1 from eval_records where id = ?::uuid limit 1", canonical)?
+
+        exec_delete_str1(conn, "delete from eval_records where id = ?::uuid", canonical)?
+        exec_delete_str1(conn, "delete from eval_step_payloads where experiment_id = ?::uuid", canonical)?
+        exec_delete_str1(conn, "delete from eval_step_rows where experiment_id = ?::uuid", canonical)?
+        exec_delete_str1(conn, "delete from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key = ?", canonical)?
+        exec_delete_str1(conn, "delete from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key = ?", canonical)?
+
+        if !owner_ids.is_empty() {
+            delete_search_owners_by_ids(conn, owner_ids.view_of())?
+        }
+        delete_eval_root_token_postings(conn, searchindex.SIGNAL_EXPERIMENT.to_u64(), roots.view_of())?
+        conn_exec(conn, "commit")?
+        before
+    }
+    match inner {
+        .Err(e) => { let _ = cleanup_exec(conn, "rollback"); fail e }
+        .Ok(v) => v
+    }
+}
+
+/// Deletes the specified Experiments and cleans up all owned Case, Result, Grade, Step,
+/// experiment annotation, and orphaned search catalogue/token rows atomically with zero TEMP tables.
+/// Returns the number of matching experiments that actually existed and were deleted.
+pub fn Store.delete_eval_experiments(
+    s: Store
+    experiment_ids: [str]
+) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    if experiment_ids.len == 0u64 { return 0u64 }
+    let seen: Set<str> = Set.new<str>()
+    let cleaned: Vec<str> = Vec.with_capacity<str>(experiment_ids.len)
+    for i in 0u64..experiment_ids.len {
+        let raw = experiment_ids[i]
+        let .Some(parsed) = eval_import.parse_flexible_uuid(raw) else {
+            fail Error { message: "invalid experiment ID \"${raw}\"" }
+        }
+        let u = parsed.to_uuid()
+        if seen.insert(u.clone()) {
+            cleaned.push(move u)
+        }
+    }
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Connection.disconnect(move conn)
+
+    conn_exec(conn, "begin transaction")?
+    let inner = try {
+        let cv = cleaned.view_of()
+        let owner_ids = collect_eval_owner_ids_for_experiments(conn, cv)?
+        let deleted_count = count_existing_eval_experiments(conn, cv)?
+        exec_sql_uuid_in(conn, "delete from eval_records where id in (", ")", cv)?
+        exec_sql_uuid_in(conn, "delete from eval_step_payloads where experiment_id in (", ")", cv)?
+        exec_sql_uuid_in(conn, "delete from eval_step_rows where experiment_id in (", ")", cv)?
+        exec_sql_str_in(conn, "delete from eval_tags where scope_kind = 'experiment' and evaluation = '' and scope_key in (", ")", cv)?
+        exec_sql_str_in(conn, "delete from eval_notes where scope_kind = 'experiment' and evaluation = '' and scope_key in (", ")", cv)?
+
+        if !owner_ids.is_empty() {
+            delete_search_owners_by_ids(conn, owner_ids.view_of())?
+        }
+        delete_eval_root_token_postings(conn, searchindex.SIGNAL_EXPERIMENT.to_u64(), cv)?
+        conn_exec(conn, "commit")?
+        deleted_count
+    }
+    match inner {
+        .Err(e) => { let _ = cleanup_exec(conn, "rollback"); fail e }
+        .Ok(n) => n
+    }
+}

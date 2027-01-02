@@ -1,0 +1,217 @@
+namespace eval_import
+
+priv fn verify_sip_key(seed: u64) -> std.crypto.SipKey {
+    let k: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut k, 0u64, seed ^ 0x9e37_79b9_7f4a_7c15u64)
+    std.bytes.store_u64_le_slice(mut k, 8u64, seed.wrapping_mul(0xbf58_476d_1ce4_e5b9u64) ^ 0x94d0_49bb_1331_11ebu64)
+    std.crypto.SipKey.from_bytes(k)
+}
+
+priv fn check_sanitize_archive_invariants(raw: str) -> bool {
+    match try sanitize_archive_entry_path(raw) {
+        .Err(_) => true
+        .Ok(clean) => {
+            if clean.is_empty() { return false }
+            let b: [u8] = clean
+            if b[0u64] == '/' || b[0u64] == '\\' { return false }
+            for i in 0u64..b.len {
+                if b[i] == 0u8 || b[i] == '\\' { return false }
+            }
+            let parts = std.text.split_views(clean, "/")
+            for i in 0u64..parts.len() {
+                let p = parts.items.get(i)
+                if p.is_empty() || p == ".." || p == "." { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn check_parsers_crash_free(raw: [u8], text: str, sip_key: std.crypto.SipKey) -> bool {
+    let _j = try decode_json_eval_value_bounded(raw, 4096u64, sip_key)
+    let z_res = try InspectArchive.open(raw, 64u64, 4096u64, 4096u64, sip_key)
+    if z_res is .Ok(zarc) {
+        let tot_read: u64 = 0u64
+        let paths = zarc.entry_paths()
+        for i in 0u64..paths.len {
+            let _ = try zarc.read_entry(paths[i], 4096u64, mut tot_read, 4096u64)
+        }
+    }
+    // Also fuzz the Zstd fallback path directly against arbitrary raw bytes.
+    let _zf = try open_zstd_zip_fallback(raw, 64u64, 4096u64, 4096u64, sip_key)
+
+    // Fuzz Parquet Thrift footer, Parquet VARIANT v1 decoder (bounded), and Arrow FlatBuffer schema parser.
+    let _p = try validate_parquet_footer_bytes(raw, true, 512u64, 4096u64)
+    let split = raw.len / 2u64
+    let _pv1 = try decode_parquet_variant_to_eval_value_bounded(raw[0..split], raw[split..raw.len], 256u64, 4096u64, sip_key)
+    let _pv2 = try decode_parquet_variant_to_eval_value_bounded([0x01u8, 0x00u8, 0x00u8], raw, 256u64, 4096u64, sip_key)
+    let _as1 = parse_arrow_schema_metadata(text)
+    let _as2 = parse_arrow_schema_metadata(std.enc.base64_str(raw, std.enc.Base64.Standard))
+
+    let _fmt = try detect_json_bytes_format(raw, ".jsonl", sip_key)
+    let _ts = parse_timestamp_nanos(.String(text.clone()))
+    let _tp = parse_w3c_traceparent(text)
+    true
+}
+
+priv fn check_tag_idempotent_and_redacted(policy: redaction.Policy, raw: str) -> bool {
+    match try seal_eval_tag(policy, UnredactedEvalTag.from_str(raw.clone())) {
+        .Err(_) => true
+        .Ok(sealed) => {
+            let s = sealed.as_str().to_owned()
+            if s.is_empty() || count_utf8_runes(s) > MAX_EVAL_TAG_RUNES { return false }
+            if s.contains("secret_tag_123") { return false }
+            match try normalize_eval_tag(s.clone()) {
+                .Err(_) => false
+                .Ok(again) => again == s
+            }
+        }
+    }
+}
+
+priv fn gen_eval_value(mut t: std.Tape, depth: u64) -> EvalValue {
+    let kind = if depth == 0u64 { t.pick(6u64) } else { t.pick(8u64) }
+    match kind {
+        0u64 => .Null
+        1u64 => .Bool(t.bool())
+        2u64 => .Int64(t.int_span(-1000i64, 1000i64))
+        3u64 => .Float64(t.int_span(-500i64, 500i64).to_f64() / 4.0)
+        4u64 => {
+            let s = if t.bool() { "prefix Bearer secret_tok_123 suffix" } else { t.ascii(24u64) }
+            .String(move s)
+        }
+        5u64 => {
+            let bs: Vec<u8> = if t.bool() {
+                let raw: [u8] = "bin Bearer secret_tok_123 tail"
+                raw.to_vec()
+            } else {
+                std.draw.bytes(mut t, 24u64)
+            }
+            .Bytes(move bs)
+        }
+        6u64 => {
+            let n = t.uint_span(0u64, 3u64)
+            let items: Vec<EvalValue> = Vec.with_capacity<EvalValue>(n)
+            for _i in 0u64..n {
+                items.push(gen_eval_value(mut t, depth - 1u64))
+            }
+            .Array(move items)
+        }
+        _ => {
+            let n = t.uint_span(0u64, 3u64)
+            let entries: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(n)
+            for i in 0u64..n {
+                let k: str = match t.pick(4u64) {
+                    0u64 => "authorization"
+                    1u64 => "api_key"
+                    2u64 => "password"
+                    _ => "k_${i}"
+                }
+                let child: EvalValue = if k != "k_${i}" && t.bool() {
+                    .String("secret_tok_123")
+                } else {
+                    gen_eval_value(mut t, depth - 1u64)
+                }
+                entries.push(EvalMapEntry { key: move k, value: move child })
+            }
+            .Map(move entries)
+        }
+    }
+}
+
+priv fn bytes_contain_ascii(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if hay.len < nb.len { return false }
+    let limit = hay.len - nb.len + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nb.len {
+            if hay[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+// --- Property tests ---
+
+test "property: archive entry path sanitizer rejects all traversal and control hazards" {
+    verify.property(.{ name: "eval_import_archive_path_sanitize", seed: 201u64, trials: 256u64 }) { mut t =>
+        let s = match t.pick(6u64) {
+            0u64 => { let p = t.ascii(16u64); "../${p}" }
+            1u64 => { let p = t.ascii(16u64); "a/../${p}" }
+            2u64 => { let p = t.ascii(16u64); "/${p}" }
+            3u64 => { let p = t.ascii(16u64); "./${p}" }
+            4u64 => t.ascii(32u64)
+            _ => t.utf8(32u64)
+        }
+        check_sanitize_archive_invariants(s)
+    }
+}
+
+test "property: JSON, ZIP, Parquet, Variant, Arrow schema, and timestamp parsers never crash on arbitrary input" {
+    verify.property(.{ name: "eval_import_parsers_crash_free", seed: 202u64, trials: 256u64 }) { mut t =>
+        let raw = std.draw.bytes(mut t, 96u64)
+        let s = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+        check_parsers_crash_free(raw.view_of(), s, verify_sip_key(202u64))
+    }
+}
+
+test "property: identity derivation is deterministic and non-zero" {
+    verify.property(.{ name: "eval_import_identity_deterministic", seed: 203u64, trials: 256u64 }) { mut t =>
+        let src = t.ascii(16u64)
+        let ev = t.ascii(24u64)
+        let sid: Option<str> = if t.bool() { .Some(t.ascii(24u64)) } else { .None }
+        let sp: Option<str> = if t.bool() { .Some(t.ascii(24u64)) } else { .None }
+        let a = experiment_id(src, sid.clone(), ev, ev, sp.clone(), .None, .None)
+        let b = experiment_id(src, sid, ev, ev, sp, .None, .None)
+        a == b && a.to_uuid().len() == 36u64
+    }
+}
+
+test "property: EvalValue redaction removes matching secret across strings, bytes, and blocked map keys" {
+    let policy = redaction.Policy.default()?
+    let k = verify_sip_key(204u64)
+    verify.property(.{ name: "eval_import_redaction_no_leak", seed: 204u64, trials: 128u64 }) { mut t =>
+        let v = gen_eval_value(mut t, 3u64)
+        let red = redact_eval_value(policy, UnredactedEvalValue.wrap(move v))
+        match try encode_eval_variant(red, k) {
+            .Err(_) => false
+            .Ok(.None) => true
+            .Ok(.Some(enc)) => !bytes_contain_ascii(enc.view_of(), "secret_tok_123")
+        }
+    }
+}
+
+test "property: eval tag sealing is idempotent, removes secrets, and respects rune bounds" {
+    let policy = redaction.Policy.default()?
+    verify.property(.{ name: "eval_import_tag_idempotent", seed: 205u64, trials: 256u64 }) { mut t =>
+        let raw = if t.bool() { let rest = t.ascii(32u64); "Bearer secret_tag_123 ${rest}" } else { t.utf8(64u64) }
+        check_tag_idempotent_and_redacted(policy, raw)
+    }
+}
+
+test "property: Parquet VARIANT v1 shared-offset DAGs always fail with BudgetExceeded" {
+    let k = verify_sip_key(206u64)
+    verify.property(.{ name: "eval_import_variant_dag_bounded", seed: 206u64, trials: 32u64 }) { mut t =>
+        let depth = t.uint_span(20u64, 34u64)
+        let (meta, val) = build_variant_dag_payload(depth)
+        let res = try decode_parquet_variant_to_eval_value_bounded(meta.view_of(), val.view_of(), 4096u64, 65_536u64, k)
+        res is .Err(ImportError.BudgetExceeded { .. })
+    }
+}
+
+// --- VM fuzz tests ---
+
+test "fuzz: eval_import archive path, JSON, ZIP, Parquet, Variant, Arrow schema, and tag parsers" (seed: u64, mut t: std.Tape) {
+    let policy = redaction.Policy.default()?
+    let raw = std.draw.bytes(mut t, 96u64)
+    let s = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+    assert check_sanitize_archive_invariants(s)
+    assert check_parsers_crash_free(raw.view_of(), s, verify_sip_key(seed))
+    assert check_tag_idempotent_and_redacted(policy, s)
+}

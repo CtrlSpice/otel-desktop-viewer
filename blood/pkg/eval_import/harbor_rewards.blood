@@ -1,0 +1,287 @@
+namespace eval_import
+
+// Harbor `verifier/reward-details.json` validator and explanation formatter.
+
+priv const MAX_HARBOR_REWARD_DETAILS_DEPTH: u64 = 32u64
+priv const MAX_HARBOR_REWARD_EXPLANATION_RUNES: u64 = 4000u64
+
+priv fn is_finite_reward_num(v: EvalValue) -> Option<f64> {
+    let .Some(f) = v.as_float64() else { return .None }
+    if !is_finite_f64(f) { return .None }
+    .Some(f)
+}
+
+pub fn is_harbor_reward_details(v: EvalValue) -> bool {
+    let .Some(m) = v.as_map() else { return false }
+    if m.is_empty() { return false }
+    for i in 0u64..m.len() {
+        let e: view EvalMapEntry = m.items.get(i)
+        if e.key.is_empty() || !is_harbor_reward_detail_node(e.value, 0u64) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_harbor_reward_detail_node(v: EvalValue, depth: u64) -> bool {
+    if depth > MAX_HARBOR_REWARD_DETAILS_DEPTH { return false }
+    if v.as_array() is .Some(arr) {
+        if arr.is_empty() { return false }
+        for i in 0u64..arr.len() {
+            if !is_harbor_reward_leaf(arr.items.get(i)) { return false }
+        }
+        return true
+    }
+    is_harbor_reward_leaf(v) || is_harbor_reward_group(v, depth)
+}
+
+priv fn is_harbor_reward_leaf(v: EvalValue) -> bool {
+    let .Some(m) = v.as_map() else { return false }
+    let kind_v = eval_map_get(m.view_of(), "kind")
+    let .Some(kind_s) = kind_v.as_str() else { return false }
+    if kind_s == "group" { return false }
+    let score_v = eval_map_get(m.view_of(), "score")
+    if is_finite_reward_num(score_v) is .None { return false }
+    let .Some(criteria) = eval_map_get(m.view_of(), "criteria").as_array() else { return false }
+    for i in 0u64..criteria.len() {
+        if !is_harbor_reward_criterion(criteria.items.get(i)) { return false }
+    }
+    let warn_v = eval_map_get(m.view_of(), "warnings")
+    if warn_v.is_recorded() && !warn_v.is_null() {
+        let .Some(warns) = warn_v.as_array() else { return false }
+        for i in 0u64..warns.len() {
+            if !(warns.items.get(i) is .String(_)) { return false }
+        }
+    }
+    let jo_v = eval_map_get(m.view_of(), "judge_output")
+    if jo_v.is_recorded() && !jo_v.is_null() && !(jo_v is .String(_)) {
+        return false
+    }
+    true
+}
+
+priv fn is_harbor_reward_criterion(v: EvalValue) -> bool {
+    let .Some(m) = v.as_map() else { return false }
+    if eval_map_get(m.view_of(), "name").as_str() is .None { return false }
+    if is_finite_reward_num(eval_map_get(m.view_of(), "value")) is .None { return false }
+    if is_finite_reward_num(eval_map_get(m.view_of(), "weight")) is .None { return false }
+    let opt_keys: [str; 3] = ["description", "error", "reasoning"]
+    for i in 0u64..3u64 {
+        let ov = eval_map_get(m.view_of(), opt_keys[i])
+        if ov.is_recorded() && !ov.is_null() && !(ov is .String(_)) { return false }
+    }
+    true
+}
+
+priv fn is_harbor_reward_group(v: EvalValue, depth: u64) -> bool {
+    let .Some(m) = v.as_map() else { return false }
+    let .Some(kind_s) = eval_map_get(m.view_of(), "kind").as_str() else { return false }
+    if kind_s != "group" { return false }
+    if is_finite_reward_num(eval_map_get(m.view_of(), "score")) is .None { return false }
+    if eval_map_get(m.view_of(), "aggregation").as_str() is .None { return false }
+    let th_v = eval_map_get(m.view_of(), "threshold")
+    if th_v.is_recorded() && !th_v.is_null() && (is_finite_reward_num(th_v) is .None) { return false }
+    let .Some(comps) = eval_map_get(m.view_of(), "components").as_array() else { return false }
+    for i in 0u64..comps.len() {
+        let .Some(cm) = comps.items.get(i).as_map() else { return false }
+        if eval_map_get(cm.view_of(), "name").as_str() is .None { return false }
+        if is_finite_reward_num(eval_map_get(cm.view_of(), "weight")) is .None { return false }
+        let det = eval_map_get(cm.view_of(), "detail")
+        if !det.is_recorded() || !is_harbor_reward_detail_node(det, depth + 1u64) { return false }
+    }
+    true
+}
+
+priv fn join_reward_prefix(prefix: str, part: str) -> str {
+    let p = prefix.trim()
+    let q = part.trim()
+    if p.is_empty() { return q }
+    if q.is_empty() { return p }
+    "${p} / ${q}"
+}
+
+priv fn prefix_label(prefix: str, text: str) -> str {
+    let p = prefix.trim()
+    if p.is_empty() { return text.clone() }
+    "${p}: ${text}"
+}
+
+// Formats finite f64 matching Go `strconv.FormatFloat(x, 'f', -1, 64)`.
+priv fn format_float_fixed_go(x: f64) -> str {
+    if !is_finite_f64(x) { return "0" }
+    if x == 0.0 {
+        return if (std.f64.to_bits(x) & NEG_ZERO_BITS) != 0u64 { "-0" } else { "0" }
+    }
+    let out: str = ""
+    let abs_x = if x < 0.0 {
+        out.push("-")
+        0.0 - x
+    } else {
+        x
+    }
+    let raw: str = ""
+    std.text.push_f64_shortest(mut raw, abs_x)
+    // Expand any scientific notation from shortest decimal into fixed decimal.
+    let b: [u8] = raw
+    let digits: str = ""
+    let dot_seen = false
+    let frac_digits: i64 = 0i64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == 'e' || c == 'E' {
+            i += 1u64
+            break
+        }
+        if c == '.' { dot_seen = true }
+        else if c >= '0' && c <= '9' {
+            digits.push_byte(c)
+            if dot_seen { frac_digits += 1i64 }
+        }
+        i += 1u64
+    }
+    let raw_exp: i64 = 0i64
+    if i < b.len {
+        let neg = false
+        if b[i] == '-' { neg = true; i += 1u64 }
+        else if b[i] == '+' { i += 1u64 }
+        while i < b.len {
+            if b[i] >= '0' && b[i] <= '9' {
+                raw_exp = raw_exp * 10i64 + (b[i] - '0').to_i64()
+            }
+            i += 1u64
+        }
+        if neg { raw_exp = 0i64 - raw_exp }
+    }
+    let db: [u8] = digits
+    let first: u64 = 0u64
+    while first < db.len && db[first] == '0' { first += 1u64 }
+    if first == db.len { return "0" }
+    let last: u64 = db.len
+    while last > first && db[last - 1u64] == '0' { last -= 1u64 }
+    let sig = digits[first..last]
+    let tz: i64 = (db.len - last).to_i64()
+    let exp10: i64 = raw_exp - frac_digits + tz + (sig.len().to_i64() - 1i64)
+    if exp10 < 0i64 {
+        out.push("0.")
+        let zeros = (0i64 - exp10 - 1i64).to_u64()
+        for _ in 0u64..zeros { out.push("0") }
+        out.push(sig)
+    } else {
+        let int_digits = (exp10 + 1i64).to_u64()
+        if int_digits >= sig.len() {
+            out.push(sig)
+            let zeros = int_digits - sig.len()
+            for _ in 0u64..zeros { out.push("0") }
+        } else {
+            out.push(sig[0..int_digits])
+            out.push(".")
+            out.push(sig[int_digits..sig.len()])
+        }
+    }
+    out
+}
+
+priv fn walk_harbor_reward_detail(node: EvalValue, prefix: str, depth: u64, mut lines: Vec<str>) {
+    if depth > MAX_HARBOR_REWARD_DETAILS_DEPTH { return }
+    if node.as_array() is .Some(arr) {
+        if arr.len() == 1u64 {
+            walk_harbor_reward_detail(arr.items.get(0u64), prefix, depth, mut lines)
+        } else {
+            for i in 0u64..arr.len() {
+                walk_harbor_reward_detail(arr.items.get(i), join_reward_prefix(prefix, "[${i}]"), depth, mut lines)
+            }
+        }
+        return
+    }
+    let .Some(m) = node.as_map() else { return }
+    let kind_s = eval_map_get(m.view_of(), "kind").as_str() ?? ""
+    if kind_s == "group" {
+        if eval_map_get(m.view_of(), "components").as_array() is .Some(comps) {
+            for i in 0u64..comps.len() {
+                let .Some(cm) = comps.items.get(i).as_map() else { continue }
+                let cname = eval_map_get(cm.view_of(), "name").as_str() ?? ""
+                walk_harbor_reward_detail(eval_map_get(cm.view_of(), "detail"), join_reward_prefix(prefix, cname), depth + 1u64, mut lines)
+            }
+        }
+        return
+    }
+    if eval_map_get(m.view_of(), "warnings").as_array() is .Some(warns) {
+        for i in 0u64..warns.len() {
+            if warns.items.get(i).as_str() is .Some(w) {
+                let wt = w.trim()
+                if !wt.is_empty() {
+                    lines.push(prefix_label(prefix, "warning: ${wt}"))
+                }
+            }
+        }
+    }
+    let wrote_crit = false
+    if eval_map_get(m.view_of(), "criteria").as_array() is .Some(criteria) {
+        for i in 0u64..criteria.len() {
+            let .Some(cm) = criteria.items.get(i).as_map() else { continue }
+            let reasoning = (eval_map_get(cm.view_of(), "reasoning").as_str() ?? "").trim()
+            let err_text = (eval_map_get(cm.view_of(), "error").as_str() ?? "").trim()
+            if reasoning.is_empty() && err_text.is_empty() { continue }
+            wrote_crit = true
+            let cname = eval_map_get(cm.view_of(), "name").as_str() ?? ""
+            let cval = eval_map_get(cm.view_of(), "value").as_float64() ?? 0.0
+            let label = "${join_reward_prefix(prefix, cname)} (${format_float_fixed_go(cval)})"
+            if !reasoning.is_empty() { lines.push("${label}: ${reasoning}") }
+            if !err_text.is_empty() { lines.push("${label} error: ${err_text}") }
+        }
+    }
+    if !wrote_crit {
+        let jo = (eval_map_get(m.view_of(), "judge_output").as_str() ?? "").trim()
+        if !jo.is_empty() {
+            lines.push(prefix_label(prefix, jo))
+        }
+    }
+}
+
+pub fn format_harbor_reward_detail_explanation(detail: EvalValue) -> Option<str> {
+    let lines: Vec<str> = []
+    walk_harbor_reward_detail(detail, "", 0u64, mut lines)
+    let joined: str = ""
+    for i in 0u64..lines.len() {
+        if i > 0u64 { joined.push("\n") }
+        joined.push(lines.items.get(i))
+    }
+    let text = joined.trim()
+    if text.is_empty() { return .None }
+    let b: [u8] = text
+    let count: u64 = 0u64
+    let off: u64 = 0u64
+    let cut_off: u64 = 0u64
+    while off < b.len {
+        if count == MAX_HARBOR_REWARD_EXPLANATION_RUNES - 1u64 {
+            cut_off = off
+        }
+        let dec = std.text.decode_char_bounded(text, off, b.len)
+        off += dec.len
+        count += 1u64
+    }
+    if count > MAX_HARBOR_REWARD_EXPLANATION_RUNES {
+        let out: str = ""
+        out.push(text[0..cut_off])
+        out.push("…")
+        return .Some(move out)
+    }
+    .Some(move text)
+}
+
+priv fn apply_harbor_reward_detail_explanations(mut grades: Vec<RawGradeInput>, details: EvalValue) {
+    let .Some(m) = details.as_map() else { return }
+    for i in 0u64..grades.len() {
+        let .Some(gname) = grades.items.get(i).name.clone() else { continue }
+        if gname.is_empty() { continue }
+        if grades.items.get(i).explanation is .Some(ex) {
+            if !ex.trim().is_empty() { continue }
+        }
+        let entry = eval_map_get(m.view_of(), gname)
+        if !entry.is_recorded() { continue }
+        if format_harbor_reward_detail_explanation(entry) is .Some(exp) {
+            grades[i].explanation = .Some(move exp)
+        }
+    }
+}

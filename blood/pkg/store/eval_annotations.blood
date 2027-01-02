@@ -1,0 +1,386 @@
+namespace store
+
+/// Normalized tag list returned after adding or removing a local tag.
+@derive(Eq, Show)
+pub struct EvalTagMutationResult {
+    pub scope_kind: str
+    pub evaluation: str
+    pub scope_key: str
+    pub tags: Vec<str>
+    pub tag: Option<str>
+    pub updated_at: i64
+}
+
+/// Trimmed note returned after saving or clearing a local note.
+@derive(Eq, Show)
+pub struct EvalNoteMutationResult {
+    pub scope_kind: str
+    pub evaluation: str
+    pub scope_key: str
+    pub note: str
+    pub updated_at: i64
+}
+
+/// Usage summary for one local tag and scope kind.
+@derive(Eq, Show)
+pub struct EvalTagSummary {
+    pub tag: str
+    pub scope_kind: str
+    pub count: i64
+    pub last_used_at: i64
+}
+
+priv fn query_bool_bound1(
+    conn: duckdb_sys.Connection
+    sql: str
+    a1: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, a1) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let out = rs.row_count() > 0u64 && !rs.is_null(0u64, 0u64) && rs.get_bool(0u64, 0u64)
+        duckdb_sys.ResultSet.destroy(move rs)
+        out
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv fn query_bool_bound2(
+    conn: duckdb_sys.Connection
+    sql: str
+    a1: str
+    a2: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, a1) catch { e => fail map_db_err(e) }
+        stmt.bind_str(2u64, a2) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let out = rs.row_count() > 0u64 && !rs.is_null(0u64, 0u64) && rs.get_bool(0u64, 0u64)
+        duckdb_sys.ResultSet.destroy(move rs)
+        out
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+}
+
+priv fn resolve_annotation_target_conn(
+    conn: duckdb_sys.Connection
+    target: eval_import.AnnotationTarget
+    allow_existing_annotation: bool
+) -> (str, str, str) needs { duckdb_sys.DuckDb } fails { Error } {
+    let key = target.scope_key.trim().clone()
+    let eval_name = target.evaluation.trim().clone()
+    if key.is_empty() {
+        fail Error { message: "invalid evaluation annotation scope" }
+    }
+    match target.scope {
+        .Experiment => {
+            let canon_key = match eval_import.parse_flexible_uuid(key) {
+                .Some(u) => u.to_uuid()
+                .None => key
+            }
+            let exists = query_bool_bound1(
+                conn
+                "select exists(select 1 from eval_experiments where id::varchar = ?)"
+                canon_key
+            )?
+            if !exists {
+                fail Error { message: "evaluation annotation target not found" }
+            }
+            ("experiment", "", move canon_key)
+        }
+        .Case => {
+            let exists = query_bool_bound2(
+                conn
+                "select exists(select 1 from eval_experiments e join eval_cases c on c.experiment_id = e.id where trim(e.evaluation) = ? and coalesce(nullif(trim(c.source_case_id), ''), c.id::varchar) = ?)"
+                eval_name
+                key
+            )?
+            let resolved_key = key
+            if !exists {
+                if eval_import.parse_flexible_uuid(resolved_key) is .Some(u) {
+                    let canon = u.to_uuid()
+                    let by_uuid = query_bool_bound2(
+                        conn
+                        "select exists(select 1 from eval_experiments e join eval_cases c on c.experiment_id = e.id where trim(e.evaluation) = ? and nullif(trim(c.source_case_id), '') is null and c.id = ?::uuid)"
+                        eval_name
+                        canon
+                    )?
+                    if by_uuid {
+                        exists = true
+                        resolved_key = move canon
+                    }
+                }
+            }
+            if !exists && allow_existing_annotation {
+                let stmt = conn.prepare("select exists(select 1 from eval_tags where scope_kind = 'case' and evaluation = ? and scope_key = ?) or exists(select 1 from eval_notes where scope_kind = 'case' and evaluation = ? and scope_key = ?)") catch { e => fail map_db_err(e) }
+                let ex_res = try {
+                    stmt.bind_str(1u64, eval_name) catch { e => fail map_db_err(e) }
+                    stmt.bind_str(2u64, resolved_key) catch { e => fail map_db_err(e) }
+                    stmt.bind_str(3u64, eval_name) catch { e => fail map_db_err(e) }
+                    stmt.bind_str(4u64, resolved_key) catch { e => fail map_db_err(e) }
+                    let rs = stmt.query() catch { e => fail map_db_err(e) }
+                    let out = rs.row_count() > 0u64 && !rs.is_null(0u64, 0u64) && rs.get_bool(0u64, 0u64)
+                    duckdb_sys.ResultSet.destroy(move rs)
+                    out
+                }
+                duckdb_sys.Statement.destroy(move stmt)
+                exists = match ex_res {
+                    .Err(e) => fail e
+                    .Ok(v) => v
+                }
+            }
+            if !exists {
+                fail Error { message: "evaluation annotation target not found" }
+            }
+            ("case", move eval_name, move resolved_key)
+        }
+    }
+}
+
+priv fn read_target_tags_conn(
+    conn: duckdb_sys.Connection
+    scope_kind: str
+    evaluation: str
+    scope_key: str
+) -> Vec<str> needs { duckdb_sys.DuckDb } fails { Error } {
+    let stmt = conn.prepare("select tag from eval_tags where scope_kind = ? and evaluation = ? and scope_key = ? order by tag asc") catch { e => fail map_db_err(e) }
+    let res = try {
+        stmt.bind_str(1u64, scope_kind) catch { e => fail map_db_err(e) }
+        stmt.bind_str(2u64, evaluation) catch { e => fail map_db_err(e) }
+        stmt.bind_str(3u64, scope_key) catch { e => fail map_db_err(e) }
+        let rs = stmt.query() catch { e => fail map_db_err(e) }
+        let inner = try {
+            let out: Vec<str> = []
+            for r in 0u64..rs.row_count() {
+                if !rs.is_null(0u64, r) {
+                    let t = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+                    out.push(move t)
+                }
+            }
+            out
+        }
+        duckdb_sys.ResultSet.destroy(move rs)
+        match inner { .Err(e) => fail e, .Ok(v) => v }
+    }
+    duckdb_sys.Statement.destroy(move stmt)
+    match res { .Err(e) => fail e, .Ok(v) => v }
+}
+
+/// Attaches a sealed, redacted, normalized local tag to an existing experiment or case target.
+pub fn Store.add_eval_tag(
+    s: Store
+    target: eval_import.AnnotationTarget
+    tag: eval_import.SealedEvalTag
+) -> EvalTagMutationResult needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    let norm_tag = tag.as_str().to_owned()
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let (kind, eval_name, key) = resolve_annotation_target_conn(conn, target, false)?
+            let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+            let stmt = conn.prepare("insert into eval_tags (scope_kind, evaluation, scope_key, tag, created_at) values (?, ?, ?, ?, ?) on conflict (scope_kind, evaluation, scope_key, tag) do nothing") catch { e => fail map_db_err(e) }
+            let ins = try {
+                stmt.bind_str(1u64, kind) catch { e => fail map_db_err(e) }
+                stmt.bind_str(2u64, eval_name) catch { e => fail map_db_err(e) }
+                stmt.bind_str(3u64, key) catch { e => fail map_db_err(e) }
+                stmt.bind_str(4u64, norm_tag) catch { e => fail map_db_err(e) }
+                stmt.bind_i64(5u64, now_ms) catch { e => fail map_db_err(e) }
+                stmt.exec() catch { e => fail map_db_err(e) }
+            }
+            duckdb_sys.Statement.destroy(move stmt)
+            match ins { .Err(e) => fail e, .Ok(_) => {} }
+
+            let tags = read_target_tags_conn(conn, kind, eval_name, key)?
+            conn_exec(conn, "commit")?
+            EvalTagMutationResult {
+                scope_kind: move kind
+                evaluation: move eval_name
+                scope_key: move key
+                tags: move tags
+                tag: .Some(move norm_tag)
+                updated_at: now_ms
+            }
+        }
+        match inner {
+            .Err(e) => { let _ = cleanup_exec(conn, "rollback"); fail e }
+            .Ok(v) => v
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res { .Err(e) => fail e, .Ok(v) => v }
+}
+
+/// Removes one local tag from an experiment or case target, checking the legacy raw form before the redacted form.
+pub fn Store.remove_eval_tag(
+    s: Store
+    target: eval_import.AnnotationTarget
+    removal: eval_import.SealedEvalTagRemoval
+) -> EvalTagMutationResult needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let (kind, eval_name, key) = resolve_annotation_target_conn(conn, target, true)?
+            let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+            let delete_tag: str = ""
+            if removal.legacy_raw() is .Some(raw_norm) {
+                let q = conn.prepare("select exists(select 1 from eval_tags where scope_kind = ? and evaluation = ? and scope_key = ? and tag = ?)") catch { e => fail map_db_err(e) }
+                let ex = try {
+                    q.bind_str(1u64, kind) catch { e => fail map_db_err(e) }
+                    q.bind_str(2u64, eval_name) catch { e => fail map_db_err(e) }
+                    q.bind_str(3u64, key) catch { e => fail map_db_err(e) }
+                    q.bind_str(4u64, raw_norm) catch { e => fail map_db_err(e) }
+                    let rs = q.query() catch { e => fail map_db_err(e) }
+                    let found = rs.row_count() > 0u64 && !rs.is_null(0u64, 0u64) && rs.get_bool(0u64, 0u64)
+                    duckdb_sys.ResultSet.destroy(move rs)
+                    found
+                }
+                duckdb_sys.Statement.destroy(move q)
+                if (match ex { .Err(e) => fail e, .Ok(v) => v }) {
+                    delete_tag = move raw_norm
+                }
+            }
+            if delete_tag.is_empty() {
+                if removal.redacted() is .Some(red_norm) {
+                    delete_tag = move red_norm
+                }
+            }
+            if !delete_tag.is_empty() {
+                let dstmt = conn.prepare("delete from eval_tags where scope_kind = ? and evaluation = ? and scope_key = ? and tag = ?") catch { e => fail map_db_err(e) }
+                let dres = try {
+                    dstmt.bind_str(1u64, kind) catch { e => fail map_db_err(e) }
+                    dstmt.bind_str(2u64, eval_name) catch { e => fail map_db_err(e) }
+                    dstmt.bind_str(3u64, key) catch { e => fail map_db_err(e) }
+                    dstmt.bind_str(4u64, delete_tag) catch { e => fail map_db_err(e) }
+                    dstmt.exec() catch { e => fail map_db_err(e) }
+                }
+                duckdb_sys.Statement.destroy(move dstmt)
+                match dres { .Err(e) => fail e, .Ok(_) => {} }
+            }
+
+            let tags = read_target_tags_conn(conn, kind, eval_name, key)?
+            conn_exec(conn, "commit")?
+            EvalTagMutationResult {
+                scope_kind: move kind
+                evaluation: move eval_name
+                scope_key: move key
+                tags: move tags
+                tag: .None
+                updated_at: now_ms
+            }
+        }
+        match inner {
+            .Err(e) => { let _ = cleanup_exec(conn, "rollback"); fail e }
+            .Ok(v) => v
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res { .Err(e) => fail e, .Ok(v) => v }
+}
+
+/// Saves a sealed, redacted, trimmed local note or deletes the note row when empty.
+pub fn Store.set_eval_note(
+    s: Store
+    target: eval_import.AnnotationTarget
+    note: eval_import.SealedEvalNote
+) -> EvalNoteMutationResult needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    let norm_note = note.as_str().to_owned()
+    let is_clear = note.is_empty()
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let (kind, eval_name, key) = resolve_annotation_target_conn(conn, target, is_clear)?
+            let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+            if is_clear {
+                let dstmt = conn.prepare("delete from eval_notes where scope_kind = ? and evaluation = ? and scope_key = ?") catch { e => fail map_db_err(e) }
+                let dres = try {
+                    dstmt.bind_str(1u64, kind) catch { e => fail map_db_err(e) }
+                    dstmt.bind_str(2u64, eval_name) catch { e => fail map_db_err(e) }
+                    dstmt.bind_str(3u64, key) catch { e => fail map_db_err(e) }
+                    dstmt.exec() catch { e => fail map_db_err(e) }
+                }
+                duckdb_sys.Statement.destroy(move dstmt)
+                match dres { .Err(e) => fail e, .Ok(_) => {} }
+            } else {
+                let ustmt = conn.prepare("insert into eval_notes (scope_kind, evaluation, scope_key, note, updated_at) values (?, ?, ?, ?, ?) on conflict (scope_kind, evaluation, scope_key) do update set note = excluded.note, updated_at = excluded.updated_at") catch { e => fail map_db_err(e) }
+                let ures = try {
+                    ustmt.bind_str(1u64, kind) catch { e => fail map_db_err(e) }
+                    ustmt.bind_str(2u64, eval_name) catch { e => fail map_db_err(e) }
+                    ustmt.bind_str(3u64, key) catch { e => fail map_db_err(e) }
+                    ustmt.bind_str(4u64, norm_note) catch { e => fail map_db_err(e) }
+                    ustmt.bind_i64(5u64, now_ms) catch { e => fail map_db_err(e) }
+                    ustmt.exec() catch { e => fail map_db_err(e) }
+                }
+                duckdb_sys.Statement.destroy(move ustmt)
+                match ures { .Err(e) => fail e, .Ok(_) => {} }
+            }
+            conn_exec(conn, "commit")?
+            EvalNoteMutationResult {
+                scope_kind: move kind
+                evaluation: move eval_name
+                scope_key: move key
+                note: move norm_note
+                updated_at: now_ms
+            }
+        }
+        match inner {
+            .Err(e) => { let _ = cleanup_exec(conn, "rollback"); fail e }
+            .Ok(v) => v
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res { .Err(e) => fail e, .Ok(v) => v }
+}
+
+/// Lists distinct local tags and usage counts, optionally filtered to one evaluation.
+pub fn Store.list_eval_tags(
+    s: Store
+    evaluation: str
+) -> Vec<EvalTagSummary> needs { duckdb_sys.DuckDb } fails { Error } {
+    let eval_name = evaluation.trim().clone()
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        let q = "select t.tag, t.scope_kind, count(*)::bigint as count, max(t.created_at)::bigint as last_used_at from eval_tags t left join eval_experiments e on t.scope_kind = 'experiment' and t.scope_key = e.id::varchar where (? = '' or (t.scope_kind = 'case' and t.evaluation = ?) or (t.scope_kind = 'experiment' and trim(coalesce(e.evaluation, '')) = ?)) group by t.tag, t.scope_kind order by count desc, last_used_at desc, t.tag asc, t.scope_kind asc"
+        let stmt = conn.prepare(q) catch { e => fail map_db_err(e) }
+        let inner = try {
+            stmt.bind_str(1u64, eval_name) catch { e => fail map_db_err(e) }
+            stmt.bind_str(2u64, eval_name) catch { e => fail map_db_err(e) }
+            stmt.bind_str(3u64, eval_name) catch { e => fail map_db_err(e) }
+            let rs = stmt.query() catch { e => fail map_db_err(e) }
+            let scan = try {
+                let out: Vec<EvalTagSummary> = []
+                for r in 0u64..rs.row_count() {
+                    let tag_s = rs.get_str(0u64, r) catch { e => fail map_db_err(e) }
+                    let kind_s = rs.get_str(1u64, r) catch { e => fail map_db_err(e) }
+                    let cnt = rs.get_i64(2u64, r)
+                    let last = rs.get_i64(3u64, r)
+                    out.push(EvalTagSummary {
+                        tag: move tag_s
+                        scope_kind: move kind_s
+                        count: cnt
+                        last_used_at: last
+                    })
+                }
+                out
+            }
+            duckdb_sys.ResultSet.destroy(move rs)
+            match scan { .Err(e) => fail e, .Ok(v) => v }
+        }
+        duckdb_sys.Statement.destroy(move stmt)
+        match inner { .Err(e) => fail e, .Ok(v) => v }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res { .Err(e) => fail e, .Ok(v) => v }
+}

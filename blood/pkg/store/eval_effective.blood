@@ -1,0 +1,461 @@
+namespace store
+
+// Store-private effective eval records hydrated from sealed `eval_import.PreparedEvalBatch`
+// and inherited stored DuckDB rows, plus rejection tallying.
+
+priv fn opt_slice_to_vec(v: Option<[u8]>) -> Option<Vec<u8>> {
+    match v {
+        .None => .None
+        .Some(bs) => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(bs.len)
+            out.push_bytes(bs)
+            .Some(move out)
+        }
+    }
+}
+
+priv struct StoredCaseRow {
+    source_case_id: Option<str>
+    ordinal: Option<u64>
+    name: Option<str>
+    metadata_bytes: Option<Vec<u8>>
+}
+
+priv struct EffectiveGrade {
+    id: ids.EntityUuid
+    source_grade_id: Option<str>
+    name: Option<str>
+    grader: Option<str>
+    passed: Option<bool>
+    score: Option<f64>
+    explanation: Option<str>
+    trace_id: Option<ids.EntityUuid>
+    span_id: Option<u64>
+    observed_timestamp: Option<u64>
+    extras_bytes: Option<Vec<u8>>
+    search_obj: searchindex.EvalSearchObject
+}
+
+priv struct StoredExperimentRow {
+    source_path: Option<str>
+    config_bytes: Option<Vec<u8>>
+    metadata_bytes: Option<Vec<u8>>
+    observed_timestamp: u64
+    start_time: Option<u64>
+    end_time: Option<u64>
+    duration: Option<u64>
+    input_tokens: Option<u64>
+    output_tokens: Option<u64>
+    total_tokens: Option<u64>
+    cost: Option<f64>
+    cost_currency: Option<str>
+    trace_id: Option<ids.EntityUuid>
+    span_id: Option<u64>
+    summary_grades: Vec<EffectiveGrade>
+}
+
+priv struct EffectiveCase {
+    id: ids.EntityUuid
+    source_case_id: Option<str>
+    ordinal: Option<u64>
+    name: Option<str>
+    input_bytes: Option<Vec<u8>>
+    target_bytes: Option<Vec<u8>>
+    metadata_bytes: Option<Vec<u8>>
+    search_obj: searchindex.EvalSearchObject
+}
+
+priv struct EffectiveResult {
+    id: ids.EntityUuid
+    case_id: ids.EntityUuid
+    case_item: EffectiveCase
+    source_result_id: Option<str>
+    repeat_index: Option<u64>
+    ordinal: Option<u64>
+    status: Option<str>
+    error_message: Option<str>
+    output_bytes: Option<Vec<u8>>
+    observed_timestamp: u64
+    explicit_observed: bool
+    start_time: Option<u64>
+    end_time: Option<u64>
+    duration: Option<u64>
+    input_tokens: Option<u64>
+    output_tokens: Option<u64>
+    total_tokens: Option<u64>
+    cost: Option<f64>
+    cost_currency: Option<str>
+    trace_id: Option<ids.EntityUuid>
+    span_id: Option<u64>
+    extras_bytes: Option<Vec<u8>>
+    grades: Vec<eval_import.PreparedGrade>
+    steps: Vec<eval_import.PreparedStep>
+    search_obj: searchindex.EvalSearchObject
+}
+
+priv struct EffectiveExperiment {
+    id: ids.EntityUuid
+    evaluation: str
+    name: str
+    source: str
+    source_eval_id: Option<str>
+    source_path: Option<str>
+    model: Option<str>
+    agent: Option<str>
+    prompt_variant: Option<str>
+    config_bytes: Option<Vec<u8>>
+    metadata_bytes: Option<Vec<u8>>
+    observed_timestamp: u64
+    explicit_observed: bool
+    start_time: Option<u64>
+    end_time: Option<u64>
+    duration: Option<u64>
+    input_tokens: Option<u64>
+    output_tokens: Option<u64>
+    total_tokens: Option<u64>
+    cost: Option<f64>
+    cost_currency: Option<str>
+    trace_id: Option<ids.EntityUuid>
+    span_id: Option<u64>
+    summary_grades: Vec<EffectiveGrade>
+    planned_cases: Vec<EffectiveCase>
+    search_obj: searchindex.EvalSearchObject
+}
+
+priv fn effective_grade_from_prepared(g: eval_import.PreparedGrade) -> EffectiveGrade {
+    EffectiveGrade {
+        id: g.id()
+        source_grade_id: g.source_grade_id()
+        name: g.name()
+        grader: g.grader()
+        passed: g.passed()
+        score: g.score()
+        explanation: g.explanation()
+        trace_id: g.trace_id()
+        span_id: g.span_id()
+        observed_timestamp: g.observed_timestamp()
+        extras_bytes: opt_slice_to_vec(g.extras_bytes())
+        search_obj: g.search_obj().to_owned()
+    }
+}
+
+priv fn effective_case_from_prepared(c: eval_import.PreparedCase) -> EffectiveCase {
+    EffectiveCase {
+        id: c.id()
+        source_case_id: c.source_case_id()
+        ordinal: c.ordinal()
+        name: c.name()
+        input_bytes: opt_slice_to_vec(c.input_bytes())
+        target_bytes: opt_slice_to_vec(c.target_bytes())
+        metadata_bytes: opt_slice_to_vec(c.metadata_bytes())
+        search_obj: c.search_obj().to_owned()
+    }
+}
+
+priv fn effective_result_from_prepared(r: eval_import.PreparedResult) -> EffectiveResult {
+    let gs = r.grades()
+    let grades_out: Vec<eval_import.PreparedGrade> = Vec.with_capacity<eval_import.PreparedGrade>(gs.len)
+    for i in 0u64..gs.len {
+        grades_out.push(gs[i].clone())
+    }
+    let ss = r.steps()
+    let steps_out: Vec<eval_import.PreparedStep> = Vec.with_capacity<eval_import.PreparedStep>(ss.len)
+    for i in 0u64..ss.len {
+        steps_out.push(ss[i].clone())
+    }
+    EffectiveResult {
+        id: r.id()
+        case_id: r.case_id()
+        case_item: effective_case_from_prepared(r.case_item())
+        source_result_id: r.source_result_id()
+        repeat_index: r.repeat_index()
+        ordinal: r.ordinal()
+        status: r.status()
+        error_message: r.error_message()
+        output_bytes: opt_slice_to_vec(r.output_bytes())
+        observed_timestamp: r.observed_timestamp()
+        explicit_observed: r.explicit_observed()
+        start_time: r.start_time()
+        end_time: r.end_time()
+        duration: r.duration()
+        input_tokens: r.input_tokens()
+        output_tokens: r.output_tokens()
+        total_tokens: r.total_tokens()
+        cost: r.cost()
+        cost_currency: r.cost_currency()
+        trace_id: r.trace_id()
+        span_id: r.span_id()
+        extras_bytes: opt_slice_to_vec(r.extras_bytes())
+        grades: move grades_out
+        steps: move steps_out
+        search_obj: r.search_obj().to_owned()
+    }
+}
+
+priv fn effective_experiment_from_prepared(e: eval_import.PreparedExperiment) -> EffectiveExperiment {
+    let sgs = e.summary_grades()
+    let sg_out: Vec<EffectiveGrade> = Vec.with_capacity<EffectiveGrade>(sgs.len)
+    for i in 0u64..sgs.len {
+        sg_out.push(effective_grade_from_prepared(sgs[i]))
+    }
+    let pcs = e.planned_cases()
+    let pc_out: Vec<EffectiveCase> = Vec.with_capacity<EffectiveCase>(pcs.len)
+    for i in 0u64..pcs.len {
+        pc_out.push(effective_case_from_prepared(pcs[i]))
+    }
+    EffectiveExperiment {
+        id: e.id()
+        evaluation: e.evaluation().to_owned()
+        name: e.name().to_owned()
+        source: e.source().to_owned()
+        source_eval_id: e.source_eval_id()
+        source_path: e.source_path()
+        model: e.model()
+        agent: e.agent()
+        prompt_variant: e.prompt_variant()
+        config_bytes: opt_slice_to_vec(e.config_bytes())
+        metadata_bytes: opt_slice_to_vec(e.metadata_bytes())
+        observed_timestamp: e.observed_timestamp()
+        explicit_observed: e.explicit_observed()
+        start_time: e.start_time()
+        end_time: e.end_time()
+        duration: e.duration()
+        input_tokens: e.input_tokens()
+        output_tokens: e.output_tokens()
+        total_tokens: e.total_tokens()
+        cost: e.cost()
+        cost_currency: e.cost_currency()
+        trace_id: e.trace_id()
+        span_id: e.span_id()
+        summary_grades: move sg_out
+        planned_cases: move pc_out
+        search_obj: e.search_obj().to_owned()
+    }
+}
+
+priv fn build_effective_experiment_search_obj(exp: EffectiveExperiment) -> searchindex.EvalSearchObject fails { Error } {
+    let root_key = exp.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new("experiment:experiment:${root_key}", "experiment", exp.id, root_key, "")
+    obj.add_str("evaluation", exp.evaluation)
+    obj.add_str("name", exp.name)
+    obj.add_str("source", exp.source)
+    if exp.source_eval_id is .Some(s) { obj.add_str("source_eval_id", s) }
+    if exp.source_path is .Some(s) { obj.add_str("source_path", s) }
+    if exp.model is .Some(s) { obj.add_str("model", s) }
+    if exp.agent is .Some(s) { obj.add_str("agent", s) }
+    if exp.prompt_variant is .Some(s) { obj.add_str("prompt_variant", s) }
+    obj.add_u64("observed_timestamp", exp.observed_timestamp)
+    if exp.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if exp.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if exp.duration is .Some(v) { obj.add_u64("duration", v) }
+    if exp.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if exp.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if exp.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if exp.cost is .Some(v) { obj.add_f64("cost", v) }
+    if exp.cost_currency is .Some(s) { obj.add_str("cost_currency", s) }
+    if exp.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if exp.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if exp.config_bytes is .Some(bs) {
+        if obj.add_native_document("config", bs.view_of()) is .Err(e) {
+            fail Error { message: "index config: ${e}" }
+        }
+    }
+    if exp.metadata_bytes is .Some(bs) {
+        if obj.add_native_document("metadata", bs.view_of()) is .Err(e) {
+            fail Error { message: "index metadata: ${e}" }
+        }
+    }
+    obj
+}
+
+priv fn build_effective_case_search_obj(exp_id: ids.EntityUuid, exp_ref: str, c: EffectiveCase) -> searchindex.EvalSearchObject fails { Error } {
+    let rec_key = "${exp_id.to_uuid()}:${c.id.to_uuid()}"
+    let obj = searchindex.EvalSearchObject.new("experiment:case:${rec_key}", "case", exp_id, rec_key, exp_ref)
+    if c.source_case_id is .Some(s) { obj.add_str("source_case_id", s) }
+    if c.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if c.name is .Some(s) { obj.add_str("name", s) }
+    if c.input_bytes is .Some(bs) {
+        if obj.add_native_document("input", bs.view_of()) is .Err(e) {
+            fail Error { message: "index case input: ${e}" }
+        }
+    }
+    if c.target_bytes is .Some(bs) {
+        if obj.add_native_document("target", bs.view_of()) is .Err(e) {
+            fail Error { message: "index case target: ${e}" }
+        }
+    }
+    if c.metadata_bytes is .Some(bs) {
+        if obj.add_native_document("metadata", bs.view_of()) is .Err(e) {
+            fail Error { message: "index case metadata: ${e}" }
+        }
+    }
+    obj
+}
+
+priv fn build_effective_grade_search_obj(exp_id: ids.EntityUuid, parent_ref: str, g: EffectiveGrade) -> searchindex.EvalSearchObject fails { Error } {
+    let rec_key = g.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new("experiment:grade:${rec_key}", "grade", exp_id, rec_key, parent_ref)
+    if g.source_grade_id is .Some(s) { obj.add_str("source_grade_id", s) }
+    if g.name is .Some(s) { obj.add_str("name", s) }
+    if g.grader is .Some(s) { obj.add_str("grader", s) }
+    if g.passed is .Some(b) { obj.add_bool("passed", b) }
+    if g.score is .Some(v) { obj.add_f64("score", v) }
+    if g.explanation is .Some(s) { obj.add_str("explanation", s) }
+    if g.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if g.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if g.observed_timestamp is .Some(v) { obj.add_u64("observed_timestamp", v) }
+    if g.extras_bytes is .Some(bs) {
+        if obj.add_native_document("extras", bs.view_of()) is .Err(e) {
+            fail Error { message: "index grade extras: ${e}" }
+        }
+    }
+    obj
+}
+
+priv fn build_effective_result_search_obj(exp_id: ids.EntityUuid, case_ref: str, r: EffectiveResult) -> searchindex.EvalSearchObject fails { Error } {
+    let res_key = r.id.to_uuid()
+    let obj = searchindex.EvalSearchObject.new("experiment:result:${res_key}", "result", exp_id, res_key, case_ref)
+    obj.add_str("case_id", r.case_id.to_uuid())
+    if r.source_result_id is .Some(s) { obj.add_str("source_result_id", s) }
+    if r.repeat_index is .Some(v) { obj.add_u64("repeat_index", v) }
+    if r.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if r.status is .Some(s) { obj.add_str("status", s) }
+    if r.error_message is .Some(s) { obj.add_str("error_message", s) }
+    obj.add_u64("observed_timestamp", r.observed_timestamp)
+    if r.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if r.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if r.duration is .Some(v) { obj.add_u64("duration", v) }
+    if r.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if r.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if r.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if r.cost is .Some(v) { obj.add_f64("cost", v) }
+    if r.cost_currency is .Some(s) { obj.add_str("cost_currency", s) }
+    if r.trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if r.span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if r.output_bytes is .Some(bs) {
+        if obj.add_native_document("output", bs.view_of()) is .Err(e) {
+            fail Error { message: "index result output: ${e}" }
+        }
+    }
+    if r.extras_bytes is .Some(bs) {
+        if obj.add_native_document("extras", bs.view_of()) is .Err(e) {
+            fail Error { message: "index result extras: ${e}" }
+        }
+    }
+    obj
+}
+
+priv fn inherit_stored_case_row(
+    exp_id: ids.EntityUuid
+    exp_ref: str
+    mut ec: EffectiveCase
+    sc: StoredCaseRow
+) fails { Error } {
+    let changed = false
+    if (ec.source_case_id is .None) && (sc.source_case_id is .Some(_)) {
+        ec.source_case_id = sc.source_case_id.clone()
+        changed = true
+    }
+    if (ec.ordinal is .None) && (sc.ordinal is .Some(_)) {
+        ec.ordinal = sc.ordinal
+        changed = true
+    }
+    if (ec.name is .None) && (sc.name is .Some(_)) {
+        ec.name = sc.name.clone()
+        changed = true
+    }
+    if (ec.metadata_bytes is .None) && (sc.metadata_bytes is .Some(_)) {
+        ec.metadata_bytes = sc.metadata_bytes.clone()
+        changed = true
+    }
+    if changed {
+        ec.search_obj = build_effective_case_search_obj(exp_id, exp_ref, ec)?
+    }
+}
+
+priv fn apply_stored_state_effective(
+    mut exp: EffectiveExperiment
+    mut results: Vec<EffectiveResult>
+    stored: StoredExperimentRow
+    stored_cases: std.SecureMap<ids.EntityUuid, StoredCaseRow>
+) fails { Error } {
+    let exp_id = exp.id
+    let exp_ref = "experiment:experiment:${exp_id.to_uuid()}"
+    let exp_changed = false
+
+    if !exp.explicit_observed && stored.observed_timestamp > 0u64 {
+        exp.observed_timestamp = stored.observed_timestamp
+        exp_changed = true
+    }
+    if (exp.source_path is .None) && (stored.source_path is .Some(_)) { exp.source_path = stored.source_path.clone(); exp_changed = true }
+    if (exp.config_bytes is .None) && (stored.config_bytes is .Some(_)) { exp.config_bytes = stored.config_bytes.clone(); exp_changed = true }
+    if (exp.metadata_bytes is .None) && (stored.metadata_bytes is .Some(_)) { exp.metadata_bytes = stored.metadata_bytes.clone(); exp_changed = true }
+    if (exp.start_time is .None) && (stored.start_time is .Some(_)) { exp.start_time = stored.start_time; exp_changed = true }
+    if (exp.end_time is .None) && (stored.end_time is .Some(_)) { exp.end_time = stored.end_time; exp_changed = true }
+    if (exp.duration is .None) && (stored.duration is .Some(_)) { exp.duration = stored.duration; exp_changed = true }
+    if (exp.input_tokens is .None) && (stored.input_tokens is .Some(_)) { exp.input_tokens = stored.input_tokens; exp_changed = true }
+    if (exp.output_tokens is .None) && (stored.output_tokens is .Some(_)) { exp.output_tokens = stored.output_tokens; exp_changed = true }
+    if (exp.total_tokens is .None) && (stored.total_tokens is .Some(_)) { exp.total_tokens = stored.total_tokens; exp_changed = true }
+    if (exp.cost is .None) && (stored.cost is .Some(_)) { exp.cost = stored.cost; exp_changed = true }
+    if (exp.cost_currency is .None) && (stored.cost_currency is .Some(_)) { exp.cost_currency = stored.cost_currency.clone(); exp_changed = true }
+    if (exp.trace_id is .None) && (stored.trace_id is .Some(_)) { exp.trace_id = stored.trace_id; exp_changed = true }
+    if (exp.span_id is .None) && (stored.span_id is .Some(_)) { exp.span_id = stored.span_id; exp_changed = true }
+    if exp.summary_grades.is_empty() && !stored.summary_grades.is_empty() {
+        exp.summary_grades = stored.summary_grades.clone()
+    }
+    if exp_changed {
+        exp.search_obj = build_effective_experiment_search_obj(exp)?
+    }
+
+    for i in 0u64..exp.planned_cases.len() {
+        let cid = exp.planned_cases.items.get(i).id
+        if stored_cases.get_view(cid) is .Some(sc) {
+            inherit_stored_case_row(exp_id, exp_ref, mut exp.planned_cases[i], sc)?
+        }
+    }
+    for i in 0u64..results.len() {
+        if !results.items.get(i).explicit_observed && stored.observed_timestamp > 0u64 {
+            results[i].observed_timestamp = exp.observed_timestamp
+            let case_ref = "experiment:case:${exp_id.to_uuid()}:${results.items.get(i).case_id.to_uuid()}"
+            results[i].search_obj = build_effective_result_search_obj(exp_id, case_ref, results.items.get(i))?
+        }
+        let cid = results.items.get(i).case_id
+        if stored_cases.get_view(cid) is .Some(sc) {
+            inherit_stored_case_row(exp_id, exp_ref, mut results[i].case_item, sc)?
+        }
+    }
+}
+
+priv fn record_eval_rejection_conn(
+    conn: duckdb_sys.Connection
+    kind: str
+    count: u64
+) needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    if count == 0u64 {
+        return
+    }
+    let row_id = eval_import.rejection_row_id("evals", kind).to_uuid()
+    let now_ns: i64 = std.time.wall_ns()
+    let sql = "insert into ingest_rejections (id, signal, kind, samples, first_seen, last_seen, occurrences) values (?::uuid, 'evals', ?, []::struct(\"traceID\" varchar, \"spanID\" varchar)[], ?, ?, ?) on conflict (id) do update set last_seen = excluded.last_seen, occurrences = ingest_rejections.occurrences + excluded.occurrences"
+    let stmt = conn.prepare(sql) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Statement.destroy(move stmt)
+    stmt.bind_str(1u64, row_id) catch { e => fail map_db_err(e) }
+    stmt.bind_str(2u64, kind) catch { e => fail map_db_err(e) }
+    stmt.bind_i64(3u64, now_ns) catch { e => fail map_db_err(e) }
+    stmt.bind_i64(4u64, now_ns) catch { e => fail map_db_err(e) }
+    stmt.bind_u64(5u64, count) catch { e => fail map_db_err(e) }
+    stmt.exec() catch { e => fail map_db_err(e) }
+}
+
+/// Tallies an upfront container or header failure into `ingest_rejections` under signal `"evals"`.
+pub fn Store.record_eval_container_failure(
+    s: Store
+    count: u64
+) needs { duckdb_sys.DuckDb, std.sys.Clock } fails { Error } {
+    if count == 0u64 {
+        return
+    }
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    defer duckdb_sys.Connection.disconnect(move conn)
+    record_eval_rejection_conn(conn, "eval_container_invalid", count)?
+}

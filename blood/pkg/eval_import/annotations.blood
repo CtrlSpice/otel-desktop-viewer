@@ -1,0 +1,293 @@
+namespace eval_import
+
+// Pure, capability-free (`caps: []`) evaluation annotation validation, normalization,
+// and linear redaction sealing matching Go `desktopexporter/internal/store/evals/annotations.go`.
+
+pub const MAX_EVAL_TAG_RUNES: u64 = 48u64
+pub const MAX_EVAL_NOTE_RUNES: u64 = 2000u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AnnotationScope {
+    Experiment
+    Case
+}
+
+pub fn AnnotationScope.as_str(s: AnnotationScope) -> str {
+    match s {
+        .Experiment => "experiment"
+        .Case => "case"
+    }
+}
+
+pub fn AnnotationScope.parse(raw: str) -> AnnotationScope fails { ImportError } {
+    let t = raw.trim()
+    if t == "experiment" {
+        return .Experiment
+    }
+    if t == "case" {
+        return .Case
+    }
+    fail ImportError.InvalidAnnotation { message: "invalid evaluation annotation scope" }
+}
+
+/// Validated annotation target scope `(scope_kind, evaluation, scope_key)`.
+@derive(Eq, Show)
+pub struct AnnotationTarget {
+    pub scope: AnnotationScope
+    pub evaluation: str
+    pub scope_key: str
+}
+
+pub fn AnnotationTarget.new(
+    scope: AnnotationScope
+    evaluation: str
+    scope_key: str
+) -> AnnotationTarget fails { ImportError } {
+    let key = scope_key.trim()
+    if key.is_empty() {
+        fail ImportError.InvalidAnnotation { message: "invalid evaluation annotation scope" }
+    }
+    let eval_name = match scope {
+        .Experiment => ""
+        .Case => evaluation.trim()
+    }
+    AnnotationTarget {
+        scope: scope
+        evaluation: move eval_name
+        scope_key: move key
+    }
+}
+
+// Linear unredacted annotation witnesses (cannot be dropped, copied, printed, or persisted directly).
+pub linear struct UnredactedEvalTag {
+    priv raw: str
+}
+
+pub fn UnredactedEvalTag.from_str(s: str) -> UnredactedEvalTag {
+    UnredactedEvalTag { raw: s.clone() }
+}
+
+pub linear struct UnredactedEvalNote {
+    priv raw: str
+}
+
+pub fn UnredactedEvalNote.from_str(s: str) -> UnredactedEvalNote {
+    UnredactedEvalNote { raw: s.clone() }
+}
+
+/// Sealed redacted evaluation tag ready for `store.add_eval_tag`.
+@derive(Eq)
+pub struct SealedEvalTag {
+    priv normalized: str
+}
+
+impl std.Show for SealedEvalTag {
+    fn show(_x: SealedEvalTag, mut s: str) { s.push("[redacted-eval-tag]") }
+}
+
+pub fn SealedEvalTag.as_str(t: SealedEvalTag) -> view str { t.normalized }
+
+/// Sealed tag removal token matching Go `RemoveTagWithRedactor` (checks legacy raw form before redacted form).
+@derive(Eq)
+pub struct SealedEvalTagRemoval {
+    priv legacy_raw: Option<str>
+    priv redacted: Option<str>
+}
+
+impl std.Show for SealedEvalTagRemoval {
+    fn show(_x: SealedEvalTagRemoval, mut s: str) { s.push("[redacted-eval-tag-removal]") }
+}
+
+pub fn SealedEvalTagRemoval.legacy_raw(r: SealedEvalTagRemoval) -> Option<str> {
+    match r.legacy_raw { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+pub fn SealedEvalTagRemoval.redacted(r: SealedEvalTagRemoval) -> Option<str> {
+    match r.redacted { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+/// Sealed redacted evaluation note ready for `store.set_eval_note`.
+/// Empty `normalized` represents clearing an existing note.
+@derive(Eq)
+pub struct SealedEvalNote {
+    priv normalized: str
+}
+
+impl std.Show for SealedEvalNote {
+    fn show(_x: SealedEvalNote, mut s: str) { s.push("[redacted-eval-note]") }
+}
+
+pub fn SealedEvalNote.as_str(n: SealedEvalNote) -> view str { n.normalized }
+pub fn SealedEvalNote.is_empty(n: SealedEvalNote) -> bool { n.normalized.is_empty() }
+
+// --- Unicode control/whitespace/rune helpers matching Go unicode.IsControl / strings.Fields ---
+
+priv fn is_unicode_control(cp: u32) -> bool {
+    // Unicode general category Cc: U+0000..=U+001F and U+007F..=U+009F.
+    cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+priv fn is_unicode_space(cp: u32) -> bool {
+    cp == 0x20u32
+        || cp == 0x09u32
+        || cp == 0x0Au32
+        || cp == 0x0Bu32
+        || cp == 0x0Cu32
+        || cp == 0x0Du32
+        || cp == 0x85u32
+        || cp == 0xA0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn lower_unicode_scalar(cp: u32) -> u32 {
+    if cp < 1_114_112u32 && (cp < 55_296u32 || cp > 57_343u32) {
+        std.text.lower_char(std.text.Char(cp))
+    } else {
+        cp
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn count_utf8_runes(s: str) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 0u64
+    let off: u64 = 0u64
+    while off < b.len {
+        let dec = std.text.decode_char_bounded(s, off, b.len)
+        off += dec.len
+        count += 1u64
+    }
+    count
+}
+
+pub fn validate_raw_eval_tag(raw: str) fails { ImportError } {
+    if !is_valid_utf8_str(raw) {
+        fail ImportError.InvalidAnnotation { message: "invalid evaluation tag" }
+    }
+    let b: [u8] = raw
+    let off: u64 = 0u64
+    while off < b.len {
+        let dec = std.text.decode_char_bounded(raw, off, b.len)
+        if is_unicode_control(dec.c) {
+            fail ImportError.InvalidAnnotation { message: "invalid evaluation tag" }
+        }
+        off += dec.len
+    }
+}
+
+/// Collapses internal whitespace, trims ends, lowercases, and enforces 1..=48 Unicode runes.
+pub fn normalize_eval_tag(raw: str) -> str fails { ImportError } {
+    validate_raw_eval_tag(raw)?
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let off: u64 = 0u64
+    let runes: u64 = 0u64
+    let in_word: bool = false
+    let need_space: bool = false
+    while off < b.len {
+        let dec = std.text.decode_char_bounded(raw, off, b.len)
+        off += dec.len
+        let cp: u32 = dec.c
+        if is_unicode_space(cp) {
+            if in_word {
+                need_space = true
+                in_word = false
+            }
+            continue
+        }
+        if need_space {
+            out.push_byte(' ')
+            runes += 1u64
+            need_space = false
+        }
+        let lc = lower_unicode_scalar(cp)
+        push_utf8_scalar(mut out, lc)
+        runes += 1u64
+        in_word = true
+    }
+    if runes < 1u64 || runes > MAX_EVAL_TAG_RUNES {
+        fail ImportError.InvalidAnnotation { message: "invalid evaluation tag" }
+    }
+    out.into_str_lossy()
+}
+
+/// Trims surrounding whitespace and enforces <= 2000 Unicode runes.
+pub fn normalize_eval_note(raw: str) -> str fails { ImportError } {
+    if !is_valid_utf8_str(raw) {
+        fail ImportError.InvalidAnnotation { message: "evaluation note exceeds maximum length" }
+    }
+    let norm = raw.trim()
+    if count_utf8_runes(norm) > MAX_EVAL_NOTE_RUNES {
+        fail ImportError.InvalidAnnotation { message: "evaluation note exceeds maximum length" }
+    }
+    norm
+}
+
+/// Consumes an `UnredactedEvalTag` through `policy`, validates & normalizes it, and returns `SealedEvalTag`.
+pub fn seal_eval_tag(
+    policy: redaction.Policy
+    move raw_tag: UnredactedEvalTag
+) -> SealedEvalTag fails { ImportError } {
+    let UnredactedEvalTag { raw } = move raw_tag
+    validate_raw_eval_tag(raw)?
+    let rt = policy.redact_text(redaction.UnredactedText.from_owned(move raw))
+    let norm = normalize_eval_tag(rt.as_str().to_owned())?
+    SealedEvalTag { normalized: move norm }
+}
+
+/// Consumes an `UnredactedEvalTag` through `policy` for removal, retaining both legacy raw
+/// normalized form and redacted normalized form (exact Go `RemoveTagWithRedactor` parity).
+pub fn seal_eval_tag_removal(
+    policy: redaction.Policy
+    move raw_tag: UnredactedEvalTag
+) -> SealedEvalTagRemoval fails { ImportError } {
+    let UnredactedEvalTag { raw } = move raw_tag
+    validate_raw_eval_tag(raw)?
+    let norm_raw: Option<str> = try { normalize_eval_tag(raw)? }
+    let rt = policy.redact_text(redaction.UnredactedText.from_owned(move raw))
+    let norm_red: Option<str> = try { normalize_eval_tag(rt.as_str().to_owned())? }
+    if (norm_raw is .None) && (norm_red is .None) {
+        fail ImportError.InvalidAnnotation { message: "invalid evaluation tag" }
+    }
+    SealedEvalTagRemoval {
+        legacy_raw: move norm_raw
+        redacted: move norm_red
+    }
+}
+
+/// Consumes an `UnredactedEvalNote` through `policy`, trims it, enforces 2000-rune cap, and seals it.
+pub fn seal_eval_note(
+    policy: redaction.Policy
+    move raw_note: UnredactedEvalNote
+) -> SealedEvalNote fails { ImportError } {
+    let UnredactedEvalNote { raw } = move raw_note
+    if !is_valid_utf8_str(raw) {
+        fail ImportError.InvalidAnnotation { message: "evaluation note exceeds maximum length" }
+    }
+    let rt = policy.redact_text(redaction.UnredactedText.from_owned(move raw))
+    let norm = normalize_eval_note(rt.as_str().to_owned())?
+    SealedEvalNote { normalized: move norm }
+}

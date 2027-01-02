@@ -1,0 +1,345 @@
+namespace eval_import
+
+// Step preparation, last-valid-wins grade/step deduplication, and 3-pass step link resolution.
+
+priv fn extract_opt_u64_from_eval_map(entries: [EvalMapEntry], keys: [str]) -> Option<u64> {
+    for i in 0u64..keys.len {
+        let v = eval_map_get(entries, keys[i])
+        match v {
+            .Int64(n) => if n >= 0i64 { return .Some(n.to_u64()) }
+            .Uint64(u) => return .Some(u)
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn extract_step_link_from_extras(entries: [EvalMapEntry], keys: [str]) -> Option<StepLink> {
+    for i in 0u64..keys.len {
+        let v = eval_map_get(entries, keys[i])
+        if v.as_str() is .Some(s) {
+            if clean_optional_id(.Some(s)) is .Some(cleaned) {
+                return .Some(StepLink.Redacted(StoredString { text: move cleaned }))
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_step_scalar_extras(rv: RedactedEvalValue) -> (Option<StepLink>, Option<StepLink>, Option<u64>, Option<u64>) {
+    let .Some(entries) = rv.val.as_map() else { return (.None, .None, .None, .None) }
+    if entries.is_empty() { return (.None, .None, .None, .None) }
+    let parent_link = extract_step_link_from_extras(entries.view_of(), ["parent_step_id", "parentStepID", "parent_id", "parentId"])
+    let turn_link = extract_step_link_from_extras(entries.view_of(), ["turn_step_id", "turnStepID", "model_step_id", "modelStepID"])
+    let cache_tokens = extract_opt_u64_from_eval_map(entries.view_of(), ["cached_tokens", "cache_tokens", "cache_read_tokens"])
+    let reasoning_tokens = extract_opt_u64_from_eval_map(entries.view_of(), ["reasoning_tokens"])
+    (move parent_link, move turn_link, cache_tokens, reasoning_tokens)
+}
+
+priv fn prepare_step(
+    p: redaction.Policy
+    exp_id: ids.EntityUuid
+    parent_ref: str
+    res_id: ids.EntityUuid
+    slice_index: u64
+    move s: RawStepInput
+    mut wb: variant.WireBuilder
+    sip_key: std.crypto.SipKey
+) -> PreparedStep fails { ImportError } {
+    validate_opt_utf8("source_step_id", s.source_step_id)?
+    validate_opt_utf8("parent_step_id", s.parent_step_id)?
+    validate_opt_utf8("turn_step_id", s.turn_step_id)?
+    validate_opt_utf8("step kind", s.kind)?
+    validate_opt_utf8("step name", s.name)?
+    validate_opt_utf8("step status", s.status)?
+    validate_opt_utf8("step error_message", s.error_message)?
+    validate_opt_utf8("step cost_currency", s.cost_currency)?
+    validate_opt_finite("step cost", s.cost)?
+    let trace_id = normalize_trace_id(s.trace_id)?
+    let span_id = normalize_span_id(s.span_id_hex, s.span_id)?
+
+    let sid = step_id(res_id, s.source_step_id, s.ordinal, slice_index, s.kind, s.name)
+    let src = seal_opt_string(p, s.source_step_id)
+    let kind = seal_opt_string(p, s.kind)
+    let name = seal_opt_string(p, s.name)
+    let status = seal_opt_string(p, s.status)
+    let err_msg = seal_opt_string(p, s.error_message)
+    let cost_currency = seal_opt_string(p, s.cost_currency)
+
+    let in_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.input))
+    let in_bytes = encode_eval_variant_with(mut wb, in_val, sip_key)?
+    let out_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.output))
+    let out_bytes = encode_eval_variant_with(mut wb, out_val, sip_key)?
+    let extras_val = redact_eval_value(p, UnredactedEvalValue.wrap(move s.extras))
+    let extras_bytes = encode_eval_variant_with(mut wb, extras_val, sip_key)?
+    let (extra_parent, extra_turn, cache_tokens, reasoning_tokens) = extract_step_scalar_extras(extras_val)
+
+    let parent_link: Option<StepLink> = match seal_clean_optional_id(p, s.parent_step_id) {
+        .Some(ps) => .Some(StepLink.Redacted(move ps))
+        .None => move extra_parent
+    }
+    let turn_link: Option<StepLink> = match seal_clean_optional_id(p, s.turn_step_id) {
+        .Some(ts) => .Some(StepLink.Redacted(move ts))
+        .None => move extra_turn
+    }
+    let source_key: str = match src {
+        .Some(ss) => ss.as_str().trim().clone()
+        .None => ""
+    }
+
+    let rec_key = sid.to_uuid()
+    let obj = searchindex.EvalSearchObject.new("experiment:step:${rec_key}", "step", exp_id, rec_key, parent_ref)
+    if src is .Some(v) { obj.add_str("source_step_id", v.text) }
+    if s.ordinal is .Some(v) { obj.add_u64("ordinal", v) }
+    if kind is .Some(v) { obj.add_str("kind", v.text) }
+    if name is .Some(v) { obj.add_str("name", v.text) }
+    if status is .Some(v) { obj.add_str("status", v.text) }
+    if err_msg is .Some(v) { obj.add_str("error_message", v.text) }
+    if s.observed_timestamp is .Some(v) { obj.add_u64("observed_timestamp", v) }
+    if s.start_time is .Some(v) { obj.add_u64("start_time", v) }
+    if s.end_time is .Some(v) { obj.add_u64("end_time", v) }
+    if s.duration is .Some(v) { obj.add_u64("duration", v) }
+    if s.input_tokens is .Some(v) { obj.add_u64("input_tokens", v) }
+    if s.output_tokens is .Some(v) { obj.add_u64("output_tokens", v) }
+    if s.total_tokens is .Some(v) { obj.add_u64("total_tokens", v) }
+    if s.cost is .Some(v) { obj.add_f64("cost", v) }
+    if cost_currency is .Some(v) { obj.add_str("cost_currency", v.text) }
+    if trace_id is .Some(t) { obj.add_str("trace_id", t.to_uuid()) }
+    if span_id is .Some(v) { obj.add_u64("span_id", v) }
+    if in_bytes is .Some(bs) {
+        if obj.add_native_document("input", bs.view_of()) is .Err(e) {
+            fail ImportError.RowInvalid { message: "index step input: ${e}" }
+        }
+    }
+    if out_bytes is .Some(bs) {
+        if obj.add_native_document("output", bs.view_of()) is .Err(e) {
+            fail ImportError.RowInvalid { message: "index step output: ${e}" }
+        }
+    }
+    if extras_bytes is .Some(bs) {
+        if obj.add_native_document("extras", bs.view_of()) is .Err(e) {
+            fail ImportError.RowInvalid { message: "index step extras: ${e}" }
+        }
+    }
+
+    PreparedStep {
+        id: sid
+        source_step_id: move src
+        parent_step_id: move parent_link
+        turn_step_id: move turn_link
+        source_key: move source_key
+        local_key: s.local_key
+        parent_local_key: s.parent_local_key
+        turn_local_key: s.turn_local_key
+        ordinal: s.ordinal
+        kind: move kind
+        name: move name
+        status: move status
+        error_message: move err_msg
+        input_bytes: move in_bytes
+        output_bytes: move out_bytes
+        observed_timestamp: s.observed_timestamp
+        start_time: s.start_time
+        end_time: s.end_time
+        duration: s.duration
+        input_tokens: s.input_tokens
+        output_tokens: s.output_tokens
+        cache_tokens: cache_tokens
+        reasoning_tokens: reasoning_tokens
+        total_tokens: s.total_tokens
+        cost: s.cost
+        cost_currency: move cost_currency
+        trace_id: trace_id
+        span_id: span_id
+        extras_bytes: move extras_bytes
+        search_obj: move obj
+    }
+}
+
+priv fn dedup_grades_last_wins(move raw: Vec<PreparedGrade>, sip_key: std.crypto.SipKey) -> Vec<PreparedGrade> {
+    if raw.len() <= 1u64 { return raw }
+    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(sip_key, raw.len())
+    for i in 0u64..raw.len() {
+        last.insert(raw.items.get(i).id, i)
+    }
+    let out: Vec<PreparedGrade> = Vec.with_capacity<PreparedGrade>(raw.len())
+    let idx: u64 = 0u64
+    raw.drain_with(|move g: PreparedGrade| {
+        if last.get_cloned(g.id) is .Some(li) {
+            if li == idx { out.push(move g) }
+        }
+        idx += 1u64
+    })
+    out
+}
+
+priv fn dedup_steps_last_wins(move raw: Vec<PreparedStep>, sip_key: std.crypto.SipKey) -> Vec<PreparedStep> {
+    if raw.len() <= 1u64 { return raw }
+    let last: std.SecureMap<ids.EntityUuid, u64> = std.SecureMap.with_key_and_capacity<ids.EntityUuid, u64>(sip_key, raw.len())
+    for i in 0u64..raw.len() {
+        last.insert(raw.items.get(i).id, i)
+    }
+    let out: Vec<PreparedStep> = Vec.with_capacity<PreparedStep>(raw.len())
+    let idx: u64 = 0u64
+    raw.drain_with(|move s: PreparedStep| {
+        if last.get_cloned(s.id) is .Some(li) {
+            if li == idx { out.push(move s) }
+        }
+        idx += 1u64
+    })
+    out
+}
+
+/// 3-pass step link resolution matching Go `evals/ingest.go` `resolveStepLinks` 100%.
+priv fn resolve_step_links(mut steps: Vec<PreparedStep>, sip_key: std.crypto.SipKey) {
+    if steps.is_empty() { return }
+    let by_uuid: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(sip_key)
+    let idx_by_uuid: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let by_source: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(sip_key)
+    let by_local: std.SecureMap<str, ids.EntityUuid> = std.SecureMap.with_key<str, ids.EntityUuid>(sip_key)
+
+    for i in 0u64..steps.len() {
+        let st: view PreparedStep = steps.items.get(i)
+        let canon = st.id.to_uuid()
+        by_uuid.insert(canon.clone(), st.id)
+        idx_by_uuid.insert(move canon, i)
+        if !st.source_key.is_empty() && !by_source.contains_str(st.source_key) {
+            by_source.insert(st.source_key.clone(), st.id)
+        }
+        if !st.local_key.is_empty() && !by_local.contains_str(st.local_key) {
+            by_local.insert(st.local_key.clone(), st.id)
+        }
+    }
+
+    // Pass 1: resolve explicit or mapper-local parent and turn references.
+    for i in 0u64..steps.len() {
+        let self_id = steps.items.get(i).id.to_uuid()
+        let src_key = steps.items.get(i).source_key.clone()
+        let parent_local = steps.items.get(i).parent_local_key.clone()
+        let turn_local = steps.items.get(i).turn_local_key.clone()
+        let cur_parent = steps.items.get(i).parent_step_id.clone()
+        let cur_turn = steps.items.get(i).turn_step_id.clone()
+        steps[i].parent_step_id = resolve_one_step_ref(cur_parent, parent_local, self_id, src_key, by_uuid, by_source, by_local)
+        steps[i].turn_step_id = resolve_one_step_ref(cur_turn, turn_local, self_id, src_key, by_uuid, by_source, by_local)
+    }
+
+    // Pass 2: normalize tool/observation steps whose parent_step_id points to a model step.
+    for i in 0u64..steps.len() {
+        if (steps.items.get(i).turn_step_id is .Some(_)) || (steps.items.get(i).parent_step_id is .None) {
+            continue
+        }
+        let step_kind = match steps.items.get(i).kind {
+            .Some(ks) => ascii_lower(ks.as_str().trim().clone())
+            .None => ""
+        }
+        if step_kind != "tool" && step_kind != "observation" {
+            continue
+        }
+        let .Some(pl) = steps.items.get(i).parent_step_id.clone() else { continue }
+        let .Some(target_idx) = idx_by_uuid.get_cloned_str(pl.to_str()) else { continue }
+        if target_idx == i { continue }
+        let target_kind = match steps.items.get(target_idx).kind {
+            .Some(ks) => ascii_lower(ks.as_str().trim().clone())
+            .None => ""
+        }
+        if target_kind != "model" { continue }
+        steps[i].turn_step_id = .Some(StepLink.Uuid(steps.items.get(target_idx).id))
+        let lifted = steps.items.get(target_idx).parent_step_id.clone()
+        if lifted is .Some(ll) {
+            if ll.to_str() == steps.items.get(i).id.to_uuid() {
+                lifted = .None
+            }
+        }
+        steps[i].parent_step_id = move lifted
+    }
+
+    // Pass 3: break any 2+ node turnStepID cycles by promoting earliest-index cycle member to root.
+    let visit_state: Vec<u8> = Vec.filled<u8>(steps.len(), 0u8)
+    let pos_in_path: Vec<u64> = Vec.filled<u64>(steps.len(), 0u64)
+    for i in 0u64..steps.len() {
+        if visit_state.items.get(i) != 0u8 { continue }
+        let path: Vec<u64> = []
+        let cursor = i
+        loop {
+            if visit_state.items.get(cursor) == 2u8 { break }
+            if visit_state.items.get(cursor) == 1u8 {
+                let cycle_start = pos_in_path.items.get(cursor)
+                let min_idx = path.items.get(cycle_start)
+                for p_i in (cycle_start + 1u64)..path.len() {
+                    let cand = path.items.get(p_i)
+                    if cand < min_idx { min_idx = cand }
+                }
+                steps[min_idx].turn_step_id = .None
+                break
+            }
+            visit_state[cursor] = 1u8
+            pos_in_path[cursor] = path.len()
+            path.push(cursor)
+            let .Some(tl) = steps.items.get(cursor).turn_step_id.clone() else { break }
+            let .Some(next_idx) = idx_by_uuid.get_cloned_str(tl.to_str()) else { break }
+            if next_idx == cursor { break }
+            cursor = next_idx
+        }
+        for p_i in 0u64..path.len() {
+            visit_state[path.items.get(p_i)] = 2u8
+        }
+    }
+}
+
+priv fn resolve_one_step_ref(
+    explicit: Option<StepLink>
+    local_key: str
+    self_id: str
+    source_key: str
+    by_uuid: std.SecureMap<str, ids.EntityUuid>
+    by_source: std.SecureMap<str, ids.EntityUuid>
+    by_local: std.SecureMap<str, ids.EntityUuid>
+) -> Option<StepLink> {
+    let resolved: Option<StepLink> = match explicit {
+        .Some(exp) => match exp {
+            .Uuid(u) => {
+                let cand = u.to_uuid()
+                match by_uuid.get_cloned_str(cand) {
+                    .Some(t) => .Some(StepLink.Uuid(t))
+                    .None => .Some(StepLink.Uuid(u))
+                }
+            }
+            .Redacted(ss) => {
+                let raw = ss.as_str().trim()
+                if raw.is_empty() {
+                    .None
+                } else if parse_flexible_uuid(raw) is .Some(parsed) {
+                    let cand = parsed.to_uuid()
+                    match by_uuid.get_cloned_str(cand) {
+                        .Some(t) => .Some(StepLink.Uuid(t))
+                        .None => .Some(StepLink.Uuid(parsed))
+                    }
+                } else if by_source.get_cloned_str(raw) is .Some(t) {
+                    .Some(StepLink.Uuid(t))
+                } else if by_local.get_cloned_str(raw) is .Some(t) {
+                    .Some(StepLink.Uuid(t))
+                } else {
+                    .Some(StepLink.Redacted(StoredString { text: raw.clone() }))
+                }
+            }
+        }
+        .None => {
+            if !local_key.is_empty() {
+                match by_local.get_cloned_str(local_key) {
+                    .Some(t) => .Some(StepLink.Uuid(t))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    if resolved is .Some(r) {
+        let val = r.to_str()
+        if val == self_id || (!source_key.is_empty() && val == source_key) {
+            return .None
+        }
+        return .Some(move r)
+    }
+    .None
+}
