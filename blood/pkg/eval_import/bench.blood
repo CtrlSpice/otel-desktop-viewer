@@ -1,0 +1,144 @@
+namespace eval_import
+
+priv fn bench_eval_policy() -> Option<redaction.Policy> {
+    match try redaction.Policy.default() {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+}
+
+priv fn bench_eval_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x45u8, 0x76u8, 0x61u8, 0x6cu8, 0x42u8, 0x65u8, 0x6eu8, 0x63u8,
+        0x68u8, 0x53u8, 0x69u8, 0x70u8, 0x4bu8, 0x65u8, 0x79u8, 0x31u8,
+    ])
+}
+
+/// Constructs a realistic 64-result evaluation batch with nested maps, grades, steps,
+/// and periodic secrets for reproducible `eval_import` & `store` benchmarking.
+pub fn make_bench_eval_batch(count: u64, iter: u64) -> RawEvalBatch {
+    let base_ts: u64 = 1_735_200_000_000_000_000u64 + iter * 10_000u64
+    let results: Vec<RawResultInput> = Vec.with_capacity<RawResultInput>(count)
+    for i in 0u64..count {
+        let prompt_text = if (i & 7u64) == 0u64 {
+            "Solve algebra task ${i} using Authorization: Bearer sk-bench-secret-token-${i}"
+        } else {
+            "Solve algebra task ${i}: compute sum of primes below ${(i + 1u64) * 10u64}"
+        }
+        let meta_entries: Vec<EvalMapEntry> = [
+            EvalMapEntry { key: "suite", value: .String("math-core") },
+            EvalMapEntry { key: "difficulty", value: .String("medium") },
+            EvalMapEntry { key: "slot", value: .Int64(i.to_i64()) },
+        ]
+        let extra_entries: Vec<EvalMapEntry> = [
+            EvalMapEntry { key: "temperature", value: .Float64(0.2) },
+            EvalMapEntry { key: "attempt_id", value: .Int64((iter * 100u64 + i).to_i64()) },
+        ]
+        let grades: Vec<RawGradeInput> = [
+            RawGradeInput {
+                source_grade_id: .Some("g-exact-${i}")
+                name: .Some("exact_match")
+                grader: .Some("deterministic")
+                passed: .Some((i & 1u64) == 0u64)
+                score: .Some(if (i & 1u64) == 0u64 { 1.0 } else { 0.5 })
+                explanation: .Some("checked answer for case ${i}")
+            },
+            RawGradeInput {
+                source_grade_id: .Some("g-fmt-${i}")
+                name: .Some("format")
+                grader: .Some("regex")
+                passed: .Some(true)
+                score: .Some(1.0)
+            },
+        ]
+        let steps: Vec<RawStepInput> = [
+            RawStepInput {
+                source_step_id: .Some("m-${i}")
+                ordinal: .Some(0u64)
+                kind: .Some("model")
+                name: .Some("claude-sonnet")
+                status: .Some("ok")
+                input: .Map([EvalMapEntry { key: "prompt", value: .String(prompt_text.clone()) }])
+                output: .Map([EvalMapEntry { key: "answer", value: .String("42") }])
+                duration: .Some(120_000_000u64)
+                input_tokens: .Some(256u64)
+                output_tokens: .Some(64u64)
+                total_tokens: .Some(320u64)
+            },
+            RawStepInput {
+                source_step_id: .Some("t-${i}")
+                parent_step_id: .Some("m-${i}")
+                ordinal: .Some(1u64)
+                kind: .Some("tool")
+                name: .Some("calculator")
+                status: .Some("ok")
+                input: .Map([EvalMapEntry { key: "expr", value: .String("21 * 2") }])
+                output: .String("42")
+                duration: .Some(5_000_000u64)
+            },
+        ]
+        results.push(RawResultInput {
+            case_input: RawCaseInput {
+                source_case_id: .Some("case-${i}")
+                ordinal: .Some(i)
+                name: .Some("Case ${i}")
+                input: .String(move prompt_text)
+                target: .String("42")
+                metadata: .Map(move meta_entries)
+            }
+            source_result_id: .Some("res-${iter}-${i}")
+            ordinal: .Some(i)
+            status: .Some("passed")
+            output: .String("The answer is 42")
+            observed_timestamp: .Some(base_ts + i)
+            duration: .Some(125_000_000u64)
+            input_tokens: .Some(256u64)
+            output_tokens: .Some(64u64)
+            total_tokens: .Some(320u64)
+            cost: .Some(0.0025)
+            cost_currency: .Some("USD")
+            extras: .Map(move extra_entries)
+            grades: move grades
+            steps: move steps
+        })
+    }
+    RawEvalBatch {
+        evaluation: "eval-bench"
+        name: "run-${iter}"
+        source: "generic"
+        source_eval_id: .Some("exp-bench-${iter}")
+        model: .Some("claude-sonnet")
+        agent: .Some("bench-agent")
+        config: .Map([EvalMapEntry { key: "temp", value: .Float64(0.2) }])
+        metadata: .Map([EvalMapEntry { key: "env", value: .String("bench") }])
+        observed_timestamp: base_ts
+        duration: .Some(8_000_000_000u64)
+        summary_grades: [
+            RawGradeInput {
+                source_grade_id: .Some("sg-overall")
+                name: .Some("overall")
+                grader: .Some("aggregator")
+                passed: .Some(true)
+                score: .Some(0.75)
+            }
+        ]
+        results: move results
+    }
+}
+
+pub fn bench_eval_import_prepare(mut b: std.perf.Bencher) -> u64 {
+    let .Some(policy) = bench_eval_policy() else { return 0u64 }
+    let sip_key = bench_eval_sip_key()
+    let budget = redaction.IngestBudget.default()
+    let iter: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let raw = make_bench_eval_batch(64u64, iter)
+        iter += 1u64
+        match try prepare_eval_batch(policy, UnredactedEvalBatch.wrap(move raw), 1_735_200_000_000_000_000u64, budget, sip_key) {
+            .Ok(prep) => acc = acc.wrapping_add(prep.results().len)
+            .Err(_) => return 0u64
+        }
+    }
+    acc
+}

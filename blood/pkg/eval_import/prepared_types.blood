@@ -1,0 +1,279 @@
+namespace eval_import
+
+// Sealed Prepared Types minted ONLY by `prepare_eval_batch`, plus read-only accessors for `pkg/store`.
+
+pub struct PreparedGrade {
+    priv id: ids.EntityUuid
+    priv source_grade_id: Option<StoredString>
+    priv name: Option<StoredString>
+    priv grader: Option<StoredString>
+    priv passed: Option<bool>
+    priv score: Option<f64>
+    priv explanation: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv observed_timestamp: Option<u64>
+    priv extras_bytes: Option<Vec<u8>>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedGrade {
+    fn show(_x: PreparedGrade, mut s: str) { s.push("[redacted-prepared-grade]") }
+}
+
+pub struct PreparedCase {
+    priv id: ids.EntityUuid
+    priv source_case_id: Option<StoredString>
+    priv ordinal: Option<u64>
+    priv name: Option<StoredString>
+    priv input_bytes: Option<Vec<u8>>
+    priv target_bytes: Option<Vec<u8>>
+    priv metadata_bytes: Option<Vec<u8>>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedCase {
+    fn show(_x: PreparedCase, mut s: str) { s.push("[redacted-prepared-case]") }
+}
+
+pub struct PreparedStep {
+    priv id: ids.EntityUuid
+    priv source_step_id: Option<StoredString>
+    priv parent_step_id: Option<StepLink>
+    priv turn_step_id: Option<StepLink>
+    priv source_key: str
+    priv local_key: str
+    priv parent_local_key: str
+    priv turn_local_key: str
+    priv ordinal: Option<u64>
+    priv kind: Option<StoredString>
+    priv name: Option<StoredString>
+    priv status: Option<StoredString>
+    priv error_message: Option<StoredString>
+    priv input_bytes: Option<Vec<u8>>
+    priv output_bytes: Option<Vec<u8>>
+    priv observed_timestamp: Option<u64>
+    priv start_time: Option<u64>
+    priv end_time: Option<u64>
+    priv duration: Option<u64>
+    priv input_tokens: Option<u64>
+    priv output_tokens: Option<u64>
+    priv cache_tokens: Option<u64>
+    priv reasoning_tokens: Option<u64>
+    priv total_tokens: Option<u64>
+    priv cost: Option<f64>
+    priv cost_currency: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv extras_bytes: Option<Vec<u8>>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedStep {
+    fn show(_x: PreparedStep, mut s: str) { s.push("[redacted-prepared-step]") }
+}
+
+pub struct PreparedResult {
+    priv id: ids.EntityUuid
+    priv case_id: ids.EntityUuid
+    priv case_item: PreparedCase
+    priv source_result_id: Option<StoredString>
+    priv repeat_index: Option<u64>
+    priv ordinal: Option<u64>
+    priv status: Option<StoredString>
+    priv error_message: Option<StoredString>
+    priv output_bytes: Option<Vec<u8>>
+    priv observed_timestamp: u64
+    priv explicit_observed: bool
+    priv start_time: Option<u64>
+    priv end_time: Option<u64>
+    priv duration: Option<u64>
+    priv input_tokens: Option<u64>
+    priv output_tokens: Option<u64>
+    priv total_tokens: Option<u64>
+    priv cost: Option<f64>
+    priv cost_currency: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv extras_bytes: Option<Vec<u8>>
+    priv grades: Vec<PreparedGrade>
+    priv steps: Vec<PreparedStep>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedResult {
+    fn show(_x: PreparedResult, mut s: str) { s.push("[redacted-prepared-result]") }
+}
+
+pub struct PreparedExperiment {
+    priv id: ids.EntityUuid
+    priv evaluation: StoredString
+    priv name: StoredString
+    priv source: StoredString
+    priv source_eval_id: Option<StoredString>
+    priv source_path: Option<StoredString>
+    priv model: Option<StoredString>
+    priv agent: Option<StoredString>
+    priv prompt_variant: Option<StoredString>
+    priv config_bytes: Option<Vec<u8>>
+    priv metadata_bytes: Option<Vec<u8>>
+    priv observed_timestamp: u64
+    priv explicit_observed: bool
+    priv start_time: Option<u64>
+    priv end_time: Option<u64>
+    priv duration: Option<u64>
+    priv input_tokens: Option<u64>
+    priv output_tokens: Option<u64>
+    priv total_tokens: Option<u64>
+    priv cost: Option<f64>
+    priv cost_currency: Option<StoredString>
+    priv trace_id: Option<ids.EntityUuid>
+    priv span_id: Option<u64>
+    priv summary_grades: Vec<PreparedGrade>
+    priv planned_cases: Vec<PreparedCase>
+    priv search_obj: searchindex.EvalSearchObject
+}
+
+impl std.Show for PreparedExperiment {
+    fn show(_x: PreparedExperiment, mut s: str) { s.push("[redacted-prepared-experiment]") }
+}
+
+@derive(Eq, Show)
+pub struct SkippedRow {
+    pub ordinal: u64
+    pub reason: str
+}
+
+/// Sealed, redacted, deduplicated evaluation batch ready for DuckDB persistence in `store`.
+/// Only `prepare_eval_batch` can construct this type.
+pub struct PreparedEvalBatch {
+    priv experiment: PreparedExperiment
+    priv results: Vec<PreparedResult>
+    priv skipped: Vec<SkippedRow>
+}
+
+impl std.Show for PreparedEvalBatch {
+    fn show(_x: PreparedEvalBatch, mut s: str) { s.push("[redacted-prepared-eval-batch]") }
+}
+
+// --- Read-only accessors for `pkg/store` persistence (no raw constructors exposed!) ---
+
+pub fn PreparedEvalBatch.experiment(b: PreparedEvalBatch) -> view PreparedExperiment { b.experiment }
+pub fn PreparedEvalBatch.results(b: PreparedEvalBatch) -> [PreparedResult] { b.results.view_of() }
+pub fn PreparedEvalBatch.skipped(b: PreparedEvalBatch) -> [SkippedRow] { b.skipped.view_of() }
+
+priv fn opt_stored_str(v: Option<StoredString>) -> Option<str> {
+    match v { .Some(s) => .Some(s.as_str().to_owned()), .None => .None }
+}
+
+priv fn opt_blob_view(v: Option<Vec<u8>>) -> Option<[u8]> {
+    match v { .Some(b) => .Some(b.view_of()), .None => .None }
+}
+
+pub fn PreparedExperiment.id(e: PreparedExperiment) -> ids.EntityUuid { e.id }
+pub fn PreparedExperiment.evaluation(e: PreparedExperiment) -> view str { e.evaluation.as_str() }
+pub fn PreparedExperiment.name(e: PreparedExperiment) -> view str { e.name.as_str() }
+pub fn PreparedExperiment.source(e: PreparedExperiment) -> view str { e.source.as_str() }
+pub fn PreparedExperiment.source_eval_id(e: PreparedExperiment) -> Option<str> { opt_stored_str(e.source_eval_id) }
+pub fn PreparedExperiment.source_path(e: PreparedExperiment) -> Option<str> { opt_stored_str(e.source_path) }
+pub fn PreparedExperiment.model(e: PreparedExperiment) -> Option<str> { opt_stored_str(e.model) }
+pub fn PreparedExperiment.agent(e: PreparedExperiment) -> Option<str> { opt_stored_str(e.agent) }
+pub fn PreparedExperiment.prompt_variant(e: PreparedExperiment) -> Option<str> { opt_stored_str(e.prompt_variant) }
+pub fn PreparedExperiment.config_bytes(e: PreparedExperiment) -> Option<[u8]> { opt_blob_view(e.config_bytes) }
+pub fn PreparedExperiment.metadata_bytes(e: PreparedExperiment) -> Option<[u8]> { opt_blob_view(e.metadata_bytes) }
+pub fn PreparedExperiment.observed_timestamp(e: PreparedExperiment) -> u64 { e.observed_timestamp }
+pub fn PreparedExperiment.explicit_observed(e: PreparedExperiment) -> bool { e.explicit_observed }
+pub fn PreparedExperiment.start_time(e: PreparedExperiment) -> Option<u64> { e.start_time }
+pub fn PreparedExperiment.end_time(e: PreparedExperiment) -> Option<u64> { e.end_time }
+pub fn PreparedExperiment.duration(e: PreparedExperiment) -> Option<u64> { e.duration }
+pub fn PreparedExperiment.input_tokens(e: PreparedExperiment) -> Option<u64> { e.input_tokens }
+pub fn PreparedExperiment.output_tokens(e: PreparedExperiment) -> Option<u64> { e.output_tokens }
+pub fn PreparedExperiment.total_tokens(e: PreparedExperiment) -> Option<u64> { e.total_tokens }
+pub fn PreparedExperiment.cost(e: PreparedExperiment) -> Option<f64> { e.cost }
+pub fn PreparedExperiment.cost_currency(e: PreparedExperiment) -> Option<str> { opt_stored_str(e.cost_currency) }
+pub fn PreparedExperiment.trace_id(e: PreparedExperiment) -> Option<ids.EntityUuid> { e.trace_id }
+pub fn PreparedExperiment.span_id(e: PreparedExperiment) -> Option<u64> { e.span_id }
+pub fn PreparedExperiment.summary_grades(e: PreparedExperiment) -> [PreparedGrade] { e.summary_grades.view_of() }
+pub fn PreparedExperiment.planned_cases(e: PreparedExperiment) -> [PreparedCase] { e.planned_cases.view_of() }
+pub fn PreparedExperiment.search_obj(e: PreparedExperiment) -> view searchindex.EvalSearchObject { e.search_obj }
+
+pub fn PreparedGrade.id(g: PreparedGrade) -> ids.EntityUuid { g.id }
+pub fn PreparedGrade.source_grade_id(g: PreparedGrade) -> Option<str> { opt_stored_str(g.source_grade_id) }
+pub fn PreparedGrade.name(g: PreparedGrade) -> Option<str> { opt_stored_str(g.name) }
+pub fn PreparedGrade.grader(g: PreparedGrade) -> Option<str> { opt_stored_str(g.grader) }
+pub fn PreparedGrade.passed(g: PreparedGrade) -> Option<bool> { g.passed }
+pub fn PreparedGrade.score(g: PreparedGrade) -> Option<f64> { g.score }
+pub fn PreparedGrade.explanation(g: PreparedGrade) -> Option<str> { opt_stored_str(g.explanation) }
+pub fn PreparedGrade.trace_id(g: PreparedGrade) -> Option<ids.EntityUuid> { g.trace_id }
+pub fn PreparedGrade.span_id(g: PreparedGrade) -> Option<u64> { g.span_id }
+pub fn PreparedGrade.observed_timestamp(g: PreparedGrade) -> Option<u64> { g.observed_timestamp }
+pub fn PreparedGrade.extras_bytes(g: PreparedGrade) -> Option<[u8]> { opt_blob_view(g.extras_bytes) }
+pub fn PreparedGrade.search_obj(g: PreparedGrade) -> view searchindex.EvalSearchObject { g.search_obj }
+pub fn PreparedGrade.into_search_obj(move g: PreparedGrade) -> searchindex.EvalSearchObject { g.search_obj }
+
+pub fn PreparedCase.id(c: PreparedCase) -> ids.EntityUuid { c.id }
+pub fn PreparedCase.source_case_id(c: PreparedCase) -> Option<str> { opt_stored_str(c.source_case_id) }
+pub fn PreparedCase.ordinal(c: PreparedCase) -> Option<u64> { c.ordinal }
+pub fn PreparedCase.name(c: PreparedCase) -> Option<str> { opt_stored_str(c.name) }
+pub fn PreparedCase.input_bytes(c: PreparedCase) -> Option<[u8]> { opt_blob_view(c.input_bytes) }
+pub fn PreparedCase.target_bytes(c: PreparedCase) -> Option<[u8]> { opt_blob_view(c.target_bytes) }
+pub fn PreparedCase.metadata_bytes(c: PreparedCase) -> Option<[u8]> { opt_blob_view(c.metadata_bytes) }
+pub fn PreparedCase.search_obj(c: PreparedCase) -> view searchindex.EvalSearchObject { c.search_obj }
+
+pub fn PreparedResult.id(r: PreparedResult) -> ids.EntityUuid { r.id }
+pub fn PreparedResult.case_id(r: PreparedResult) -> ids.EntityUuid { r.case_id }
+pub fn PreparedResult.case_item(r: PreparedResult) -> view PreparedCase { r.case_item }
+pub fn PreparedResult.source_result_id(r: PreparedResult) -> Option<str> { opt_stored_str(r.source_result_id) }
+pub fn PreparedResult.repeat_index(r: PreparedResult) -> Option<u64> { r.repeat_index }
+pub fn PreparedResult.ordinal(r: PreparedResult) -> Option<u64> { r.ordinal }
+pub fn PreparedResult.status(r: PreparedResult) -> Option<str> { opt_stored_str(r.status) }
+pub fn PreparedResult.error_message(r: PreparedResult) -> Option<str> { opt_stored_str(r.error_message) }
+pub fn PreparedResult.output_bytes(r: PreparedResult) -> Option<[u8]> { opt_blob_view(r.output_bytes) }
+pub fn PreparedResult.observed_timestamp(r: PreparedResult) -> u64 { r.observed_timestamp }
+pub fn PreparedResult.explicit_observed(r: PreparedResult) -> bool { r.explicit_observed }
+pub fn PreparedResult.start_time(r: PreparedResult) -> Option<u64> { r.start_time }
+pub fn PreparedResult.end_time(r: PreparedResult) -> Option<u64> { r.end_time }
+pub fn PreparedResult.duration(r: PreparedResult) -> Option<u64> { r.duration }
+pub fn PreparedResult.input_tokens(r: PreparedResult) -> Option<u64> { r.input_tokens }
+pub fn PreparedResult.output_tokens(r: PreparedResult) -> Option<u64> { r.output_tokens }
+pub fn PreparedResult.total_tokens(r: PreparedResult) -> Option<u64> { r.total_tokens }
+pub fn PreparedResult.cost(r: PreparedResult) -> Option<f64> { r.cost }
+pub fn PreparedResult.cost_currency(r: PreparedResult) -> Option<str> { opt_stored_str(r.cost_currency) }
+pub fn PreparedResult.trace_id(r: PreparedResult) -> Option<ids.EntityUuid> { r.trace_id }
+pub fn PreparedResult.span_id(r: PreparedResult) -> Option<u64> { r.span_id }
+pub fn PreparedResult.extras_bytes(r: PreparedResult) -> Option<[u8]> { opt_blob_view(r.extras_bytes) }
+pub fn PreparedResult.grades(r: PreparedResult) -> [PreparedGrade] { r.grades.view_of() }
+pub fn PreparedResult.steps(r: PreparedResult) -> [PreparedStep] { r.steps.view_of() }
+pub fn PreparedResult.search_obj(r: PreparedResult) -> view searchindex.EvalSearchObject { r.search_obj }
+
+pub fn PreparedStep.id(s: PreparedStep) -> ids.EntityUuid { s.id }
+pub fn PreparedStep.source_step_id(s: PreparedStep) -> Option<str> { opt_stored_str(s.source_step_id) }
+pub fn PreparedStep.parent_step_id(s: PreparedStep) -> Option<str> {
+    match s.parent_step_id { .Some(l) => .Some(l.to_str()), .None => .None }
+}
+pub fn PreparedStep.turn_step_id(s: PreparedStep) -> Option<str> {
+    match s.turn_step_id { .Some(l) => .Some(l.to_str()), .None => .None }
+}
+pub fn PreparedStep.ordinal(s: PreparedStep) -> Option<u64> { s.ordinal }
+pub fn PreparedStep.kind(s: PreparedStep) -> Option<str> { opt_stored_str(s.kind) }
+pub fn PreparedStep.name(s: PreparedStep) -> Option<str> { opt_stored_str(s.name) }
+pub fn PreparedStep.status(s: PreparedStep) -> Option<str> { opt_stored_str(s.status) }
+pub fn PreparedStep.error_message(s: PreparedStep) -> Option<str> { opt_stored_str(s.error_message) }
+pub fn PreparedStep.input_bytes(s: PreparedStep) -> Option<[u8]> { opt_blob_view(s.input_bytes) }
+pub fn PreparedStep.output_bytes(s: PreparedStep) -> Option<[u8]> { opt_blob_view(s.output_bytes) }
+pub fn PreparedStep.observed_timestamp(s: PreparedStep) -> Option<u64> { s.observed_timestamp }
+pub fn PreparedStep.start_time(s: PreparedStep) -> Option<u64> { s.start_time }
+pub fn PreparedStep.end_time(s: PreparedStep) -> Option<u64> { s.end_time }
+pub fn PreparedStep.duration(s: PreparedStep) -> Option<u64> { s.duration }
+pub fn PreparedStep.input_tokens(s: PreparedStep) -> Option<u64> { s.input_tokens }
+pub fn PreparedStep.output_tokens(s: PreparedStep) -> Option<u64> { s.output_tokens }
+pub fn PreparedStep.cache_tokens(s: PreparedStep) -> Option<u64> { s.cache_tokens }
+pub fn PreparedStep.reasoning_tokens(s: PreparedStep) -> Option<u64> { s.reasoning_tokens }
+pub fn PreparedStep.total_tokens(s: PreparedStep) -> Option<u64> { s.total_tokens }
+pub fn PreparedStep.cost(s: PreparedStep) -> Option<f64> { s.cost }
+pub fn PreparedStep.cost_currency(s: PreparedStep) -> Option<str> { opt_stored_str(s.cost_currency) }
+pub fn PreparedStep.trace_id(s: PreparedStep) -> Option<ids.EntityUuid> { s.trace_id }
+pub fn PreparedStep.span_id(s: PreparedStep) -> Option<u64> { s.span_id }
+pub fn PreparedStep.extras_bytes(s: PreparedStep) -> Option<[u8]> { opt_blob_view(s.extras_bytes) }
+pub fn PreparedStep.search_obj(s: PreparedStep) -> view searchindex.EvalSearchObject { s.search_obj }
+pub fn PreparedStep.into_search_obj(move s: PreparedStep) -> searchindex.EvalSearchObject { s.search_obj }

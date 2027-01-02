@@ -161,8 +161,8 @@ priv fn prune_dict_ids_no_temp(
     }
 }
 
-priv fn consider_eval_search_obj(
-    o: searchindex.EvalSearchObject
+priv fn consider_eval_search_obj_owned(
+    move o: searchindex.EvalSearchObject
     existing: ExistingEvalCatalogue
     mut seen_refs: std.SecureMap<str, u8>
     mut pb: searchindex.PlanBuilder
@@ -178,13 +178,13 @@ priv fn consider_eval_search_obj(
         }
         has_updated = true
     }
-    pb.add_eval_object(o)
+    pb.add_eval_object_owned(move o)
 }
 
 priv fn collect_eval_catalogue_plan(
-    exp: EffectiveExperiment
-    cases: [EffectiveCase]
-    results: [EffectiveResult]
+    move exp: EffectiveExperiment
+    move cases: Vec<EffectiveCase>
+    move results: Vec<EffectiveResult>
     existing: ExistingEvalCatalogue
     sip_key: std.crypto.SipKey
 ) -> (searchindex.BatchPlan, bool) {
@@ -192,24 +192,23 @@ priv fn collect_eval_catalogue_plan(
     let pb = searchindex.PlanBuilder.with_options(false, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
     let has_updated = false
 
-    consider_eval_search_obj(exp.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
-    for i in 0u64..exp.summary_grades.len() {
-        consider_eval_search_obj(exp.summary_grades.items.get(i).search_obj, existing, mut seen_refs, mut pb, mut has_updated)
-    }
-    for i in 0u64..cases.len {
-        consider_eval_search_obj(cases[i].search_obj, existing, mut seen_refs, mut pb, mut has_updated)
-    }
-    for i in 0u64..results.len {
-        let r = results[i]
-        consider_eval_search_obj(r.case_item.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
-        consider_eval_search_obj(r.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
-        for gi in 0u64..r.grades.len() {
-            consider_eval_search_obj(r.grades.items.get(gi).search_obj(), existing, mut seen_refs, mut pb, mut has_updated)
-        }
-        for si in 0u64..r.steps.len() {
-            consider_eval_search_obj(r.steps.items.get(si).search_obj(), existing, mut seen_refs, mut pb, mut has_updated)
-        }
-    }
+    consider_eval_search_obj_owned(move exp.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+    exp.summary_grades.drain_with(|move g: EffectiveGrade| {
+        consider_eval_search_obj_owned(move g.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+    })
+    cases.drain_with(|move c: EffectiveCase| {
+        consider_eval_search_obj_owned(move c.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+    })
+    results.drain_with(|move r: EffectiveResult| {
+        consider_eval_search_obj_owned(move r.case_item.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+        consider_eval_search_obj_owned(move r.search_obj, existing, mut seen_refs, mut pb, mut has_updated)
+        r.grades.drain_with(|move g: eval_import.PreparedGrade| {
+            consider_eval_search_obj_owned(g.into_search_obj(), existing, mut seen_refs, mut pb, mut has_updated)
+        })
+        r.steps.drain_with(|move s: eval_import.PreparedStep| {
+            consider_eval_search_obj_owned(s.into_search_obj(), existing, mut seen_refs, mut pb, mut has_updated)
+        })
+    })
     (pb.finish(), has_updated)
 }
 

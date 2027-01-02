@@ -1,0 +1,231 @@
+namespace eval_import
+
+// Promptfoo legacy table extraction and grouped/header-only batch builders.
+
+priv fn extract_promptfoo_legacy_table_rows(table_val: EvalValue, sip_key: std.crypto.SipKey) -> Vec<EvalValue> {
+    if !(table_val is .Map(_)) { return [] }
+    let head = table_val.field1("head")
+    let prompts = head.field1("prompts").as_array() ?? []
+    let var_names = head.field1("vars").as_array() ?? []
+    let .Some(body) = table_val.field1("body").as_array() else { return [] }
+    let out: Vec<EvalValue> = []
+    for test_idx in 0u64..body.len() {
+        let body_row: view EvalValue = body.items.get(test_idx)
+        let .Some(outputs) = body_row.field1("outputs").as_array() else { continue }
+        let vars_builder = EvalMapBuilder.new(sip_key)
+        if body_row.field1("vars").as_array() is .Some(var_vals) {
+            for v_idx in 0u64..var_vals.len() {
+                let k: str = if v_idx < var_names.len() {
+                    opt_string(var_names.items.get(v_idx)) ?? "var_${v_idx}"
+                } else {
+                    "var_${v_idx}"
+                }
+                vars_builder.set(k, var_vals.items.get(v_idx).clone())
+            }
+        }
+        let vars_entries = vars_builder.finish()
+        for p_idx in 0u64..outputs.len() {
+            let cell: view EvalValue = outputs.items.get(p_idx)
+            let .Some(row_entries) = cell.as_map() else { continue }
+            eval_map_set(mut row_entries, "testIdx", EvalValue.int64(test_idx.to_i64()))
+            eval_map_set(mut row_entries, "promptIdx", EvalValue.int64(p_idx.to_i64()))
+            if !vars_entries.is_empty() && !cell.field1("vars").is_recorded() {
+                eval_map_set(mut row_entries, "vars", EvalValue.map(vars_entries.clone()))
+            }
+            let tc = body_row.non_null_field1("test")
+            if tc.is_recorded() && !cell.field1("testCase").is_recorded() {
+                eval_map_set(mut row_entries, "testCase", move tc)
+            }
+            if p_idx < prompts.len() {
+                let p: view EvalValue = prompts.items.get(p_idx)
+                if !cell.field1("provider").is_recorded() {
+                    let prov = p.non_null_field1("provider")
+                    if prov.is_recorded() {
+                        eval_map_set(mut row_entries, "provider", move prov)
+                    }
+                }
+                if !cell.field1("prompt").is_recorded() {
+                    eval_map_set(mut row_entries, "prompt", p.to_owned())
+                }
+            }
+            if !cell.field1("response").is_recorded() {
+                let text = cell.non_null_field1("text")
+                if text.is_recorded() {
+                    eval_map_set(mut row_entries, "response", EvalValue.map([EvalMapEntry { key: "output", value: move text }]))
+                }
+            }
+            if !cell.field1("success").is_recorded() {
+                let pass = cell.non_null_field1("pass")
+                if pass.is_recorded() {
+                    eval_map_set(mut row_entries, "success", move pass)
+                }
+            }
+            out.push(EvalValue.map(move row_entries))
+        }
+    }
+    out
+}
+
+pub fn build_promptfoo_header_only_batches(
+    evaluation: str
+    eval_id: Option<str>
+    source_path: Option<str>
+    config: EvalValue
+    meta: EvalValue
+    obs: u64
+    created_nanos: Option<u64>
+    prompt_metas: [PromptfooPromptMeta]
+    planned_cases: Vec<RawCaseInput>
+) -> Vec<RawEvalBatch> {
+    if prompt_metas.len == 0u64 {
+        return [RawEvalBatch {
+            evaluation: evaluation.clone()
+            name: evaluation.clone()
+            source: "promptfoo"
+            source_eval_id: eval_id.clone()
+            source_path: source_path.clone()
+            config: config.clone()
+            metadata: meta.clone()
+            observed_timestamp: obs
+            start_time: created_nanos
+            cases: planned_cases.clone()
+        }]
+    }
+    let multi = prompt_metas.len > 1u64
+    let batches: Vec<RawEvalBatch> = Vec.with_capacity<RawEvalBatch>(prompt_metas.len)
+    for i in 0u64..prompt_metas.len {
+        let pm = prompt_metas[i]
+        let variant = if !pm.label.is_empty() { pm.label.clone() } else { pm.id.clone() }
+        let key = PromptfooGroupKey { model: pm.provider.clone(), prompt_variant: variant.clone() }
+        let suffix = format_promptfoo_group_suffix(key, multi)
+        let exp_name = if suffix.is_empty() { evaluation.clone() } else { "${evaluation} (${suffix})" }
+        let cost_curr: Option<str> = if pm.cost is .Some(_) { .Some("USD") } else { .None }
+        batches.push(RawEvalBatch {
+            evaluation: evaluation.clone()
+            name: move exp_name
+            source: "promptfoo"
+            source_eval_id: eval_id.clone()
+            source_path: source_path.clone()
+            model: opt_non_empty(pm.provider)
+            prompt_variant: opt_non_empty(variant)
+            config: config.clone()
+            metadata: meta.clone()
+            observed_timestamp: obs
+            start_time: created_nanos
+            cases: planned_cases.clone()
+            summary_grades: pm.summary_grades.clone()
+            input_tokens: pm.input_tokens
+            output_tokens: pm.output_tokens
+            total_tokens: pm.total_tokens
+            cost: pm.cost
+            cost_currency: move cost_curr
+        })
+    }
+    batches
+}
+
+pub fn build_promptfoo_grouped_batches(
+    evaluation: str
+    eval_id: Option<str>
+    source_path: Option<str>
+    config: EvalValue
+    meta: EvalValue
+    obs: u64
+    created_nanos: Option<u64>
+    prompt_metas: [PromptfooPromptMeta]
+    planned_cases: Vec<RawCaseInput>
+    order: Vec<PromptfooGroupKey>
+    move groups: Vec<Vec<RawResultInput>>
+    sip_key: std.crypto.SipKey
+) -> Vec<RawEvalBatch> {
+    let providers: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    let distinct_providers: u64 = 0u64
+    for i in 0u64..order.len() {
+        let m: view str = order.items.get(i).model
+        if !m.is_empty() && !providers.contains_str(m) {
+            providers.insert(m.to_owned(), true)
+            distinct_providers += 1u64
+        }
+    }
+    let multi = order.len() > 1u64
+    let batches: Vec<RawEvalBatch> = Vec.with_capacity<RawEvalBatch>(order.len())
+    for i in 0u64..order.len() {
+        let key: view PromptfooGroupKey = order.items.get(i)
+        let suffix = format_promptfoo_group_suffix(key, multi)
+        let exp_name = if suffix.is_empty() { evaluation.clone() } else { "${evaluation} (${suffix})" }
+        let res_list = std.mem.replace(mut groups[i], [])
+        let batch = RawEvalBatch {
+            evaluation: evaluation.clone()
+            name: move exp_name
+            source: "promptfoo"
+            source_eval_id: eval_id.clone()
+            source_path: source_path.clone()
+            model: opt_non_empty(key.model)
+            prompt_variant: opt_non_empty(key.prompt_variant)
+            config: config.clone()
+            metadata: meta.clone()
+            observed_timestamp: obs
+            start_time: created_nanos
+            cases: planned_cases.clone()
+            results: move res_list
+        }
+        apply_promptfoo_meta_to_header(mut batch, key, prompt_metas, distinct_providers)
+        batches.push(move batch)
+    }
+    batches
+}
+
+priv fn promptfoo_variant_matches(pm: PromptfooPromptMeta, variant: str) -> bool {
+    if !pm.label.is_empty() && pm.label == variant { return true }
+    if !pm.id.is_empty() && pm.id == variant { return true }
+    pm.label.is_empty() && pm.id.is_empty() && variant.is_empty()
+}
+
+priv fn apply_matched_promptfoo_meta(mut batch: RawEvalBatch, pm: PromptfooPromptMeta) {
+    if !pm.summary_grades.is_empty() {
+        batch.summary_grades = pm.summary_grades.clone()
+    }
+    batch.input_tokens = pm.input_tokens
+    batch.output_tokens = pm.output_tokens
+    batch.total_tokens = pm.total_tokens
+    if pm.cost is .Some(c) {
+        if is_finite_f64(c) {
+            batch.cost = .Some(c)
+            batch.cost_currency = .Some("USD")
+        }
+    }
+}
+
+pub fn apply_promptfoo_meta_to_header(
+    mut batch: RawEvalBatch
+    key: PromptfooGroupKey
+    prompt_metas: [PromptfooPromptMeta]
+    distinct_providers: u64
+) {
+    for i in 0u64..prompt_metas.len {
+        let pm = prompt_metas[i]
+        if !pm.provider.is_empty() && pm.provider == key.model && promptfoo_variant_matches(pm, key.prompt_variant) {
+            apply_matched_promptfoo_meta(mut batch, pm)
+            return
+        }
+    }
+    if distinct_providers > 1u64 {
+        return
+    }
+    for i in 0u64..prompt_metas.len {
+        let pm = prompt_metas[i]
+        if pm.provider.is_empty() && promptfoo_variant_matches(pm, key.prompt_variant) {
+            apply_matched_promptfoo_meta(mut batch, pm)
+            return
+        }
+    }
+}
+
+pub fn format_promptfoo_group_suffix(key: PromptfooGroupKey, multi: bool) -> str {
+    if !multi { return "" }
+    if !key.model.is_empty() && !key.prompt_variant.is_empty() && key.model != key.prompt_variant {
+        return "${key.model} / ${key.prompt_variant}"
+    }
+    if !key.model.is_empty() { return key.model.clone() }
+    key.prompt_variant.clone()
+}

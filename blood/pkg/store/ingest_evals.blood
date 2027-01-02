@@ -150,12 +150,11 @@ pub fn Store.ingest_eval_batch(
         let rejected_res: u64 = 0u64
 
         if will_write_records {
-            let all_cases: Vec<EffectiveCase> = []
             let seen_case: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
             let planned_idx: u64 = 0u64
-            let slice_view = slice.view_of()
 
-            if slice_view.len > 0u64 {
+            if !slice.is_empty() {
+                let slice_view = slice.view_of()
                 let start: u64 = 0u64
                 while start < slice_view.len {
                     let limit = if start + MAX_EVAL_RESULTS_PER_RECORD < slice_view.len {
@@ -177,7 +176,9 @@ pub fn Store.ingest_eval_batch(
                     let chunk_cases = unique_cases_for_results(chunk_view, sip_key)
                     let chunk_case_set: std.SecureMap<ids.EntityUuid, bool> = std.SecureMap.with_key<ids.EntityUuid, bool>(sip_key)
                     for ci in 0u64..chunk_cases.len() {
-                        chunk_case_set.insert(chunk_cases.items.get(ci).id, true)
+                        let cid = chunk_cases.items.get(ci).id
+                        chunk_case_set.insert(cid, true)
+                        seen_case.insert(cid, true)
                     }
                     while planned_idx < changed_planned.len() && chunk_cases.len() < MAX_EVAL_RESULTS_PER_RECORD {
                         let pc = changed_planned.items.get(planned_idx).clone()
@@ -187,14 +188,8 @@ pub fn Store.ingest_eval_batch(
                             continue
                         }
                         chunk_case_set.insert(pcid, true)
+                        seen_case.insert(pcid, true)
                         chunk_cases.push(move pc)
-                    }
-                    for ci in 0u64..chunk_cases.len() {
-                        let c: view EffectiveCase = chunk_cases.items.get(ci)
-                        if !seen_case.contains(c.id) {
-                            seen_case.insert(c.id, true)
-                            all_cases.push(c.to_owned())
-                        }
                     }
                     let rec_id = next_uuid(mut ugen)?
                     insert_eval_record(conn, exp, rec_id, chunk_cases.view_of(), chunk_view)?
@@ -210,7 +205,6 @@ pub fn Store.ingest_eval_batch(
                 if !seen_case.contains(pc.id) {
                     seen_case.insert(pc.id, true)
                     remaining_cases.push(pc.to_owned())
-                    all_cases.push(pc.to_owned())
                 }
             }
             if !remaining_cases.is_empty() {
@@ -233,7 +227,8 @@ pub fn Store.ingest_eval_batch(
                 written_recs += 1u64
             }
 
-            if slice_view.len > 0u64 {
+            if !slice.is_empty() {
+                let slice_view = slice.view_of()
                 if had_prior {
                     let rids: Vec<str> = Vec.with_capacity<str>(slice_view.len)
                     for i in 0u64..slice_view.len {
@@ -250,7 +245,7 @@ pub fn Store.ingest_eval_batch(
                     exec_bound_uuid4(conn, PRUNE_SUPERSEDED_RECORDS_SQL, exp_uuid)?
                 }
 
-                let (plan, has_updated) = collect_eval_catalogue_plan(exp, all_cases.view_of(), slice_view, existing, sip_key)
+                let (plan, has_updated) = collect_eval_catalogue_plan(move exp, move changed_planned, move slice, existing, sip_key)
                 write_eval_search_plan(conn, plan)?
 
                 let stale_ids: Vec<i64> = []

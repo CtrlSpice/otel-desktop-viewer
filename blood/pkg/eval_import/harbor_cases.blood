@@ -1,0 +1,197 @@
+namespace eval_import
+
+// Harbor sibling-trial case reconciliation and ATIF prompt fallback extraction.
+
+@derive(Eq, Hash)
+priv struct HarborCaseGroupKey {
+    source_case_id: str
+    checksum: str
+}
+
+impl std.SipHash for HarborCaseGroupKey {
+    fn sip_hash(x: HarborCaseGroupKey, key: std.crypto.SipKey) -> u64 {
+        let h = std.crypto.Sha256.new()
+        let sep: [u8; 1] = [0u8]
+        h.update(x.source_case_id)
+        h.update(sep)
+        h.update(x.checksum)
+        key.hash13(h.finish())
+    }
+}
+
+pub struct HarborCaseRecord {
+    pub case_input: RawCaseInput
+    pub task_checksum: str
+    pub has_explicit_input: bool
+    pub sort_key: str
+    pub orig_idx: u64
+    pub reconciled: bool = false
+}
+
+priv struct HarborCaseSortEntry {
+    rec_idx: u64
+    sort_key: str
+    orig_idx: u64
+}
+
+priv fn cmp_harbor_case_sort_entry(a: HarborCaseSortEntry, b: HarborCaseSortEntry) -> std.Ordering {
+    let c = cmp_str_bytes(a.sort_key, b.sort_key)
+    if !(c is .Equal) { return c }
+    if a.orig_idx < b.orig_idx { std.Ordering.Less }
+    else if a.orig_idx > b.orig_idx { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+/// Reconciles sibling Harbor trial cases across a job bundle, splitting only when >= 2
+/// distinct non-empty `task_checksum` values exist for the same `source_case_id`.
+pub fn reconcile_harbor_case_records(mut records: Vec<HarborCaseRecord>, sip_key: std.crypto.SipKey) {
+    if records.len() <= 1u64 { return }
+    let checksum_slot: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let checksum_arena: Vec<Vec<str>> = []
+    for i in 0u64..records.len() {
+        let rec: view HarborCaseRecord = records.items.get(i)
+        let .Some(cid) = clean_optional_id(rec.case_input.source_case_id.clone()) else { continue }
+        if rec.task_checksum.is_empty() { continue }
+        match checksum_slot.get_cloned_str(cid) {
+            .Some(slot) => {
+                let existing: view Vec<str> = checksum_arena.items.get(slot)
+                let found = false
+                for j in 0u64..existing.len() {
+                    if existing.items.get(j) == rec.task_checksum {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    checksum_arena[slot].push(rec.task_checksum.clone())
+                }
+            }
+            .None => {
+                let slot = checksum_arena.len()
+                checksum_slot.insert(move cid, slot)
+                checksum_arena.push([rec.task_checksum.clone()])
+            }
+        }
+    }
+
+    let group_order: Vec<HarborCaseGroupKey> = []
+    let group_idx_map: std.SecureMap<HarborCaseGroupKey, u64> = std.SecureMap.with_key<HarborCaseGroupKey, u64>(sip_key)
+    let groups: Vec<Vec<u64>> = []
+
+    for i in 0u64..records.len() {
+        let rec: view HarborCaseRecord = records.items.get(i)
+        let .Some(cid) = clean_optional_id(rec.case_input.source_case_id.clone()) else { continue }
+        let distinct_cs = match checksum_slot.get_cloned_str(cid) {
+            .Some(slot) => checksum_arena.items.get(slot).len()
+            .None => 0u64
+        }
+        let key = HarborCaseGroupKey {
+            source_case_id: cid.clone()
+            checksum: if distinct_cs >= 2u64 { rec.task_checksum.clone() } else { "" }
+        }
+        match group_idx_map.get_cloned(key) {
+            .Some(gi) => groups[gi].push(i)
+            .None => {
+                let gi = groups.len()
+                group_idx_map.insert(key.clone(), gi)
+                group_order.push(move key)
+                groups.push([i])
+            }
+        }
+    }
+
+    for g_i in 0u64..group_order.len() {
+        let key: view HarborCaseGroupKey = group_order.items.get(g_i)
+        let raw_idxs: view Vec<u64> = groups.items.get(g_i)
+        if raw_idxs.len() <= 1u64 { continue }
+        let sorted_entries: Vec<HarborCaseSortEntry> = Vec.with_capacity<HarborCaseSortEntry>(raw_idxs.len())
+        for a in 0u64..raw_idxs.len() {
+            let ri = raw_idxs.items.get(a)
+            let rec: view HarborCaseRecord = records.items.get(ri)
+            sorted_entries.push(HarborCaseSortEntry {
+                rec_idx: ri
+                sort_key: rec.sort_key.clone()
+                orig_idx: rec.orig_idx
+            })
+        }
+        sorted_entries.sort_by(cmp_harbor_case_sort_entry)
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(sorted_entries.len())
+        for a in 0u64..sorted_entries.len() {
+            idxs.push(sorted_entries.items.get(a).rec_idx)
+        }
+
+        let explicit_input: EvalValue = .Unrecorded
+        let traj_input: EvalValue = .Unrecorded
+        let canonical_target: EvalValue = .Unrecorded
+        let canonical_name: Option<str> = .None
+        let first_non_map_meta: EvalValue = .Unrecorded
+        let merged_meta: Vec<EvalMapEntry> = []
+        let merged_seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+
+        for m_i in 0u64..idxs.len() {
+            let r_i = idxs.items.get(m_i)
+            let m: view HarborCaseRecord = records.items.get(r_i)
+            if m.has_explicit_input {
+                if !explicit_input.is_recorded() && m.case_input.input.is_recorded() {
+                    explicit_input = m.case_input.input.clone()
+                }
+            } else if !traj_input.is_recorded() && m.case_input.input.is_recorded() {
+                traj_input = m.case_input.input.clone()
+            }
+            if !canonical_target.is_recorded() && m.case_input.target.is_recorded() {
+                canonical_target = m.case_input.target.clone()
+            }
+            if canonical_name is .None {
+                canonical_name = clean_optional_id(m.case_input.name.clone())
+            }
+            if m.case_input.metadata.as_map() is .Some(mm) {
+                let mi = sorted_unique_eval_map_indices(mm.view_of())
+                for k_i in 0u64..mi.len() {
+                    let me: view EvalMapEntry = mm.items.get(mi.items.get(k_i))
+                    if !me.value.is_recorded() || merged_seen.contains_str(me.key) { continue }
+                    merged_seen.insert(me.key.clone(), true)
+                    eval_map_set(mut merged_meta, me.key, me.value.clone())
+                }
+            } else if m.case_input.metadata.is_recorded() && !first_non_map_meta.is_recorded() {
+                first_non_map_meta = m.case_input.metadata.clone()
+            }
+        }
+
+        let canonical_input = if explicit_input.is_recorded() { move explicit_input } else { move traj_input }
+        let canonical_meta: EvalValue = if !merged_meta.is_empty() {
+            .Map(move merged_meta)
+        } else if first_non_map_meta.is_recorded() {
+            move first_non_map_meta
+        } else {
+            .Unrecorded
+        }
+        for m_i in 0u64..idxs.len() {
+            let r_i = idxs.items.get(m_i)
+            records[r_i].case_input.source_case_id = .Some(key.source_case_id.clone())
+            records[r_i].case_input.input = canonical_input.clone()
+            records[r_i].case_input.target = canonical_target.clone()
+            records[r_i].case_input.name = canonical_name.clone()
+            records[r_i].case_input.metadata = canonical_meta.clone()
+            records[r_i].reconciled = true
+        }
+    }
+}
+
+priv fn extract_first_atif_user_prompt(traj: EvalValue) -> EvalValue {
+    let .Some(steps) = traj.field1("steps").as_array() else { return .Unrecorded }
+    for i in 0u64..steps.len() {
+        let step: view EvalValue = steps.items.get(i)
+        if ascii_lower(deref_trim_opt(opt_string(step.field(["source", "role"])))) == "user" {
+            let msg = step.non_null_field(["message", "content"])
+            if msg.is_recorded() { return msg }
+        }
+    }
+    for i in 0u64..steps.len() {
+        let step: view EvalValue = steps.items.get(i)
+        if ascii_lower(deref_trim_opt(opt_string(step.field(["source", "role"])))) == "system" {
+            let msg = step.non_null_field(["message", "content"])
+            if msg.is_recorded() { return msg }
+        }
+    }
+    .Unrecorded
+}

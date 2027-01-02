@@ -34,11 +34,10 @@ pub fn WireBuilder.reset(mut w: WireBuilder, sip_key: std.crypto.SipKey) {
     }
     if w.dict_spans.cap() > MAX_RETAINED_DICT_KEYS {
         w.dict_spans = Vec.with_capacity<KeySpan>(32u64)
+        w.dict_index = std.SecureMap.with_key<str, u32>(sip_key)
     } else {
         w.dict_spans.clear()
-    }
-    if !w.dict_index.is_empty() {
-        w.dict_index = std.SecureMap.with_key<str, u32>(sip_key)
+        w.dict_index.clear()
     }
 }
 

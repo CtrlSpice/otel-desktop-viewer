@@ -1,0 +1,65 @@
+namespace store
+
+pub fn bench_store_ingest_evals_64(
+    warmup: u64
+    iters: u64
+) -> StoreBenchStats needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let ddl = bench_ddl_dir()
+    let policy = redaction.Policy.default() catch { e => fail Error { message: "policy: ${e}" } }
+    let sip_key = std.crypto.SipKey.random() catch { e => fail Error { message: "sip_key: ${e}" } }
+    let budget = redaction.IngestBudget.default()
+    let s = Store.open_memory(ddl)?
+    defer Store.close(move s)
+
+    for w in 0u64..warmup {
+        let raw = eval_import.make_bench_eval_batch(64u64, w)
+        let prep = eval_import.prepare_eval_batch(
+            policy
+            eval_import.UnredactedEvalBatch.wrap(move raw)
+            1_735_200_000_000_000_000u64
+            budget
+            sip_key
+        ) catch { e => fail Error { message: e.message() } }
+        let _ = s.ingest_eval_batch(move prep)?
+    }
+
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+    let t0 = std.perf.now_ns()
+    let acc: u64 = 0u64
+    let redact_ns: u64 = 0u64
+    let write_ns: u64 = 0u64
+
+    for i in 0u64..iters {
+        let raw = eval_import.make_bench_eval_batch(64u64, warmup + i)
+        let tp = std.perf.now_ns()
+        let prep = eval_import.prepare_eval_batch(
+            policy
+            eval_import.UnredactedEvalBatch.wrap(move raw)
+            1_735_200_000_000_000_000u64
+            budget
+            sip_key
+        ) catch { e => fail Error { message: e.message() } }
+        redact_ns += std.perf.now_ns() - tp
+        let tw = std.perf.now_ns()
+        let out = s.ingest_eval_batch(move prep)?
+        write_ns += std.perf.now_ns() - tw
+        acc += out.written_results
+    }
+
+    StoreBenchStats {
+        accepted: acc
+        elapsed_ns: std.perf.now_ns() - t0
+        redact_ns: redact_ns
+        variant_encode_ns: 0u64
+        signal_write_ns: write_ns
+        search_plan_ns: 0u64
+        search_write_ns: 0u64
+        commit_ns: 0u64
+        heap_allocs: std.perf.heap_allocs() - a0
+        heap_bytes: std.perf.heap_bytes() - b0
+        buffer_copies: std.perf.buffer_copies() - c0
+        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0u64
+    }
+}

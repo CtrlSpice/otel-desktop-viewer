@@ -1,0 +1,119 @@
+namespace eval_import
+
+// Raw unredacted eval batch input types and linear `UnredactedEvalBatch` witness.
+
+pub struct RawCaseInput {
+    pub source_case_id: Option<str> = .None
+    pub ordinal: Option<u64> = .None
+    pub name: Option<str> = .None
+    pub input: EvalValue = .Unrecorded
+    pub target: EvalValue = .Unrecorded
+    pub metadata: EvalValue = .Unrecorded
+}
+
+pub struct RawGradeInput {
+    pub source_grade_id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub grader: Option<str> = .None
+    pub passed: Option<bool> = .None
+    pub score: Option<f64> = .None
+    pub explanation: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub observed_timestamp: Option<u64> = .None
+    pub extras: EvalValue = .Unrecorded
+}
+
+pub struct RawStepInput {
+    pub source_step_id: Option<str> = .None
+    pub parent_step_id: Option<str> = .None
+    pub turn_step_id: Option<str> = .None
+    pub local_key: str = ""
+    pub parent_local_key: str = ""
+    pub turn_local_key: str = ""
+    pub ordinal: Option<u64> = .None
+    pub kind: Option<str> = .None
+    pub name: Option<str> = .None
+    pub status: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub input: EvalValue = .Unrecorded
+    pub output: EvalValue = .Unrecorded
+    pub observed_timestamp: Option<u64> = .None
+    pub start_time: Option<u64> = .None
+    pub end_time: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub total_tokens: Option<u64> = .None
+    pub cost: Option<f64> = .None
+    pub cost_currency: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub extras: EvalValue = .Unrecorded
+}
+
+pub struct RawResultInput {
+    pub case_input: RawCaseInput = RawCaseInput {}
+    pub source_result_id: Option<str> = .None
+    pub repeat_index: Option<u64> = .None
+    pub ordinal: Option<u64> = .None
+    pub status: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub output: EvalValue = .Unrecorded
+    pub observed_timestamp: Option<u64> = .None
+    pub start_time: Option<u64> = .None
+    pub end_time: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub total_tokens: Option<u64> = .None
+    pub cost: Option<f64> = .None
+    pub cost_currency: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub extras: EvalValue = .Unrecorded
+    pub grades: Vec<RawGradeInput> = []
+    pub steps: Vec<RawStepInput> = []
+    pub row_error: Option<str> = .None
+}
+
+pub struct RawEvalBatch {
+    pub evaluation: str = ""
+    pub name: str = ""
+    pub source: str = ""
+    pub source_eval_id: Option<str> = .None
+    pub source_path: Option<str> = .None
+    pub model: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub prompt_variant: Option<str> = .None
+    pub config: EvalValue = .Unrecorded
+    pub metadata: EvalValue = .Unrecorded
+    pub observed_timestamp: u64 = 0u64
+    pub start_time: Option<u64> = .None
+    pub end_time: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub total_tokens: Option<u64> = .None
+    pub cost: Option<f64> = .None
+    pub cost_currency: Option<str> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id_hex: Option<str> = .None
+    pub span_id: Option<u64> = .None
+    pub summary_grades: Vec<RawGradeInput> = []
+    pub cases: Vec<RawCaseInput> = []
+    pub results: Vec<RawResultInput> = []
+}
+
+/// Linear unredacted evaluation batch witness. Cannot be dropped, copied, cloned, printed,
+/// or written to DuckDB; MUST be consumed by `prepare_eval_batch(policy, move raw, ...)`.
+pub linear struct UnredactedEvalBatch {
+    priv inner: RawEvalBatch
+}
+
+pub fn UnredactedEvalBatch.wrap(move batch: RawEvalBatch) -> UnredactedEvalBatch {
+    UnredactedEvalBatch { inner: move batch }
+}

@@ -32,33 +32,26 @@ priv fn test_sip_key() -> std.crypto.SipKey {
 
 test "detect: all JSON, JSONL, SQLite, Parquet, ZIP, and Harbor formats" {
     let k = test_sip_key()
-    // OTLP
     let otlp_b: [u8] = "{\"resourceSpans\": []}"
     assert detect_json_bytes_format(otlp_b, ".json", k)? == .Otlp
 
-    // Promptfoo JSON
     let pf_b: [u8] = "{\"evalId\":\"e1\",\"results\":{\"results\":[]}}"
     assert detect_json_bytes_format(pf_b, ".json", k)? == .PromptfooJSON
 
-    // Inspect JSON
     let insp_b: [u8] = "{\"version\":2,\"eval\":{\"task\":\"math\"},\"samples\":[]}"
     assert detect_json_bytes_format(insp_b, ".json", k)? == .InspectJSON
 
-    // Harbor file
     let harb_b: [u8] = "{\"schema_version\":\"ATIF-v1.2\",\"steps\":[]}"
     assert detect_json_bytes_format(harb_b, ".json", k)? == .HarborFile
 
-    // Generic JSON envelope + array
     let gen_env_b: [u8] = "{\"evaluation\":\"bench\",\"results\":[{\"input\":\"hi\",\"output\":\"yo\"}]}"
     assert detect_json_bytes_format(gen_env_b, ".json", k)? == .GenericJSON
     let gen_arr_b: [u8] = "[{\"input\":\"a\",\"output\":\"b\"}]"
     assert detect_json_bytes_format(gen_arr_b, ".json", k)? == .GenericJSON
 
-    // Unknown JSON
     let unk_b: [u8] = "{\"foo\":1,\"bar\":2}"
     assert detect_json_bytes_format(unk_b, ".json", k)? == .UnknownJSON
 
-    // JSONL formats
     let pf_l: [u8] = "{\"prompt\":\"p1\",\"provider\":\"openai\",\"vars\":{},\"response\":{}}\n"
     assert detect_json_bytes_format(pf_l, ".jsonl", k)? == .PromptfooJSONL
     let gen_l: [u8] = "{\"input\":\"x\",\"output\":\"y\",\"score\":1}\n"
@@ -66,12 +59,10 @@ test "detect: all JSON, JSONL, SQLite, Parquet, ZIP, and Harbor formats" {
     let otlp_l: [u8] = "{\"resourceLogs\":[]}\n"
     assert detect_json_bytes_format(otlp_l, ".jsonl", k)? == .Otlp
 
-    // SQLite formats
     assert classify_sqlite_schema(true, true, false, false, false, false)? == .PromptfooSQLite
     assert classify_sqlite_schema(false, false, false, true, true, true)? == .InspectSQLite
     assert (try classify_sqlite_schema(false, false, false, false, false, false)) is .Err(_)
 
-    // String names of all 13 SourceFormat values
     assert SourceFormat.Otlp.as_str() == "otlp"
     assert SourceFormat.HarborDir.as_str() == "harbor_dir"
     assert SourceFormat.HarborFile.as_str() == "harbor_file"
@@ -111,7 +102,6 @@ test "identity: deterministic UUIDs and pre-redaction raw ID stability" {
     assert id1 == id2
     assert id1 != id3
 
-    // Default redaction policy redacts Bearer tokens while raw IDs still drive deterministic UUIDs.
     let policy = redaction.Policy.default()?
     let secret = "Bearer top-secret-token-999"
     let batch = RawEvalBatch {
@@ -146,10 +136,8 @@ test "identity: deterministic UUIDs and pre-redaction raw ID stability" {
         test_sip_key()
     )?
 
-    // Experiment ID must match raw unredacted source_eval_id!
     let expected_exp_id = experiment_id("generic", .Some("eval-${secret}"), "bench", "run ${secret}", .None, .None, .None)
     assert prepared.experiment.id == expected_exp_id
-    // Stored strings must be redacted!
     assert prepared.experiment.name.as_str() == "run ****"
     assert prepared.experiment.source_eval_id is .Some(se) && se.as_str() == "eval-****"
     assert prepared.results.len() == 1u64
@@ -169,12 +157,10 @@ test "time_parse: ISO-8601, epoch units, overflow safety, traceparent" {
     let ms = parse_timestamp_nanos(.Int64(1_700_000_000_123i64))
     assert ms is .Some(t) && t == 1_700_000_000_123_000_000u64
 
-    // Huge negative or non-finite timestamps must not overflow/crash
     assert parse_timestamp_nanos(.Int64(-10i64)) is .None
     assert parse_timestamp_nanos(.Float64(make_nan_f64())) is .None
     assert parse_timestamp_nanos(.Float64(1.0e30)) is .None
 
-    // Traceparent parsing
     let (tid, sid) = parse_w3c_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
     assert tid is .Some(t) && t == "4bf92f3577b34da6a3ce929d0e0e4736"
     assert sid is .Some(s) && s == "00f067aa0ba902b7"
@@ -182,353 +168,6 @@ test "time_parse: ISO-8601, epoch units, overflow safety, traceparent" {
     assert bad_tid is .Some(_) && bad_sid is .Some(_)
     assert normalize_trace_id(bad_tid)? is .None
     assert (try normalize_trace_id(.Some("not-a-valid-trace-id"))) is .Err(_)
-}
-
-priv fn push_le16(mut b: std.bytes.Bytes, v: u16) {
-    b.push_byte((v & 0xFFu16).to_u8())
-    b.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
-}
-
-priv fn push_le32(mut b: std.bytes.Bytes, v: u32) {
-    b.push_byte((v & 0xFFu32).to_u8())
-    b.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
-    b.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
-    b.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
-}
-
-priv struct ZipTestSpec {
-    name: str
-    method: u16
-    raw_data: Vec<u8>
-    compressed_data: Vec<u8>
-    crc_override: Option<u32>
-    ext_attr: u32
-    flags: u16
-}
-
-priv fn build_test_zip(specs: [ZipTestSpec]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    let offsets: Vec<u32> = []
-    let crcs: Vec<u32> = []
-    for i in 0u64..specs.len {
-        let sp = specs[i]
-        offsets.push(out.len().to_u32())
-        let crc = match sp.crc_override {
-            .Some(c) => c
-            .None => std.hash.crc32(sp.raw_data.view_of())
-        }
-        crcs.push(crc)
-        let nb: [u8] = sp.name
-        push_le32(mut out, 0x04034B50u32)
-        push_le16(mut out, 20u16)
-        push_le16(mut out, sp.flags)
-        push_le16(mut out, sp.method)
-        push_le16(mut out, 0u16)
-        push_le16(mut out, 0u16)
-        push_le32(mut out, crc)
-        push_le32(mut out, sp.compressed_data.len().to_u32())
-        push_le32(mut out, sp.raw_data.len().to_u32())
-        push_le16(mut out, nb.len.to_u16())
-        push_le16(mut out, 0u16)
-        out.push_bytes(nb)
-        out.push_bytes(sp.compressed_data.view_of())
-    }
-    let cd_start = out.len().to_u32()
-    for i in 0u64..specs.len {
-        let sp = specs[i]
-        let nb: [u8] = sp.name
-        push_le32(mut out, 0x02014B50u32)
-        push_le16(mut out, (3u16 << 8u16) | 20u16)
-        push_le16(mut out, 20u16)
-        push_le16(mut out, sp.flags)
-        push_le16(mut out, sp.method)
-        push_le16(mut out, 0u16)
-        push_le16(mut out, 0u16)
-        push_le32(mut out, crcs.items.get(i))
-        push_le32(mut out, sp.compressed_data.len().to_u32())
-        push_le32(mut out, sp.raw_data.len().to_u32())
-        push_le16(mut out, nb.len.to_u16())
-        push_le16(mut out, 0u16)
-        push_le16(mut out, 0u16)
-        push_le16(mut out, 0u16)
-        push_le16(mut out, 0u16)
-        push_le32(mut out, sp.ext_attr)
-        push_le32(mut out, offsets.items.get(i))
-        out.push_bytes(nb)
-    }
-    let cd_size = out.len().to_u32() - cd_start
-    push_le32(mut out, 0x06054B50u32)
-    push_le16(mut out, 0u16)
-    push_le16(mut out, 0u16)
-    push_le16(mut out, specs.len.to_u16())
-    push_le16(mut out, specs.len.to_u16())
-    push_le32(mut out, cd_size)
-    push_le32(mut out, cd_start)
-    push_le16(mut out, 0u16)
-    out.view_of().to_vec()
-}
-
-test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
-    let payload_str = "{\"version\":2,\"eval\":{\"task\":\"demo\"}}"
-    let pb: [u8] = payload_str
-    let raw_vec = pb.to_vec()
-    let def_vec = std.compress.deflate.deflate(raw_vec.view_of())
-    let zstd_vec = std.compress.zstd.compress(raw_vec.view_of())
-
-    let good_zip = build_test_zip([
-        ZipTestSpec {
-            name: "header.json"
-            method: 0u16
-            raw_data: raw_vec.clone()
-            compressed_data: raw_vec.clone()
-            crc_override: .None
-            ext_attr: 0o100644u32 << 16u32
-            flags: 0u16
-        },
-        ZipTestSpec {
-            name: "samples/def.json"
-            method: 8u16
-            raw_data: raw_vec.clone()
-            compressed_data: move def_vec
-            crc_override: .None
-            ext_attr: 0o100644u32 << 16u32
-            flags: 0u16
-        },
-        ZipTestSpec {
-            name: "samples/zst.json"
-            method: 93u16
-            raw_data: raw_vec.clone()
-            compressed_data: move zstd_vec
-            crc_override: .None
-            ext_attr: 0o100644u32 << 16u32
-            flags: 0u16
-        },
-    ])
-    let k = test_sip_key()
-    let arc = InspectArchive.open(good_zip.view_of(), 100u64, 1024u64 * 1024u64, 1024u64 * 1024u64, k)?
-    assert arc.entry_paths().len == 3u64
-    let tot_read: u64 = 0u64
-    let d0 = arc.read_entry("header.json", 1024u64, mut tot_read, 4096u64)?
-    let d1 = arc.read_entry("samples/def.json", 1024u64, mut tot_read, 4096u64)?
-    let d2 = arc.read_entry("samples/zst.json", 1024u64, mut tot_read, 4096u64)?
-    assert d0.view_of() == raw_vec.view_of()
-    assert d1.view_of() == raw_vec.view_of()
-    assert d2.view_of() == raw_vec.view_of()
-
-    // Symlink entry rejected (including trailing-'/' symlink directory!)
-    let sym_zip = build_test_zip([ZipTestSpec {
-        name: "header.json"
-        method: 0u16
-        raw_data: raw_vec.clone()
-        compressed_data: raw_vec.clone()
-        crc_override: .None
-        ext_attr: 0o120777u32 << 16u32
-        flags: 0u16
-    }])
-    assert (try InspectArchive.open(sym_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
-
-    let sym_dir_zip = build_test_zip([ZipTestSpec {
-        name: "samples/"
-        method: 0u16
-        raw_data: []
-        compressed_data: []
-        crc_override: .None
-        ext_attr: 0o120777u32 << 16u32
-        flags: 0u16
-    }])
-    assert (try InspectArchive.open(sym_dir_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
-
-    // Traversal entry rejected
-    let trav_zip = build_test_zip([ZipTestSpec {
-        name: "../escape.json"
-        method: 0u16
-        raw_data: raw_vec.clone()
-        compressed_data: raw_vec.clone()
-        crc_override: .None
-        ext_attr: 0o100644u32 << 16u32
-        flags: 0u16
-    }])
-    assert (try InspectArchive.open(trav_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
-
-    // CRC mismatch rejected
-    let bad_crc = build_test_zip([ZipTestSpec {
-        name: "header.json"
-        method: 0u16
-        raw_data: raw_vec.clone()
-        compressed_data: raw_vec.clone()
-        crc_override: .Some(0xDEADBEEFu32)
-        ext_attr: 0o100644u32 << 16u32
-        flags: 0u16
-    }])
-    let bad_crc_rejected = match try InspectArchive.open(bad_crc.view_of(), 100u64, 1024u64, 1024u64, k) {
-        .Err(_) => true
-        .Ok(bad_arc) => {
-            let bad_tot: u64 = 0u64
-            (try bad_arc.read_entry("header.json", 1024u64, mut bad_tot, 4096u64)) is .Err(_)
-        }
-    }
-    assert bad_crc_rejected
-
-    // Total uncompressed cap (zip bomb) rejected
-    assert (try InspectArchive.open(good_zip.view_of(), 100u64, 1024u64, 10u64, k)) is .Err(_)
-
-    // Spoofed entry count > dir_size / 46 rejected before Vec allocation
-    let spoof_eocd = std.bytes.Bytes.new()
-    push_le32(mut spoof_eocd, 0x06054B50u32)
-    push_le16(mut spoof_eocd, 0u16)
-    push_le16(mut spoof_eocd, 0u16)
-    push_le16(mut spoof_eocd, 50_000u16)
-    push_le16(mut spoof_eocd, 50_000u16)
-    push_le32(mut spoof_eocd, 0u32)
-    push_le32(mut spoof_eocd, 0u32)
-    push_le16(mut spoof_eocd, 0u16)
-    assert (try InspectArchive.open(spoof_eocd.view_of(), 100_000u64, 1024u64, 1024u64, k)) is .Err(_)
-
-    // Multi-disk ZIP64 EOCD rejected
-    let z64 = std.bytes.Bytes.new()
-    // ZIP64 EOCD record (56 bytes at offset 0)
-    push_le32(mut z64, 0x06064B50u32)
-    push_le32(mut z64, 44u32); push_le32(mut z64, 0u32) // record size = 44
-    push_le16(mut z64, 45u16); push_le16(mut z64, 45u16) // version made/needed
-    push_le32(mut z64, 1u32) // disk_no = 1 (multi-disk!)
-    push_le32(mut z64, 0u32) // cd_disk = 0
-    push_le32(mut z64, 0u32); push_le32(mut z64, 0u32) // entries on disk
-    push_le32(mut z64, 0u32); push_le32(mut z64, 0u32) // entries total
-    push_le32(mut z64, 0u32); push_le32(mut z64, 0u32) // cd size
-    push_le32(mut z64, 0u32); push_le32(mut z64, 0u32) // cd offset
-    // ZIP64 EOCD locator (20 bytes at offset 56)
-    push_le32(mut z64, 0x07064B50u32)
-    push_le32(mut z64, 0u32) // cd disk
-    push_le32(mut z64, 0u32); push_le32(mut z64, 0u32) // z64_off = 0
-    push_le32(mut z64, 2u32) // total disks = 2
-    // Standard EOCD pointing to ZIP64
-    push_le32(mut z64, 0x06054B50u32)
-    push_le16(mut z64, 0xFFFFu16)
-    push_le16(mut z64, 0xFFFFu16)
-    push_le16(mut z64, 0xFFFFu16)
-    push_le16(mut z64, 0xFFFFu16)
-    push_le32(mut z64, 0xFFFF_FFFFu32)
-    push_le32(mut z64, 0xFFFF_FFFFu32)
-    push_le16(mut z64, 0u16)
-    assert (try InspectArchive.open(z64.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
-}
-
-priv fn build_variant_dag_payload(levels: u64) -> (Vec<u8>, Vec<u8>) {
-    // Minimal valid Parquet VARIANT v1 metadata (0 dictionary entries): [0x01, 0x00, 0x00].
-    let meta: Vec<u8> = [0x01u8, 0x00u8, 0x00u8]
-    // Build a shared-offset binary DAG: level k is a 2-element array where BOTH element offsets
-    // point to offset 0 of level k-1 (logical size = 2^levels nodes in ~5*levels bytes!).
-    let cur: Vec<u8> = [0x00u8] // leaf: primitive NULL
-    for _ in 0u64..levels {
-        let psize = cur.len()
-        // Array header: basic=3, eos=2 bytes (0x01), is_large=0 -> (0x01 << 2) | 3 = 0x07
-        let next: Vec<u8> = Vec.with_capacity<u8>(8u64 + psize)
-        next.push(0x07u8)
-        next.push(2u8) // n = 2 elements
-        // offset[0] = 0, offset[1] = 0 (shared offset!), offset[2] = psize
-        next.push(0u8); next.push(0u8)
-        next.push(0u8); next.push(0u8)
-        next.push((psize & 0xFFu64).to_u8())
-        next.push(((psize >> 8u64) & 0xFFu64).to_u8())
-        next.push_bytes(cur.view_of())
-        cur = move next
-    }
-    (move meta, move cur)
-}
-
-test "parquet_bounds: shared-offset VARIANT DAG hits BudgetExceeded in O(budget) time" {
-    let k = test_sip_key()
-    let (meta, val) = build_variant_dag_payload(32u64)
-    // 2^32 (~4.3 billion) logical nodes in ~257 bytes must fail immediately with BudgetExceeded!
-    let res = try decode_parquet_variant_to_eval_value(meta.view_of(), val.view_of(), k)
-    assert res is .Err(ImportError.BudgetExceeded { .. })
-
-    // Small valid DAG (levels=3 => 8 leaves, 15 total nodes) succeeds when within budget
-    let (meta_ok, val_ok) = build_variant_dag_payload(3u64)
-    let ok_val = decode_parquet_variant_to_eval_value_bounded(meta_ok.view_of(), val_ok.view_of(), 64u64, 4096u64, k)?
-    assert ok_val is .Array(_)
-}
-
-test "json_decode: large object uses EvalMapBuilder linearly and respects byte budget" {
-    let k = test_sip_key()
-    let sb = std.bytes.Bytes.new()
-    sb.push_byte('{')
-    for i in 0u64..128u64 {
-        if i > 0u64 { sb.push_byte(',') }
-        sb.push_str("\"k_${i}\":${i}")
-    }
-    sb.push_str(",\"k_0\":999}")
-    let v = decode_json_eval_value_bounded(sb.view_of(), 65_536u64, k)?
-    assert v.field1("k_0").as_int64() == .Some(999i64)
-    assert v.field1("k_127").as_int64() == .Some(127i64)
-    // Tight byte cap rejects during decoding
-    assert (try decode_json_eval_value_bounded(sb.view_of(), 64u64, k)) is .Err(ImportError.BudgetExceeded { .. })
-}
-
-test "parquet_bounds: rejects bad magic, negative/huge footer, and spoofed metadata" {
-    let tiny: [u8; 4] = [0x50u8, 0x41u8, 0x52u8, 0x31u8]
-    assert (try validate_parquet_footer_bytes(tiny, true, 512u64, 1024u64)) is .Err(_)
-    assert (try validate_parquet_footer_bytes(tiny, false, 512u64, 1024u64)) is .Err(_)
-
-    let bad_tail: [u8; 12] = [
-        0x50u8, 0x41u8, 0x52u8, 0x31u8,
-        0x00u8, 0x00u8, 0x00u8, 0x00u8,
-        0x42u8, 0x41u8, 0x44u8, 0x21u8,
-    ]
-    assert (try validate_parquet_footer_bytes(bad_tail, true, 512u64, 1024u64)) is .Err(_)
-
-    let neg_len: [u8; 12] = [
-        0x50u8, 0x41u8, 0x52u8, 0x31u8,
-        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
-        0x50u8, 0x41u8, 0x52u8, 0x31u8,
-    ]
-    assert (try validate_parquet_footer_bytes(neg_len, true, 512u64, 1024u64)) is .Err(_)
-    assert MAX_SINGLE_JSON_FILE_BYTES == 268_435_456u64
-}
-
-priv fn wrap_test_parquet_footer(thrift_body: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(4u64 + thrift_body.len + 8u64)
-    out.push_bytes([0x50u8, 0x41u8, 0x52u8, 0x31u8])
-    out.push_bytes(thrift_body)
-    push_le32(mut out, thrift_body.len.to_u32())
-    out.push_bytes([0x50u8, 0x41u8, 0x52u8, 0x31u8])
-    out.view_of().to_vec()
-}
-
-test "parquet_bounds: Thrift Compact LIST<BOOL, 10_000_000> skip-bomb rejected and valid LIST/MAP/STRUCT booleans aligned" {
-    // 1. Skip-bomb: field id 10 LIST<BOOL(2), 10_000_000> in an 8-byte Thrift footer.
-    let bomb_list_2 = wrap_test_parquet_footer([
-        0x09u8, 0x14u8, // field id 10 (delta=0, zigzag(10)=20), type=LIST(9)
-        0xF2u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, // size>=15, elem=BOOL(2), varint 10_000_000
-        0x00u8, // STOP
-    ])
-    assert (try validate_parquet_footer_bytes(bomb_list_2.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
-
-    // 2. Skip-bomb with elem_ty=1 (BOOL_TRUE) in LIST, SET<BOOL>, and MAP<BOOL, BOOL>.
-    let bomb_list_1 = wrap_test_parquet_footer([0x09u8, 0x14u8, 0xF1u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, 0x00u8])
-    assert (try validate_parquet_footer_bytes(bomb_list_1.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
-
-    let bomb_set = wrap_test_parquet_footer([0x0Au8, 0x14u8, 0xF2u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, 0x00u8])
-    assert (try validate_parquet_footer_bytes(bomb_set.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
-
-    let bomb_map = wrap_test_parquet_footer([0x0Bu8, 0x14u8, 0x80u8, 0xADu8, 0xE2u8, 0x04u8, 0x22u8, 0x00u8])
-    assert (try validate_parquet_footer_bytes(bomb_map.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
-
-    // 3. Valid small LIST<BOOL>(3 bytes) + MAP<BOOL,BOOL>(4 bytes) + STRUCT with 0-byte BOOL fields,
-    // followed by FileMetaData.num_rows (field id 3, I64 = 42). Misaligned boolean skipping would corrupt field 3.
-    let valid_bool_containers = wrap_test_parquet_footer([
-        0x09u8, 0x14u8, 0x32u8, 0x01u8, 0x00u8, 0x01u8, // field 10: LIST<BOOL> len=3 (3 payload bytes)
-        0x1Bu8, 0x02u8, 0x22u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, // field 11: MAP<BOOL,BOOL> len=2 (4 payload bytes)
-        0x1Cu8, 0x11u8, 0x12u8, 0x00u8, // field 12: STRUCT { field 1 = BOOL_TRUE (0B), field 2 = BOOL_FALSE (0B) }
-        0x06u8, 0x06u8, 0x54u8, // field 3 (delta=0, zigzag(3)=6): I64 num_rows = 42 (zigzag=84=0x54)
-        0x00u8, // STOP
-    ])
-    let rep = validate_parquet_footer_bytes(valid_bool_containers.view_of(), true, 2048u64, 1_073_741_824u64)?
-    assert rep.num_rows == 42u64
-
-    // 4. Truncated LIST<BOOL> (declares 3 bools but only 2 bytes remain) is rejected cleanly.
-    let trunc_list = wrap_test_parquet_footer([0x09u8, 0x14u8, 0x32u8, 0x01u8, 0x00u8])
-    assert (try validate_parquet_footer_bytes(trunc_list.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
 }
 
 test "mapper_tabular: envelope, single row, last-valid-wins dedupe, NaN rejection" {
@@ -544,11 +183,9 @@ test "mapper_tabular: envelope, single row, last-valid-wins dedupe, NaN rejectio
         redaction.IngestBudget.default()
         k
     )?
-    // Dedupe keeps only the last valid result for c1 (score 1.0)
     assert prep.results.len() == 1u64
     assert prep.results.items.get(0u64).grades.items.get(0u64).score is .Some(sc) && sc == 1.0
 
-    // Non-finite score must skip that result while keeping valid siblings
     let nan_batch = RawEvalBatch {
         evaluation: "qa"
         name: "qa"

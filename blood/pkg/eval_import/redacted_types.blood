@@ -1,0 +1,244 @@
+namespace eval_import
+
+// Linear unredacted value witness, sealed redacted types, Policy redaction,
+// and Parquet VARIANT v1 encoder backed by shared `pkg/variant`.
+
+/// Linear unredacted value witness. Cannot be dropped, copied, printed, or inspected;
+/// MUST be consumed by `redact_eval_value(policy, move raw)`.
+pub linear struct UnredactedEvalValue {
+    priv val: EvalValue
+}
+
+pub fn UnredactedEvalValue.wrap(move v: EvalValue) -> UnredactedEvalValue {
+    UnredactedEvalValue { val: move v }
+}
+
+/// Sealed redacted evaluation value minted EXCLUSIVELY by `redact_eval_value`.
+/// Private fields prevent external forgery; `Show` never leaks payload contents.
+pub struct RedactedEvalValue {
+    priv val: EvalValue
+}
+
+impl std.Show for RedactedEvalValue {
+    fn show(_x: RedactedEvalValue, mut s: str) {
+        s.push("[redacted-eval-value]")
+    }
+}
+
+pub fn RedactedEvalValue.is_recorded(rv: RedactedEvalValue) -> bool {
+    rv.val.is_recorded()
+}
+
+/// Sealed stored string minted ONLY from `redaction.RedactedText`.
+/// Private field and absence of raw string constructors prevent external forgery; `Show` never leaks contents.
+@derive(Eq)
+pub struct StoredString {
+    priv text: str
+}
+
+impl std.Show for StoredString {
+    fn show(_x: StoredString, mut s: str) {
+        s.push("[redacted-stored-string]")
+    }
+}
+
+pub fn StoredString.from_redacted(rt: redaction.RedactedText) -> StoredString {
+    StoredString { text: rt.as_str().to_owned() }
+}
+
+pub fn StoredString.as_str(s: StoredString) -> view str {
+    s.text
+}
+
+pub fn StoredString.trimmed(s: StoredString) -> Option<StoredString> {
+    let t = s.text.trim()
+    if t.is_empty() { .None } else { .Some(StoredString { text: t.clone() }) }
+}
+
+/// Sealed step reference (`parent_step_id` or `turn_step_id`) preserving canonical UUIDs
+/// even under aggressive custom redactors while keeping non-UUID links sealed.
+@derive(Eq)
+pub enum StepLink {
+    Uuid(ids.EntityUuid)
+    Redacted(StoredString)
+}
+
+impl std.Show for StepLink {
+    fn show(_x: StepLink, mut s: str) {
+        s.push("[redacted-step-link]")
+    }
+}
+
+pub fn StepLink.to_str(l: StepLink) -> str {
+    match l {
+        .Uuid(u) => u.to_uuid()
+        .Redacted(s) => s.text.clone()
+    }
+}
+
+priv fn redact_str_via_policy(p: redaction.Policy, move s: str) -> str {
+    let rt = p.redact_text(redaction.UnredactedText.from_owned(move s))
+    rt.as_str().to_owned()
+}
+
+priv fn redact_bytes_via_policy(p: redaction.Policy, move bs: Vec<u8>) -> Vec<u8> {
+    let rv = p.redact_value(redaction.RawValue.bytes_val(move bs).into_unredacted())
+    match rv.as_bytes() {
+        .Some(out) => {
+            let v: Vec<u8> = Vec.with_capacity<u8>(out.len)
+            v.push_bytes(out)
+            v
+        }
+        .None => []
+    }
+}
+
+priv fn redact_eval_value_inner(p: redaction.Policy, move v: EvalValue, depth: u64) -> EvalValue {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        return .String(redaction.MASK)
+    }
+    match v {
+        .Unrecorded => .Unrecorded
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int64(n) => .Int64(n)
+        .Uint64(u) => .Uint64(u)
+        .Float64(f) => .Float64(f)
+        .String(s) => .String(redact_str_via_policy(p, move s))
+        .Bytes(bs) => .Bytes(redact_bytes_via_policy(p, move bs))
+        .Array(items) => {
+            let out: Vec<EvalValue> = Vec.with_capacity<EvalValue>(items.len())
+            items.drain_with(|move item: EvalValue| {
+                out.push(redact_eval_value_inner(p, move item, depth + 1u64))
+            })
+            .Array(move out)
+        }
+        .Map(entries) => {
+            if entries.is_empty() {
+                return .Map([])
+            }
+            let indices = sorted_unique_eval_map_indices(entries.view_of())
+            let ordered_vals: Vec<EvalValue> = Vec.with_capacity<EvalValue>(indices.len())
+            let mb = redaction.RawMapBuilder.with_capacity(indices.len())
+            for i in 0u64..indices.len() {
+                let idx = indices.items.get(i)
+                let e: view EvalMapEntry = entries.items.get(idx)
+                mb.put_int(e.key.clone(), i.to_i64())
+                ordered_vals.push(e.value.clone())
+            }
+            let rmap = p.redact_map(mb.build())
+            let out: Vec<EvalMapEntry> = Vec.with_capacity<EvalMapEntry>(rmap.len())
+            for i in 0u64..rmap.len() {
+                let rk: str = rmap.key_at(i).to_owned()
+                let rv: view redaction.RedactedValue = rmap.value_at(i)
+                let child: EvalValue = match rv.kind() {
+                    redaction.ValueKind.Int => {
+                        match rv.as_int() {
+                            .Some(orig_idx) => {
+                                if orig_idx >= 0i64 && orig_idx.to_u64() < ordered_vals.len() {
+                                    redact_eval_value_inner(p, ordered_vals.items.get(orig_idx.to_u64()).clone(), depth + 1u64)
+                                } else {
+                                    .String(redaction.MASK)
+                                }
+                            }
+                            .None => .String(redaction.MASK)
+                        }
+                    }
+                    _ => .String(redaction.MASK)
+                }
+                out.push(EvalMapEntry { key: move rk, value: move child })
+            }
+            .Map(move out)
+        }
+    }
+}
+
+/// Consumes an `UnredactedEvalValue` through `policy` to mint a sealed `RedactedEvalValue`.
+pub fn redact_eval_value(p: redaction.Policy, move raw: UnredactedEvalValue) -> RedactedEvalValue {
+    let UnredactedEvalValue { val } = move raw
+    RedactedEvalValue { val: redact_eval_value_inner(p, move val, 0u64) }
+}
+
+priv fn map_variant_enc_err(e: variant.Error) -> ImportError {
+    ImportError.BudgetExceeded { message: "variant encode error: ${e}" }
+}
+
+priv fn ev_enc_append_value(mut wb: variant.WireBuilder, v: EvalValue, depth: u64) fails { ImportError } {
+    if depth > MAX_EVAL_VALUE_DEPTH {
+        fail ImportError.BudgetExceeded { message: "variant nesting depth exceeded" }
+    }
+    match v {
+        .Unrecorded => fail ImportError.UnrecordedContainerItem { message: "cannot encode unrecorded value" }
+        .Null => wb.push_null()
+        .Bool(b) => wb.push_bool(b)
+        .Int64(n) => wb.push_i64(n)
+        .Uint64(u) => {
+            let dec: str = ""
+            std.text.push_u64(mut dec, u)
+            wb.push_str(dec) catch { e => fail map_variant_enc_err(e) }
+        }
+        .Float64(f) => wb.push_f64(f)
+        .String(s) => wb.push_str(s) catch { e => fail map_variant_enc_err(e) }
+        .Bytes(bs) => wb.push_bytes(bs.view_of()) catch { e => fail map_variant_enc_err(e) }
+        .Array(items) => {
+            let n = items.len()
+            if n == 0u64 { wb.push_empty_array(); return }
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+            let saved = wb.begin_container()
+            let encode_res = try {
+                for i in 0u64..n {
+                    offsets.push(wb.val_len())
+                    ev_enc_append_value(mut wb, items.items.get(i), depth + 1u64)?
+                }
+                offsets.push(wb.val_len())
+            }
+            let elem_buf = wb.restore_buffer(move saved)
+            if encode_res is .Err(e) { fail e }
+            wb.emit_array(n, offsets.view_of(), elem_buf.view_of())
+        }
+        .Map(entries) => {
+            let indices = sorted_unique_eval_map_indices(entries.view_of())
+            let n = indices.len()
+            if n == 0u64 { wb.push_empty_object(); return }
+            let field_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+            let field_offs: Vec<u64> = Vec.with_capacity<u64>(n)
+            let max_id: u64 = 0u64
+            let saved = wb.begin_container()
+            let encode_res = try {
+                for i in 0u64..n {
+                    let e: view EvalMapEntry = entries.items.get(indices.items.get(i))
+                    let fid = wb.intern_key(e.key) catch { err => fail map_variant_enc_err(err) }
+                    if fid.to_u64() > max_id { max_id = fid.to_u64() }
+                    field_offs.push(wb.val_len())
+                    field_ids.push(fid)
+                    ev_enc_append_value(mut wb, e.value, depth + 1u64)?
+                }
+            }
+            let field_buf = wb.restore_buffer(move saved)
+            if encode_res is .Err(e) { fail e }
+            wb.emit_object(field_ids.view_of(), field_offs.view_of(), max_id, field_buf.view_of())
+        }
+    }
+}
+
+/// Encodes a sealed `RedactedEvalValue` reusing an existing `variant.WireBuilder` scratch buffer.
+pub fn encode_eval_variant_with(
+    mut wb: variant.WireBuilder
+    rv: RedactedEvalValue
+    sip_key: std.crypto.SipKey
+) -> Option<Vec<u8>> fails { ImportError } {
+    rv.val.validate()?
+    if !rv.val.is_recorded() {
+        return .None
+    }
+    wb.reset(sip_key)
+    ev_enc_append_value(mut wb, rv.val, 0u64)?
+    .Some(wb.finish_blob())
+}
+
+/// Encodes a sealed `RedactedEvalValue` into Parquet VARIANT v1 (`metadata || value`) bytes.
+/// Returns `.None` for `Unrecorded` so DuckDB writes SQL `NULL`.
+pub fn encode_eval_variant(rv: RedactedEvalValue, sip_key: std.crypto.SipKey) -> Option<Vec<u8>> fails { ImportError } {
+    let wb = variant.WireBuilder.with_sip_key(sip_key)
+    encode_eval_variant_with(mut wb, rv, sip_key)?
+}

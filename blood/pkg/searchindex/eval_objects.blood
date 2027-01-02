@@ -35,6 +35,19 @@ pub struct EvalSearchObject {
     pub entries: Vec<EvalSearchEntry>
 }
 
+pub fn EvalSearchObject.empty(root_uuid: ids.EntityUuid) -> EvalSearchObject {
+    EvalSearchObject {
+        ref_key: ""
+        signal: "experiment"
+        owner: ""
+        root_key: ""
+        record_key: ""
+        parent_ref: ""
+        root_uuid: root_uuid
+        entries: []
+    }
+}
+
 pub fn EvalSearchObject.new(
     ref_key: str
     owner: str
@@ -50,12 +63,12 @@ pub fn EvalSearchObject.new(
         record_key: record_key.clone()
         parent_ref: parent_ref.clone()
         root_uuid: root_uuid
-        entries: []
+        entries: Vec.with_capacity<EvalSearchEntry>(16u64)
     }
 }
 
 pub fn EvalSearchObject.add_str(mut o: EvalSearchObject, key: str, value: str) {
-    let ident = ids.hash_le64_len_hex64(["string", value.clone()])
+    let ident = ids.hash_le64_len_hex64_2("string", value)
     o.entries.push(EvalSearchEntry {
         path: [EvalPathSeg.Str(key.clone())]
         kind: "string"
@@ -69,7 +82,7 @@ pub fn EvalSearchObject.add_str(mut o: EvalSearchObject, key: str, value: str) {
 pub fn EvalSearchObject.add_u64(mut o: EvalSearchObject, key: str, value: u64) {
     let text: str = ""
     std.text.push_u64(mut text, value)
-    let ident = ids.hash_le64_len_hex64(["int64", text.clone()])
+    let ident = ids.hash_le64_len_hex64_2("int64", text)
     o.entries.push(EvalSearchEntry {
         path: [EvalPathSeg.Str(key.clone())]
         kind: "int64"
@@ -92,7 +105,7 @@ pub fn EvalSearchObject.add_f64(mut o: EvalSearchObject, key: str, value: f64) {
     let c: f64 = canonical_double(value)
     let bits_hex: str = ""
     push_u64_hex_min(mut bits_hex, std.f64.to_bits(c))
-    let ident = ids.hash_le64_len_hex64(["double", move bits_hex])
+    let ident = ids.hash_le64_len_hex64_2("double", bits_hex)
     o.entries.push(EvalSearchEntry {
         path: [EvalPathSeg.Str(key.clone())]
         kind: "double"
@@ -105,7 +118,7 @@ pub fn EvalSearchObject.add_f64(mut o: EvalSearchObject, key: str, value: f64) {
 
 pub fn EvalSearchObject.add_bool(mut o: EvalSearchObject, key: str, value: bool) {
     let text: str = if value { "true" } else { "false" }
-    let ident = ids.hash_le64_len_hex64(["bool", text.clone()])
+    let ident = ids.hash_le64_len_hex64_2("bool", text)
     o.entries.push(EvalSearchEntry {
         path: [EvalPathSeg.Str(key.clone())]
         kind: "bool"
@@ -155,17 +168,17 @@ priv fn walk_native_variant(
         .Null => {
             kind = "empty"
             text = "null"
-            identity = ids.hash_le64_len_hex64(["empty"])
+            identity = ids.hash_le64_len_hex64_1("empty")
         }
         .Bool(b) => {
             kind = "bool"
             text = if b { "true" } else { "false" }
-            identity = ids.hash_le64_len_hex64(["bool", text.clone()])
+            identity = ids.hash_le64_len_hex64_2("bool", text)
         }
         .Int64(v) => {
             kind = "int64"
             std.text.push_i64(mut text, v)
-            identity = ids.hash_le64_len_hex64(["int64", text.clone()])
+            identity = ids.hash_le64_len_hex64_2("int64", text)
         }
         .Float64(d) => {
             kind = "double"
@@ -173,18 +186,18 @@ priv fn walk_native_variant(
             let c: f64 = canonical_double(d)
             let bits_hex: str = ""
             push_u64_hex_min(mut bits_hex, std.f64.to_bits(c))
-            identity = ids.hash_le64_len_hex64(["double", move bits_hex])
+            identity = ids.hash_le64_len_hex64_2("double", bits_hex)
         }
         .String(s) => {
             kind = "string"
-            identity = ids.hash_le64_len_hex64(["string", s.clone()])
+            identity = ids.hash_le64_len_hex64_2("string", s)
             text = move s
         }
         .Bytes(bs) => {
             kind = "bytes"
             let slice: [u8] = bs.view_of()
             std.enc.push_base64(mut text, slice, slice.len, std.enc.Base64.Standard)
-            identity = ids.hash_le64_len_hex64(["bytes", text.clone()])
+            identity = ids.hash_le64_len_hex64_2("bytes", text)
         }
         .Array { count, offset_size, offsets_start, data_start, payload_size } => {
             kind = "array"
@@ -354,6 +367,39 @@ priv fn intern_eval_path(mut arena: PathArena, path: Vec<EvalPathSeg>) -> PathId
         }
     }
     cur
+}
+
+/// Adds an owned `EvalSearchObject` into a `PlanBuilder` without cloning entry strings.
+pub fn PlanBuilder.add_eval_object_owned(mut b: PlanBuilder, move o: EvalSearchObject) {
+    if b.owner_ids.contains_str(o.ref_key) {
+        return
+    }
+    b.sc_entries.clear()
+    let EvalSearchObject {
+        ref_key, signal, owner, root_key, record_key, parent_ref, root_uuid, entries,
+    } = move o
+    entries.drain_with(|move e: EvalSearchEntry| {
+        let pid = intern_eval_path(mut b.path_arena, e.path)
+        b.sc_entries.push(CatalogueEntry {
+            path_id: pid
+            kind: move e.kind
+            text: move e.text
+            identity: move e.identity
+            is_container: e.is_container
+            is_attribute: e.is_attribute
+        })
+    })
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: move ref_key
+        signal: move signal
+        owner: move owner
+        root_key: move root_key
+        record_key: move record_key
+        parent_ref: move parent_ref
+        resource_ref: ""
+        scope_ref: ""
+        root_uuid: root_uuid
+    })
 }
 
 /// Adds an `EvalSearchObject` into a `PlanBuilder` for batch search catalogue persistence.

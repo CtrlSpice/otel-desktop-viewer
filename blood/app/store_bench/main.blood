@@ -35,6 +35,10 @@ pub fn main() -> u8 {
                 let st = store.bench_store_write_metrics_64(warmup, iters)?
                 print_stats("bench_store_write_metrics_64", st)?
             }
+            if mode == "evals" || mode == "all" {
+                let st = store.bench_store_ingest_evals_64(warmup, iters)?
+                print_stats("bench_store_ingest_evals_64", st)?
+            }
             0u8
         } catch {
             store.Error { message, .. } => {
