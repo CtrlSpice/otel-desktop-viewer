@@ -439,3 +439,36 @@ test "vectorized otel_native_text, otel_native_object_field, otel_home_value_tex
         assert ordered == .Some("ninf,zero,even,odd,inf,nan,str")
     }
 }
+
+test "ChunkStream decodes >512-byte ENUM with multi-byte UTF-8 across boundary and enforces decode budget" {
+    provide { DuckDbLive } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        let conn = Connection.connect(db)?
+        defer Connection.disconnect(move conn)
+
+        let long_val: str = ""
+        for _ in 0u64..511u64 { long_val.push("a") }
+        long_val.push("é🚀")
+        for _ in 0u64..100u64 { long_val.push("b") }
+        assert long_val.len() == 617u64
+
+        conn.exec("create type long_eval_enum as enum ('short', '${long_val}')")?
+
+        let stream = conn.query_stream("select '${long_val}'::long_eval_enum as ev")?
+        let used: u64 = 0u64
+        let chunk_res = try { stream.next_chunk(mut used, 4096u64)? }
+        ChunkStream.destroy(move stream)
+        let .Some(rows) = chunk_res? else { assert false; return }
+        assert rows.len() == 1u64
+        assert rows.items.get(0u64).items.get(0u64) == NestedValue.Text(long_val.clone())
+        assert used >= 618u64
+
+        // Tight decode budget rejects >512-byte ENUM cleanly before allocating full buffer.
+        let stream2 = conn.query_stream("select '${long_val}'::long_eval_enum as ev")?
+        let used2: u64 = 0u64
+        let over_res = try { stream2.next_chunk(mut used2, 128u64)? }
+        ChunkStream.destroy(move stream2)
+        assert over_res is .Err(_)
+    }
+}

@@ -167,28 +167,41 @@ priv fn prestage_mixed_batch(
     }
 }
 
-pub fn SessionOpenTx.write_mixed_batch(
+pub fn SessionOpenTx.write_mixed_batch_with_ring(
     move tx: SessionOpenTx
     batches: [SignalBatch]
+    mut ring: ingest.RejectionRing
 ) -> Result<SessionWrittenTx, (WriterSession, Error)> needs { duckdb_sys.DuckDb, std.sys.Random } {
     let SessionOpenTx { conn, commits, rollbacks } = tx
-    let res = try { write_mixed_batch_inner(conn, batches)? }
+    let batch_ring = ingest.RejectionRing.new(ring.epoch())
+    let res = try { write_mixed_batch_inner(conn, batches, mut batch_ring)? }
     match res {
         .Err(e) => {
             let _rolled_back = cleanup_exec(conn, "ROLLBACK")
             .Err((WriterSession { conn: move conn, commits: commits, rollbacks: rollbacks + 1 }, move e))
         }
-        .Ok((plan, accepted, rejected, outcomes, timings)) => .Ok(SessionWrittenTx {
-            conn: move conn
-            commits: commits
-            rollbacks: rollbacks
-            plan: move plan
-            accepted: accepted
-            rejected: rejected
-            caller_outcomes: move outcomes
-            timings: timings
-        })
+        .Ok((plan, accepted, rejected, outcomes, timings)) => {
+            ring.merge_from(batch_ring)
+            .Ok(SessionWrittenTx {
+                conn: move conn
+                commits: commits
+                rollbacks: rollbacks
+                plan: move plan
+                accepted: accepted
+                rejected: rejected
+                caller_outcomes: move outcomes
+                timings: timings
+            })
+        }
     }
+}
+
+pub fn SessionOpenTx.write_mixed_batch(
+    move tx: SessionOpenTx
+    batches: [SignalBatch]
+) -> Result<SessionWrittenTx, (WriterSession, Error)> needs { duckdb_sys.DuckDb, std.sys.Random } {
+    let local_ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+    SessionOpenTx.write_mixed_batch_with_ring(move tx, batches, mut local_ring)
 }
 
 priv fn write_prepared_tx(

@@ -304,5 +304,19 @@ test "SafeFs.Live rejects trailing-slash symlinks, FIFOs, enforces 0700 on exist
             assert names.contains("copy.txt")
         }
         assert !std.sys.Fs.exists(stage_path)?
+
+        // rmdir_best_effort cleans up an empty temp dir and refuses to follow/remove a symlink target.
+        let orphan_path = tmp.join("orphan_dir")?
+        std.sys.Fs.create_dir(orphan_path)?
+        let tmp_dirfd = std.os.DirFd.open_dir(tmp.path())?
+        defer std.os.DirFd.close_quiet(move tmp_dirfd)
+        assert rmdir_best_effort(tmp_dirfd, std.bytes.of_str("orphan_dir").view_of())
+        assert !std.sys.Fs.exists(orphan_path)?
+        let keep_dir = tmp.join("keep_target")?
+        std.sys.Fs.create_dir(keep_dir)?
+        let link_name = "link_to_keep"
+        std.os.symlink(keep_dir, tmp.join(link_name)?)?
+        assert !rmdir_best_effort(tmp_dirfd, std.bytes.of_str(link_name).view_of())
+        assert std.sys.Fs.exists(keep_dir)?
     }
 }

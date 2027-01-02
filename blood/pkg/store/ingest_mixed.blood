@@ -3,6 +3,7 @@ namespace store
 priv fn write_mixed_batch_inner(
     conn: duckdb_sys.Connection
     batches: [SignalBatch]
+    mut ring: ingest.RejectionRing
 ) -> (searchindex.BatchPlan, u64, u64, Vec<CallerOutcome>, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let variant_encode_ns: u64 = 0
     let signal_write_ns: u64 = 0
@@ -169,7 +170,7 @@ priv fn write_mixed_batch_inner(
             for bi in 0..batches.len {
                 if batches[bi] is .Evals(evals) {
                     let (acc, rej) = stream_evals_to_appender(
-                        evals, eapp, mut enc, mut vbuf, mut ugen, mut plan_builder,
+                        evals, eapp, mut enc, mut vbuf, mut ugen, mut plan_builder, mut ring,
                         mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
                     )?
                     outcomes.items.set(bi, CallerOutcome { accepted: acc, rejected: rej })
@@ -210,24 +211,37 @@ priv fn write_mixed_batch_inner(
     )
 }
 
-pub fn OpenTx.write_mixed_batch(
+pub fn OpenTx.write_mixed_batch_with_ring(
     move tx: OpenTx
     batches: [SignalBatch]
+    mut ring: ingest.RejectionRing
 ) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let OpenTx { conn } = tx
-    let res = try { write_mixed_batch_inner(conn, batches)? }
+    let batch_ring = ingest.RejectionRing.new(ring.epoch())
+    let res = try { write_mixed_batch_inner(conn, batches, mut batch_ring)? }
     match res {
         .Err(e) => {
             rollback_and_disconnect(move conn)
             fail e
         }
-        .Ok((plan, accepted, rejected, outcomes, timings)) => SignalWrittenTx {
-            conn: move conn
-            plan: move plan
-            accepted: accepted
-            rejected: rejected
-            caller_outcomes: move outcomes
-            timings: timings
+        .Ok((plan, accepted, rejected, outcomes, timings)) => {
+            ring.merge_from(batch_ring)
+            SignalWrittenTx {
+                conn: move conn
+                plan: move plan
+                accepted: accepted
+                rejected: rejected
+                caller_outcomes: move outcomes
+                timings: timings
+            }
         }
     }
+}
+
+pub fn OpenTx.write_mixed_batch(
+    move tx: OpenTx
+    batches: [SignalBatch]
+) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let local_ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+    OpenTx.write_mixed_batch_with_ring(move tx, batches, mut local_ring)?
 }

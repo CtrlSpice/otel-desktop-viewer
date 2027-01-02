@@ -150,6 +150,15 @@ priv fn copy_fd_to_private_live(
     }
 }
 
+priv fn rmdir_best_effort(base: std.os.DirFd, leaf_bytes: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        std.os.DirFd.unlink_at_bytes(base, leaf_bytes, std.os.AT_REMOVEDIR)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
 priv fn create_temp_dir_live(prefix: str) -> SafeTempDir needs { std.os.Libc, std.sys.Random } fails { Error } {
     validate_leaf_name(prefix)?
     // Open the system /tmp root without mutating its permissions (macOS /tmp -> private/tmp).
@@ -166,9 +175,18 @@ priv fn create_temp_dir_live(prefix: str) -> SafeTempDir needs { std.os.Libc, st
         match try std.os.DirFd.mkdir_at_bytes(tmp_base, leaf_bytes.view_of(), DIR_MODE_PRIVATE) {
             .Ok(_) => {
                 let sub = std.os.DirFd.open_dir_at_nofollow_bytes(tmp_base, leaf_bytes.view_of()) catch {
-                    e => fail map_dir_at_errno(tmp_base, leaf, e)
+                    e => {
+                        let mapped = map_dir_at_errno(tmp_base, leaf, e)
+                        let _ = rmdir_best_effort(tmp_base, leaf_bytes.view_of())
+                        fail mapped
+                    }
                 }
-                let sub = fchmod_dir_private(move sub, leaf)?
+                let sub = fchmod_dir_private(move sub, leaf) catch {
+                    e => {
+                        let _ = rmdir_best_effort(tmp_base, leaf_bytes.view_of())
+                        fail e
+                    }
+                }
                 let full_path = "/tmp/${leaf}"
                 return SafeTempDir {
                     dir: SafeDir { repr: .Os(move sub) }

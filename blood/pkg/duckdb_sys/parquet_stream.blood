@@ -111,16 +111,22 @@ priv fn read_enum_str_bounded(
         charge_decode_bytes(mut used_bytes, max_bytes, 1u64)?
         return ""
     }
-    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
-    let needed: u64 = RawDuckDb.copy_and_free_str(p, mut buf.items.slice_mut(0u64, 512u64))
+    let needed: u64 = RawDuckDb.cstr_len(p)
     if needed == std.u64.MAX {
+        RawDuckDb.free(p)
         fail DbError { message: "parquet enum string length overflow" }
     }
-    charge_decode_bytes(mut used_bytes, max_bytes, needed + 1u64)?
+    if (try charge_decode_bytes(mut used_bytes, max_bytes, needed + 1u64)) is .Err(e) {
+        RawDuckDb.free(p)
+        fail e
+    }
     if needed == 0u64 {
+        RawDuckDb.free(p)
         return ""
     }
-    let take: u64 = if needed < 512u64 { needed } else { 512u64 }
+    let buf: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+    let copied: u64 = RawDuckDb.copy_and_free_str(p, mut buf.items.slice_mut(0u64, needed))
+    let take: u64 = if copied < needed { copied } else { needed }
     std.text.from_utf8_slice(buf.view_of()[0..take]) catch {
         std.Malformed { .. } => fail DbError { message: "parquet enum value is not valid UTF-8" }
     }

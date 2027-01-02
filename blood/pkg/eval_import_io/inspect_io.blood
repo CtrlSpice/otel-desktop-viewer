@@ -36,8 +36,8 @@ priv fn stream_inspect_archive(
     let entry_json_cap = MAX_ARCHIVE_ENTRY_BYTES * 2u64
     let (zip_bytes, info) = read_regular_file_bounded(raw_path, MAX_ARCHIVE_TOTAL_BYTES)?
     let obs = info.modified_ns
-    let arc = eval_import.InspectArchive.open(
-        zip_bytes.view_of(), MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES, sip_key
+    let arc = eval_import.InspectArchive.open_owned(
+        move zip_bytes, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES, sip_key
     ) catch { e => fail from_eval_err(e) }
 
     let total_read: u64 = 0u64

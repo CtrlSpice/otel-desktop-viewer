@@ -167,6 +167,7 @@ priv shareable extern service RawDuckDb {
     // Minimal C shim glue
     fn init_extensions() -> i32 = "duckdb_shim_init_extensions"
     fn fetch_chunk(mut res: RawResult) -> Option<RawChunk> = "duckdb_shim_fetch_chunk"
+    fn cstr_len(ptr: std.ffi.MutPtr<u8>) -> u64 = "duckdb_shim_cstr_len"
     fn copy_and_free_str(ptr: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "duckdb_shim_copy_and_free_str"
     fn vec_read_i64(vec: RawVector, ty: u32, row: u64) -> i64 = "duckdb_shim_vec_read_i64"
     fn vec_read_u64(vec: RawVector, ty: u32, row: u64) -> u64 = "duckdb_shim_vec_read_u64"

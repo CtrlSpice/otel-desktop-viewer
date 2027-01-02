@@ -124,10 +124,10 @@ priv fn stream_promptfoo_jsonl(
     let obs = file.meta().modified_ns
 
     let reader = new_fd_line_reader()
-    let distinct_groups: std.SecureMap<eval_import.PromptfooGroupKey, bool> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, bool>(sip_key)
     let first_group: Option<eval_import.PromptfooGroupKey> = .None
+    let global_multi_group = false
 
-    // Pass 1: pre-scan distinct groups & validate line 1 upfront.
+    // Pass 1: pre-scan in O(1) memory for single vs multi-group & validate line 1 upfront.
     let first_line = true
     let seen_valid = false
     loop {
@@ -159,17 +159,21 @@ priv fn stream_promptfoo_jsonl(
                 seen_valid = true
                 if eval_import.looks_like_promptfoo_document(val) { continue }
                 let key = eval_import.extract_promptfoo_row_group_key(val, [])
-                if first_group is .None {
-                    first_group = .Some(key.clone())
+                match first_group {
+                    .None => { first_group = .Some(move key) }
+                    .Some(fg) => {
+                        if fg != key {
+                            global_multi_group = true
+                            break
+                        }
+                    }
                 }
-                distinct_groups.insert(move key, true)
             }
         }
     }
     if !seen_valid {
         fail io_container_err("empty JSONL input")
     }
-    let global_multi_group = distinct_groups.len() > 1u64
 
     // Pass 2: stream 512-row chunks.
     fd_line_reader_reset(mut reader)
@@ -279,8 +283,7 @@ priv fn flush_promptfoo_jsonl_chunk(
         let key = order.items.get(i).clone()
         let suffix = eval_import.format_promptfoo_group_suffix(key, global_multi_group)
         let exp_name = if suffix.is_empty() { file_stem.clone() } else { "${file_stem} (${suffix})" }
-        let results = arena.items.get(i).clone()
-        arena[i] = []
+        let results = std.mem.replace(mut arena[i], [])
         emit_eval_batch(mut em, eval_import.RawEvalBatch {
             evaluation: file_stem.clone()
             name: move exp_name
@@ -335,14 +338,11 @@ priv fn stream_generic_json_array_bytes(
         } else {
             items.len()
         }
-        let chunk: Vec<eval_import.EvalValue> = Vec.with_capacity<eval_import.EvalValue>(end - start)
-        for i in start..end {
-            chunk.push(items.items.get(i).clone())
-        }
-        let batches = eval_import.map_tabular_values_to_batches(chunk.view_of(), base_ord, defaults, source_path, obs, sip_key)
-        base_ord += chunk.len()
+        let chunk = items.view_of()[start..end]
+        let batches = eval_import.map_tabular_values_to_batches(chunk, base_ord, defaults, source_path, obs, sip_key)
+        base_ord += chunk.len
         for bi in 0u64..batches.len() {
-            emit_eval_batch(mut em, batches.items.get(bi).clone())?
+            emit_eval_batch(mut em, std.mem.replace(mut batches[bi], eval_import.RawEvalBatch {}))?
         }
         start = end
     }
@@ -467,8 +467,7 @@ priv fn flush_generic_jsonl_chunk(
     }
     for i in 0u64..order.len() {
         let key = order.items.get(i).clone()
-        let results = arena.items.get(i).clone()
-        arena[i] = []
+        let results = std.mem.replace(mut arena[i], [])
         emit_eval_batch(mut em, eval_import.RawEvalBatch {
             evaluation: key.evaluation
             name: key.name

@@ -450,8 +450,7 @@ priv fn flush_promptfoo_sqlite_group(
     distinct_providers: u64
 ) needs { duckdb_sys.DuckDb, std.sys.Clock, std.sys.Random } fails { IoImportError } {
     if buf_arena.items.get(slot).is_empty() { return }
-    let chunk = buf_arena.items.get(slot).clone()
-    buf_arena[slot] = []
+    let chunk = std.mem.replace(mut buf_arena[slot], [])
     let first_for_group = !sent_header.contains(key)
     sent_header.insert(key.clone(), true)
 

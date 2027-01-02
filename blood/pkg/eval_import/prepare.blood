@@ -20,7 +20,7 @@ priv fn redact_and_identify_case(
     validate_opt_utf8("source_case_id", c.source_case_id)?
     validate_opt_utf8("case name", c.name)?
     c.metadata.validate()?
-    let cid = case_id(c.source_case_id.clone(), c.input, c.target)?
+    let cid = case_id(c.source_case_id, c.input, c.target)?
     let src_id = seal_clean_optional_id(p, c.source_case_id)
     let name = seal_opt_string(p, c.name)
     let in_val = redact_eval_value(p, UnredactedEvalValue.wrap(move c.input))
@@ -125,6 +125,7 @@ priv fn prepare_result(
     case_ref: str
     move item: RawResultInput
     mut wb: variant.WireBuilder
+    mut tracker: redaction.BudgetTracker
     sip_key: std.crypto.SipKey
 ) -> PreparedResult fails { ImportError } {
     validate_opt_utf8("source_result_id", item.source_result_id)?
@@ -135,7 +136,7 @@ priv fn prepare_result(
     let trace_id = normalize_trace_id(item.trace_id)?
     let span_id = normalize_span_id(item.span_id_hex, item.span_id)?
 
-    let res_id = result_id(exp_id, item.source_result_id.clone(), cid, item.repeat_index)
+    let res_id = result_id(exp_id, item.source_result_id, cid, item.repeat_index)
     let src_res_id = seal_opt_string(p, item.source_result_id)
     let status = seal_opt_string(p, item.status)
     let err_msg = seal_opt_string(p, item.error_message)
@@ -161,9 +162,13 @@ priv fn prepare_result(
     let grade_err: Option<ImportError> = .None
     item.grades.drain_with(|move g: RawGradeInput| {
         if grade_err is .Some(_) { return }
+        if (try { tracker.charge_item()? }) is .Err(e) {
+            grade_err = .Some(ImportError.BudgetExceeded { message: "eval ingest budget exceeded: ${e}" })
+            return
+        }
         let gi = grade_idx
         grade_idx += 1u64
-        let gid = result_grade_id(res_id, g.source_grade_id.clone(), g.name.clone(), g.grader.clone(), gi)
+        let gid = result_grade_id(res_id, g.source_grade_id, g.name, g.grader, gi)
         match try { prepare_grade(p, exp_id, res_ref, gid, move g, mut wb, sip_key)? } {
             .Ok(pg) => raw_grades.push(move pg)
             .Err(e) => grade_err = .Some(move e)
@@ -177,6 +182,10 @@ priv fn prepare_result(
     let step_err: Option<ImportError> = .None
     item.steps.drain_with(|move st: RawStepInput| {
         if step_err is .Some(_) { return }
+        if (try { tracker.charge_item()? }) is .Err(e) {
+            step_err = .Some(ImportError.BudgetExceeded { message: "eval ingest budget exceeded: ${e}" })
+            return
+        }
         let si = step_idx
         step_idx += 1u64
         match try { prepare_step(p, exp_id, res_ref, res_id, si, move st, mut wb, sip_key)? } {
@@ -275,11 +284,11 @@ pub fn prepare_eval_batch(
     let raw_name_tmp = batch.name.trim()
     let raw_name = if raw_name_tmp.is_empty() { raw_evaluation.clone() } else { move raw_name_tmp }
 
-    let source_eval_id = seal_opt_string(policy, batch.source_eval_id.clone())
+    let source_eval_id = seal_opt_string(policy, batch.source_eval_id)
     let source_path = seal_opt_string(policy, batch.source_path)
-    let model = seal_opt_string(policy, batch.model.clone())
-    let agent = seal_opt_string(policy, batch.agent.clone())
-    let prompt_variant = seal_opt_string(policy, batch.prompt_variant.clone())
+    let model = seal_opt_string(policy, batch.model)
+    let agent = seal_opt_string(policy, batch.agent)
+    let prompt_variant = seal_opt_string(policy, batch.prompt_variant)
     let cost_currency = seal_opt_string(policy, batch.cost_currency)
 
     validate_opt_finite("experiment cost", batch.cost)?
@@ -306,9 +315,13 @@ pub fn prepare_eval_batch(
     let sg_err: Option<ImportError> = .None
     batch.summary_grades.drain_with(|move g: RawGradeInput| {
         if sg_err is .Some(_) { return }
+        if (try { tracker.charge_item()? }) is .Err(e) {
+            sg_err = .Some(ImportError.BudgetExceeded { message: "eval ingest budget exceeded: ${e}" })
+            return
+        }
         let gi = sg_idx
         sg_idx += 1u64
-        let gid = summary_grade_id(exp_id, g.source_grade_id.clone(), g.name.clone(), g.grader.clone(), gi)
+        let gid = summary_grade_id(exp_id, g.source_grade_id, g.name, g.grader, gi)
         match try { prepare_grade(policy, exp_id, exp_ref, gid, move g, mut wb, sip_key)? } {
             .Ok(pg) => raw_summary_grades.push(move pg)
             .Err(e) => sg_err = .Some(move e)
@@ -362,7 +375,10 @@ pub fn prepare_eval_batch(
             .Err(e) => outcomes.push(.Skipped { reason: e.message() })
             .Ok((cid, red_case)) => {
                 let case_ref = "experiment:case:${root_key}:${cid.to_uuid()}"
-                match try { prepare_result(policy, exp_id, observed, cid, case_ref, move item, mut wb, sip_key)? } {
+                match try { prepare_result(policy, exp_id, observed, cid, case_ref, move item, mut wb, mut tracker, sip_key)? } {
+                    .Err(ImportError.BudgetExceeded { message }) => {
+                        res_budget_err = .Some(ImportError.BudgetExceeded { message: move message })
+                    }
                     .Err(e) => outcomes.push(.Skipped { reason: e.message() })
                     .Ok(pr) => outcomes.push(.Valid { result: move pr, case_input: move red_case })
                 }

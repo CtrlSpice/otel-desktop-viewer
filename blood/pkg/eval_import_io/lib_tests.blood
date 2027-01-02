@@ -441,6 +441,39 @@ test "eval_import_io: parquet timestamp bounds, sqlite virtual table trick, and 
             let sum_pf_ks = import_path(coord, pf_ks_p, policy, ImportOptions {})?
             assert sum_pf_ks.format == .PromptfooSQLite
             assert sum_pf_ks.written_results == 530u64
+
+            // Multi-group Promptfoo JSONL (>512 rows so chunk 1 only sees group 1 while Pass 1 sees group 2 in O(1) memory).
+            let pf_multi_p = std.path.join(dir, "pf_multi.jsonl")
+            let pf_sb = std.bytes.Bytes.new()
+            for i in 0u64..515u64 {
+                pf_sb.push_str("{\"prompt\":\"p0\",\"provider\":\"openai:gpt-4\",\"testIdx\":${i},\"vars\":{\"q\":\"q${i}\"},\"response\":{\"output\":\"a${i}\"},\"success\":true,\"score\":1.0}\n")
+            }
+            pf_sb.push_str("{malformed promptfoo jsonl row\n")
+            pf_sb.push_str("{\"prompt\":\"p0\",\"provider\":\"anthropic:claude-3\",\"testIdx\":515,\"vars\":{\"q\":\"q515\"},\"response\":{\"output\":\"a515\"},\"success\":true,\"score\":0.5}\n")
+            pf_sb.push_str("{\"prompt\":\"p0\",\"provider\":\"anthropic:claude-3\",\"testIdx\":516,\"vars\":{\"q\":\"q516\"},\"response\":{\"output\":\"a516\"},\"success\":true,\"score\":1.0}\n")
+            std.sys.Fs.write(pf_multi_p, pf_sb.view_of().to_vec()) catch { e => fail io_container_err("write pf_multi.jsonl: ${e}") }
+
+            let sum_pf_multi = import_path(coord, pf_multi_p, policy, ImportOptions {})?
+            assert sum_pf_multi.format == .PromptfooJSONL
+            assert sum_pf_multi.experiments == 2u64
+            assert sum_pf_multi.written_results == 517u64
+            assert sum_pf_multi.rejected_results == 1u64
+            let exp_g1 = eval_import.experiment_id("promptfoo", .None, "pf_multi", "pf_multi (openai:gpt-4)", .Some("openai:gpt-4"), .None, .None)
+            let exp_g2 = eval_import.experiment_id("promptfoo", .None, "pf_multi", "pf_multi (anthropic:claude-3)", .Some("anthropic:claude-3"), .None, .None)
+            assert sum_pf_multi.experiment_ids.contains(exp_g1)
+            assert sum_pf_multi.experiment_ids.contains(exp_g2)
+
+            // Single-group Promptfoo JSONL retains unsuffixed experiment name.
+            let pf_single_p = std.path.join(dir, "pf_single.jsonl")
+            write_file_str(pf_single_p, "{\"prompt\":\"p0\",\"provider\":\"openai:gpt-4\",\"testIdx\":0,\"vars\":{\"q\":\"q0\"},\"response\":{\"output\":\"a0\"},\"success\":true,\"score\":1.0}\n{\"prompt\":\"p0\",\"provider\":\"openai:gpt-4\",\"testIdx\":1,\"vars\":{\"q\":\"q1\"},\"response\":{\"output\":\"a1\"},\"success\":true,\"score\":1.0}\n") catch {
+                e => fail io_container_err("write pf_single.jsonl: ${e}")
+            }
+            let sum_pf_single = import_path(coord, pf_single_p, policy, ImportOptions {})?
+            assert sum_pf_single.format == .PromptfooJSONL
+            assert sum_pf_single.experiments == 1u64
+            assert sum_pf_single.written_results == 2u64
+            let exp_s = eval_import.experiment_id("promptfoo", .None, "pf_single", "pf_single", .Some("openai:gpt-4"), .None, .None)
+            assert sum_pf_single.experiment_ids.contains(exp_s)
         }
         session.Coordinator.close(move coord)
         let _ = try { std.sys.Fs.remove_tree(dir)? }

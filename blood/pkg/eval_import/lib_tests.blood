@@ -295,3 +295,50 @@ test "annotations: tag normalization (incl. Unicode Greek/Cyrillic/Latin), valid
     let cleared = seal_eval_note(policy, UnredactedEvalNote.from_str("   \t  "))?
     assert cleared.is_empty()
 }
+
+test "prepare_eval_batch: IngestBudget item cap applies to summary_grades, result grades, and steps" {
+    let policy = redaction.Policy.default()?
+    let k = test_sip_key()
+    let tight = redaction.IngestBudget.new(2u64, 1000u64, 16u64, 64u64, 256u64)?
+
+    // 3 summary_grades exceeds max_items=2 -> BudgetExceeded
+    let b_sg = RawEvalBatch {
+        evaluation: "cap-sg", name: "r1", source: "generic"
+        summary_grades: [
+            RawGradeInput { name: .Some("g0"), score: .Some(1.0) },
+            RawGradeInput { name: .Some("g1"), score: .Some(1.0) },
+            RawGradeInput { name: .Some("g2"), score: .Some(1.0) },
+        ]
+    }
+    assert (try prepare_eval_batch(policy, UnredactedEvalBatch.wrap(move b_sg), 1000u64, tight, k)) is .Err(ImportError.BudgetExceeded { .. })
+
+    // 1 result + 2 grades = 3 items > max_items=2 -> fatal BudgetExceeded (not demoted to skipped row!)
+    let b_gr = RawEvalBatch {
+        evaluation: "cap-gr", name: "r1", source: "generic"
+        results: [
+            RawResultInput {
+                case_input: RawCaseInput { source_case_id: .Some("c1"), input: .String("q") }
+                grades: [
+                    RawGradeInput { name: .Some("g0"), score: .Some(1.0) },
+                    RawGradeInput { name: .Some("g1"), score: .Some(1.0) },
+                ]
+            }
+        ]
+    }
+    assert (try prepare_eval_batch(policy, UnredactedEvalBatch.wrap(move b_gr), 1000u64, tight, k)) is .Err(ImportError.BudgetExceeded { .. })
+
+    // 1 result + 2 steps = 3 items > max_items=2 -> fatal BudgetExceeded
+    let b_st = RawEvalBatch {
+        evaluation: "cap-st", name: "r1", source: "generic"
+        results: [
+            RawResultInput {
+                case_input: RawCaseInput { source_case_id: .Some("c1"), input: .String("q") }
+                steps: [
+                    RawStepInput { source_step_id: .Some("s0"), kind: .Some("model") },
+                    RawStepInput { source_step_id: .Some("s1"), kind: .Some("tool") },
+                ]
+            }
+        ]
+    }
+    assert (try prepare_eval_batch(policy, UnredactedEvalBatch.wrap(move b_st), 1000u64, tight, k)) is .Err(ImportError.BudgetExceeded { .. })
+}

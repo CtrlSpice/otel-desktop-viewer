@@ -216,9 +216,12 @@ test "evals 5-signal ingest_evals and WriterSession zero-TEMP query appender" {
 
         let s = Store.open_memory(test_ddl_dir_eval())?
         defer Store.close(move s)
-        let rep = s.ingest_evals(redacted.clone())?
+        let eval_ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+        let rep = s.ingest_evals_with_ring(redacted, mut eval_ring)?
         assert rep.accepted == 1u64
         assert rep.rejected == 1u64
+        assert eval_ring.total_rejected() == 1u64
+        assert eval_ring.recent_newest_first().contains(ingest.RejectionSample.MalformedWire { signal: .Evals })
         assert store_query_u64(s, "select count(*) from eval_records where evaluation = 'qa-suite'")? == .Some(1u64)
         assert store_query_u64(s, "select count(*) from search_owners where signal = 'experiment'")? == .Some(1u64)
         let cfg_txt = store_query_str(s, "select config::varchar from eval_experiments where evaluation = 'qa-suite'")? ?? ""

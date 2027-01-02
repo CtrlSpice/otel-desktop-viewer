@@ -56,7 +56,11 @@ priv fn zigzag_to_i64(u: u64) -> i64 {
 }
 
 priv fn cr_read_i32(mut r: CompactReader) -> i32 fails { ImportError } {
-    zigzag_to_i64(cr_read_varint_u64(mut r)?).to_i32()
+    let v = zigzag_to_i64(cr_read_varint_u64(mut r)?)
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        fail ImportError.InvalidContainer { message: "parquet footer i32 out of bounds" }
+    }
+    v.to_i32()
 }
 
 priv fn cr_read_i64(mut r: CompactReader) -> i64 fails { ImportError } {
@@ -128,15 +132,12 @@ priv fn cr_skip_value(mut r: CompactReader, ftype: u8, ctx: SkipContext, depth: 
             }
         }
         12u8 => {
-            let last_id: i16 = 0i16
+            let last_id: i32 = 0i32
             loop {
-                let b = cr_read_byte(mut r)?
-                if b == 0u8 { break }
-                let delta = (b >> 4u8) & 0x0Fu8
-                let ft = b & 0x0Fu8
-                if delta == 0u8 { last_id = zigzag_to_i64(cr_read_varint_u64(mut r)?).to_i16() }
-                else { last_id += delta.to_i16() }
-                cr_skip_value(mut r, ft, .StructField, depth + 1u64)?
+                match cr_read_field_header(mut r, mut last_id)? {
+                    .None => break
+                    .Some((_, ft)) => cr_skip_value(mut r, ft, .StructField, depth + 1u64)?
+                }
             }
         }
         13u8 => {
@@ -147,24 +148,31 @@ priv fn cr_skip_value(mut r: CompactReader, ftype: u8, ctx: SkipContext, depth: 
     }
 }
 
-priv fn cr_read_field_header(mut r: CompactReader, mut last_id: i16) -> Option<(i16, u8)> fails { ImportError } {
+priv fn cr_read_field_header(mut r: CompactReader, mut last_id: i32) -> Option<(i32, u8)> fails { ImportError } {
     let b = cr_read_byte(mut r)?
     if b == 0u8 { return .None }
     let delta = (b >> 4u8) & 0x0Fu8
     let ftype = b & 0x0Fu8
-    if delta == 0u8 { last_id = zigzag_to_i64(cr_read_varint_u64(mut r)?).to_i16() }
-    else { last_id += delta.to_i16() }
+    let next_id: i64 = if delta == 0u8 {
+        zigzag_to_i64(cr_read_varint_u64(mut r)?)
+    } else {
+        last_id.to_i64() + delta.to_i64()
+    }
+    if next_id < 1i64 || next_id > 32_767i64 {
+        fail ImportError.InvalidContainer { message: "parquet footer field ID out of bounds" }
+    }
+    last_id = next_id.to_i32()
     .Some((last_id, ftype))
 }
 
 priv fn parse_schema_element_is_leaf(mut r: CompactReader) -> bool fails { ImportError } {
-    let last_id: i16 = 0i16
+    let last_id: i32 = 0i32
     let num_children: i32 = 0i32
     loop {
         match cr_read_field_header(mut r, mut last_id)? {
             .None => break
             .Some((fid, ft)) => {
-                if fid == 5i16 && ft == 5u8 { num_children = cr_read_i32(mut r)? }
+                if fid == 5i32 && ft == 5u8 { num_children = cr_read_i32(mut r)? }
                 else { cr_skip_value(mut r, ft, .StructField, 1u64)? }
             }
         }
@@ -173,18 +181,18 @@ priv fn parse_schema_element_is_leaf(mut r: CompactReader) -> bool fails { Impor
 }
 
 priv fn parse_col_meta_uncomp(mut r: CompactReader) -> u64 fails { ImportError } {
-    let last_id: i16 = 0i16
+    let last_id: i32 = 0i32
     let total_uncomp: i64 = 0i64
     loop {
         match cr_read_field_header(mut r, mut last_id)? {
             .None => break
             .Some((fid, ft)) => {
-                if fid == 5i16 && ft == 6u8 {
+                if fid == 5i32 && ft == 6u8 {
                     if cr_read_i64(mut r)? < 0i64 { fail ImportError.InvalidContainer { message: "parquet column has negative num_values" } }
-                } else if fid == 6i16 && ft == 6u8 {
+                } else if fid == 6i32 && ft == 6u8 {
                     total_uncomp = cr_read_i64(mut r)?
                     if total_uncomp < 0i64 { fail ImportError.InvalidContainer { message: "parquet column has negative total_uncompressed_size" } }
-                } else if fid == 7i16 && ft == 6u8 {
+                } else if fid == 7i32 && ft == 6u8 {
                     if cr_read_i64(mut r)? < 0i64 { fail ImportError.InvalidContainer { message: "parquet column has negative total_compressed_size" } }
                 } else {
                     cr_skip_value(mut r, ft, .StructField, 2u64)?
@@ -196,13 +204,13 @@ priv fn parse_col_meta_uncomp(mut r: CompactReader) -> u64 fails { ImportError }
 }
 
 priv fn parse_column_chunk_uncomp(mut r: CompactReader) -> u64 fails { ImportError } {
-    let last_id: i16 = 0i16
+    let last_id: i32 = 0i32
     let uncomp: u64 = 0u64
     loop {
         match cr_read_field_header(mut r, mut last_id)? {
             .None => break
             .Some((fid, ft)) => {
-                if fid == 3i16 && ft == 12u8 { uncomp = parse_col_meta_uncomp(mut r)? }
+                if fid == 3i32 && ft == 12u8 { uncomp = parse_col_meta_uncomp(mut r)? }
                 else { cr_skip_value(mut r, ft, .StructField, 1u64)? }
             }
         }
@@ -211,15 +219,17 @@ priv fn parse_column_chunk_uncomp(mut r: CompactReader) -> u64 fails { ImportErr
 }
 
 priv fn parse_row_group_uncomp(mut r: CompactReader, max_columns: u64, max_uncomp: u64) -> u64 fails { ImportError } {
-    let last_id: i16 = 0i16
+    let last_id: i32 = 0i32
     let total_byte_size: i64 = 0i64
     let col_uncomp_sum: u64 = 0u64
-    let col_chunk_cap = if max_columns > 0u64 { max_columns * 4u64 } else { MAX_PARQUET_COLUMNS * 4u64 }
+    let lim_cols = if max_columns == 0u64 { MAX_PARQUET_COLUMNS } else { max_columns }
+    let lim_uncomp = if max_uncomp == 0u64 { MAX_PARQUET_UNCOMPRESSED_BYTES } else { max_uncomp }
+    let col_chunk_cap = if lim_cols > std.u64.MAX / 4u64 { std.u64.MAX } else { lim_cols * 4u64 }
     loop {
         match cr_read_field_header(mut r, mut last_id)? {
             .None => break
             .Some((fid, ft)) => {
-                if fid == 1i16 && ft == 9u8 {
+                if fid == 1i32 && ft == 9u8 {
                     let (elem_ty, count) = cr_read_list_header(mut r)?
                     if elem_ty != 12u8 { fail ImportError.InvalidContainer { message: "parquet row_group.columns is not struct list" } }
                     if count > col_chunk_cap || count > r.buf.len - r.pos {
@@ -227,15 +237,15 @@ priv fn parse_row_group_uncomp(mut r: CompactReader, max_columns: u64, max_uncom
                     }
                     for _ in 0u64..count {
                         let cu = parse_column_chunk_uncomp(mut r)?
-                        if max_uncomp > 0u64 && (cu > max_uncomp || col_uncomp_sum > max_uncomp - cu) {
+                        if cu > lim_uncomp || col_uncomp_sum > lim_uncomp - cu {
                             fail ImportError.InvalidContainer { message: "parquet declared uncompressed size exceeds limit" }
                         }
                         col_uncomp_sum += cu
                     }
-                } else if fid == 2i16 && ft == 6u8 {
+                } else if fid == 2i32 && ft == 6u8 {
                     total_byte_size = cr_read_i64(mut r)?
                     if total_byte_size < 0i64 { fail ImportError.InvalidContainer { message: "parquet row group has negative total_byte_size" } }
-                } else if fid == 3i16 && ft == 6u8 {
+                } else if fid == 3i32 && ft == 6u8 {
                     if cr_read_i64(mut r)? < 0i64 { fail ImportError.InvalidContainer { message: "parquet row group has negative num_rows" } }
                 } else {
                     cr_skip_value(mut r, ft, .StructField, 1u64)?
@@ -248,15 +258,15 @@ priv fn parse_row_group_uncomp(mut r: CompactReader, max_columns: u64, max_uncom
 }
 
 priv fn parse_kv_entry(mut r: CompactReader) -> (str, Option<str>) fails { ImportError } {
-    let last_id: i16 = 0i16
+    let last_id: i32 = 0i32
     let k: str = ""
     let v: Option<str> = .None
     loop {
         match cr_read_field_header(mut r, mut last_id)? {
             .None => break
             .Some((fid, ft)) => {
-                if fid == 1i16 && ft == 8u8 { k = cr_read_str(mut r)? }
-                else if fid == 2i16 && ft == 8u8 { v = .Some(cr_read_str(mut r)?) }
+                if fid == 1i32 && ft == 8u8 { k = cr_read_str(mut r)? }
+                else if fid == 2i32 && ft == 8u8 { v = .Some(cr_read_str(mut r)?) }
                 else { cr_skip_value(mut r, ft, .StructField, 1u64)? }
             }
         }
@@ -272,6 +282,9 @@ pub fn validate_parquet_footer_bytes(
     max_columns: u64
     max_uncompressed_bytes: u64
 ) -> ParquetBoundsReport fails { ImportError } {
+    let lim_cols = if max_columns == 0u64 { MAX_PARQUET_COLUMNS } else { max_columns }
+    let lim_uncomp = if max_uncompressed_bytes == 0u64 { MAX_PARQUET_UNCOMPRESSED_BYTES } else { max_uncompressed_bytes }
+    let schema_cap = if lim_cols > (std.u64.MAX - 16u64) / 8u64 { std.u64.MAX } else { lim_cols * 8u64 + 16u64 }
     if !has_leading_magic {
         fail ImportError.InvalidContainer { message: "invalid parquet file: missing leading PAR1 magic" }
     }
@@ -291,7 +304,7 @@ pub fn validate_parquet_footer_bytes(
     let fstart = footer_and_tail.len - 8u64 - flen
     let r = CompactReader { buf: footer_and_tail[fstart..(fstart + flen)], pos: 0u64, remaining_steps: flen }
 
-    let last_id: i16 = 0i16
+    let last_id: i32 = 0i32
     let leaf_cols: u64 = 0u64
     let num_rows: i64 = 0i64
     let total_uncomp: u64 = 0u64
@@ -301,38 +314,38 @@ pub fn validate_parquet_footer_bytes(
         match cr_read_field_header(mut r, mut last_id)? {
             .None => break
             .Some((fid, ft)) => {
-                if fid == 2i16 && ft == 9u8 {
+                if fid == 2i32 && ft == 9u8 {
                     let (elem_ty, count) = cr_read_list_header(mut r)?
                     if elem_ty != 12u8 { fail ImportError.InvalidContainer { message: "parquet schema is not struct list" } }
-                    if count > r.buf.len - r.pos || (max_columns > 0u64 && count > max_columns * 8u64 + 16u64) {
+                    if count > r.buf.len - r.pos || count > schema_cap {
                         fail ImportError.InvalidContainer { message: "parquet schema element count exceeds limit" }
                     }
                     for idx in 0u64..count {
                         let is_leaf = parse_schema_element_is_leaf(mut r)?
                         if idx > 0u64 && is_leaf {
                             leaf_cols += 1u64
-                            if max_columns > 0u64 && leaf_cols > max_columns {
-                                fail ImportError.InvalidContainer { message: "parquet schema column count exceeds limit (${max_columns})" }
+                            if leaf_cols > lim_cols {
+                                fail ImportError.InvalidContainer { message: "parquet schema column count exceeds limit (${lim_cols})" }
                             }
                         }
                     }
-                } else if fid == 3i16 && ft == 6u8 {
+                } else if fid == 3i32 && ft == 6u8 {
                     num_rows = cr_read_i64(mut r)?
                     if num_rows < 0i64 { fail ImportError.InvalidContainer { message: "parquet metadata has negative num_rows" } }
-                } else if fid == 4i16 && ft == 9u8 {
+                } else if fid == 4i32 && ft == 9u8 {
                     let (elem_ty, count) = cr_read_list_header(mut r)?
                     if elem_ty != 12u8 { fail ImportError.InvalidContainer { message: "parquet row_groups is not struct list" } }
                     if count > 1_000_000u64 || count > r.buf.len - r.pos {
                         fail ImportError.InvalidContainer { message: "parquet row group count exceeds limit" }
                     }
                     for _ in 0u64..count {
-                        let rgu = parse_row_group_uncomp(mut r, max_columns, max_uncompressed_bytes)?
-                        if max_uncompressed_bytes > 0u64 && (rgu > max_uncompressed_bytes || total_uncomp > max_uncompressed_bytes - rgu) {
+                        let rgu = parse_row_group_uncomp(mut r, lim_cols, lim_uncomp)?
+                        if rgu > lim_uncomp || total_uncomp > lim_uncomp - rgu {
                             fail ImportError.InvalidContainer { message: "parquet declared uncompressed bytes exceed limit" }
                         }
                         total_uncomp += rgu
                     }
-                } else if fid == 5i16 && ft == 9u8 {
+                } else if fid == 5i32 && ft == 9u8 {
                     let (elem_ty, count) = cr_read_list_header(mut r)?
                     if elem_ty != 12u8 { fail ImportError.InvalidContainer { message: "parquet key_value_metadata is not struct list" } }
                     if count > 100_000u64 || count > r.buf.len - r.pos {

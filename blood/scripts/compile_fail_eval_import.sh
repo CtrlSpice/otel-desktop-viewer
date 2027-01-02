@@ -228,6 +228,17 @@ pub fn bypass_tag_redaction(
 }
 '
 
+# 92b. Passing raw str to store.Store.remove_eval_tag fails type check (must pass SealedEvalTagRemoval).
+run_negative_json "store_remove_raw_eval_tag" 'rejected type_mismatch: expected (another type|`eval_import\.SealedEvalTagRemoval`), found `str`' "$EVAL_STORE_DEPS" 'namespace probe
+
+pub fn bypass_remove_tag_redaction(
+    s: store.Store
+    t: eval_import.AnnotationTarget
+) -> store.EvalTagMutationResult needs { duckdb_sys.DuckDb, std.sys.Clock } fails { store.Error } {
+    s.remove_eval_tag(t, "sk-raw-tag")?
+}
+'
+
 # 93. Passing raw str to session.Coordinator.set_eval_note fails type check (must pass SealedEvalNote).
 run_negative_json "session_set_raw_eval_note" 'rejected type_mismatch: expected (another type|`eval_import\.SealedEvalNote`), found `str`' "$EVAL_STORE_DEPS" 'namespace probe
 

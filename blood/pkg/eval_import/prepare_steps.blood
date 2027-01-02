@@ -58,7 +58,7 @@ priv fn prepare_step(
     let trace_id = normalize_trace_id(s.trace_id)?
     let span_id = normalize_span_id(s.span_id_hex, s.span_id)?
 
-    let sid = step_id(res_id, s.source_step_id.clone(), s.ordinal, slice_index, s.kind.clone(), s.name.clone())
+    let sid = step_id(res_id, s.source_step_id, s.ordinal, slice_index, s.kind, s.name)
     let src = seal_opt_string(p, s.source_step_id)
     let kind = seal_opt_string(p, s.kind)
     let name = seal_opt_string(p, s.name)

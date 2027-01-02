@@ -332,3 +332,127 @@ test "parquet_bounds: Thrift Compact LIST<BOOL, 10_000_000> skip-bomb rejected a
     let trunc_list = wrap_test_parquet_footer([0x09u8, 0x14u8, 0x32u8, 0x01u8, 0x00u8])
     assert (try validate_parquet_footer_bytes(trunc_list.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
 }
+
+test "zip_reader: Method-93 rejects overlapping local extents and enforces defaults on (0, 0, 0)" {
+    let k = test_sip_key()
+    let raw_str = "{\"id\":\"s1\",\"epoch\":1}"
+    let raw_b: [u8] = raw_str
+    let raw_vec = raw_b.to_vec()
+    let zstd_vec = std.compress.zstd.compress(raw_vec.view_of())
+
+    // 1. Valid Method-93 archive opens cleanly with (0, 0, 0) via both open and open_owned.
+    let good_zstd = build_test_zip([
+        ZipTestSpec {
+            name: "header.json"
+            method: 0u16
+            raw_data: raw_vec.clone()
+            compressed_data: raw_vec.clone()
+            crc_override: .None
+            ext_attr: 0o100644u32 << 16u32
+            flags: 0u16
+        },
+        ZipTestSpec {
+            name: "samples/zst.json"
+            method: 93u16
+            raw_data: raw_vec.clone()
+            compressed_data: zstd_vec.clone()
+            crc_override: .None
+            ext_attr: 0o100644u32 << 16u32
+            flags: 0u16
+        },
+    ])
+    let arc_def = InspectArchive.open(good_zstd.view_of(), 0u64, 0u64, 0u64, k)?
+    let tot_def: u64 = 0u64
+    assert arc_def.read_entry("samples/zst.json", 0u64, mut tot_def, 0u64)?.view_of() == raw_vec.view_of()
+    let arc_owned = InspectArchive.open_owned(good_zstd.clone(), 0u64, 0u64, 0u64, k)?
+    let tot_own: u64 = 0u64
+    assert arc_owned.read_entry("samples/zst.json", 0u64, mut tot_own, 0u64)?.view_of() == raw_vec.view_of()
+
+    // 2. Method-93 archive declaring uncompressed_size > DEFAULT_MAX_ENTRY_BYTES is rejected on (0, 0, 0).
+    let oversized_len: u32 = (zip.DEFAULT_MAX_ENTRY_BYTES + 1u64).to_u32()
+    let nb_big: [u8] = "samples/big.json"
+    let big_crc = std.hash.crc32(raw_vec.view_of())
+    let big_zip = std.bytes.Bytes.new()
+    push_le32(mut big_zip, 0x04034B50u32); push_le16(mut big_zip, 20u16); push_le16(mut big_zip, 0u16)
+    push_le16(mut big_zip, 93u16); push_le16(mut big_zip, 0u16); push_le16(mut big_zip, 0u16)
+    push_le32(mut big_zip, big_crc); push_le32(mut big_zip, zstd_vec.len().to_u32()); push_le32(mut big_zip, oversized_len)
+    push_le16(mut big_zip, nb_big.len.to_u16()); push_le16(mut big_zip, 0u16)
+    big_zip.push_bytes(nb_big); big_zip.push_bytes(zstd_vec.view_of())
+    let big_cd_off = big_zip.len().to_u32()
+    push_le32(mut big_zip, 0x02014B50u32); push_le16(mut big_zip, (3u16 << 8u16) | 20u16); push_le16(mut big_zip, 20u16)
+    push_le16(mut big_zip, 0u16); push_le16(mut big_zip, 93u16); push_le16(mut big_zip, 0u16); push_le16(mut big_zip, 0u16)
+    push_le32(mut big_zip, big_crc); push_le32(mut big_zip, zstd_vec.len().to_u32()); push_le32(mut big_zip, oversized_len)
+    push_le16(mut big_zip, nb_big.len.to_u16()); push_le16(mut big_zip, 0u16); push_le16(mut big_zip, 0u16)
+    push_le16(mut big_zip, 0u16); push_le16(mut big_zip, 0u16); push_le32(mut big_zip, 0o100644u32 << 16u32)
+    push_le32(mut big_zip, 0u32); big_zip.push_bytes(nb_big)
+    let big_cd_sz = big_zip.len().to_u32() - big_cd_off
+    push_le32(mut big_zip, 0x06054B50u32); push_le16(mut big_zip, 0u16); push_le16(mut big_zip, 0u16)
+    push_le16(mut big_zip, 1u16); push_le16(mut big_zip, 1u16); push_le32(mut big_zip, big_cd_sz)
+    push_le32(mut big_zip, big_cd_off); push_le16(mut big_zip, 0u16)
+    assert (try InspectArchive.open(big_zip.view_of(), 0u64, 0u64, 0u64, k)) is .Err(ImportError.InvalidContainer { .. })
+    assert (try InspectArchive.open_owned(big_zip.view_of().to_vec(), 0u64, 0u64, 0u64, k)) is .Err(ImportError.InvalidContainer { .. })
+
+    // 3. Overlapping Method-93 local extents [loff, dstart + comp) are rejected even when both local headers match.
+    let inner_name: [u8] = "samples/b.json"
+    let inner_rec = std.bytes.Bytes.new()
+    push_le32(mut inner_rec, 0x04034B50u32); push_le16(mut inner_rec, 20u16); push_le16(mut inner_rec, 0u16)
+    push_le16(mut inner_rec, 93u16); push_le16(mut inner_rec, 0u16); push_le16(mut inner_rec, 0u16)
+    push_le32(mut inner_rec, big_crc); push_le32(mut inner_rec, zstd_vec.len().to_u32()); push_le32(mut inner_rec, raw_vec.len().to_u32())
+    push_le16(mut inner_rec, inner_name.len.to_u16()); push_le16(mut inner_rec, 0u16)
+    inner_rec.push_bytes(inner_name); inner_rec.push_bytes(zstd_vec.view_of())
+
+    let outer_name: [u8] = "samples/a.json"
+    let outer_crc = std.hash.crc32(inner_rec.view_of())
+    let ov = std.bytes.Bytes.new()
+    push_le32(mut ov, 0x04034B50u32); push_le16(mut ov, 20u16); push_le16(mut ov, 0u16)
+    push_le16(mut ov, 0u16); push_le16(mut ov, 0u16); push_le16(mut ov, 0u16)
+    push_le32(mut ov, outer_crc); push_le32(mut ov, inner_rec.len().to_u32()); push_le32(mut ov, inner_rec.len().to_u32())
+    push_le16(mut ov, outer_name.len.to_u16()); push_le16(mut ov, 0u16)
+    ov.push_bytes(outer_name)
+    let inner_loff = ov.len().to_u32()
+    ov.push_bytes(inner_rec.view_of())
+    let ov_cd_off = ov.len().to_u32()
+    // CD entry 1: samples/a.json covering [0, ov_cd_off)
+    push_le32(mut ov, 0x02014B50u32); push_le16(mut ov, (3u16 << 8u16) | 20u16); push_le16(mut ov, 20u16)
+    push_le16(mut ov, 0u16); push_le16(mut ov, 0u16); push_le16(mut ov, 0u16); push_le16(mut ov, 0u16)
+    push_le32(mut ov, outer_crc); push_le32(mut ov, inner_rec.len().to_u32()); push_le32(mut ov, inner_rec.len().to_u32())
+    push_le16(mut ov, outer_name.len.to_u16()); push_le16(mut ov, 0u16); push_le16(mut ov, 0u16)
+    push_le16(mut ov, 0u16); push_le16(mut ov, 0u16); push_le32(mut ov, 0o100644u32 << 16u32)
+    push_le32(mut ov, 0u32); ov.push_bytes(outer_name)
+    // CD entry 2: samples/b.json overlapping at [inner_loff, ov_cd_off)
+    push_le32(mut ov, 0x02014B50u32); push_le16(mut ov, (3u16 << 8u16) | 20u16); push_le16(mut ov, 20u16)
+    push_le16(mut ov, 0u16); push_le16(mut ov, 93u16); push_le16(mut ov, 0u16); push_le16(mut ov, 0u16)
+    push_le32(mut ov, big_crc); push_le32(mut ov, zstd_vec.len().to_u32()); push_le32(mut ov, raw_vec.len().to_u32())
+    push_le16(mut ov, inner_name.len.to_u16()); push_le16(mut ov, 0u16); push_le16(mut ov, 0u16)
+    push_le16(mut ov, 0u16); push_le16(mut ov, 0u16); push_le32(mut ov, 0o100644u32 << 16u32)
+    push_le32(mut ov, inner_loff); ov.push_bytes(inner_name)
+    let ov_cd_sz = ov.len().to_u32() - ov_cd_off
+    push_le32(mut ov, 0x06054B50u32); push_le16(mut ov, 0u16); push_le16(mut ov, 0u16)
+    push_le16(mut ov, 2u16); push_le16(mut ov, 2u16); push_le32(mut ov, ov_cd_sz)
+    push_le32(mut ov, ov_cd_off); push_le16(mut ov, 0u16)
+    assert (try InspectArchive.open(ov.view_of(), 100u64, 1024u64 * 1024u64, 1024u64 * 1024u64, k)) is .Err(ImportError.InvalidContainer { .. })
+    assert (try InspectArchive.open_owned(ov.view_of().to_vec(), 100u64, 1024u64 * 1024u64, 1024u64 * 1024u64, k)) is .Err(ImportError.InvalidContainer { .. })
+}
+
+test "parquet_bounds: rejects Thrift Compact field ID overflow/<=0 and enforces default uncompressed cap when 0" {
+    // Field ID 32767 (zigzag 65534 -> 0xFE 0xFF 0x03) + delta 1 -> 32768 must reject cleanly (no i16 trap).
+    let fid_overflow = wrap_test_parquet_footer([0x01u8, 0xFEu8, 0xFFu8, 0x03u8, 0x11u8, 0x00u8])
+    assert (try validate_parquet_footer_bytes(fid_overflow.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
+
+    // Field ID 0 and negative field ID (-1 -> zigzag 1) must be rejected.
+    let fid_zero = wrap_test_parquet_footer([0x01u8, 0x00u8, 0x00u8])
+    assert (try validate_parquet_footer_bytes(fid_zero.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
+    let fid_neg = wrap_test_parquet_footer([0x01u8, 0x01u8, 0x00u8])
+    assert (try validate_parquet_footer_bytes(fid_neg.view_of(), true, 2048u64, 1_073_741_824u64)) is .Err(ImportError.InvalidContainer { .. })
+
+    // Row group declaring total_byte_size = MAX_PARQUET_UNCOMPRESSED_BYTES + 1 (1_073_741_825) fails when limit == 0.
+    let rg_over_default = wrap_test_parquet_footer([
+        0x49u8, 0x1Cu8,
+        0x26u8, 0x82u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8,
+        0x00u8,
+        0x00u8,
+    ])
+    assert (try validate_parquet_footer_bytes(rg_over_default.view_of(), true, 0u64, 0u64)) is .Err(ImportError.InvalidContainer { .. })
+    let rep = validate_parquet_footer_bytes(rg_over_default.view_of(), true, 2048u64, 2_000_000_000u64)?
+    assert rep.declared_uncompressed_bytes == 1_073_741_825u64
+}
