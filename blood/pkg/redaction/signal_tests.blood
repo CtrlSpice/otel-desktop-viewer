@@ -376,5 +376,82 @@ test "Show on sealed redacted types emits fixed sentinels" {
 
     let rmt: RedactedMetrics = p.redact_metrics(MetricBatchBuilder.new().build())
     assert "$rmt" == "[redacted-metrics]"
+
+    let rpr: RedactedProfiles = p.redact_profiles(ProfileBatchBuilder.new().build())
+    assert "$rpr" == "[redacted-profiles]"
+
+    let rev: RedactedEvals = p.redact_evals(EvalBatchBuilder.new().build())
+    assert "$rev" == "[redacted-evals]"
+}
+
+test "Policy.redact_profiles and redact_evals redact all metadata, string tables, and byte payloads" {
+    let p: Policy = Policy.default()?
+    let ts: ids.TimestampNs = ids.TimestampNs.from_u64(1735200000000000000)
+
+    let res_mb: RawMapBuilder = RawMapBuilder.new()
+    res_mb.put_str("api_key", "prof-res-secret")
+    let sc_mb: RawMapBuilder = RawMapBuilder.new()
+    sc_mb.put_str("token", "prof-sc-secret")
+    let attr_mb: RawMapBuilder = RawMapBuilder.new()
+    attr_mb.put_str("password", "prof-attr-secret")
+    attr_mb.put_str("cpu.arch", "arm64")
+
+    let pb: RawProfileRecordBuilder = RawProfileRecordBuilder.new(
+        RawResource.new(res_mb.into_raw()),
+        RawScope.new("profiler", "1.0", sc_mb.into_raw()),
+        "prof-Bearer tok_id_123",
+    )
+    pb.set_schema_url("https://user:secretpw@schemas.example.test/v1")
+    pb.set_timing(ts, 500u64, "cpu/Bearer tok_period_123")
+    pb.set_sample_type("samples/token=secret_sample")
+    pb.with_string_table([
+        "main.handleRequest",
+        "auth.verify(Bearer fn_secret_tok)",
+        "postgres://admin:pw@db.local:5432/app",
+    ])
+    pb.with_attributes(attr_mb.into_raw())
+    let raw_payload: Vec<u8> = [0x01u8, 0x02u8]
+    raw_payload.append_move(std.bytes.of_str("Bearer payload_secret_999"))
+    raw_payload.push(0x03u8)
+    pb.set_payload(move raw_payload)
+
+    let batch_b: ProfileBatchBuilder = ProfileBatchBuilder.new()
+    batch_b.push_record(pb.build())
+    let red_p: RedactedProfiles = p.redact_profiles(batch_b.build())
+    assert red_p.records_len() == 1
+    let .Some(rec) = red_p.record_at(0) else { assert false; return }
+    assert rec.resource().attributes().last_str("api_key") == Option<view str>.Some { value: MASK }
+    assert rec.scope().attributes().last_str("token") == Option<view str>.Some { value: MASK }
+    assert rec.attributes().last_str("password") == Option<view str>.Some { value: MASK }
+    assert rec.attributes().last_str("cpu.arch") == Option<view str>.Some { value: "arm64" }
+    assert rec.schema_url() == "****schemas.example.test/v1"
+    assert rec.profile_id() == "prof-****"
+    assert rec.period_type() == "cpu/****"
+    assert rec.sample_type() == "samples****"
+    assert rec.string_table_len() == 3
+    assert rec.string_table_at(0) == Option<view str>.Some { value: "main.handleRequest" }
+    assert rec.string_table_at(1) == Option<view str>.Some { value: "auth.verify(****)" }
+    assert rec.string_table_at(2) == Option<view str>.Some { value: "****db.local:5432/app" }
+    let want_payload: [u8; 7] = [0x01u8, 0x02u8, '*', '*', '*', '*', 0x03u8]
+    assert std.bytes.eq(rec.payload(), want_payload)
+
+    let eb: RawEvalRecordBuilder = RawEvalRecordBuilder.new("eval-Bearer tok1", "case-password=hunter2")
+    eb.set_origin("https://u:pw@evals.test/src", "model-Bearer tok2")
+    eb.set_timing(ts, 120u64)
+    let ea: RawMapBuilder = RawMapBuilder.new()
+    ea.put_str("secret", "eval-secret")
+    eb.with_attributes(ea.into_raw())
+    eb.set_payload(RawValue.str_val("output Bearer eval_out_tok"))
+    let ebatch: EvalBatchBuilder = EvalBatchBuilder.new()
+    ebatch.push_record(eb.build())
+    let red_e: RedactedEvals = p.redact_evals(ebatch.build())
+    assert red_e.records_len() == 1
+    let .Some(er) = red_e.record_at(0) else { assert false; return }
+    assert er.evaluation() == "eval-****"
+    assert er.name() == "case****"
+    assert er.source() == "****evals.test/src"
+    assert er.model() == "model-****"
+    assert er.attributes().last_str("secret") == Option<view str>.Some { value: MASK }
+    assert er.payload().as_str() == Option<view str>.Some { value: "output ****" }
 }
 

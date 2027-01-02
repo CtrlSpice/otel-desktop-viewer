@@ -1,7 +1,38 @@
 namespace store
 
+priv fn open_metric_appenders(
+    conn: duckdb_sys.Connection
+) -> (duckdb_sys.Appender, duckdb_sys.Appender, duckdb_sys.Appender) needs { duckdb_sys.DuckDb } fails { Error } {
+    let mapp = open_metric_records_query_appender(conn)?
+    let papp = match try open_metric_points_query_appender(conn) {
+        .Ok(a) => move a
+        .Err(e) => {
+            app_close_quiet(move mapp)
+            fail e
+        }
+    }
+    let eapp = match try open_exemplars_query_appender(conn) {
+        .Ok(a) => move a
+        .Err(e) => {
+            app_close_quiet(move papp)
+            app_close_quiet(move mapp)
+            fail e
+        }
+    }
+    (move mapp, move papp, move eapp)
+}
+
+priv fn close_metric_appenders_quiet(
+    move mapp: duckdb_sys.Appender
+    move papp: duckdb_sys.Appender
+    move eapp: duckdb_sys.Appender
+) needs { duckdb_sys.DuckDb } {
+    app_close_quiet(move eapp)
+    app_close_quiet(move papp)
+    app_close_quiet(move mapp)
+}
+
 priv fn stream_unredacted_metrics_to_appenders(
-    policy: redaction.Policy
     mut stream: redaction.RedactingMetricStream
     mapp: duckdb_sys.Appender
     papp: duckdb_sys.Appender
@@ -38,7 +69,7 @@ priv fn stream_unredacted_metrics_to_appenders(
                     .Some(triple) => triple
                     .None => {
                         let tr_res = std.perf.now_ns()
-                        stream.redact_current_resource(policy)
+                        stream.redact_current_resource()
                         redact_ns += std.perf.now_ns() - tr_res
                         let res = stream.current_resource()
                         let res_schema = stream.resource_schema_url().to_owned()
@@ -55,7 +86,7 @@ priv fn stream_unredacted_metrics_to_appenders(
                     .Some(pair) => pair
                     .None => {
                         let tr_sc = std.perf.now_ns()
-                        stream.redact_current_scope(policy)
+                        stream.redact_current_scope()
                         redact_ns += std.perf.now_ns() - tr_sc
                         let sc = stream.current_scope()
                         let sc_schema = stream.scope_schema_url().to_owned()
@@ -69,7 +100,7 @@ priv fn stream_unredacted_metrics_to_appenders(
                 }
 
                 let tr_m = std.perf.now_ns()
-                let ok = stream.redact_next_metric(policy)
+                let ok = stream.redact_next_metric()
                 redact_ns += std.perf.now_ns() - tr_m
                 if !ok {
                     break
@@ -88,6 +119,28 @@ priv fn stream_unredacted_metrics_to_appenders(
     (accepted, rejected)
 }
 
+priv linear struct MetricsStreamSession {
+    ugen: UuidGen
+    sip_key: std.crypto.SipKey
+    mapp: duckdb_sys.Appender
+    papp: duckdb_sys.Appender
+    eapp: duckdb_sys.Appender
+    open_ns: u64
+}
+
+priv fn open_metrics_stream_session(
+    conn: duckdb_sys.Connection
+) -> MetricsStreamSession needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let ugen = make_uuid_gen()
+    let sip_key = next_sip_key(mut ugen)?
+    let t_open = std.perf.now_ns()
+    let (mapp, papp, eapp) = open_metric_appenders(conn)?
+    MetricsStreamSession {
+        ugen: move ugen, sip_key, mapp: move mapp, papp: move papp, eapp: move eapp,
+        open_ns: std.perf.now_ns() - t_open,
+    }
+}
+
 priv fn write_unredacted_metrics_inner(
     conn: duckdb_sys.Connection
     policy: redaction.Policy
@@ -98,67 +151,39 @@ priv fn write_unredacted_metrics_inner(
     let signal_write_ns: u64 = 0
     let search_plan_ns: u64 = 0
 
-    let stream = policy.stream_metrics(move raw)
-    let ugen = make_uuid_gen()
-    let sip_key = match try next_sip_key(mut ugen) {
-        .Ok(k) => k
-        .Err(e) => {
-            let pr = redaction.RedactingMetricStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move pr)
+    let MetricsStreamSession { ugen, sip_key, mapp, papp, eapp, open_ns } = open_metrics_stream_session(conn) catch {
+        e => {
+            redaction.abort_unredacted_metrics(move raw)
             fail e
         }
     }
+    signal_write_ns += open_ns
     let ctx_stager = make_context_stager(sip_key)
     let enc = variant.Encoder.with_sip_key(sip_key)
     let vbuf = variant.EncodedVariantBuf.new()
     let plan_builder = searchindex.PlanBuilder.with_options(false, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
-    let t_open = std.perf.now_ns()
-    let mapp = match try open_metric_records_query_appender(conn) {
-        .Ok(a) => move a
-        .Err(e) => {
-            let pr = redaction.RedactingMetricStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move pr)
-            fail e
-        }
-    }
-    let papp = match try open_metric_points_query_appender(conn) {
-        .Ok(a) => move a
-        .Err(e) => {
-            app_close_quiet(move mapp)
-            let pr = redaction.RedactingMetricStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move pr)
-            fail e
-        }
-    }
-    let eapp = match try open_exemplars_query_appender(conn) {
-        .Ok(a) => move a
-        .Err(e) => {
-            app_close_quiet(move papp)
-            app_close_quiet(move mapp)
-            let pr = redaction.RedactingMetricStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move pr)
-            fail e
-        }
-    }
-    signal_write_ns += std.perf.now_ns() - t_open
-
+    let stream = policy.stream_metrics(move raw)
     let stream_res = try {
         stream_unredacted_metrics_to_appenders(
-            policy, mut stream, mapp, papp, eapp, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
+            mut stream, mapp, papp, eapp, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
             mut redact_ns, mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
         )?
     }
-    let proof = redaction.RedactingMetricStream.finish(move stream)
-    let _ = redaction.RedactProof.consume(move proof)
     let (accepted, rejected) = match stream_res {
         .Err(e) => {
-            app_close_quiet(move eapp)
-            app_close_quiet(move papp)
-            app_close_quiet(move mapp)
+            redaction.RedactingMetricStream.abort(move stream)
+            close_metric_appenders_quiet(move mapp, move papp, move eapp)
             fail e
         }
         .Ok(pair) => {
+            let proof = redaction.RedactingMetricStream.finish(move stream) catch {
+                se => {
+                    close_metric_appenders_quiet(move mapp, move papp, move eapp)
+                    fail Error { message: "metric redaction stream incomplete: ${se}" }
+                }
+            }
+            let _ = redaction.RedactProof.consume(move proof)
             let t_close = std.perf.now_ns()
             let c1 = try app_close(move mapp)
             if c1 is .Err(e) {
@@ -214,9 +239,7 @@ pub fn Store.ingest_unredacted_metrics(
     let tx0 = match try s.begin_ingest() {
         .Ok(tx) => move tx
         .Err(e) => {
-            let st = policy.stream_metrics(move raw)
-            let pr = redaction.RedactingMetricStream.finish(move st)
-            let _ = redaction.RedactProof.consume(move pr)
+            redaction.abort_unredacted_metrics(move raw)
             fail e
         }
     }

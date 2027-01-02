@@ -51,6 +51,12 @@ pub fn MemSafeFs.new() -> MemSafeFs {
     MemSafeFs { entries: move entries }
 }
 
+/// Plants a directory with an explicit mode so unit tests can assert `ensure_dir` `0700` tightening.
+pub fn MemSafeFs.plant_dir(mut fs: MemSafeFs, path: str, mode: u32) fails { Error } {
+    let norm = norm_mem_path(path)?
+    fs.entries.insert(move norm, MemEntry.Dir { mode })
+}
+
 /// Plants a symlink at `path` so unit tests can deterministically assert `SymlinkRefused`.
 pub fn MemSafeFs.plant_symlink(mut fs: MemSafeFs, path: str, target: str) fails { Error } {
     let norm = norm_mem_path(path)?
@@ -152,11 +158,13 @@ priv fn mem_ensure_dir(mut fs: MemSafeFs, path: str) -> str fails { Error } {
             .None => fs.entries.insert(cur.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE })
         }
     }
+    // Match `SafeFs.Live.ensure_dir` / `ensure_subdir`: enforce `0700` on the target directory.
+    fs.entries.insert(norm.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE })
     norm
 }
 
-/// Deterministic in-memory `SafeFs` layer requiring zero host capabilities.
-pub layer SafeFs.Memory(state: std.sync.Shared<std.sync.Mutex<MemSafeFs>>): SafeFs {
+/// Deterministic in-memory `SafeFs` layer (uses `Libc` only if closing a misplaced Live OS handle).
+pub layer SafeFs.Memory(state: std.sync.Shared<std.sync.Mutex<MemSafeFs>>): SafeFs needs { std.os.Libc } {
     fn open_dir(path: str) -> SafeDir fails { Error } {
         let p = std.sync.Shared.with_mutex(state) { mut fs => try mem_open_dir(fs, path) }?
         SafeDir { repr: .Mem(move p) }
@@ -264,9 +272,7 @@ pub layer SafeFs.Memory(state: std.sync.Shared<std.sync.Mutex<MemSafeFs>>): Safe
         let SafeDir { repr } = dir
         match move repr {
             .Mem(_) => {}
-            .Os(d) => {
-                let _ = std.os.DirFd.into_raw(move d)
-            }
+            .Os(d) => std.os.DirFd.close_quiet(move d)
         }
     }
 }

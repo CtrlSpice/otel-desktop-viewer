@@ -109,19 +109,24 @@ priv fn run_mcp_stdio_proxy_checked(
         let .Some(line) = line_opt else { break }
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
+        let parsed_ok = false
         let is_init = false
         let has_id = false
         let req_id_raw: str = "null"
         if try { std.json.Doc.parse(trimmed)? } is .Ok(doc) {
             let root = doc.root()
-            if root.get("method") is .Some(m) && m.as_str() == .Some("initialize") { is_init = true }
-            if root.get("id") is .Some(idn) {
-                has_id = true
-                if try { std.bytes.to_str(idn.raw_bytes())? } is .Ok(raw_s) {
-                    if try { cli_views.compact_json_single_line(raw_s)? } is .Ok(c_id) { req_id_raw = move c_id }
+            if root.is_object() {
+                parsed_ok = true
+                if root.get("method") is .Some(m) && m.as_str() == .Some("initialize") { is_init = true }
+                if root.get("id") is .Some(idn) {
+                    has_id = true
+                    if try { std.bytes.to_str(idn.raw_bytes())? } is .Ok(raw_s) {
+                        if try { cli_views.compact_json_single_line(raw_s)? } is .Ok(c_id) { req_id_raw = move c_id }
+                    }
                 }
             }
         }
+        let expects_reply = has_id || !parsed_ok
         let (status, sid_hdr, ct_hdr, nonce_hdr, body) = sess.post_raw(trimmed, !is_init) catch {
             e => {
                 if !write_stdio_jsonrpc_line(mut writer, format_jsonrpc_proxy_error(req_id_raw, e.message)) { return 1u8 }
@@ -129,7 +134,7 @@ priv fn run_mcp_stdio_proxy_checked(
             }
         }
         let is_2xx = status >= 200u16 && status < 300u16
-        if is_init && is_2xx {
+        if is_init && is_2xx && status != 202u16 {
             if !nonce_matches(expected_nonce, nonce_hdr) {
                 if sid_hdr is .Some(sid) && !sid.is_empty() {
                     sess.session_id = .Some(move sid)
@@ -140,16 +145,22 @@ priv fn run_mcp_stdio_proxy_checked(
             }
             if sid_hdr is .Some(sid) && !sid.is_empty() { sess.session_id = .Some(move sid) }
         }
-        if status == 202u16 { continue }
+        if status == 202u16 {
+            if expects_reply || is_init {
+                let err_line = format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned unexpected HTTP 202 response")
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+            }
+            continue
+        }
         if body.trim().is_empty() {
-            if has_id {
+            if expects_reply {
                 let err_line = format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned empty HTTP ${status} response")
                 if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
             }
             continue
         }
         if !is_2xx {
-            if has_id {
+            if expects_reply {
                 let out_line = if is_jsonrpc_error_envelope(body) {
                     cli_views.compact_json_single_line(body) catch {
                         e => format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned HTTP ${status}: ${e.message}")

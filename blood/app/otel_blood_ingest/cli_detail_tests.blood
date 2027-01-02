@@ -314,7 +314,7 @@ test "HostGuard middleware rejects otel_viewer/cli with disallowed Host, Origin,
 test "sidecar reader enforces 0600, 4 KiB cap, and required url/nonce/target fields" {
     let mem = std.sync.Shared.new_mutex(safe_fs.MemSafeFs.new())
     defer std.sync.Shared.release_mutex(move mem)
-    provide { safe_fs.SafeFs.Memory(mem) } {
+    provide { std.os.Libc, safe_fs.SafeFs.Memory(mem) } {
         let good = format_sidecar_payload("http://127.0.0.1:4318", "n1", 42u64, "/tmp/a.duckdb")
         let good_bytes: [u8] = good
         safe_fs.write_atomic_private("/run/a.duckdb.viewer-endpoint", good_bytes)?

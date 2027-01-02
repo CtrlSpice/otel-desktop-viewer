@@ -344,20 +344,23 @@ pub fn ResourceCacheHandle.release(move h: ResourceCacheHandle) {
     std.sync.Shared.release_mutex(move inner)
 }
 
-priv fn cached_fs_read_result_json(
-    handle: ResourceCacheHandle
-    uri: str
-) -> str needs { safe_fs.SafeFs } fails { ResourceError } {
-    let id = require_known_resource_id(uri)?
-    // Fast path: check single pre-escaped JSON slot under brief mutex lock.
-    let cached_opt: Option<str> = std.sync.Shared.with_mutex(handle.inner) { mut st =>
+priv fn try_cached_resource_json(handle: ResourceCacheHandle, id: ResourceId) -> Option<str> {
+    std.sync.Shared.with_mutex(handle.inner) { mut st =>
         match id {
             .AppHtml => st.app_html_json.clone()
             .SqlGuide => st.sql_guide_json.clone()
             .IrGuide => st.ir_guide_json.clone()
         }
     }
-    if cached_opt is .Some(hit) {
+}
+
+priv fn cached_fs_read_result_json(
+    handle: ResourceCacheHandle
+    uri: str
+) -> str needs { safe_fs.SafeFs } fails { ResourceError } {
+    let id = require_known_resource_id(uri)?
+    // Fast path: check single pre-escaped JSON slot under brief mutex lock.
+    if try_cached_resource_json(handle, id) is .Some(hit) {
         return hit
     }
 

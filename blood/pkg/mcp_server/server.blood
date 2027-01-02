@@ -7,6 +7,11 @@ pub struct ServerConfig {
     pub max_response_bytes: u64 = MAX_RESPONSE_BYTES
     pub max_cache_items: u64 = 64u64
     pub max_cache_bytes: u64 = 16_777_216u64
+    pub max_mcp_body_bytes: u64 = 4_194_304u64
+}
+
+priv fn effective_max_mcp_body_bytes(config: ServerConfig) -> u64 {
+    if config.max_mcp_body_bytes == 0u64 { 4_194_304u64 } else { config.max_mcp_body_bytes }
 }
 
 priv const HTTP_SESSION_TTL_NS: u64 = 1_800_000_000_000u64
@@ -87,6 +92,8 @@ priv fn evict_if_full(mut st: McpState) {
 }
 
 /// Reports whether `session_id` belongs to a live, non-expired initialized HTTP MCP session.
+/// Does not bump `last_active_ns` so `otel_viewer/cli` expiry stays synchronized with inner
+/// `mcp.http.Server`'s idle TTL.
 pub fn has_active_http_session(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     session_id: str
@@ -96,27 +103,34 @@ pub fn has_active_http_session(
     std.sync.Shared.with_mutex(shared) { mut st =>
         let _ = st.ui_http.evict_expired(now_ns)
         let _ = st.headless_http.evict_expired(now_ns)
-        let .Some(ctx) = st.sessions.remove(session_id) else { return false }
-        let expired = ctx.last_active_ns > 0u64
-            && now_ns >= ctx.last_active_ns
-            && (now_ns - ctx.last_active_ns) >= HTTP_SESSION_TTL_NS
+        let (exists, expired, supports_ui): (bool, bool, bool) = match st.sessions.get_view(session_id) {
+            .Some(ctx) => {
+                let exp = now_ns >= ctx.last_active_ns
+                    && (now_ns - ctx.last_active_ns) >= HTTP_SESSION_TTL_NS
+                (true, exp, ctx.supports_ui)
+            }
+            .None => (false, false, false)
+        }
+        if !exists { return false }
         if expired {
-            if ctx.supports_ui {
+            let _ = st.sessions.remove(session_id)
+            if supports_ui {
                 let _ = st.ui_http.close_session(session_id)
             } else {
                 let _ = st.headless_http.close_session(session_id)
             }
             return false
         }
-        let refreshed = move ctx
-        refreshed.last_active_ns = now_ns
-        st.sessions.insert(session_id.clone(), move refreshed)
         true
     }
 }
 
 priv fn session_max_response_bytes(shared: std.sync.Shared<std.sync.Mutex<McpState>>) -> u64 {
     std.sync.Shared.with_mutex(shared) { mut st => st.config.max_response_bytes }
+}
+
+priv fn session_max_mcp_body_bytes(shared: std.sync.Shared<std.sync.Mutex<McpState>>) -> u64 {
+    std.sync.Shared.with_mutex(shared) { mut st => effective_max_mcp_body_bytes(st.config) }
 }
 
 /// Checks whether the active database epoch advanced monotonically since this session's last call.

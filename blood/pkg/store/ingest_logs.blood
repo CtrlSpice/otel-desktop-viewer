@@ -175,7 +175,6 @@ priv fn stream_logs_to_appender(
 }
 
 priv fn stream_unredacted_logs_to_appender(
-    policy: redaction.Policy
     mut stream: redaction.RedactingLogStream
     app: duckdb_sys.Appender
     mut ctx_stager: ContextStager
@@ -199,7 +198,7 @@ priv fn stream_unredacted_logs_to_appender(
 
             loop {
                 let tr = std.perf.now_ns()
-                let has_lr = stream.next_log(policy)
+                let has_lr = stream.next_log()
                 redact_ns += std.perf.now_ns() - tr
                 if !has_lr {
                     break
@@ -209,7 +208,7 @@ priv fn stream_unredacted_logs_to_appender(
                     .Some(pair) => pair
                     .None => {
                         let tr_res = std.perf.now_ns()
-                        stream.redact_current_resource(policy)
+                        stream.redact_current_resource()
                         redact_ns += std.perf.now_ns() - tr_res
                         let res = stream.current_resource()
                         let res_schema = stream.resource_schema_url().to_owned()
@@ -226,7 +225,7 @@ priv fn stream_unredacted_logs_to_appender(
                     .Some(pair) => pair
                     .None => {
                         let tr_sc = std.perf.now_ns()
-                        stream.redact_current_scope(policy)
+                        stream.redact_current_scope()
                         redact_ns += std.perf.now_ns() - tr_sc
                         let sc = stream.current_scope()
                         let sc_schema = stream.scope_schema_url().to_owned()
@@ -301,6 +300,23 @@ priv fn write_logs_inner(
     )
 }
 
+priv linear struct LogsStreamSession {
+    ugen: UuidGen
+    sip_key: std.crypto.SipKey
+    app: duckdb_sys.Appender
+    open_ns: u64
+}
+
+priv fn open_logs_stream_session(
+    conn: duckdb_sys.Connection
+) -> LogsStreamSession needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let ugen = make_uuid_gen()
+    let sip_key = next_sip_key(mut ugen)?
+    let t_open = std.perf.now_ns()
+    let app = open_logs_query_appender(conn)?
+    LogsStreamSession { ugen: move ugen, sip_key, app: move app, open_ns: std.perf.now_ns() - t_open }
+}
+
 priv fn write_unredacted_logs_inner(
     conn: duckdb_sys.Connection
     policy: redaction.Policy
@@ -311,46 +327,39 @@ priv fn write_unredacted_logs_inner(
     let signal_write_ns: u64 = 0
     let search_plan_ns: u64 = 0
 
-    let stream = policy.stream_logs(move raw)
-    let ugen = make_uuid_gen()
-    let sip_key = match try next_sip_key(mut ugen) {
-        .Ok(k) => k
-        .Err(e) => {
-            let proof = redaction.RedactingLogStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move proof)
+    let LogsStreamSession { ugen, sip_key, app, open_ns } = open_logs_stream_session(conn) catch {
+        e => {
+            redaction.abort_unredacted_logs(move raw)
             fail e
         }
     }
+    signal_write_ns += open_ns
     let ctx_stager = make_context_stager(sip_key)
     let enc = variant.Encoder.with_sip_key(sip_key)
     let vbuf = variant.EncodedVariantBuf.new()
     let plan_builder = searchindex.PlanBuilder.with_options(true, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
-    let t_open = std.perf.now_ns()
-    let app = match try open_logs_query_appender(conn) {
-        .Ok(a) => move a
-        .Err(e) => {
-            let proof = redaction.RedactingLogStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move proof)
-            fail e
-        }
-    }
-    signal_write_ns += std.perf.now_ns() - t_open
-
+    let stream = policy.stream_logs(move raw)
     let stream_res = try {
         stream_unredacted_logs_to_appender(
-            policy, mut stream, app, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
+            mut stream, app, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
             mut redact_ns, mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
         )?
     }
-    let proof = redaction.RedactingLogStream.finish(move stream)
-    let _ = redaction.RedactProof.consume(move proof)
     let accepted = match stream_res {
         .Err(e) => {
+            redaction.RedactingLogStream.abort(move stream)
             app_close_quiet(move app)
             fail e
         }
         .Ok(n) => {
+            let proof = redaction.RedactingLogStream.finish(move stream) catch {
+                se => {
+                    app_close_quiet(move app)
+                    fail Error { message: "log redaction stream incomplete: ${se}" }
+                }
+            }
+            let _ = redaction.RedactProof.consume(move proof)
             let t_close = std.perf.now_ns()
             app_close(move app)?
             signal_write_ns += std.perf.now_ns() - t_close
@@ -413,9 +422,7 @@ pub fn Store.ingest_unredacted_logs(
     let tx0 = match try s.begin_ingest() {
         .Ok(tx) => move tx
         .Err(e) => {
-            let st = policy.stream_logs(move raw)
-            let pr = redaction.RedactingLogStream.finish(move st)
-            let _ = redaction.RedactProof.consume(move pr)
+            redaction.abort_unredacted_logs(move raw)
             fail e
         }
     }

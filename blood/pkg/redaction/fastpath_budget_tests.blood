@@ -1,5 +1,57 @@
 namespace redaction
 
+@budget(max_heap_allocs: 0)
+priv fn budget_scan_value_mask(data: [u8]) -> u32 {
+    scan_value_mask(data)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_has_builtin_key_suffix(key: [u8]) -> bool {
+    has_builtin_key_suffix(key)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_builtin_value_may_match(idx: u64, data: [u8], mask: u32) -> bool {
+    builtin_value_may_match(idx, data, mask)
+}
+
+test "Fast-path scan_value_mask, has_builtin_key_suffix, and builtin_value_may_match allocate zero heap bytes" {
+    let sample_values: [str; 8] = [
+        "GET",
+        "http://127.0.0.1:4318/v1/traces",
+        "Bearer tok_secret_123456",
+        "sk-ant-api04-kM9_kM9_kM9_kM9_kM9_kM9_",
+        "ASIAIOSFODNN7EXAMPLE",
+        "to\u{212a}en=secret",
+        "\u{017f}ecret=val",
+        "Basic\u{00a0}ABCDEFGH",
+    ]
+    for i in 0..8 {
+        let bs: [u8] = sample_values[i]
+        let mask: u32 = budget_scan_value_mask(bs)
+        for p_idx in 0u64..20u64 {
+            let _ = budget_builtin_value_may_match(p_idx, bs, mask)
+        }
+    }
+
+    let sample_keys: [str; 8] = [
+        "http.request.method",
+        "gen_ai.usage.input_tokens",
+        "api_key",
+        "openaiApiKey",
+        "authorization",
+        "access",
+        "api_\u{212a}ey",
+        "acces\u{017f}",
+    ]
+    for i in 0..8 {
+        let kbs: [u8] = sample_keys[i]
+        let _ = budget_has_builtin_key_suffix(kbs)
+    }
+    assert budget_has_builtin_key_suffix(b"api_key")
+    assert !budget_has_builtin_key_suffix(b"service.name")
+}
+
 test "Built-in fast-path matches unconditional slow-path across all patterns, boundaries, and custom rules" {
     let fast: Policy = Policy.default()?
     let slow: Policy = policy_from_yaml_str(DEFAULT_POLICY_YAML)?
@@ -16,11 +68,16 @@ test "Built-in fast-path matches unconditional slow-path across all patterns, bo
     openai_classic.push(repeat_str("b", 20))
     let ant_api: str = "sk-ant-api04-"
     ant_api.push(repeat_str("kM9_", 5))
+    let ant_admin: str = "sk-ant-admin01-"
+    ant_admin.push(repeat_str("kM9_", 5))
     let gcp: str = "AIza"
     gcp.push(repeat_str("B7-x_", 7))
     let hf: str = "hf_"
     hf.push(repeat_str("aB3", 11))
     hf.push("z")
+    let hf_org: str = "api_org_"
+    hf_org.push(repeat_str("kM9", 11))
+    hf_org.push("q")
     let openrouter: str = "sk-or-v1-"
     openrouter.push(repeat_str("ab12cd34", 4))
     let groq: str = "gsk_"
@@ -63,10 +120,16 @@ test "Built-in fast-path matches unconditional slow-path across all patterns, bo
         move openai_proj,
         move openai_classic,
         move ant_api,
+        move ant_admin,
         move gcp,
         "AKIAIOSFODNN7EXAMPLE",
         "AKIAIOSFODNN7EXAMPL",
+        "ASIAIOSFODNN7EXAMPLE",
+        "ABIAIOSFODNN7EXAMPLE",
+        "ACCAIOSFODNN7EXAMPLE",
+        "A3T9IOSFODNN7EXAMPLE",
         move hf,
+        move hf_org,
         move openrouter,
         move groq,
         move ghp,
@@ -80,6 +143,9 @@ test "Built-in fast-path matches unconditional slow-path across all patterns, bo
         "endpoints=http://127.0.0.1:4318,ops@example.com",
         "gen_ai.usage.input_tokens",
         "non_ascii_\u{00a0}Bearer secret",
+        "to\u{212a}en=secret",
+        "\u{017f}ecret=val",
+        "Basic\u{00a0}ABCDEFGH",
         "run a basic check before retrying",
     ]
     for i in 0..value_cases.len() {

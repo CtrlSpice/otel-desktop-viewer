@@ -3,11 +3,21 @@ namespace redaction
 // ============================================================================
 // 1-Pass Streaming Redactor (@sealed linear proof tokens + reusable scratch)
 // ============================================================================
-// Consumes Unredacted{Logs,Traces,Metrics} linearly and streams one redacted
-// record at a time into caller-borrowed views without allocating intermediate
-// batch-sized Redacted* trees or per-record attribute vectors.
+// Consumes Unredacted{Logs,Traces,Metrics} linearly, binds the opening `Policy`
+// by zero-copy `view Policy`, and streams one redacted record at a time without
+// allocating intermediate batch-sized Redacted* trees.
 
-/// Unforgeable linear proof minted only when a streaming redactor completes.
+/// Failure returned when attempting to mint `RedactProof` before a stream visits all items.
+@derive(Copy, Eq, Show)
+pub enum StreamError {
+    Incomplete {
+        remaining_resources: u64
+        remaining_scopes: u64
+        remaining_items: u64
+    }
+}
+
+/// Unforgeable linear proof minted only when a streaming redactor completes every item.
 @sealed
 pub linear struct RedactProof {
     priv records_redacted: u64
@@ -16,6 +26,21 @@ pub linear struct RedactProof {
 pub fn RedactProof.consume(move proof: RedactProof) -> u64 {
     let RedactProof { records_redacted } = move proof
     records_redacted
+}
+
+/// Consumes an unredacted log batch on an early error path without minting `RedactProof`.
+pub fn abort_unredacted_logs(move raw: UnredactedLogs) {
+    let UnredactedLogs { .. } = move raw
+}
+
+/// Consumes an unredacted trace batch on an early error path without minting `RedactProof`.
+pub fn abort_unredacted_traces(move raw: UnredactedTraces) {
+    let UnredactedTraces { .. } = move raw
+}
+
+/// Consumes an unredacted metric batch on an early error path without minting `RedactProof`.
+pub fn abort_unredacted_metrics(move raw: UnredactedMetrics) {
+    let UnredactedMetrics { .. } = move raw
 }
 
 priv fn empty_redacted_resource() -> RedactedResource {
@@ -196,45 +221,128 @@ priv fn redact_span_into(
     dst.flags = flags
 }
 
+// --- Shared resource/scope cursor state & completion accounting ---
+
+priv struct StreamCursorState {
+    policy: view Policy
+    sc: RedactScratch
+    cur_raw_res: RawResource
+    cur_res_schema: str
+    cur_raw_scope: RawScope
+    cur_sc_schema: str
+    scratch_res: RedactedResource
+    scratch_scope: RedactedScope
+    records_redacted: u64
+    unvisited_scopes: u64
+    unvisited_items: u64
+}
+
+priv fn new_stream_cursor(p: view Policy) -> StreamCursorState from { p } {
+    StreamCursorState {
+        policy: p
+        sc: new_redact_scratch()
+        cur_raw_res: RawResource.empty()
+        cur_res_schema: ""
+        cur_raw_scope: RawScope.empty()
+        cur_sc_schema: ""
+        scratch_res: empty_redacted_resource()
+        scratch_scope: empty_redacted_scope()
+        records_redacted: 0u64
+        unvisited_scopes: 0u64
+        unvisited_items: 0u64
+    }
+}
+
+priv fn clear_scratch_scope(mut sc: RedactedScope) {
+    sc.name = ""
+    sc.version = ""
+    sc.attributes.entries.clear()
+    sc.dropped_attributes_count = 0u32
+}
+
+priv fn cursor_begin_resource(
+    mut c: StreamCursorState
+    move raw_res: RawResource
+    move schema_url: str
+    rem_scopes: u64
+    rem_items: u64
+) {
+    c.unvisited_scopes += rem_scopes
+    c.unvisited_items += rem_items
+    c.cur_raw_res = move raw_res
+    c.cur_res_schema = move schema_url
+    c.cur_raw_scope = RawScope.empty()
+    c.cur_sc_schema = ""
+    c.scratch_res.attributes.entries.clear()
+    c.scratch_res.dropped_attributes_count = 0u32
+    clear_scratch_scope(mut c.scratch_scope)
+}
+
+priv fn cursor_begin_scope(
+    mut c: StreamCursorState
+    move raw_scope: RawScope
+    move schema_url: str
+    rem_items: u64
+) {
+    c.unvisited_items += rem_items
+    c.cur_raw_scope = move raw_scope
+    c.cur_sc_schema = move schema_url
+    clear_scratch_scope(mut c.scratch_scope)
+}
+
+priv fn cursor_redact_resource(mut c: StreamCursorState) {
+    let raw = std.mem.replace(mut c.cur_raw_res, RawResource.empty())
+    redact_resource_into(c.policy, move raw, mut c.sc, mut c.scratch_res)
+}
+
+priv fn cursor_redact_scope(mut c: StreamCursorState) {
+    let raw = std.mem.replace(mut c.cur_raw_scope, RawScope.empty())
+    redact_scope_into(c.policy, move raw, mut c.sc, mut c.scratch_scope)
+}
+
+priv fn cursor_finish_proof(
+    c: StreamCursorState
+    rem_resources: u64
+    rem_scopes: u64
+    rem_items: u64
+) -> RedactProof fails { StreamError } {
+    let total_scopes = c.unvisited_scopes + rem_scopes
+    let total_items = c.unvisited_items + rem_items
+    if rem_resources != 0u64 || total_scopes != 0u64 || total_items != 0u64 {
+        fail StreamError.Incomplete {
+            remaining_resources: rem_resources
+            remaining_scopes: total_scopes
+            remaining_items: total_items
+        }
+    }
+    RedactProof { records_redacted: c.records_redacted }
+}
+
 // --- 1-Pass Streaming Log Cursor ---
 
 @sealed
 pub linear struct RedactingLogStream {
-    priv sc: RedactScratch
+    priv cursor: StreamCursorState
     priv resource_logs: Vec<RawResourceLogs>
     priv ri: u64
-    priv cur_raw_res: RawResource
-    priv cur_res_schema: str
     priv cur_scopes: Vec<RawScopeLogs>
     priv si: u64
-    priv cur_raw_scope: RawScope
-    priv cur_sc_schema: str
     priv cur_records: Vec<RawLogRecord>
     priv li: u64
-    priv scratch_res: RedactedResource
-    priv scratch_scope: RedactedScope
     priv scratch_log: RedactedLogRecord
-    priv records_redacted: u64
 }
 
-pub fn Policy.stream_logs(_p: Policy, move raw: UnredactedLogs) -> RedactingLogStream {
+pub fn Policy.stream_logs(p: view Policy, move raw: UnredactedLogs) -> RedactingLogStream from { p } {
     let UnredactedLogs { resource_logs } = move raw
     RedactingLogStream {
-        sc: new_redact_scratch(),
+        cursor: new_stream_cursor(p),
         resource_logs: move resource_logs,
         ri: 0u64,
-        cur_raw_res: RawResource.empty(),
-        cur_res_schema: "",
         cur_scopes: [],
         si: 0u64,
-        cur_raw_scope: RawScope.empty(),
-        cur_sc_schema: "",
         cur_records: [],
         li: 0u64,
-        scratch_res: empty_redacted_resource(),
-        scratch_scope: empty_redacted_scope(),
         scratch_log: empty_redacted_log(),
-        records_redacted: 0u64,
     }
 }
 
@@ -247,21 +355,23 @@ pub fn RedactingLogStream.next_resource(mut s: RedactingLogStream) -> bool {
     }
     s.ri += 1u64
     let RawResourceLogs { resource, scope_logs, schema_url } = move rl
-    s.cur_raw_res = move resource
-    s.cur_res_schema = move schema_url
+    let rem_scopes = s.cur_scopes.len() - s.si
+    let rem_items = s.cur_records.len() - s.li
+    cursor_begin_resource(mut s.cursor, move resource, move schema_url, rem_scopes, rem_items)
     s.cur_scopes = move scope_logs
     s.si = 0u64
+    s.cur_records = []
+    s.li = 0u64
     true
 }
 
-pub fn RedactingLogStream.resource_schema_url(s: RedactingLogStream) -> view str { s.cur_res_schema }
+pub fn RedactingLogStream.resource_schema_url(s: RedactingLogStream) -> view str { s.cursor.cur_res_schema }
 
-pub fn RedactingLogStream.redact_current_resource(mut s: RedactingLogStream, p: Policy) {
-    let raw = std.mem.replace(mut s.cur_raw_res, RawResource.empty())
-    redact_resource_into(p, move raw, mut s.sc, mut s.scratch_res)
+pub fn RedactingLogStream.redact_current_resource(mut s: RedactingLogStream) {
+    cursor_redact_resource(mut s.cursor)
 }
 
-pub fn RedactingLogStream.current_resource(s: RedactingLogStream) -> view RedactedResource { s.scratch_res }
+pub fn RedactingLogStream.current_resource(s: RedactingLogStream) -> view RedactedResource { s.cursor.scratch_res }
 
 pub fn RedactingLogStream.next_scope(mut s: RedactingLogStream) -> bool {
     if s.si >= s.cur_scopes.len() {
@@ -272,23 +382,22 @@ pub fn RedactingLogStream.next_scope(mut s: RedactingLogStream) -> bool {
     }
     s.si += 1u64
     let RawScopeLogs { scope, log_records, schema_url } = move sl
-    s.cur_raw_scope = move scope
-    s.cur_sc_schema = move schema_url
+    let rem_items = s.cur_records.len() - s.li
+    cursor_begin_scope(mut s.cursor, move scope, move schema_url, rem_items)
     s.cur_records = move log_records
     s.li = 0u64
     true
 }
 
-pub fn RedactingLogStream.scope_schema_url(s: RedactingLogStream) -> view str { s.cur_sc_schema }
+pub fn RedactingLogStream.scope_schema_url(s: RedactingLogStream) -> view str { s.cursor.cur_sc_schema }
 
-pub fn RedactingLogStream.redact_current_scope(mut s: RedactingLogStream, p: Policy) {
-    let raw = std.mem.replace(mut s.cur_raw_scope, RawScope.empty())
-    redact_scope_into(p, move raw, mut s.sc, mut s.scratch_scope)
+pub fn RedactingLogStream.redact_current_scope(mut s: RedactingLogStream) {
+    cursor_redact_scope(mut s.cursor)
 }
 
-pub fn RedactingLogStream.current_scope(s: RedactingLogStream) -> view RedactedScope { s.scratch_scope }
+pub fn RedactingLogStream.current_scope(s: RedactingLogStream) -> view RedactedScope { s.cursor.scratch_scope }
 
-pub fn RedactingLogStream.next_log(mut s: RedactingLogStream, p: Policy) -> bool {
+pub fn RedactingLogStream.next_log(mut s: RedactingLogStream) -> bool {
     if s.li >= s.cur_records.len() {
         return false
     }
@@ -296,177 +405,23 @@ pub fn RedactingLogStream.next_log(mut s: RedactingLogStream, p: Policy) -> bool
         std.NotFound {} => return false
     }
     s.li += 1u64
-    redact_log_into(p, move raw, mut s.sc, mut s.scratch_log)
-    s.records_redacted += 1u64
+    redact_log_into(s.cursor.policy, move raw, mut s.cursor.sc, mut s.scratch_log)
+    s.cursor.records_redacted += 1u64
     true
 }
 
 pub fn RedactingLogStream.current_log(s: RedactingLogStream) -> view RedactedLogRecord { s.scratch_log }
 
-pub fn RedactingLogStream.finish(move s: RedactingLogStream) -> RedactProof {
-    let RedactingLogStream { records_redacted, .. } = move s
-    RedactProof { records_redacted }
+/// Consumes an in-progress stream on an error path without minting `RedactProof`.
+pub fn RedactingLogStream.abort(move s: RedactingLogStream) {
+    let RedactingLogStream { .. } = move s
 }
 
-// --- 1-Pass Streaming Trace Cursor ---
-
-@sealed
-pub linear struct RedactingTraceStream {
-    priv sc: RedactScratch
-    priv resource_spans: Vec<RawResourceSpans>
-    priv ri: u64
-    priv cur_raw_res: RawResource
-    priv cur_res_schema: str
-    priv cur_scopes: Vec<RawScopeSpans>
-    priv si: u64
-    priv cur_raw_scope: RawScope
-    priv cur_sc_schema: str
-    priv cur_spans: Vec<RawSpan>
-    priv pi: u64
-    priv scratch_res: RedactedResource
-    priv scratch_scope: RedactedScope
-    priv scratch_span: RedactedSpan
-    priv records_redacted: u64
-}
-
-pub fn Policy.stream_traces(_p: Policy, move raw: UnredactedTraces) -> RedactingTraceStream {
-    let UnredactedTraces { resource_spans } = move raw
-    RedactingTraceStream {
-        sc: new_redact_scratch(),
-        resource_spans: move resource_spans,
-        ri: 0u64,
-        cur_raw_res: RawResource.empty(),
-        cur_res_schema: "",
-        cur_scopes: [],
-        si: 0u64,
-        cur_raw_scope: RawScope.empty(),
-        cur_sc_schema: "",
-        cur_spans: [],
-        pi: 0u64,
-        scratch_res: empty_redacted_resource(),
-        scratch_scope: empty_redacted_scope(),
-        scratch_span: empty_redacted_span(),
-        records_redacted: 0u64,
-    }
-}
-
-/// Scans only structural (trace_id, span_id, has_events, has_links) metadata so
-/// storage can pre-deduplicate spans before redacting any attributes.
-pub fn RedactingTraceStream.collect_span_ids(
-    s: RedactingTraceStream
-    mut out_trace_ids: Vec<ids.TraceId>
-    mut out_span_ids: Vec<ids.SpanId>
-) -> (bool, bool) {
-    let has_events = false
-    let has_links = false
-    for ri in 0..s.resource_spans.len() {
-        let rs: view RawResourceSpans = s.resource_spans.items.get(ri)
-        for si in 0..rs.scope_spans.len() {
-            let ss: view RawScopeSpans = rs.scope_spans.items.get(si)
-            for pi in 0..ss.spans.len() {
-                let sp: view RawSpan = ss.spans.items.get(pi)
-                let .Some(tid) = sp.trace_id else { continue }
-                let .Some(sid) = sp.span_id else { continue }
-                if !sp.events.is_empty() {
-                    has_events = true
-                }
-                if !sp.links.is_empty() {
-                    has_links = true
-                }
-                out_trace_ids.push(tid)
-                out_span_ids.push(sid)
-            }
-        }
-    }
-    (has_events, has_links)
-}
-
-pub fn RedactingTraceStream.next_resource(mut s: RedactingTraceStream) -> bool {
-    if s.ri >= s.resource_spans.len() {
-        return false
-    }
-    let rs = s.resource_spans.replace(s.ri, empty_raw_resource_spans()) catch {
-        std.NotFound {} => return false
-    }
-    s.ri += 1u64
-    let RawResourceSpans { resource, scope_spans, schema_url } = move rs
-    s.cur_raw_res = move resource
-    s.cur_res_schema = move schema_url
-    s.cur_scopes = move scope_spans
-    s.si = 0u64
-    true
-}
-
-pub fn RedactingTraceStream.resource_schema_url(s: RedactingTraceStream) -> view str { s.cur_res_schema }
-
-pub fn RedactingTraceStream.redact_current_resource(mut s: RedactingTraceStream, p: Policy) {
-    let raw = std.mem.replace(mut s.cur_raw_res, RawResource.empty())
-    redact_resource_into(p, move raw, mut s.sc, mut s.scratch_res)
-}
-
-pub fn RedactingTraceStream.current_resource(s: RedactingTraceStream) -> view RedactedResource { s.scratch_res }
-
-pub fn RedactingTraceStream.next_scope(mut s: RedactingTraceStream) -> bool {
-    if s.si >= s.cur_scopes.len() {
-        return false
-    }
-    let ss = s.cur_scopes.replace(s.si, empty_raw_scope_spans()) catch {
-        std.NotFound {} => return false
-    }
-    s.si += 1u64
-    let RawScopeSpans { scope, spans, schema_url } = move ss
-    s.cur_raw_scope = move scope
-    s.cur_sc_schema = move schema_url
-    s.cur_spans = move spans
-    s.pi = 0u64
-    true
-}
-
-pub fn RedactingTraceStream.scope_schema_url(s: RedactingTraceStream) -> view str { s.cur_sc_schema }
-
-pub fn RedactingTraceStream.redact_current_scope(mut s: RedactingTraceStream, p: Policy) {
-    let raw = std.mem.replace(mut s.cur_raw_scope, RawScope.empty())
-    redact_scope_into(p, move raw, mut s.sc, mut s.scratch_scope)
-}
-
-pub fn RedactingTraceStream.current_scope(s: RedactingTraceStream) -> view RedactedScope { s.scratch_scope }
-
-pub fn RedactingTraceStream.has_next_span(s: RedactingTraceStream) -> bool {
-    s.pi < s.cur_spans.len()
-}
-
-pub fn RedactingTraceStream.peek_span_id(s: RedactingTraceStream) -> Option<(ids.TraceId, ids.SpanId)> {
-    if s.pi >= s.cur_spans.len() {
-        return .None
-    }
-    let sp: view RawSpan = s.cur_spans.items.get(s.pi)
-    let .Some(tid) = sp.trace_id else { return .None }
-    let .Some(sid) = sp.span_id else { return .None }
-    .Some((tid, sid))
-}
-
-pub fn RedactingTraceStream.skip_span(mut s: RedactingTraceStream) {
-    if s.pi < s.cur_spans.len() {
-        s.pi += 1u64
-    }
-}
-
-pub fn RedactingTraceStream.redact_next_span(mut s: RedactingTraceStream, p: Policy) -> bool {
-    if s.pi >= s.cur_spans.len() {
-        return false
-    }
-    let raw = s.cur_spans.replace(s.pi, empty_raw_span()) catch {
-        std.NotFound {} => return false
-    }
-    s.pi += 1u64
-    redact_span_into(p, move raw, mut s.sc, mut s.scratch_span)
-    s.records_redacted += 1u64
-    true
-}
-
-pub fn RedactingTraceStream.current_span(s: RedactingTraceStream) -> view RedactedSpan { s.scratch_span }
-
-pub fn RedactingTraceStream.finish(move s: RedactingTraceStream) -> RedactProof {
-    let RedactingTraceStream { records_redacted, .. } = move s
-    RedactProof { records_redacted }
+/// Mints `RedactProof` only after every resource, scope, and log record has been drained.
+pub fn RedactingLogStream.finish(move s: RedactingLogStream) -> RedactProof fails { StreamError } {
+    let rem_res = s.resource_logs.len() - s.ri
+    let rem_sc = s.cur_scopes.len() - s.si
+    let rem_items = s.cur_records.len() - s.li
+    let RedactingLogStream { cursor, .. } = move s
+    cursor_finish_proof(cursor, rem_res, rem_sc, rem_items)?
 }

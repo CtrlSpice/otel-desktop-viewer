@@ -1,7 +1,6 @@
 namespace store
 
 priv fn stream_unredacted_traces_to_appender(
-    policy: redaction.Policy
     mut stream: redaction.RedactingTraceStream
     app: duckdb_sys.Appender
     has_events: bool
@@ -49,7 +48,7 @@ priv fn stream_unredacted_traces_to_appender(
                     .Some(pair) => pair
                     .None => {
                         let tr_res = std.perf.now_ns()
-                        stream.redact_current_resource(policy)
+                        stream.redact_current_resource()
                         redact_ns += std.perf.now_ns() - tr_res
                         let res = stream.current_resource()
                         let res_schema = stream.resource_schema_url().to_owned()
@@ -66,7 +65,7 @@ priv fn stream_unredacted_traces_to_appender(
                     .Some(pair) => pair
                     .None => {
                         let tr_sc = std.perf.now_ns()
-                        stream.redact_current_scope(policy)
+                        stream.redact_current_scope()
                         redact_ns += std.perf.now_ns() - tr_sc
                         let sc = stream.current_scope()
                         let sc_schema = stream.scope_schema_url().to_owned()
@@ -80,7 +79,7 @@ priv fn stream_unredacted_traces_to_appender(
                 }
 
                 let tr_sp = std.perf.now_ns()
-                let ok = stream.redact_next_span(policy)
+                let ok = stream.redact_next_span()
                 redact_ns += std.perf.now_ns() - tr_sp
                 if !ok {
                     break
@@ -100,6 +99,25 @@ priv fn stream_unredacted_traces_to_appender(
     (accepted, rejected)
 }
 
+priv linear struct TracesStreamPrep {
+    existing_keys: std.SecureMap<SpanKey, u8>
+    app: duckdb_sys.Appender
+    prep_ns: u64
+}
+
+priv fn prep_traces_stream(
+    conn: duckdb_sys.Connection
+    candidate_keys: Vec<SpanKey>
+    sip_key: std.crypto.SipKey
+    has_events: bool
+    has_links: bool
+) -> TracesStreamPrep needs { duckdb_sys.DuckDb } fails { Error } {
+    let t0 = std.perf.now_ns()
+    let existing_keys = load_existing_span_keys(conn, candidate_keys, sip_key)?
+    let app = open_spans_query_appender(conn, has_events, has_links)?
+    TracesStreamPrep { existing_keys: move existing_keys, app: move app, prep_ns: std.perf.now_ns() - t0 }
+}
+
 priv fn write_unredacted_traces_inner(
     conn: duckdb_sys.Connection
     policy: redaction.Policy
@@ -110,17 +128,16 @@ priv fn write_unredacted_traces_inner(
     let signal_write_ns: u64 = 0
     let search_plan_ns: u64 = 0
 
-    let stream = policy.stream_traces(move raw)
     let ugen = make_uuid_gen()
     let sip_key = match try next_sip_key(mut ugen) {
         .Ok(k) => k
         .Err(e) => {
-            let pr = redaction.RedactingTraceStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move pr)
+            redaction.abort_unredacted_traces(move raw)
             fail e
         }
     }
 
+    let stream = policy.stream_traces(move raw)
     let tids: Vec<ids.TraceId> = []
     let sids: Vec<ids.SpanId> = []
     let (has_events, has_links) = stream.collect_span_ids(mut tids, mut sids)
@@ -130,16 +147,16 @@ priv fn write_unredacted_traces_inner(
         let sid = sids.items.get(i)
         candidate_keys.push(SpanKey { trace_hi: tid.hi(), trace_lo: tid.lo(), span_id: sid.to_u64() })
     }
-    let t_dedup = std.perf.now_ns()
-    let existing_keys = match try load_existing_span_keys(conn, candidate_keys, sip_key) {
-        .Ok(m) => move m
-        .Err(e) => {
-            let pr = redaction.RedactingTraceStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move pr)
+
+    let TracesStreamPrep { existing_keys, app, prep_ns } = prep_traces_stream(
+        conn, candidate_keys, sip_key, has_events, has_links
+    ) catch {
+        e => {
+            redaction.RedactingTraceStream.abort(move stream)
             fail e
         }
     }
-    signal_write_ns += std.perf.now_ns() - t_dedup
+    signal_write_ns += prep_ns
 
     let seen_keys = std.SecureMap.with_key<SpanKey, u8>(sip_key)
     let ctx_stager = make_context_stager(sip_key)
@@ -148,32 +165,27 @@ priv fn write_unredacted_traces_inner(
     let list_sc = make_span_list_scratch()
     let plan_builder = searchindex.PlanBuilder.with_options(false, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
-    let t_open = std.perf.now_ns()
-    let app = match try open_spans_query_appender(conn, has_events, has_links) {
-        .Ok(a) => move a
-        .Err(e) => {
-            let pr = redaction.RedactingTraceStream.finish(move stream)
-            let _ = redaction.RedactProof.consume(move pr)
-            fail e
-        }
-    }
-    signal_write_ns += std.perf.now_ns() - t_open
-
     let stream_res = try {
         stream_unredacted_traces_to_appender(
-            policy, mut stream, app, has_events, has_links, existing_keys, mut seen_keys,
+            mut stream, app, has_events, has_links, existing_keys, mut seen_keys,
             mut ctx_stager, mut enc, mut vbuf, mut list_sc, mut ugen, mut plan_builder,
             mut redact_ns, mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
         )?
     }
-    let proof = redaction.RedactingTraceStream.finish(move stream)
-    let _ = redaction.RedactProof.consume(move proof)
     let (accepted, rejected) = match stream_res {
         .Err(e) => {
+            redaction.RedactingTraceStream.abort(move stream)
             app_close_quiet(move app)
             fail e
         }
         .Ok(pair) => {
+            let proof = redaction.RedactingTraceStream.finish(move stream) catch {
+                se => {
+                    app_close_quiet(move app)
+                    fail Error { message: "trace redaction stream incomplete: ${se}" }
+                }
+            }
+            let _ = redaction.RedactProof.consume(move proof)
             let t_close = std.perf.now_ns()
             app_close(move app)?
             signal_write_ns += std.perf.now_ns() - t_close
@@ -218,9 +230,7 @@ pub fn Store.ingest_unredacted_traces(
     let tx0 = match try s.begin_ingest() {
         .Ok(tx) => move tx
         .Err(e) => {
-            let st = policy.stream_traces(move raw)
-            let pr = redaction.RedactingTraceStream.finish(move st)
-            let _ = redaction.RedactProof.consume(move pr)
+            redaction.abort_unredacted_traces(move raw)
             fail e
         }
     }
