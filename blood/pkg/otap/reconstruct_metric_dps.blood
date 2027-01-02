@@ -1,0 +1,384 @@
+namespace otap
+
+// Relational OTAP metric data-point and exemplar table decoders:
+// `*_DP_EXEMPLARS`, `NUMBER_DATA_POINTS`, `HISTOGRAM_DATA_POINTS`,
+// `EXP_HISTOGRAM_DATA_POINTS`, and `SUMMARY_DATA_POINTS`.
+
+priv fn read_list_u64_col(
+    col: Option<view arrow.Array>,
+    row: u64,
+    mut tr: redaction.BudgetTracker,
+) -> Vec<u64> fails { Error } {
+    let .Some(c) = col else { return [] }
+    if row >= c.len() || !c.is_valid(row) { return [] }
+    match c {
+        .List(l) => {
+            let (start, stop) = l.value_range(row)
+            let len = stop - start
+            tr.check_buckets(len) catch { e => fail budget_err(e) }
+            let child: view arrow.Array = l.values()
+            let out: Vec<u64> = Vec.with_capacity<u64>(len)
+            for i in start..stop {
+                out.push((arr_u64_at(child, i)?) ?? 0u64)
+            }
+            out
+        }
+        _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+    }
+}
+
+priv fn read_list_f64_col(
+    col: Option<view arrow.Array>,
+    row: u64,
+    mut tr: redaction.BudgetTracker,
+) -> Vec<f64> fails { Error } {
+    let .Some(c) = col else { return [] }
+    if row >= c.len() || !c.is_valid(row) { return [] }
+    match c {
+        .List(l) => {
+            let (start, stop) = l.value_range(row)
+            let len = stop - start
+            tr.check_buckets(len) catch { e => fail budget_err(e) }
+            let child: view arrow.Array = l.values()
+            let out: Vec<f64> = Vec.with_capacity<f64>(len)
+            for i in start..stop {
+                out.push((arr_f64_at(child, i)?) ?? 0.0)
+            }
+            out
+        }
+        _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+    }
+}
+
+@derive(Copy)
+priv struct ExpBucketsCols {
+    priv col_idx: Option<u64>
+    priv offset_idx: Option<u64>
+    priv buckets_idx: Option<u64>
+}
+
+priv fn bind_exp_buckets_cols(rb: arrow.RecordBatch, col_name: str) -> ExpBucketsCols {
+    let .Some(cidx) = rb.schema().index_of(col_name) else {
+        return ExpBucketsCols { col_idx: .None, offset_idx: .None, buckets_idx: .None }
+    }
+    let .Some(s) = col_as_struct(rb.column(cidx)) else {
+        return ExpBucketsCols { col_idx: .None, offset_idx: .None, buckets_idx: .None }
+    }
+    ExpBucketsCols {
+        col_idx: .Some(cidx)
+        offset_idx: struct_field_index(s, "offset")
+        buckets_idx: struct_field_index(s, "bucket_counts")
+    }
+}
+
+priv fn read_exp_buckets_cols(
+    rb: arrow.RecordBatch,
+    cols: ExpBucketsCols,
+    row: u64,
+    mut tr: redaction.BudgetTracker,
+) -> (i32, Vec<u64>) fails { Error } {
+    let .Some(cidx) = cols.col_idx else { return (0i32, []) }
+    let .Some(s) = col_as_struct(rb.column(cidx)) else { return (0i32, []) }
+    if row >= s.len() || !s.is_valid(row) {
+        return (0i32, [])
+    }
+    let offset = match cols.offset_idx { .Some(i) => (arr_i32_at(s.column(i), row)?) ?? 0i32, .None => 0i32 }
+    let bcol: Option<view arrow.Array> = match cols.buckets_idx { .Some(i) => .Some(s.column(i)), .None => .None }
+    let buckets = read_list_u64_col(bcol, row, mut tr)?
+    (offset, move buckets)
+}
+
+/// Decodes a `*_DP_EXEMPLARS` table into a map keyed by parent data-point `u32` ID.
+pub fn load_exemplars(
+    rb: arrow.RecordBatch,
+    mut ex_attrs: AttrStoreU32,
+    mut tr: redaction.BudgetTracker,
+) -> Map<u32, Vec<redaction.RawExemplar>> fails { Error } {
+    let by_dp = Map.new<u32, Vec<redaction.RawExemplar>>()
+    let pid_dec = ExemplarParentIdDecoder.new()
+    let c_id = rb.column_by_name("id")
+    let c_pid = rb.column_by_name("parent_id")
+    let c_int = rb.column_by_name("int_value")
+    let c_dbl = rb.column_by_name("double_value")
+    let c_time = rb.column_by_name("time_unix_nano")
+    let c_tid = rb.column_by_name("trace_id")
+    let c_sid = rb.column_by_name("span_id")
+    for row in 0u64..rb.num_rows() {
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+        let ex_id_opt = opt_col_u32_opt(c_id, row)?
+        let int_val = opt_col_i64(c_int, row)?
+        let dbl_val = opt_col_f64(c_dbl, row)?
+        let raw_pid = opt_col_u32(c_pid, row)?
+        let dp_id = pid_dec.decode(raw_pid, int_val, dbl_val)?
+        let num_val = match (int_val, dbl_val) {
+            (.Some(iv), _) => redaction.NumberValue.Int(iv)
+            (.None, .Some(dv)) => redaction.NumberValue.Double(dv)
+            (.None, .None) => redaction.NumberValue.Empty
+        }
+        let ts = ts_from_opt_i64(opt_col_i64(c_time, row)?)
+        let eb = redaction.RawExemplarBuilder.new(ts, num_val)
+        let tid_opt = with_col_bytes<Option<ids.TraceId>>(c_tid, row) { raw_tid =>
+            ids.TraceId.from_optional_bytes(raw_tid) catch {
+                ids.InvalidTraceId.AllZero
+                | ids.InvalidTraceId.BadLength { .. }
+                | ids.InvalidTraceId.BadHex
+                | ids.InvalidTraceId.BadBase64
+                | ids.InvalidTraceId.BadUuid => .None
+            }
+        }?
+        let sid_opt = with_col_bytes<Option<ids.SpanId>>(c_sid, row) { raw_sid =>
+            ids.SpanId.from_optional_bytes(raw_sid) catch {
+                ids.InvalidSpanId.AllZero
+                | ids.InvalidSpanId.BadLength { .. }
+                | ids.InvalidSpanId.BadHex
+                | ids.InvalidSpanId.BadBase64 => .None
+            }
+        }?
+        let corr = signals.SpanLink.from_optional_lossy(tid_opt, sid_opt)
+        match corr {
+            .Some(link) => eb.set_trace_context(.Some(link.trace_id), link.span_id)
+            .None => eb.set_trace_context(.None, .None)
+        }
+        if ex_id_opt is .Some(delta) {
+            eb.with_filtered_attributes(ex_attrs.raw_map_by_delta_id_budgeted(delta, mut tr)?)
+        }
+        let list = match by_dp.remove(dp_id) {
+            .Some(ex) => move ex
+            .None => []
+        }
+        list.push(eb.build())
+        by_dp.insert(dp_id, move list)
+    }
+    by_dp
+}
+
+/// Decodes `NUMBER_DATA_POINTS` grouped by parent metric `u16` ID.
+pub fn load_number_dps(
+    rb: arrow.RecordBatch,
+    attrs: AttrStoreU32,
+    mut exemplars: Map<u32, Vec<redaction.RawExemplar>>,
+    mut tr: redaction.BudgetTracker,
+) -> Map<u16, Vec<redaction.RawNumberPoint>> fails { Error } {
+    let by_metric = Map.new<u16, Vec<redaction.RawNumberPoint>>()
+    let pid_delta = DeltaU16.new()
+    let id_delta = DeltaU32.new()
+    let c_id = rb.column_by_name("id")
+    let c_pid = rb.column_by_name("parent_id")
+    let c_int = rb.column_by_name("int_value")
+    let c_dbl = rb.column_by_name("double_value")
+    let c_time = rb.column_by_name("time_unix_nano")
+    let c_start = rb.column_by_name("start_time_unix_nano")
+    let c_flags = rb.column_by_name("flags")
+    for row in 0u64..rb.num_rows() {
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+        let raw_pid = (opt_col_u16(c_pid, row)?) ?? 0u16
+        let metric_id = pid_delta.next(raw_pid, "number_dps.parent_id")?
+        let int_val = opt_col_i64(c_int, row)?
+        let dbl_val = opt_col_f64(c_dbl, row)?
+        let num_val = match (int_val, dbl_val) {
+            (.Some(iv), _) => redaction.NumberValue.Int(iv)
+            (.None, .Some(dv)) => redaction.NumberValue.Double(dv)
+            (.None, .None) => redaction.NumberValue.Empty
+        }
+        let ts = ts_from_opt_i64(opt_col_i64(c_time, row)?)
+        let b = redaction.RawNumberPointBuilder.new(ts, num_val)
+        b.set_start_time(ts_from_opt_i64(opt_col_i64(c_start, row)?))
+        b.set_flags(opt_col_u32(c_flags, row)?)
+        if opt_col_u32_opt(c_id, row)? is .Some(d) {
+            let dp_id = id_delta.next(d, "number_dps.id")?
+            b.with_attributes(attrs.raw_map_by_id_budgeted(dp_id, mut tr)?)
+            if exemplars.remove(dp_id) is .Some(exs) {
+                for ex in move exs {
+                    b.push_exemplar(move ex)
+                }
+            }
+        }
+        let list = match by_metric.remove(metric_id) {
+            .Some(existing) => move existing
+            .None => []
+        }
+        list.push(b.build())
+        by_metric.insert(metric_id, move list)
+    }
+    by_metric
+}
+
+/// Decodes `HISTOGRAM_DATA_POINTS` grouped by parent metric `u16` ID.
+pub fn load_histogram_dps(
+    rb: arrow.RecordBatch,
+    attrs: AttrStoreU32,
+    mut exemplars: Map<u32, Vec<redaction.RawExemplar>>,
+    mut tr: redaction.BudgetTracker,
+) -> Map<u16, Vec<redaction.RawHistogramPoint>> fails { Error } {
+    let by_metric = Map.new<u16, Vec<redaction.RawHistogramPoint>>()
+    let pid_delta = DeltaU16.new()
+    let id_delta = DeltaU32.new()
+    let c_id = rb.column_by_name("id")
+    let c_pid = rb.column_by_name("parent_id")
+    let c_time = rb.column_by_name("time_unix_nano")
+    let c_start = rb.column_by_name("start_time_unix_nano")
+    let c_count = rb.column_by_name("count")
+    let c_sum = rb.column_by_name("sum")
+    let c_bcounts = rb.column_by_name("bucket_counts")
+    let c_bounds = rb.column_by_name("explicit_bounds")
+    let c_min = rb.column_by_name("min")
+    let c_max = rb.column_by_name("max")
+    let c_flags = rb.column_by_name("flags")
+    for row in 0u64..rb.num_rows() {
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+        let raw_pid = (opt_col_u16(c_pid, row)?) ?? 0u16
+        let metric_id = pid_delta.next(raw_pid, "histogram_dps.parent_id")?
+        let ts = ts_from_opt_i64(opt_col_i64(c_time, row)?)
+        let count = opt_col_u64(c_count, row)?
+        let b = redaction.RawHistogramPointBuilder.new(ts, count)
+        b.set_start_time(ts_from_opt_i64(opt_col_i64(c_start, row)?))
+        b.set_sum(opt_col_f64(c_sum, row)?)
+        let bcounts = read_list_u64_col(c_bcounts, row, mut tr)?
+        let bounds = read_list_f64_col(c_bounds, row, mut tr)?
+        b.set_buckets(move bcounts, move bounds)
+        b.set_min_max(opt_col_f64(c_min, row)?, opt_col_f64(c_max, row)?)
+        b.set_flags(opt_col_u32(c_flags, row)?)
+        if opt_col_u32_opt(c_id, row)? is .Some(d) {
+            let dp_id = id_delta.next(d, "histogram_dps.id")?
+            b.with_attributes(attrs.raw_map_by_id_budgeted(dp_id, mut tr)?)
+            if exemplars.remove(dp_id) is .Some(exs) {
+                for ex in move exs {
+                    b.push_exemplar(move ex)
+                }
+            }
+        }
+        let list = match by_metric.remove(metric_id) {
+            .Some(existing) => move existing
+            .None => []
+        }
+        list.push(b.build())
+        by_metric.insert(metric_id, move list)
+    }
+    by_metric
+}
+
+/// Decodes `EXP_HISTOGRAM_DATA_POINTS` grouped by parent metric `u16` ID.
+pub fn load_exp_histogram_dps(
+    rb: arrow.RecordBatch,
+    attrs: AttrStoreU32,
+    mut exemplars: Map<u32, Vec<redaction.RawExemplar>>,
+    mut tr: redaction.BudgetTracker,
+) -> Map<u16, Vec<redaction.RawExpHistogramPoint>> fails { Error } {
+    let by_metric = Map.new<u16, Vec<redaction.RawExpHistogramPoint>>()
+    let pid_delta = DeltaU16.new()
+    let id_delta = DeltaU32.new()
+    let c_id = rb.column_by_name("id")
+    let c_pid = rb.column_by_name("parent_id")
+    let c_time = rb.column_by_name("time_unix_nano")
+    let c_start = rb.column_by_name("start_time_unix_nano")
+    let c_count = rb.column_by_name("count")
+    let c_scale = rb.column_by_name("scale")
+    let c_sum = rb.column_by_name("sum")
+    let c_zc = rb.column_by_name("zero_count")
+    let c_zt = rb.column_by_name("zero_threshold")
+    let pos_cols = bind_exp_buckets_cols(rb, "positive")
+    let neg_cols = bind_exp_buckets_cols(rb, "negative")
+    let c_min = rb.column_by_name("min")
+    let c_max = rb.column_by_name("max")
+    let c_flags = rb.column_by_name("flags")
+    for row in 0u64..rb.num_rows() {
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+        let raw_pid = (opt_col_u16(c_pid, row)?) ?? 0u16
+        let metric_id = pid_delta.next(raw_pid, "exp_histogram_dps.parent_id")?
+        let ts = ts_from_opt_i64(opt_col_i64(c_time, row)?)
+        let count = opt_col_u64(c_count, row)?
+        let scale = opt_col_i32(c_scale, row)?
+        let b = redaction.RawExpHistogramPointBuilder.new(ts, count, scale)
+        b.set_start_time(ts_from_opt_i64(opt_col_i64(c_start, row)?))
+        b.set_sum(opt_col_f64(c_sum, row)?)
+        b.set_zero(opt_col_u64(c_zc, row)?, (opt_col_f64(c_zt, row)?) ?? 0.0)
+        let (pos_off, pos_b) = read_exp_buckets_cols(rb, pos_cols, row, mut tr)?
+        b.set_positive(pos_off, move pos_b)
+        let (neg_off, neg_b) = read_exp_buckets_cols(rb, neg_cols, row, mut tr)?
+        b.set_negative(neg_off, move neg_b)
+        b.set_min_max(opt_col_f64(c_min, row)?, opt_col_f64(c_max, row)?)
+        b.set_flags(opt_col_u32(c_flags, row)?)
+        if opt_col_u32_opt(c_id, row)? is .Some(d) {
+            let dp_id = id_delta.next(d, "exp_histogram_dps.id")?
+            b.with_attributes(attrs.raw_map_by_id_budgeted(dp_id, mut tr)?)
+            if exemplars.remove(dp_id) is .Some(exs) {
+                for ex in move exs {
+                    b.push_exemplar(move ex)
+                }
+            }
+        }
+        let list = match by_metric.remove(metric_id) {
+            .Some(existing) => move existing
+            .None => []
+        }
+        list.push(b.build())
+        by_metric.insert(metric_id, move list)
+    }
+    by_metric
+}
+
+/// Decodes `SUMMARY_DATA_POINTS` grouped by parent metric `u16` ID.
+pub fn load_summary_dps(
+    rb: arrow.RecordBatch,
+    mut attrs: AttrStoreU32,
+    mut tr: redaction.BudgetTracker,
+) -> Map<u16, Vec<redaction.RawSummaryPoint>> fails { Error } {
+    let by_metric = Map.new<u16, Vec<redaction.RawSummaryPoint>>()
+    let pid_delta = DeltaU16.new()
+    let c_id = rb.column_by_name("id")
+    let c_pid = rb.column_by_name("parent_id")
+    let c_time = rb.column_by_name("time_unix_nano")
+    let c_start = rb.column_by_name("start_time_unix_nano")
+    let c_count = rb.column_by_name("count")
+    let c_sum = rb.column_by_name("sum")
+    let c_flags = rb.column_by_name("flags")
+    let c_quant = rb.column_by_name("quantile")
+    for row in 0u64..rb.num_rows() {
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+        let raw_pid = (opt_col_u16(c_pid, row)?) ?? 0u16
+        let metric_id = pid_delta.next(raw_pid, "summary_dps.parent_id")?
+        let ts = ts_from_opt_i64(opt_col_i64(c_time, row)?)
+        let count = opt_col_u64(c_count, row)?
+        let sum = (opt_col_f64(c_sum, row)?) ?? 0.0
+        let b = redaction.RawSummaryPointBuilder.new(ts, count, sum)
+        b.set_start_time(ts_from_opt_i64(opt_col_i64(c_start, row)?))
+        b.set_flags(opt_col_u32(c_flags, row)?)
+        if c_quant is .Some(qcol) {
+            if row < qcol.len() && qcol.is_valid(row) {
+                match qcol {
+                    .List(ql) => {
+                        let (start, stop) = ql.value_range(row)
+                        tr.check_buckets(stop - start) catch { e => fail budget_err(e) }
+                        if col_as_struct(ql.values()) is .Some(qstruct) {
+                            let q_idx = struct_field_index(qstruct, "quantile")
+                            let v_idx = struct_field_index(qstruct, "value")
+                            for qi in start..stop {
+                                if qi >= qstruct.len() || !qstruct.is_valid(qi) { continue }
+                                tr.charge_node() catch { e => fail budget_err(e) }
+                                let qv = match q_idx { .Some(i) => (arr_f64_at(qstruct.column(i), qi)?) ?? 0.0, .None => 0.0 }
+                                let vv = match v_idx { .Some(i) => (arr_f64_at(qstruct.column(i), qi)?) ?? 0.0, .None => 0.0 }
+                                b.push_quantile(redaction.QuantileValue.new(qv, vv))
+                            }
+                        }
+                    }
+                    _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+                }
+            }
+        }
+        if opt_col_u32_opt(c_id, row)? is .Some(d) {
+            b.with_attributes(attrs.raw_map_by_delta_id_budgeted(d, mut tr)?)
+        }
+        let list = match by_metric.remove(metric_id) {
+            .Some(existing) => move existing
+            .None => []
+        }
+        list.push(b.build())
+        by_metric.insert(metric_id, move list)
+    }
+    by_metric
+}

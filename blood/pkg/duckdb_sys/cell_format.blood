@@ -1,0 +1,420 @@
+namespace duckdb_sys
+
+// ============================================================================
+// Pure Blood formatting helpers for ResultSet values (no C formatting glue!)
+// ============================================================================
+
+priv fn push_u128_dec(mut out: str, hi: u64, lo: u64) {
+    if hi == 0u64 {
+        std.text.push_u64(mut out, lo)
+        return
+    }
+    // Repeated divmod by 10 on (hi, lo) in pure 64-bit arithmetic.
+    let digits: [u8; 40] = [0u8; 40]
+    let pos: u64 = 40u64
+    let cur_hi: u64 = hi
+    let cur_lo: u64 = lo
+    while cur_hi != 0u64 || cur_lo != 0u64 {
+        let q_hi: u64 = cur_hi / 10u64
+        let r_hi: u64 = cur_hi % 10u64
+        // Divide (r_hi * 2^64 + cur_lo) by 10 via two 32-bit limbs.
+        let top32: u64 = (r_hi << 32u64) | (cur_lo >> 32u64)
+        let q_mid: u64 = top32 / 10u64
+        let r_mid: u64 = top32 % 10u64
+        let bot32: u64 = (r_mid << 32u64) | (cur_lo & 0xFFFF_FFFFu64)
+        let q_bot: u64 = bot32 / 10u64
+        let rem: u64 = bot32 % 10u64
+        pos -= 1u64
+        digits[pos] = (48u64 + rem).to_u8()
+        cur_hi = q_hi
+        cur_lo = (q_mid << 32u64) | q_bot
+    }
+    for i in pos..40u64 {
+        let d: u8 = digits[i]
+        if d < 128u8 {
+            out.push_byte(d)
+        }
+    }
+}
+
+priv fn abs_i128(upper: i64, lower: u64) -> (bool, u64, u64) {
+    if upper >= 0i64 {
+        return (false, upper.to_u64(), lower)
+    }
+    let inv_lo: u64 = lower ^ std.u64.MAX
+    let inv_hi: u64 = upper.to_u64() ^ std.u64.MAX
+    if inv_lo == std.u64.MAX {
+        (true, inv_hi + 1u64, 0u64)
+    } else {
+        (true, inv_hi, inv_lo + 1u64)
+    }
+}
+
+priv fn push_i128_dec(mut out: str, upper: i64, lower: u64) {
+    let (neg, hi, lo) = abs_i128(upper, lower)
+    if neg {
+        out.push("-")
+    }
+    push_u128_dec(mut out, hi, lo)
+}
+
+priv fn push_decimal_str(mut out: str, upper: i64, lower: u64, scale: u8) {
+    if scale == 0u8 {
+        push_i128_dec(mut out, upper, lower)
+        return
+    }
+    let (neg, hi, lo) = abs_i128(upper, lower)
+    if neg {
+        out.push("-")
+    }
+    let mag: str = ""
+    push_u128_dec(mut mag, hi, lo)
+    let sc: u64 = scale.to_u64()
+    if mag.len() <= sc {
+        out.push("0.")
+        let zeros: u64 = sc - mag.len()
+        for _ in 0..zeros {
+            out.push("0")
+        }
+        out.push(mag)
+    } else {
+        let int_len: u64 = mag.len() - sc
+        out.push(mag[0..int_len])
+        out.push(".")
+        out.push(mag[int_len..mag.len()])
+    }
+}
+
+priv fn push_zero_padded_u64(mut out: str, v: u64, width: u64) {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push("0")
+        }
+    }
+    out.push(s)
+}
+
+priv fn push_date_days(mut out: str, days: i32) {
+    // Howard Hinnant's civil_from_days.
+    let z: i64 = days.to_i64() + 719_468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe: u64 = (z - era * 146_097i64).to_u64()
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y: i64 = yoe.to_i64() + era * 400i64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let d: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    if m <= 2u64 {
+        y += 1i64
+    }
+    if y < 0i64 {
+        out.push("-")
+        push_zero_padded_u64(mut out, (0i64 - y).to_u64(), 4u64)
+    } else {
+        push_zero_padded_u64(mut out, y.to_u64(), 4u64)
+    }
+    out.push("-")
+    push_zero_padded_u64(mut out, m, 2u64)
+    out.push("-")
+    push_zero_padded_u64(mut out, d, 2u64)
+}
+
+priv fn push_time_micros(mut out: str, micros: i64) {
+    let secs: i64 = micros / 1_000_000i64
+    let frac: i64 = micros % 1_000_000i64
+    if frac < 0i64 {
+        frac += 1_000_000i64
+        secs -= 1i64
+    }
+    let h: u64 = (secs / 3600i64).to_u64()
+    let m: u64 = ((secs % 3600i64) / 60i64).to_u64()
+    let s: u64 = (secs % 60i64).to_u64()
+    push_zero_padded_u64(mut out, h, 2u64)
+    out.push(":")
+    push_zero_padded_u64(mut out, m, 2u64)
+    out.push(":")
+    push_zero_padded_u64(mut out, s, 2u64)
+    if frac != 0i64 {
+        let fstr: str = ""
+        push_zero_padded_u64(mut fstr, frac.to_u64(), 6u64)
+        let fb: [u8] = fstr
+        let end: u64 = fb.len
+        while end > 0u64 && fb[end - 1u64] == '0' {
+            end -= 1u64
+        }
+        out.push(".")
+        out.push(fstr[0..end])
+    }
+}
+
+priv fn push_timestamp_micros(mut out: str, micros: i64) {
+    let days: i64 = micros / 86_400_000_000i64
+    let rem: i64 = micros % 86_400_000_000i64
+    if rem < 0i64 {
+        rem += 86_400_000_000i64
+        days -= 1i64
+    }
+    push_date_days(mut out, days.to_i32())
+    out.push(" ")
+    push_time_micros(mut out, rem)
+}
+
+priv fn push_timestamp_nanos(mut out: str, ns: i64) {
+    let days: i64 = ns / 86_400_000_000_000i64
+    let rem: i64 = ns % 86_400_000_000_000i64
+    if rem < 0i64 {
+        rem += 86_400_000_000_000i64
+        days -= 1i64
+    }
+    push_date_days(mut out, days.to_i32())
+    out.push(" ")
+    let secs: i64 = rem / 1_000_000_000i64
+    let frac: i64 = rem % 1_000_000_000i64
+    let h: u64 = (secs / 3600i64).to_u64()
+    let m: u64 = ((secs % 3600i64) / 60i64).to_u64()
+    let s: u64 = (secs % 60i64).to_u64()
+    push_zero_padded_u64(mut out, h, 2u64)
+    out.push(":")
+    push_zero_padded_u64(mut out, m, 2u64)
+    out.push(":")
+    push_zero_padded_u64(mut out, s, 2u64)
+    if frac != 0i64 {
+        let fstr: str = ""
+        push_zero_padded_u64(mut fstr, frac.to_u64(), 9u64)
+        let fb: [u8] = fstr
+        let end: u64 = fb.len
+        while end > 0u64 && fb[end - 1u64] == '0' {
+            end -= 1u64
+        }
+        out.push(".")
+        out.push(fstr[0..end])
+    }
+}
+
+priv fn format_vector_cell(
+    vec: RawVector
+    ty: u32
+    dec_scale: u8
+    dec_internal: u32
+    idx: u64
+    mut out: str
+) needs { RawDuckDb } fails { DbError } {
+    if !vec_row_valid(vec, idx) {
+        return
+    }
+    if ty == DUCKDB_TYPE_BOOLEAN {
+        let b: i64 = RawDuckDb.vec_read_i64(vec, ty, idx)
+        out.push(if b != 0i64 { "true" } else { "false" })
+        return
+    }
+    if ty == DUCKDB_TYPE_TINYINT || ty == DUCKDB_TYPE_SMALLINT
+        || ty == DUCKDB_TYPE_INTEGER || ty == DUCKDB_TYPE_BIGINT
+    {
+        std.text.push_i64(mut out, RawDuckDb.vec_read_i64(vec, ty, idx))
+        return
+    }
+    if ty == DUCKDB_TYPE_UTINYINT || ty == DUCKDB_TYPE_USMALLINT
+        || ty == DUCKDB_TYPE_UINTEGER || ty == DUCKDB_TYPE_UBIGINT
+    {
+        std.text.push_u64(mut out, RawDuckDb.vec_read_u64(vec, ty, idx))
+        return
+    }
+    if ty == DUCKDB_TYPE_FLOAT || ty == DUCKDB_TYPE_DOUBLE {
+        let v: f64 = RawDuckDb.vec_read_f64(vec, ty, 0u8, 0u32, idx)
+        push_go_float_g(mut out, v)
+        return
+    }
+    if ty == DUCKDB_TYPE_HUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        push_i128_dec(mut out, h.upper, h.lower)
+        return
+    }
+    if ty == DUCKDB_TYPE_UHUGEINT {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        push_u128_dec(mut out, h.upper.to_u64(), h.lower)
+        return
+    }
+    if ty == DUCKDB_TYPE_VARCHAR {
+        let buf: Vec<u8> = read_vec_bytes(vec, idx)
+        if !buf.is_empty() {
+            let s = std.text.from_utf8_slice(buf.view_of()) catch {
+                std.Malformed { .. } => fail DbError { message: "result string is not valid UTF-8" }
+            }
+            out.push(s)
+        }
+        return
+    }
+    if ty == DUCKDB_TYPE_BLOB {
+        let buf: Vec<u8> = read_vec_bytes(vec, idx)
+        out.push("0x")
+        for i in 0u64..buf.len() {
+            std.text.push_hex_u64(mut out, buf[i].to_u64(), 2)
+        }
+        return
+    }
+    if ty == DUCKDB_TYPE_VARIANT {
+        out.push("<variant>")
+        return
+    }
+    if ty == DUCKDB_TYPE_UUID {
+        // DuckDB flips the sign bit of the upper 64 bits for sort ordering.
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, 0u32, idx, mut h)
+        let hi: u64 = h.upper.to_u64() ^ 0x8000_0000_0000_0000u64
+        let lo: u64 = h.lower
+        std.text.push_hex_u64(mut out, (hi >> 32u64) & 0xFFFF_FFFFu64, 8)
+        out.push("-")
+        std.text.push_hex_u64(mut out, (hi >> 16u64) & 0xFFFFu64, 4)
+        out.push("-")
+        std.text.push_hex_u64(mut out, hi & 0xFFFFu64, 4)
+        out.push("-")
+        std.text.push_hex_u64(mut out, (lo >> 48u64) & 0xFFFFu64, 4)
+        out.push("-")
+        std.text.push_hex_u64(mut out, lo & 0xFFFF_FFFF_FFFFu64, 12)
+        return
+    }
+    if ty == DUCKDB_TYPE_DECIMAL {
+        let h: RawHugeInt = RawHugeInt { lower: 0u64, upper: 0i64 }
+        RawDuckDb.vec_read_hugeint(vec, ty, dec_internal, idx, mut h)
+        push_decimal_str(mut out, h.upper, h.lower, dec_scale)
+        return
+    }
+    if ty == DUCKDB_TYPE_DATE {
+        let d: i32 = RawDuckDb.vec_read_i64(vec, ty, idx).to_i32()
+        push_date_days(mut out, d)
+        return
+    }
+    if ty == DUCKDB_TYPE_TIME {
+        let us: i64 = RawDuckDb.vec_read_i64(vec, ty, idx)
+        push_time_micros(mut out, us)
+        return
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP || ty == DUCKDB_TYPE_TIMESTAMP_TZ {
+        let us: i64 = RawDuckDb.vec_read_i64(vec, ty, idx)
+        push_timestamp_micros(mut out, us)
+        return
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP_S {
+        let s: i64 = RawDuckDb.vec_read_i64(vec, ty, idx)
+        push_timestamp_micros(mut out, s * 1_000_000i64)
+        return
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP_MS {
+        let ms: i64 = RawDuckDb.vec_read_i64(vec, ty, idx)
+        push_timestamp_micros(mut out, ms * 1_000i64)
+        return
+    }
+    if ty == DUCKDB_TYPE_TIMESTAMP_NS || ty == DUCKDB_TYPE_TIMESTAMP_TZ_NS {
+        let ns: i64 = RawDuckDb.vec_read_i64(vec, ty, idx)
+        push_timestamp_nanos(mut out, ns)
+        return
+    }
+    if ty == DUCKDB_TYPE_LIST {
+        let entry: RawListEntry = RawListEntry { offset: 0u64, length: 0u64 }
+        RawDuckDb.vec_read_list_entry(vec, idx, mut entry)
+        let .Some(child) = RawDuckDb.list_vector_get_child(vec) else {
+            return
+        }
+        let cty: u32 = DUCKDB_TYPE_INVALID
+        let cscale: u8 = 0u8
+        let cinternal: u32 = DUCKDB_TYPE_INVALID
+        if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+            cty = RawDuckDb.get_type_id(clt)
+            if cty == DUCKDB_TYPE_DECIMAL {
+                cscale = RawDuckDb.decimal_scale(clt)
+                cinternal = RawDuckDb.decimal_internal_type(clt)
+            }
+            destroy_lt(clt)
+        }
+        out.push("[")
+        for i in 0..entry.length {
+            if i > 0u64 {
+                out.push(", ")
+            }
+            let cidx: u64 = entry.offset + i
+            if !vec_row_valid(child, cidx) {
+                out.push("NULL")
+            } else {
+                format_vector_cell(child, cty, cscale, cinternal, cidx, mut out)?
+            }
+        }
+        out.push("]")
+        return
+    }
+    if ty == DUCKDB_TYPE_STRUCT {
+        let .Some(slt) = RawDuckDb.vector_get_column_type(vec) else {
+            return
+        }
+        let child_count = RawDuckDb.struct_type_child_count(slt)
+        out.push("{")
+        for i in 0..child_count {
+            if i > 0u64 {
+                out.push(", ")
+            }
+            let cname = take_duckdb_err_opt(RawDuckDb.struct_type_child_name(slt, i), "")
+            out.push(cname)
+            out.push(": ")
+            match RawDuckDb.struct_vector_get_child(vec, i) {
+                .None => out.push("NULL")
+                .Some(child) => {
+                    if !vec_row_valid(child, idx) {
+                        out.push("NULL")
+                    } else {
+                        let cty: u32 = DUCKDB_TYPE_INVALID
+                        let cscale: u8 = 0u8
+                        let cinternal: u32 = DUCKDB_TYPE_INVALID
+                        if RawDuckDb.vector_get_column_type(child) is .Some(clt) {
+                            cty = RawDuckDb.get_type_id(clt)
+                            if cty == DUCKDB_TYPE_DECIMAL {
+                                cscale = RawDuckDb.decimal_scale(clt)
+                                cinternal = RawDuckDb.decimal_internal_type(clt)
+                            }
+                            destroy_lt(clt)
+                        }
+                        format_vector_cell(child, cty, cscale, cinternal, idx, mut out)?
+                    }
+                }
+            }
+        }
+        destroy_lt(slt)
+        out.push("}")
+        return
+    }
+}
+
+priv fn duckdb_type_name(ty: u32) -> str {
+    if ty == DUCKDB_TYPE_BOOLEAN { return "BOOLEAN" }
+    if ty == DUCKDB_TYPE_TINYINT { return "TINYINT" }
+    if ty == DUCKDB_TYPE_SMALLINT { return "SMALLINT" }
+    if ty == DUCKDB_TYPE_INTEGER { return "INTEGER" }
+    if ty == DUCKDB_TYPE_BIGINT { return "BIGINT" }
+    if ty == DUCKDB_TYPE_UTINYINT { return "UTINYINT" }
+    if ty == DUCKDB_TYPE_USMALLINT { return "USMALLINT" }
+    if ty == DUCKDB_TYPE_UINTEGER { return "UINTEGER" }
+    if ty == DUCKDB_TYPE_UBIGINT { return "UBIGINT" }
+    if ty == DUCKDB_TYPE_FLOAT { return "FLOAT" }
+    if ty == DUCKDB_TYPE_DOUBLE { return "DOUBLE" }
+    if ty == DUCKDB_TYPE_TIMESTAMP { return "TIMESTAMP" }
+    if ty == DUCKDB_TYPE_DATE { return "DATE" }
+    if ty == DUCKDB_TYPE_TIME { return "TIME" }
+    if ty == DUCKDB_TYPE_HUGEINT { return "HUGEINT" }
+    if ty == DUCKDB_TYPE_VARCHAR { return "VARCHAR" }
+    if ty == DUCKDB_TYPE_BLOB { return "BLOB" }
+    if ty == DUCKDB_TYPE_DECIMAL { return "DECIMAL" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_S { return "TIMESTAMP_S" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_MS { return "TIMESTAMP_MS" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_NS { return "TIMESTAMP_NS" }
+    if ty == DUCKDB_TYPE_LIST { return "LIST" }
+    if ty == DUCKDB_TYPE_STRUCT { return "STRUCT" }
+    if ty == DUCKDB_TYPE_UUID { return "UUID" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_TZ { return "TIMESTAMPTZ" }
+    if ty == DUCKDB_TYPE_UHUGEINT { return "UHUGEINT" }
+    if ty == DUCKDB_TYPE_VARIANT { return "VARIANT" }
+    if ty == DUCKDB_TYPE_TIMESTAMP_TZ_NS { return "TIMESTAMPTZ_NS" }
+    "UNKNOWN"
+}

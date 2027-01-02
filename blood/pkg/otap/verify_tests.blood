@@ -1,0 +1,125 @@
+namespace otap
+
+// Property tests (`pkg/verify`) and tape fuzzers proving zero panics, OOB accesses,
+// delta-ID overflow traps, or OOM on untrusted OTAP `BatchArrowRecords` and CBOR payloads.
+
+priv fn consume_outcome(move out: BatchOutcome, pol: redaction.Policy) -> i64 {
+    match move out {
+        .Accepted { batch_id, signal, .. } => {
+            match move signal {
+                .Traces(b) => { let _ = pol.redact_traces(move b) }
+                .Logs(b) => { let _ = pol.redact_logs(move b) }
+                .Metrics(b) => { let _ = pol.redact_metrics(move b) }
+            }
+            batch_id
+        }
+        .EmptyOk { status } => status.batch_id
+        .Rejected { status, .. } => status.batch_id
+    }
+}
+
+test "verify properties for OTAP protobuf status, delta-ID overflow, and Session caps" {
+    verify.property(.{ name: "batch_status_proto_roundtrip", seed: 8101, trials: 120 }) { mut t: std.Tape =>
+        let bid = t.uint_span(0u64, 1_000_000u64).to_i64()
+        let code_pick = t.pick(5u64)
+        let code = match code_pick {
+            0u64 => StatusCode.Ok
+            1u64 => StatusCode.InvalidArgument
+            2u64 => StatusCode.ResourceExhausted
+            3u64 => StatusCode.Unavailable
+            _ => StatusCode.Internal
+        }
+        let msg = t.ascii(64)
+        let orig = BatchStatus { batch_id: bid, status_code: code, status_message: msg }
+        let wire = encode_batch_status(orig)
+        match (try { decode_batch_status(wire.view_of())? }) {
+            .Ok(got) => got == orig
+            .Err(_) => false
+        }
+    }
+
+    verify.property(.{ name: "delta_u16_checked_no_overflow", seed: 8102, trials: 150 }) { mut t: std.Tape =>
+        let a = t.uint_span(0u64, 65_535u64).to_u16()
+        let b = t.uint_span(0u64, 65_535u64).to_u16()
+        let d = DeltaU16.new()
+        let r1 = try { d.next(a, "p")? }
+        if !(r1 is .Ok(_)) {
+            return false
+        }
+        let r2 = try { d.next(b, "p")? }
+        let sum: u64 = a.to_u64() + b.to_u64()
+        if sum > 65_535u64 {
+            r2 is .Err(Error.DeltaIdOverflow { .. })
+        } else {
+            match r2 {
+                .Ok(v) => v.to_u64() == sum
+                .Err(_) => false
+            }
+        }
+    }
+
+    // Tight max_schemas cap rejects excess distinct payload types cleanly with ResourceExhausted.
+    let tight_cfg = SessionConfig.new(1u64, 4096u64, 8u64, 65_536u64, redaction.IngestBudget.default())?
+    let sess = Session.new(ingest.SignalKind.Logs, tight_cfg)
+    let bar = BatchArrowRecords {
+        batch_id: 9i64
+        payloads: [
+            ArrowPayload { schema_id: "s1", payload_type: ArrowPayloadType.Logs, record: build_bench_logs_ipc(true, 1u64, 100i64) },
+            ArrowPayload { schema_id: "s2", payload_type: ArrowPayloadType.ResourceAttrs, record: [] },
+        ]
+        headers: []
+    }
+    let pol = redaction.Policy.default()?
+    let out = sess.process_batch(encode_batch_arrow_records(bar).view_of())
+    match move out {
+        .Rejected { status, is_budget_error } => {
+            assert status.batch_id == 9i64
+            assert status.status_code == StatusCode.ResourceExhausted
+            assert is_budget_error
+        }
+        .Accepted { signal, .. } => {
+            let _ = consume_outcome(BatchOutcome.Accepted { batch_id: 9i64, signal: move signal, decode_rejected: 0u64 }, pol)
+            assert false
+        }
+        .EmptyOk { .. } => assert false
+    }
+}
+
+test "fuzz OTAP BatchArrowRecords, CBOR AnyValue, and Session across all signals from VM tape" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(512)
+    let pol = redaction.Policy.default()?
+    let budget = redaction.IngestBudget.new(64u64, 256u64, 8u64, 64u64, 64u64)?
+    let cfg = SessionConfig.new(4u64, 4096u64, 8u64, 4096u64, budget)?
+
+    // 1. Arbitrary bytes as CBOR AnyValue must never panic or exceed budget.
+    let tr = redaction.BudgetTracker.new(budget)
+    let _cbor = try { decode_cbor_any_val(raw.view_of(), mut tr, 1u64)? }
+
+    // 2. Arbitrary bytes as BatchArrowRecords across Traces, Logs, Metrics sessions must never trap.
+    let sig = match t.pick(3u64) {
+        0u64 => ingest.SignalKind.Traces
+        1u64 => ingest.SignalKind.Logs
+        _ => ingest.SignalKind.Metrics
+    }
+    let sess = Session.new(sig, cfg)
+    let _ = consume_outcome(sess.process_batch(raw.view_of()), pol)
+
+    // 3. Valid BatchArrowRecords envelope wrapping fuzzed Arrow IPC record bytes.
+    let wrapped = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "fuzz-schema"
+                payload_type: match sig {
+                    .Traces => ArrowPayloadType.Spans
+                    .Logs => ArrowPayloadType.Logs
+                    .Metrics => ArrowPayloadType.UnivariateMetrics
+                    .Profiles | .Evals => ArrowPayloadType.Unknown
+                }
+                record: move raw
+            },
+        ]
+        headers: []
+    }
+    let _ = consume_outcome(sess.process_batch(encode_batch_arrow_records(wrapped).view_of()), pol)
+}

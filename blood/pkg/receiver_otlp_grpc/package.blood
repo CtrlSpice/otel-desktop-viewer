@@ -2,10 +2,13 @@ Package {
     name: "receiver_otlp_grpc"
     deps: [
         Dep { name: "ids" }
+        Dep { name: "decompress" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
+        Dep { name: "otap" }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
         Dep { name: "proto", source: .Blood }

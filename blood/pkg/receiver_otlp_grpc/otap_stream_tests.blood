@@ -1,0 +1,477 @@
+namespace receiver_otlp_grpc
+
+// Bidirectional OTAP/gRPC streaming tests: zero-alloc routing/framing budgets,
+// bounded zstd decompression, multi-batch schema reuse with immediate `BatchStatus`
+// streaming before client half-close, non-experimental path aliases, and multiplexed
+// OTLP unary + OTAP bidi on a single HTTP/2 connection.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_route_grpc_method(path: str) -> Option<GrpcRoute> {
+    route_grpc_method(path)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_extract_next_grpc_frame(buf: [u8], pos: u64, max_bytes: u64) -> Option<GrpcFrameView> fails { GrpcError } {
+    extract_next_grpc_frame(buf, pos, max_bytes)?
+}
+
+test "zero-alloc budget on OTAP routing (experimental + standard) and multi-frame stream extraction" {
+    assert zero_alloc_route_grpc_method(PATH_OTAP_TRACES_EXP)
+        == .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Traces })
+    assert zero_alloc_route_grpc_method(PATH_OTAP_LOGS_EXP)
+        == .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Logs })
+    assert zero_alloc_route_grpc_method(PATH_OTAP_METRICS_EXP)
+        == .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Metrics })
+    assert zero_alloc_route_grpc_method(PATH_OTAP_TRACES)
+        == .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Traces })
+    assert zero_alloc_route_grpc_method(PATH_OTAP_LOGS)
+        == .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Logs })
+    assert zero_alloc_route_grpc_method(PATH_OTAP_METRICS)
+        == .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Metrics })
+    assert zero_alloc_route_grpc_method(PATH_TRACE_EXPORT)
+        == .Some(GrpcRoute.OtlpUnary { signal: ingest.SignalKind.Traces })
+    assert zero_alloc_route_grpc_method("/opentelemetry.proto.experimental.arrow.v1.ArrowTracesService/Wrong") is .None
+
+    // Two concatenated gRPC frames extracted cleanly with zero allocations.
+    let two_frames: [u8; 13] = [0, 0, 0, 0, 2, 0xaa, 0xbb, 1, 0, 0, 0, 1, 0xcc]
+    let f1 = zero_alloc_extract_next_grpc_frame(two_frames, 0u64, 1024u64)?
+    assert f1 == .Some(GrpcFrameView { compressed: false, payload_offset: 5u64, payload_len: 2u64 })
+    let f2 = zero_alloc_extract_next_grpc_frame(two_frames, 7u64, 1024u64)?
+    assert f2 == .Some(GrpcFrameView { compressed: true, payload_offset: 12u64, payload_len: 1u64 })
+    assert zero_alloc_extract_next_grpc_frame(two_frames, 13u64, 1024u64)? is .None
+}
+
+test "bounded zstd gRPC decompression handles round-trip, bombs, and corrupt frames" {
+    assert parse_grpc_encoding_header(.Some("zstd"))? == grpc.Compression.Zstd
+    assert parse_grpc_encoding_header(.Some("  ZSTD "))? == grpc.Compression.Zstd
+
+    let payload: [u8] = b"opentelemetry-arrow-otap-zstd-frame-roundtrip"
+    let z = std.compress.zstd.compress(payload)
+    let frame = make_raw_grpc_frame(1u8, z.view_of())
+    let dec = decode_and_decompress_grpc_frame(frame.view_of(), grpc.Compression.Zstd, 4096u64, 4096u64)?
+    assert bytes_eq(dec.view_of(), payload)
+
+    // Zstd decompression bomb (256 KiB zeroes -> small frame, exceeds 1024B cap) -> RESOURCE_EXHAUSTED.
+    let zeros: Vec<u8> = Vec.filled(262_144u64, 0u8)
+    let bomb = std.compress.zstd.compress(zeros.view_of())
+    assert bomb.len() < 1024u64
+    let bomb_frame = make_raw_grpc_frame(1u8, bomb.view_of())
+    match (try { decode_and_decompress_grpc_frame(bomb_frame.view_of(), grpc.Compression.Zstd, 4096u64, 1024u64)? }) {
+        .Err(e) => assert e.status == grpc.Code.ResourceExhausted
+        .Ok(_) => assert false
+    }
+
+    // Corrupt zstd stream -> INVALID_ARGUMENT.
+    let bad_frame = make_raw_grpc_frame(1u8, b"not-valid-zstd-bytes")
+    match (try { decode_and_decompress_grpc_frame(bad_frame.view_of(), grpc.Compression.Zstd, 4096u64, 4096u64)? }) {
+        .Err(e) => assert e.status == grpc.Code.InvalidArgument
+        .Ok(_) => assert false
+    }
+}
+
+// --- Compact Arrow IPC Logs fixture builder for loopback OTAP bidi tests ---
+
+priv fn ot_push_u16(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xFFu16).to_u8())
+    b.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn ot_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8) & 0xFFu32).to_u8())
+    b.push(((v >> 16) & 0xFFu32).to_u8())
+    b.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn ot_push_u64(mut b: Vec<u8>, v: u64) {
+    ot_push_u32(mut b, (v & 0xFFFF_FFFFu64).to_u32())
+    ot_push_u32(mut b, ((v >> 32) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn ot_pad8(mut b: Vec<u8>) {
+    while (b.len() % 8u64) != 0u64 { b.push(0u8) }
+}
+
+priv fn ot_wrap_ipc(meta: [u8], body: [u8]) -> Vec<u8> {
+    let pm: Vec<u8> = []
+    pm.push_bytes(meta)
+    ot_pad8(mut pm)
+    let out: Vec<u8> = []
+    ot_push_u32(mut out, 0xFFFF_FFFFu32)
+    ot_push_u32(mut out, pm.len().to_u32())
+    out.push_bytes(pm.view_of())
+    out.push_bytes(body)
+    ot_pad8(mut out)
+    out
+}
+
+priv struct OtFb { priv buf: Vec<u8> }
+priv fn ot_fb_new() -> OtFb { OtFb { buf: [0u8, 0u8, 0u8, 0u8] } }
+priv fn ot_align4(mut fb: OtFb) { while (fb.buf.len() % 4u64) != 0u64 { fb.buf.push(0u8) } }
+priv fn ot_align8(mut fb: OtFb) { while (fb.buf.len() % 8u64) != 0u64 { fb.buf.push(0u8) } }
+
+priv fn ot_write_str(mut fb: OtFb, s: str) -> u64 {
+    ot_align4(mut fb)
+    let pos = fb.buf.len()
+    let bytes: [u8] = s
+    ot_push_u32(mut fb.buf, bytes.len.to_u32())
+    fb.buf.push_bytes(bytes)
+    fb.buf.push(0u8)
+    pos
+}
+
+priv fn ot_reserve_vec(mut fb: OtFb, count: u64) -> u64 {
+    ot_align4(mut fb)
+    let pos = fb.buf.len()
+    ot_push_u32(mut fb.buf, count.to_u32())
+    for _ in 0u64..count { ot_push_u32(mut fb.buf, 0u32) }
+    pos
+}
+
+priv fn ot_write_table(mut fb: OtFb, max_voff: u64, body: [u8], slots: [(u64, u16)]) -> u64 {
+    ot_align4(mut fb)
+    let vpos = fb.buf.len()
+    ot_push_u16(mut fb.buf, (max_voff + 2u64).to_u16())
+    ot_push_u16(mut fb.buf, (4u64 + body.len).to_u16())
+    let voff: u64 = 4u64
+    while voff <= max_voff {
+        let val: u16 = 0u16
+        for i in 0u64..slots.len {
+            let (so, fo) = slots[i]
+            if so == voff { val = fo }
+        }
+        ot_push_u16(mut fb.buf, val)
+        voff += 2u64
+    }
+    ot_align4(mut fb)
+    let tpos = fb.buf.len()
+    ot_push_u32(mut fb.buf, (tpos - vpos).to_u32())
+    fb.buf.push_bytes(body)
+    tpos
+}
+
+priv fn ot_patch(mut fb: OtFb, field_pos: u64, target_pos: u64) {
+    let rel = (target_pos - field_pos).to_u32()
+    fb.buf[field_pos] = (rel & 0xFFu32).to_u8()
+    fb.buf[field_pos + 1u64] = ((rel >> 8) & 0xFFu32).to_u8()
+    fb.buf[field_pos + 2u64] = ((rel >> 16) & 0xFFu32).to_u8()
+    fb.buf[field_pos + 3u64] = ((rel >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn ot_finish(mut fb: OtFb, root: u64) -> Vec<u8> {
+    let r = root.to_u32()
+    fb.buf[0u64] = (r & 0xFFu32).to_u8()
+    fb.buf[1u64] = ((r >> 8) & 0xFFu32).to_u8()
+    fb.buf[2u64] = ((r >> 16) & 0xFFu32).to_u8()
+    fb.buf[3u64] = ((r >> 24) & 0xFFu32).to_u8()
+    fb.buf.clone()
+}
+
+priv fn ot_msg_root(mut fb: OtFb, hdr_type: u8, body_len: i64) -> (u64, u64) {
+    let body: Vec<u8> = []
+    ot_push_u16(mut body, 4u16)
+    body.push(hdr_type)
+    body.push(0u8)
+    ot_push_u32(mut body, 0u32)
+    ot_push_u32(mut body, 0u32)
+    ot_push_u64(mut body, body_len.to_u64())
+    let p = ot_write_table(mut fb, 10u64, body.view_of(), [(4u64, 4u16), (6u64, 6u16), (8u64, 8u16), (10u64, 16u16)])
+    (p, p + 8u64)
+}
+
+priv fn ot_int_field(mut fb: OtFb, name: str, bits: u32, signed: bool) -> u64 {
+    let body: Vec<u8> = []
+    ot_push_u32(mut body, 0u32)
+    body.push(1u8)
+    body.push(2u8)
+    body.push(0u8)
+    body.push(0u8)
+    ot_push_u32(mut body, 0u32)
+    let f = ot_write_table(mut fb, 10u64, body.view_of(), [(4u64, 4u16), (6u64, 8u16), (8u64, 9u16), (10u64, 12u16)])
+    let n = ot_write_str(mut fb, name)
+    ot_patch(mut fb, f + 4u64, n)
+    let ib: Vec<u8> = []
+    ot_push_u32(mut ib, bits)
+    ib.push(if signed { 1u8 } else { 0u8 })
+    let it = ot_write_table(mut fb, 6u64, ib.view_of(), [(4u64, 4u16), (6u64, 8u16)])
+    ot_patch(mut fb, f + 12u64, it)
+    f
+}
+
+priv fn ot_utf8_field(mut fb: OtFb, name: str) -> u64 {
+    let body: Vec<u8> = []
+    ot_push_u32(mut body, 0u32)
+    body.push(1u8)
+    body.push(5u8)
+    body.push(0u8)
+    body.push(0u8)
+    ot_push_u32(mut body, 0u32)
+    let f = ot_write_table(mut fb, 10u64, body.view_of(), [(4u64, 4u16), (6u64, 8u16), (8u64, 9u16), (10u64, 12u16)])
+    let n = ot_write_str(mut fb, name)
+    ot_patch(mut fb, f + 4u64, n)
+    let ut = ot_write_table(mut fb, 4u64, b"", [])
+    ot_patch(mut fb, f + 12u64, ut)
+    f
+}
+
+/// Builds a 2-row OTAP `LOGS` Arrow IPC stream (`id: u16`, `severity_text: Utf8`),
+/// optionally omitting the `Schema` message to test schema reuse across batches.
+priv fn build_test_otap_logs_ipc(include_schema: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if include_schema {
+        let fb = ot_fb_new()
+        let (msg, hp) = ot_msg_root(mut fb, 1u8, 0i64)
+        let sb: Vec<u8> = []
+        ot_push_u16(mut sb, 0u16)
+        ot_push_u16(mut sb, 0u16)
+        ot_push_u32(mut sb, 0u32)
+        let sch = ot_write_table(mut fb, 6u64, sb.view_of(), [(4u64, 4u16), (6u64, 8u16)])
+        ot_patch(mut fb, hp, sch)
+        let fv = ot_reserve_vec(mut fb, 2u64)
+        ot_patch(mut fb, sch + 8u64, fv)
+        let f0 = ot_int_field(mut fb, "id", 16u32, false)
+        let f1 = ot_utf8_field(mut fb, "severity_text")
+        ot_patch(mut fb, fv + 4u64, f0)
+        ot_patch(mut fb, fv + 8u64, f1)
+        out.push_bytes(ot_wrap_ipc(ot_finish(mut fb, msg).view_of(), b"").view_of())
+    }
+    let body: Vec<u8> = []
+    let o_id = body.len()
+    ot_push_u16(mut body, 1u16)
+    ot_push_u16(mut body, 1u16)
+    ot_pad8(mut body)
+    let o_off = body.len()
+    ot_push_u32(mut body, 0u32)
+    ot_push_u32(mut body, 4u32)
+    ot_push_u32(mut body, 8u32)
+    ot_pad8(mut body)
+    let o_dat = body.len()
+    body.push_bytes(b"INFOWARN")
+    ot_pad8(mut body)
+
+    let rfb = ot_fb_new()
+    let (rmsg, rhp) = ot_msg_root(mut rfb, 3u8, body.len().to_i64())
+    let rb_body: Vec<u8> = []
+    ot_push_u64(mut rb_body, 2u64)
+    ot_push_u32(mut rb_body, 0u32)
+    ot_push_u32(mut rb_body, 0u32)
+    let rb = ot_write_table(mut rfb, 8u64, rb_body.view_of(), [(4u64, 4u16), (6u64, 12u16), (8u64, 16u16)])
+    ot_patch(mut rfb, rhp, rb)
+
+    ot_align8(mut rfb)
+    let nv = rfb.buf.len()
+    ot_push_u32(mut rfb.buf, 2u32)
+    ot_push_u64(mut rfb.buf, 2u64)
+    ot_push_u64(mut rfb.buf, 0u64)
+    ot_push_u64(mut rfb.buf, 2u64)
+    ot_push_u64(mut rfb.buf, 0u64)
+    ot_patch(mut rfb, rb + 12u64, nv)
+
+    ot_align8(mut rfb)
+    let bv = rfb.buf.len()
+    ot_push_u32(mut rfb.buf, 5u32)
+    let bufs: [(u64, u64); 5] = [
+        (0u64, 0u64),
+        (o_id, 4u64),
+        (0u64, 0u64),
+        (o_off, 12u64),
+        (o_dat, 8u64),
+    ]
+    for i in 0u64..5u64 {
+        let (off, blen) = bufs[i]
+        ot_push_u64(mut rfb.buf, off)
+        ot_push_u64(mut rfb.buf, blen)
+    }
+    ot_patch(mut rfb, rb + 16u64, bv)
+    out.push_bytes(ot_wrap_ipc(ot_finish(mut rfb, rmsg).view_of(), body.view_of()).view_of())
+    out
+}
+
+priv fn build_test_otap_bar(batch_id: i64, schema_id: str, include_schema: bool) -> Vec<u8> {
+    let bar = otap.BatchArrowRecords {
+        batch_id
+        payloads: [
+            otap.ArrowPayload {
+                schema_id: schema_id.clone()
+                payload_type: otap.ArrowPayloadType.Logs
+                record: build_test_otap_logs_ipc(include_schema)
+            },
+        ]
+        headers: []
+    }
+    otap.encode_batch_arrow_records(bar)
+}
+
+priv fn read_one_otap_status(
+    fd: std.os.Fd,
+    mut client: http.H2Conn,
+    mut cwire: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+    mut rx_at: u64,
+    mut reply: GrpcClientReply,
+    mut consumed: u64,
+) -> otap.BatchStatus needs { std.sys.Net } fails { std.sys.IoError, http.H2Error, GrpcError, otap.Error } {
+    loop {
+        if extract_next_grpc_frame(reply.body.view_of(), consumed, 65_536u64)? is .Some(fv) {
+            consumed = fv.payload_offset + fv.payload_len
+            let slice = reply.body.view_of()[fv.payload_offset..consumed]
+            return otap.decode_batch_status(slice)?
+        }
+        if rx_at == rx.len() {
+            rx.clear()
+            rx_at = 0
+            let got = std.sys.Net.recv_upto(fd, mut rx, 16_384)?
+            if got == 0 {
+                fail GrpcError.internal("unexpected EOF waiting for BatchStatus")
+            }
+        }
+        let ev_opt = client.receive_stream(rx.view_of(), mut rx_at, mut cwire)?
+        flush_client_wire(fd, mut cwire)?
+        if ev_opt is .Some(ev) {
+            let arr: Vec<GrpcClientReply> = [move reply]
+            let _ = apply_client_event(mut arr, ev)
+            reply = arr.pop() catch { std.NotFound { .. } => empty_reply(0) }
+        }
+    }
+}
+
+test "live loopback HTTP/2 OTAP bidi streaming (zstd + gzip + schema reuse + error recovery + multiplexed OTLP)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let sink = fake_sink_new(0)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+        let stop_tok = cancel_src.token()
+        let cfg = ServerConfig { worker_count: 2, drain_ms: 300 }
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            scope {
+                let srv_task = fork {
+                    let _ = try { serve(listener, stop_tok, cfg)? }
+                }
+                defer {
+                    cancel_src.cancel()
+                    std.tasks.Task.join_ok(move srv_task)
+                }
+
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+
+                let cwire = std.bytes.Bytes.new()
+                let client = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cwire)
+                flush_client_wire(fd, mut cwire)?
+                let rx = std.bytes.Bytes.new()
+                let rx_at: u64 = 0
+
+                // 1. Open experimental OTAP Logs bidi stream with `grpc-encoding: zstd`.
+                let s1 = client.open_stream(
+                    make_grpc_client_headers(port, PATH_OTAP_LOGS_EXP, .Some("zstd")),
+                    false,
+                    mut cwire,
+                )?
+                let r1 = empty_reply(s1)
+                let c1: u64 = 0u64
+
+                // Send batch_id = 1 (with Schema, zstd-compressed) without END_STREAM.
+                let b1_zstd = std.compress.zstd.compress(build_test_otap_bar(1i64, "logs-s1", true).view_of())
+                client.send_data(s1, make_raw_grpc_frame(1u8, b1_zstd.view_of()).view_of(), false, mut cwire)?
+                flush_client_wire(fd, mut cwire)?
+                let st1 = read_one_otap_status(fd, mut client, mut cwire, mut rx, mut rx_at, mut r1, mut c1)?
+                assert st1.batch_id == 1i64 && st1.status_code == otap.StatusCode.Ok
+                assert !r1.done && r1.status == "200" && r1.grpc_accept_encoding == grpc.accept_encoding_wire()
+
+                // Send corrupt BatchArrowRecords -> BatchStatus(INVALID_ARGUMENT), stream remains alive!
+                let bad_zstd = std.compress.zstd.compress([0xffu8, 0xffu8])
+                client.send_data(s1, make_raw_grpc_frame(1u8, bad_zstd.view_of()).view_of(), false, mut cwire)?
+                flush_client_wire(fd, mut cwire)?
+                let st_bad = read_one_otap_status(fd, mut client, mut cwire, mut rx, mut rx_at, mut r1, mut c1)?
+                assert st_bad.status_code == otap.StatusCode.InvalidArgument && !r1.done
+
+                // Send batch_id = 2 reusing persisted schema "logs-s1" + END_STREAM -> BatchStatus(OK) + grpc-status: 0!
+                let b2_zstd = std.compress.zstd.compress(build_test_otap_bar(2i64, "logs-s1", false).view_of())
+                client.send_data(s1, make_raw_grpc_frame(1u8, b2_zstd.view_of()).view_of(), true, mut cwire)?
+                flush_client_wire(fd, mut cwire)?
+                let st2 = read_one_otap_status(fd, mut client, mut cwire, mut rx, mut rx_at, mut r1, mut c1)?
+                assert st2.batch_id == 2i64 && st2.status_code == otap.StatusCode.Ok
+                while !r1.done {
+                    if rx_at == rx.len() {
+                        rx.clear()
+                        rx_at = 0
+                        let got = std.sys.Net.recv_upto(fd, mut rx, 16_384)?
+                        if got == 0 { break }
+                    }
+                    let ev_opt = client.receive_stream(rx.view_of(), mut rx_at, mut cwire)?
+                    flush_client_wire(fd, mut cwire)?
+                    if ev_opt is .Some(ev) {
+                        let arr: Vec<GrpcClientReply> = [move r1]
+                        let _ = apply_client_event(mut arr, ev)
+                        r1 = arr.pop() catch { std.NotFound { .. } => empty_reply(s1) }
+                    }
+                }
+                assert r1.done && r1.grpc_status == "0"
+
+                // 2. Non-experimental OTAP alias `/opentelemetry.proto.arrow.v1.ArrowLogsService/ArrowLogs` with gzip.
+                let s2 = client.open_stream(
+                    make_grpc_client_headers(port, PATH_OTAP_LOGS, .Some("gzip")),
+                    false,
+                    mut cwire,
+                )?
+                let r2 = empty_reply(s2)
+                let c2: u64 = 0u64
+                let b10_gz = std.compress.gzip.compress(build_test_otap_bar(10i64, "logs-s2", true).view_of())
+                let b11_gz = std.compress.gzip.compress(build_test_otap_bar(11i64, "logs-s2", false).view_of())
+                let combined: Vec<u8> = []
+                combined.push_bytes(make_raw_grpc_frame(1u8, b10_gz.view_of()).view_of())
+                combined.push_bytes(make_raw_grpc_frame(1u8, b11_gz.view_of()).view_of())
+                client.send_data(s2, combined.view_of(), true, mut cwire)?
+                flush_client_wire(fd, mut cwire)?
+                let st10 = read_one_otap_status(fd, mut client, mut cwire, mut rx, mut rx_at, mut r2, mut c2)?
+                let st11 = read_one_otap_status(fd, mut client, mut cwire, mut rx, mut rx_at, mut r2, mut c2)?
+                assert st10.batch_id == 10i64 && st10.status_code == otap.StatusCode.Ok
+                assert st11.batch_id == 11i64 && st11.status_code == otap.StatusCode.Ok
+                while !r2.done {
+                    if rx_at == rx.len() {
+                        rx.clear()
+                        rx_at = 0
+                        let got = std.sys.Net.recv_upto(fd, mut rx, 16_384)?
+                        if got == 0 { break }
+                    }
+                    let ev_opt = client.receive_stream(rx.view_of(), mut rx_at, mut cwire)?
+                    flush_client_wire(fd, mut cwire)?
+                    if ev_opt is .Some(ev) {
+                        let arr: Vec<GrpcClientReply> = [move r2]
+                        let _ = apply_client_event(mut arr, ev)
+                        r2 = arr.pop() catch { std.NotFound { .. } => empty_reply(s2) }
+                    }
+                }
+                assert r2.done && r2.grpc_status == "0"
+
+                // 3. Unary OTLP TraceService/Export still succeeds on the exact same HTTP/2 connection.
+                let trace_frame = encode_grpc_frame(make_sample_trace_proto(false).view_of())?
+                let r3 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None, trace_frame.view_of(),
+                )?
+                assert r3.done && r3.grpc_status == "0"
+            }
+        }
+
+        let (logs_seen, spans_seen, malformed): (u64, u64, u64) = std.sync.Shared.with(sink) { st =>
+            let snap = st.rejections.with(|mut ring: ingest.RejectionRing| { ring.snapshot() })
+            (
+                st.logs_seen.load(std.sync.Ordering.Acquire),
+                st.spans_seen.load(std.sync.Ordering.Acquire),
+                snap.counts.malformed_wire,
+            )
+        }
+        assert logs_seen == 8u64
+        assert spans_seen == 1u64
+        assert malformed == 1u64
+    }
+}

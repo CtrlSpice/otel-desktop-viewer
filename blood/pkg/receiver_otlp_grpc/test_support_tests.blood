@@ -1,0 +1,482 @@
+namespace receiver_otlp_grpc
+
+// Shared test fixtures, FakeTelemetrySink layer, HTTP/2 client helpers, and
+// test Reactor/ConnEntry constructors for `receiver_otlp_grpc` test suites.
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+priv fn make_raw_grpc_frame(flag: u8, payload: [u8]) -> Vec<u8> {
+    let n = payload.len
+    let out: Vec<u8> = Vec.with_capacity_u8(GRPC_FRAME_HEADER_LEN + n)
+    out.push(flag)
+    out.push(((n >> 24) & 0xff).to_u8())
+    out.push(((n >> 16) & 0xff).to_u8())
+    out.push(((n >> 8) & 0xff).to_u8())
+    out.push((n & 0xff).to_u8())
+    if n > 0 { out.push_bytes(payload) }
+    out
+}
+
+priv fn is_valid_h2_field_value(raw: str) -> bool {
+    let bytes: [u8] = raw
+    if bytes.len == 0 { return true }
+    if bytes[0] == ' ' || bytes[0] == '\t' { return false }
+    if bytes[bytes.len - 1] == ' ' || bytes[bytes.len - 1] == '\t' { return false }
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 0x20 || b >= 0x7f { return false }
+    }
+    true
+}
+
+priv const FAKE_MODE_OK: u64 = 0
+priv const FAKE_MODE_OVERLOADED: u64 = 1
+priv const FAKE_MODE_SHUTTING_DOWN: u64 = 2
+
+priv struct FakeSinkState {
+    priv traces_calls: std.sync.Atomic<u64>
+    priv logs_calls: std.sync.Atomic<u64>
+    priv metrics_calls: std.sync.Atomic<u64>
+    priv spans_seen: std.sync.Atomic<u64>
+    priv logs_seen: std.sync.Atomic<u64>
+    priv points_seen: std.sync.Atomic<u64>
+    priv in_flight: std.sync.Atomic<u64>
+    priv max_in_flight: std.sync.Atomic<u64>
+    priv mode: std.sync.Atomic<u64>
+    priv report_rejected: std.sync.Atomic<u64>
+    priv pause_ns: u64
+    priv policy: redaction.Policy
+    priv rejections: std.sync.Mutex<ingest.RejectionRing>
+}
+
+priv fn fake_sink_new(pause_ns: u64) -> std.sync.Shared<FakeSinkState> fails { redaction.PolicyError } {
+    let st = FakeSinkState {
+        traces_calls: std.sync.Atomic.new(0)
+        logs_calls: std.sync.Atomic.new(0)
+        metrics_calls: std.sync.Atomic.new(0)
+        spans_seen: std.sync.Atomic.new(0)
+        logs_seen: std.sync.Atomic.new(0)
+        points_seen: std.sync.Atomic.new(0)
+        in_flight: std.sync.Atomic.new(0)
+        max_in_flight: std.sync.Atomic.new(0)
+        mode: std.sync.Atomic.new(FAKE_MODE_OK)
+        report_rejected: std.sync.Atomic.new(0)
+        pause_ns
+        policy: redaction.Policy.default()?
+        rejections: std.sync.Mutex.new(ingest.RejectionRing.new(ingest.SessionEpoch.initial()))
+    }
+    std.sync.Shared.new<FakeSinkState>(move st)
+}
+
+priv fn fake_sink_release(move h: std.sync.Shared<FakeSinkState>) {
+    std.sync.Shared.release_with<FakeSinkState>(move h) { move st =>
+        let FakeSinkState { rejections, .. } = move st
+        let _r = std.sync.Mutex.into_inner(move rejections)
+    }
+}
+
+priv fn fake_record_max(max_atom: std.sync.Atomic<u64>, cur: u64) {
+    let prev = max_atom.load(std.sync.Ordering.Acquire)
+    while cur > prev {
+        let (seen, won) = max_atom.compare_exchange(prev, cur, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break }
+        prev = seen
+    }
+}
+
+priv fn fake_rejection_total(sink: std.sync.Shared<FakeSinkState>) -> u64 {
+    std.sync.Shared.with(sink) { st =>
+        st.rejections.with(|mut ring: ingest.RejectionRing| -> u64 { ring.snapshot().total_rejected })
+    }
+}
+
+priv layer FakeTelemetrySink(shared: std.sync.Shared<FakeSinkState>): ingest.TelemetrySink needs { std.sys.Clock } {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let (policy, mode, pause_ns, report_rej): (redaction.Policy, u64, u64, u64) = std.sync.Shared.with(shared) { st =>
+            let cur = st.in_flight.fetch_add(1, std.sync.Ordering.AcqRel) + 1
+            fake_record_max(st.max_in_flight, cur)
+            (
+                st.policy.clone(),
+                st.mode.load(std.sync.Ordering.Acquire),
+                st.pause_ns,
+                st.report_rejected.load(std.sync.Ordering.Acquire),
+            )
+        }
+        let red = policy.redact_traces(move batch)
+        let span_count: u64 = 0
+        for i in 0..red.resource_spans_len() {
+            if red.resource_spans_at(i) is .Some(rs) {
+                for j in 0..rs.scope_spans_len() {
+                    if rs.scope_spans_at(j) is .Some(ss) {
+                        span_count += ss.spans_len()
+                    }
+                }
+            }
+        }
+        if pause_ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: pause_ns.to_i64() }) }
+        std.sync.Shared.with(shared) { st =>
+            let _ = st.in_flight.fetch_sub(1, std.sync.Ordering.AcqRel)
+            if mode == FAKE_MODE_OK {
+                let _ = st.traces_calls.fetch_add(1, std.sync.Ordering.AcqRel)
+                let _ = st.spans_seen.fetch_add(span_count, std.sync.Ordering.AcqRel)
+            }
+        }
+        if mode == FAKE_MODE_OVERLOADED { fail ingest.SinkError.Overloaded { retry_after_secs: 1 } }
+        if mode == FAKE_MODE_SHUTTING_DOWN { fail ingest.SinkError.ShuttingDown }
+        ingest.SubmitReport { accepted: span_count, rejected: report_rej }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let (policy, mode): (redaction.Policy, u64) = std.sync.Shared.with(shared) { st =>
+            (st.policy.clone(), st.mode.load(std.sync.Ordering.Acquire))
+        }
+        let red = policy.redact_logs(move batch)
+        let log_count: u64 = 0
+        for i in 0..red.resource_logs_len() {
+            if red.resource_logs_at(i) is .Some(rl) {
+                for j in 0..rl.scope_logs_len() {
+                    if rl.scope_logs_at(j) is .Some(sl) { log_count += sl.log_records_len() }
+                }
+            }
+        }
+        if mode == FAKE_MODE_OK {
+            std.sync.Shared.with(shared) { st =>
+                let _ = st.logs_calls.fetch_add(1, std.sync.Ordering.AcqRel)
+                let _ = st.logs_seen.fetch_add(log_count, std.sync.Ordering.AcqRel)
+            }
+        }
+        if mode == FAKE_MODE_OVERLOADED { fail ingest.SinkError.Overloaded { retry_after_secs: 1 } }
+        if mode == FAKE_MODE_SHUTTING_DOWN { fail ingest.SinkError.ShuttingDown }
+        ingest.SubmitReport { accepted: log_count, rejected: 0 }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let (policy, mode): (redaction.Policy, u64) = std.sync.Shared.with(shared) { st =>
+            (st.policy.clone(), st.mode.load(std.sync.Ordering.Acquire))
+        }
+        let red = policy.redact_metrics(move batch)
+        let point_count: u64 = 0
+        for i in 0..red.resource_metrics_len() {
+            if red.resource_metrics_at(i) is .Some(rm) {
+                for j in 0..rm.scope_metrics_len() {
+                    if rm.scope_metrics_at(j) is .Some(sm) { point_count += sm.metrics_len() }
+                }
+            }
+        }
+        if mode == FAKE_MODE_OK {
+            std.sync.Shared.with(shared) { st =>
+                let _ = st.metrics_calls.fetch_add(1, std.sync.Ordering.AcqRel)
+                let _ = st.points_seen.fetch_add(point_count, std.sync.Ordering.AcqRel)
+            }
+        }
+        if mode == FAKE_MODE_OVERLOADED { fail ingest.SinkError.Overloaded { retry_after_secs: 1 } }
+        if mode == FAKE_MODE_SHUTTING_DOWN { fail ingest.SinkError.ShuttingDown }
+        ingest.SubmitReport { accepted: point_count, rejected: 0 }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with(shared) { st => st.policy.clone() }
+        let red = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: red.records_len(), rejected: 0 }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let policy = std.sync.Shared.with(shared) { st => st.policy.clone() }
+        let red = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: red.records_len(), rejected: 0 }
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with(shared) { st => st.rejections.with(|mut ring: ingest.RejectionRing| { ring.push(sample) }) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        std.sync.Shared.with(shared) { st => st.rejections.with(|mut ring: ingest.RejectionRing| { ring.push_many(sample, count) }) }
+    }
+}
+
+priv fn make_sample_trace_proto(include_bad_span: bool) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let rs = w.begin_message(1)
+    let res = w.begin_message(1)
+    let ra = w.begin_message(1)
+    w.string(1, "service.name")
+    let rav = w.begin_message(2)
+    w.string(1, "grpc-test-svc")
+    w.end_message(2, rav)
+    w.end_message(1, ra)
+    w.end_message(1, res)
+
+    let ss = w.begin_message(2)
+    let sp = w.begin_message(2)
+    let tid: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let sid: [u8; 8] = [17, 18, 19, 20, 21, 22, 23, 24]
+    w.bytes(1, tid)
+    w.bytes(2, sid)
+    w.string(5, "grpc-root-span")
+    w.fixed64(7, 1_791_359_760_000_000_000)
+    w.fixed64(8, 1_791_359_760_010_000_000)
+    w.end_message(2, sp)
+
+    if include_bad_span {
+        let bad = w.begin_message(2)
+        let ztid: [u8; 16] = [0; 16]
+        let zsid: [u8; 8] = [0; 8]
+        w.bytes(1, ztid)
+        w.bytes(2, zsid)
+        w.string(5, "bad-zero-span")
+        w.end_message(2, bad)
+    }
+
+    w.end_message(2, ss)
+    w.end_message(1, rs)
+    w.finish()
+}
+
+priv fn make_sample_log_proto() -> Vec<u8> {
+    let w = proto.Writer.new()
+    let rl = w.begin_message(1)
+    let sl = w.begin_message(2)
+    let lr = w.begin_message(2)
+    w.fixed64(1, 1_791_359_760_000_000_000)
+    w.string(3, "INFO")
+    let body = w.begin_message(5)
+    w.string(1, "hello from otlp grpc log")
+    w.end_message(5, body)
+    w.end_message(2, lr)
+    w.end_message(2, sl)
+    w.end_message(1, rl)
+    w.finish()
+}
+
+priv fn make_sample_metric_proto() -> Vec<u8> {
+    let w = proto.Writer.new()
+    let rm = w.begin_message(1)
+    let sm = w.begin_message(2)
+    let m = w.begin_message(2)
+    w.string(1, "grpc.test.gauge")
+    let g = w.begin_message(5)
+    let dp = w.begin_message(1)
+    w.fixed64(3, 1_791_359_760_000_000_000)
+    w.present_double(4, 42.5)
+    w.end_message(1, dp)
+    w.end_message(5, g)
+    w.end_message(2, m)
+    w.end_message(2, sm)
+    w.end_message(1, rm)
+    w.finish()
+}
+
+priv struct GrpcClientReply {
+    priv stream: u32
+    priv status: str
+    priv allow: str
+    priv grpc_status: str
+    priv grpc_message: str
+    priv grpc_accept_encoding: str
+    priv body: Vec<u8>
+    priv done: bool
+}
+
+priv fn make_grpc_client_headers(port: u16, path: str, encoding: Option<str>) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1:${port}"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    if encoding is .Some(enc) { fields.push(http.H2Field.new("grpc-encoding", enc)) }
+    fields
+}
+
+priv fn make_custom_client_headers(port: u16, method: str, path: str, content_type: str) -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":method", method),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1:${port}"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", content_type),
+        http.H2Field.new("te", "trailers"),
+    ]
+}
+
+priv fn flush_client_wire(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    if out.len() > 0 {
+        std.sys.Net.send(fd, out.view_of())?
+        out.clear()
+    }
+}
+
+priv fn apply_client_event(mut replies: Vec<GrpcClientReply>, ev: http.H2StreamEvent) -> bool {
+    match ev {
+        .Headers { stream, headers, end_stream } => {
+            for r in mut replies {
+                if r.stream == stream {
+                    r.status = http.h2_text(headers, ":status") ?? r.status
+                    r.allow = http.h2_text(headers, "allow") ?? r.allow
+                    r.grpc_status = http.h2_text(headers, "grpc-status") ?? r.grpc_status
+                    r.grpc_message = http.h2_text(headers, "grpc-message") ?? r.grpc_message
+                    r.grpc_accept_encoding = http.h2_text(headers, "grpc-accept-encoding") ?? r.grpc_accept_encoding
+                    if end_stream { r.done = true }
+                    break
+                }
+            }
+            false
+        }
+        .Data { stream, bytes, end_stream } => {
+            for r in mut replies {
+                if r.stream == stream {
+                    r.body.push_bytes(bytes.view_of())
+                    if end_stream { r.done = true }
+                    break
+                }
+            }
+            false
+        }
+        .Trailers { stream, trailers } => {
+            for r in mut replies {
+                if r.stream == stream {
+                    r.grpc_status = http.h2_text(trailers, "grpc-status") ?? r.grpc_status
+                    r.grpc_message = http.h2_text(trailers, "grpc-message") ?? r.grpc_message
+                    r.done = true
+                    break
+                }
+            }
+            false
+        }
+        .GoAway { .. } => true
+        .Reset { .. } | .Informational { .. } => false
+    }
+}
+
+priv fn all_replies_done(replies: Vec<GrpcClientReply>) -> bool {
+    for r in replies { if !r.done { return false } }
+    true
+}
+
+priv fn empty_reply(stream: u32) -> GrpcClientReply {
+    GrpcClientReply {
+        stream, status: "", allow: "", grpc_status: "", grpc_message: "",
+        grpc_accept_encoding: "", body: [], done: false,
+    }
+}
+
+priv fn grpc_unary_call_headers(
+    fd: std.os.Fd,
+    mut client: http.H2Conn,
+    mut cwire: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+    mut rx_at: u64,
+    move headers: Vec<http.H2Field>,
+    framed_body: [u8],
+    bodyless: bool,
+) -> GrpcClientReply needs { std.sys.Net } fails { std.sys.IoError, http.H2Error } {
+    let id = client.open_stream(move headers, bodyless, mut cwire)?
+    if !bodyless { client.send_data(id, framed_body, true, mut cwire)? }
+    flush_client_wire(fd, mut cwire)?
+    let replies: Vec<GrpcClientReply> = [empty_reply(id)]
+    while !all_replies_done(replies) {
+        if rx_at == rx.len() {
+            rx.clear()
+            rx_at = 0
+            let got = std.sys.Net.recv_upto(fd, mut rx, 16_384)?
+            if got == 0 { break }
+        }
+        let ev_opt = client.receive_stream(rx.view_of(), mut rx_at, mut cwire)?
+        flush_client_wire(fd, mut cwire)?
+        if ev_opt is .Some(ev) { let _ = apply_client_event(mut replies, ev) }
+    }
+    replies.pop() catch { std.NotFound { .. } => empty_reply(id) }
+}
+
+priv fn grpc_unary_call_on_conn(
+    fd: std.os.Fd,
+    mut client: http.H2Conn,
+    mut cwire: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+    mut rx_at: u64,
+    port: u16,
+    path: str,
+    encoding: Option<str>,
+    framed_body: [u8],
+) -> GrpcClientReply needs { std.sys.Net } fails { std.sys.IoError, http.H2Error } {
+    grpc_unary_call_headers(
+        fd, mut client, mut cwire, mut rx, mut rx_at,
+        make_grpc_client_headers(port, path, encoding), framed_body, false,
+    )?
+}
+
+priv fn parse_rejected_count_from_partial_proto(proto_bytes: [u8]) -> u64 fails { proto.Error } {
+    let r = proto.Reader.new(proto_bytes, proto.Options {})?
+    while r.next(proto_bytes)? is .Some(f) {
+        if f.number() == 1 {
+            let ps_r = r.child(proto_bytes, f)?
+            while ps_r.next(proto_bytes)? is .Some(pf) {
+                if pf.number() == 1 { return ps_r.int64(proto_bytes, pf)?.to_u64() }
+            }
+        }
+    }
+    0
+}
+
+priv fn has_stream_window_update(wire: [u8], stream_id: u32) -> bool {
+    let at: u64 = 0
+    while at + 9 <= wire.len {
+        let len = (wire[at].to_u64() << 16) | (wire[at + 1].to_u64() << 8) | wire[at + 2].to_u64()
+        let kind = wire[at + 3]
+        let sid = ((wire[at + 5].to_u32() & 0x7f) << 24)
+            | (wire[at + 6].to_u32() << 16)
+            | (wire[at + 7].to_u32() << 8)
+            | wire[at + 8].to_u32()
+        if at + 9 + len > wire.len { break }
+        if kind == 8 && sid == stream_id { return true }
+        at += 9 + len
+    }
+    false
+}
+
+priv fn make_test_reactor(cfg: ServerConfig, max_conns: u64, queued_bytes_cap: u64) -> Reactor needs { std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let h2_cfg = build_h2_config(cfg)
+    let conn_buf_cap = effective_conn_buf_cap(cfg)
+    let sip_key = std.crypto.SipKey.random() catch {
+        std.os.Errno { code } => fail std.sys.io(std.sys.IoKind.Other { code }, "sip_key")
+    }
+    let poll = std.sys.Poll.open()?
+    Reactor {
+        poll: move poll
+        last_sweep_ns: 0
+        max_conns
+        conn_buf_cap
+        total_rx_cap: effective_total_rx_cap(cfg, conn_buf_cap)
+        queued_bytes_cap
+        otap_conn_dict_cap: effective_otap_conn_dict_cap(cfg)
+        otap_total_dict_cap: effective_otap_total_dict_cap(cfg)
+        otap_dict_bytes: std.sync.Shared.new_atomic<u64>(0)
+        h2_cfg
+        sip_key
+        config: cfg.clone()
+    }
+}
+
+priv fn make_test_conn(h2_cfg: http.H2Config, sip_key: std.crypto.SipKey, opened_ns: u64) -> ConnEntry fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open_with_key(http.H2Role.Server, h2_cfg, sip_key, mut tx)
+    let .Some(fd) = std.os.Fd.virtual(1u32) else {
+        fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "virtual_test_fd")
+    }
+    ConnEntry {
+        fd: move fd
+        interest: std.sys.Interest.empty()
+        rx: std.bytes.Bytes.new()
+        proto: ConnProto { h2: move h2, tx: move tx, opened_ns, last_meaningful_ns: opened_ns }
+    }
+}
+
+priv fn drop_test_conn(move c: ConnEntry) {
+    let ConnEntry { fd, .. } = move c
+    let _ = std.os.into_raw(move fd)
+}

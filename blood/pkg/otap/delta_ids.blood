@@ -1,0 +1,246 @@
+namespace otap
+
+// Overflow-checked OTAP delta-ID decoders matching upstream `open-telemetry/otel-arrow`
+// (`SpanIDFromDelta`, `AttrsParentIDDecoder`, `EventParentIdDecoder`, `LinkParentIdDecoder`,
+// and `ExemplarParentIdDecoder`). Every addition is checked so corrupted streams fail cleanly
+// with `Error.DeltaIdOverflow` instead of wrapping or trapping.
+
+/// Checked `u16` delta accumulator (`resource.id`, `scope.id`, `span.id`, `log.id`, `metric.id`, `dp.parent_id`).
+@derive(Eq, Show)
+pub struct DeltaU16 {
+    priv prev: u16
+}
+
+pub fn DeltaU16.new() -> DeltaU16 {
+    DeltaU16 { prev: 0u16 }
+}
+
+pub fn DeltaU16.next(mut d: DeltaU16, delta: u16, ctx: str) -> u16 fails { Error } {
+    if delta > 65_535u16 - d.prev {
+        fail Error.DeltaIdOverflow { context: ctx.clone() }
+    }
+    d.prev += delta
+    d.prev
+}
+
+pub fn DeltaU16.current(d: DeltaU16) -> u16 { d.prev }
+
+/// Checked `u32` delta accumulator (`dp.id`, `event.id`, `link.id`, `exemplar.id`).
+@derive(Eq, Show)
+pub struct DeltaU32 {
+    priv prev: u32
+}
+
+pub fn DeltaU32.new() -> DeltaU32 {
+    DeltaU32 { prev: 0u32 }
+}
+
+pub fn DeltaU32.next(mut d: DeltaU32, delta: u32, ctx: str) -> u32 fails { Error } {
+    if delta > 0xFFFF_FFFFu32 - d.prev {
+        fail Error.DeltaIdOverflow { context: ctx.clone() }
+    }
+    d.prev += delta
+    d.prev
+}
+
+pub fn DeltaU32.current(d: DeltaU32) -> u32 { d.prev }
+
+/// Upstream `AttrsParentIDDecoder` for `u16` parent IDs (`RESOURCE_ATTRS`, `SCOPE_ATTRS`,
+/// `SPAN_ATTRS`, `LOG_ATTRS`, `METRIC_ATTRS`).
+/// Accumulates `parent_id` delta while `(key, value)` matches the previous row; otherwise resets.
+pub struct AttrParentIdDecoderU16 {
+    priv has_prev: bool
+    priv prev_parent_id: u16
+    priv prev_key: str
+    priv prev_value: AnyVal
+}
+
+pub fn AttrParentIdDecoderU16.new() -> AttrParentIdDecoderU16 {
+    AttrParentIdDecoderU16 {
+        has_prev: false
+        prev_parent_id: 0u16
+        prev_key: ""
+        prev_value: AnyVal.Empty
+    }
+}
+
+pub fn AttrParentIdDecoderU16.decode(
+    mut d: AttrParentIdDecoderU16,
+    raw: u16,
+    key: str,
+    val: AnyVal,
+) -> u16 fails { Error } {
+    if d.has_prev && d.prev_key == key && any_val_eq(d.prev_value, val) {
+        if raw > 65_535u16 - d.prev_parent_id {
+            fail Error.DeltaIdOverflow { context: "attrs u16 parent_id delta overflow" }
+        }
+        d.prev_parent_id += raw
+        return d.prev_parent_id
+    }
+    d.has_prev = true
+    d.prev_key = key.clone()
+    d.prev_value = val.clone()
+    d.prev_parent_id = raw
+    raw
+}
+
+/// Upstream `AttrsParentIDDecoder` for `u32` parent IDs (`SPAN_EVENT_ATTRS`, `SPAN_LINK_ATTRS`,
+/// `*_DP_ATTRS`, `*_DP_EXEMPLAR_ATTRS`).
+pub struct AttrParentIdDecoderU32 {
+    priv has_prev: bool
+    priv prev_parent_id: u32
+    priv prev_key: str
+    priv prev_value: AnyVal
+}
+
+pub fn AttrParentIdDecoderU32.new() -> AttrParentIdDecoderU32 {
+    AttrParentIdDecoderU32 {
+        has_prev: false
+        prev_parent_id: 0u32
+        prev_key: ""
+        prev_value: AnyVal.Empty
+    }
+}
+
+pub fn AttrParentIdDecoderU32.decode(
+    mut d: AttrParentIdDecoderU32,
+    raw: u32,
+    key: str,
+    val: AnyVal,
+) -> u32 fails { Error } {
+    if d.has_prev && d.prev_key == key && any_val_eq(d.prev_value, val) {
+        if raw > 0xFFFF_FFFFu32 - d.prev_parent_id {
+            fail Error.DeltaIdOverflow { context: "attrs u32 parent_id delta overflow" }
+        }
+        d.prev_parent_id += raw
+        return d.prev_parent_id
+    }
+    d.has_prev = true
+    d.prev_key = key.clone()
+    d.prev_value = val.clone()
+    d.prev_parent_id = raw
+    raw
+}
+
+/// Upstream `EventParentIdDecoder`: accumulates `parent_id` delta when `name == prev_name`.
+pub struct EventParentIdDecoder {
+    priv prev_parent_id: u16
+    priv prev_name: str
+}
+
+pub fn EventParentIdDecoder.new() -> EventParentIdDecoder {
+    EventParentIdDecoder { prev_parent_id: 0u16, prev_name: "" }
+}
+
+pub fn EventParentIdDecoder.decode(
+    mut d: EventParentIdDecoder,
+    raw: u16,
+    name: str,
+) -> u16 fails { Error } {
+    if d.prev_name == name {
+        if raw > 65_535u16 - d.prev_parent_id {
+            fail Error.DeltaIdOverflow { context: "span_events parent_id delta overflow" }
+        }
+        d.prev_parent_id += raw
+        return d.prev_parent_id
+    }
+    d.prev_name = name.clone()
+    d.prev_parent_id = raw
+    raw
+}
+
+/// Upstream `LinkParentIdDecoder`: accumulates `parent_id` delta when `trace_id == prev_trace_id`.
+pub struct LinkParentIdDecoder {
+    priv has_prev: bool
+    priv prev_parent_id: u16
+    priv prev_trace_id: Vec<u8>
+}
+
+pub fn LinkParentIdDecoder.new() -> LinkParentIdDecoder {
+    LinkParentIdDecoder { has_prev: false, prev_parent_id: 0u16, prev_trace_id: [] }
+}
+
+pub fn LinkParentIdDecoder.decode(
+    mut d: LinkParentIdDecoder,
+    raw: u16,
+    trace_id: [u8],
+) -> u16 fails { Error } {
+    if d.has_prev && std.bytes.eq(d.prev_trace_id.view_of(), trace_id) {
+        if raw > 65_535u16 - d.prev_parent_id {
+            fail Error.DeltaIdOverflow { context: "span_links parent_id delta overflow" }
+        }
+        d.prev_parent_id += raw
+        return d.prev_parent_id
+    }
+    d.has_prev = true
+    let copy: Vec<u8> = Vec.with_capacity_u8(trace_id.len)
+    if trace_id.len > 0u64 {
+        copy.push_bytes(trace_id)
+    }
+    d.prev_trace_id = move copy
+    d.prev_parent_id = raw
+    raw
+}
+
+/// Discriminant for `ExemplarParentIdDecoder` value tracking.
+@derive(Copy, Eq, Show)
+priv enum ExemplarPrevVal {
+    Unset
+    Empty
+    Int(i64)
+    DoubleBits(u64)
+}
+
+/// Upstream `ExemplarParentIdDecoder`: accumulates `parent_id` delta while numeric value matches.
+@derive(Eq, Show)
+pub struct ExemplarParentIdDecoder {
+    priv prev_parent_id: u32
+    priv prev_val: ExemplarPrevVal
+}
+
+pub fn ExemplarParentIdDecoder.new() -> ExemplarParentIdDecoder {
+    ExemplarParentIdDecoder { prev_parent_id: 0u32, prev_val: ExemplarPrevVal.Unset }
+}
+
+pub fn ExemplarParentIdDecoder.decode(
+    mut d: ExemplarParentIdDecoder,
+    raw: u32,
+    int_val: Option<i64>,
+    double_val: Option<f64>,
+) -> u32 fails { Error } {
+    if int_val is .Some(iv) {
+        if d.prev_val == ExemplarPrevVal.Int(iv) {
+            if raw > 0xFFFF_FFFFu32 - d.prev_parent_id {
+                fail Error.DeltaIdOverflow { context: "exemplar parent_id delta overflow" }
+            }
+            d.prev_parent_id += raw
+            return d.prev_parent_id
+        }
+        d.prev_val = ExemplarPrevVal.Int(iv)
+        d.prev_parent_id = raw
+        return raw
+    }
+    if double_val is .Some(dv) {
+        let bits = std.f64.to_bits(dv)
+        if d.prev_val == ExemplarPrevVal.DoubleBits(bits) {
+            if raw > 0xFFFF_FFFFu32 - d.prev_parent_id {
+                fail Error.DeltaIdOverflow { context: "exemplar parent_id delta overflow" }
+            }
+            d.prev_parent_id += raw
+            return d.prev_parent_id
+        }
+        d.prev_val = ExemplarPrevVal.DoubleBits(bits)
+        d.prev_parent_id = raw
+        return raw
+    }
+    if d.prev_val == ExemplarPrevVal.Empty {
+        if raw > 0xFFFF_FFFFu32 - d.prev_parent_id {
+            fail Error.DeltaIdOverflow { context: "exemplar empty parent_id delta overflow" }
+        }
+        d.prev_parent_id += raw
+        return d.prev_parent_id
+    }
+    d.prev_val = ExemplarPrevVal.Empty
+    d.prev_parent_id = raw
+    raw
+}

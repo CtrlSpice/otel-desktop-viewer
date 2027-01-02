@@ -1,0 +1,513 @@
+namespace otap
+
+// Pure (`caps: []`) OTAP v1 wire protobuf definitions matching
+// `opentelemetry/proto/experimental/arrow/v1/arrow_service.proto`:
+// `BatchArrowRecords`, `ArrowPayload`, `ArrowPayloadType`, `BatchStatus`, `StatusCode`.
+
+/// Authoritative gRPC service paths for OTAP v1 (experimental canonical + non-experimental alias).
+pub const PATH_ARROW_TRACES_EXP: str = "/opentelemetry.proto.experimental.arrow.v1.ArrowTracesService/ArrowTraces"
+pub const PATH_ARROW_LOGS_EXP: str = "/opentelemetry.proto.experimental.arrow.v1.ArrowLogsService/ArrowLogs"
+pub const PATH_ARROW_METRICS_EXP: str = "/opentelemetry.proto.experimental.arrow.v1.ArrowMetricsService/ArrowMetrics"
+
+pub const PATH_ARROW_TRACES: str = "/opentelemetry.proto.arrow.v1.ArrowTracesService/ArrowTraces"
+pub const PATH_ARROW_LOGS: str = "/opentelemetry.proto.arrow.v1.ArrowLogsService/ArrowLogs"
+pub const PATH_ARROW_METRICS: str = "/opentelemetry.proto.arrow.v1.ArrowMetricsService/ArrowMetrics"
+
+/// Closed failure taxonomy for pure OTAP decoding and table reconstruction.
+@derive(Eq, Show)
+pub enum Error {
+    MalformedWire { message: str }
+    InvalidUtf8 { message: str }
+    Arrow { err: arrow.Error }
+    DeltaIdOverflow { context: str }
+    BudgetExceeded { message: str }
+    DuplicatePayload { payload_type: ArrowPayloadType }
+    UnexpectedPayload { payload_type: ArrowPayloadType }
+    SchemaViolation { message: str }
+    LimitExceeded { message: str }
+}
+
+pub fn Error.is_resource_exhausted(e: Error) -> bool {
+    match e {
+        .BudgetExceeded { .. } | .LimitExceeded { .. } => true
+        .Arrow { err } => err is arrow.Error.SizeLimit | arrow.Error.DepthLimit
+        _ => false
+    }
+}
+
+pub fn Error.status_code(e: Error) -> StatusCode {
+    if e.is_resource_exhausted() {
+        StatusCode.ResourceExhausted
+    } else {
+        StatusCode.InvalidArgument
+    }
+}
+
+pub fn Error.summary(e: Error) -> str {
+    match e {
+        .MalformedWire { message } => message.clone()
+        .InvalidUtf8 { message } => message.clone()
+        .Arrow { err } => "arrow ipc error: $err"
+        .DeltaIdOverflow { context } => "delta id overflow: $context"
+        .BudgetExceeded { message } => message.clone()
+        .DuplicatePayload { payload_type } => "duplicate payload type: $payload_type"
+        .UnexpectedPayload { payload_type } => "unexpected payload type for signal: $payload_type"
+        .SchemaViolation { message } => message.clone()
+        .LimitExceeded { message } => message.clone()
+    }
+}
+
+/// Exact `opentelemetry.proto.experimental.arrow.v1.ArrowPayloadType` enum.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ArrowPayloadType {
+    Unknown
+    ResourceAttrs
+    ScopeAttrs
+    UnivariateMetrics
+    NumberDataPoints
+    SummaryDataPoints
+    HistogramDataPoints
+    ExpHistogramDataPoints
+    NumberDpAttrs
+    SummaryDpAttrs
+    HistogramDpAttrs
+    ExpHistogramDpAttrs
+    NumberDpExemplars
+    HistogramDpExemplars
+    ExpHistogramDpExemplars
+    NumberDpExemplarAttrs
+    HistogramDpExemplarAttrs
+    ExpHistogramDpExemplarAttrs
+    MultivariateMetrics
+    MetricAttrs
+    Logs
+    LogAttrs
+    Spans
+    SpanAttrs
+    SpanEvents
+    SpanLinks
+    SpanEventAttrs
+    SpanLinkAttrs
+}
+
+pub fn ArrowPayloadType.from_i32(v: i32) -> ArrowPayloadType {
+    match v {
+        1i32 => .ResourceAttrs
+        2i32 => .ScopeAttrs
+        10i32 => .UnivariateMetrics
+        11i32 => .NumberDataPoints
+        12i32 => .SummaryDataPoints
+        13i32 => .HistogramDataPoints
+        14i32 => .ExpHistogramDataPoints
+        15i32 => .NumberDpAttrs
+        16i32 => .SummaryDpAttrs
+        17i32 => .HistogramDpAttrs
+        18i32 => .ExpHistogramDpAttrs
+        19i32 => .NumberDpExemplars
+        20i32 => .HistogramDpExemplars
+        21i32 => .ExpHistogramDpExemplars
+        22i32 => .NumberDpExemplarAttrs
+        23i32 => .HistogramDpExemplarAttrs
+        24i32 => .ExpHistogramDpExemplarAttrs
+        25i32 => .MultivariateMetrics
+        26i32 => .MetricAttrs
+        30i32 => .Logs
+        31i32 => .LogAttrs
+        40i32 => .Spans
+        41i32 => .SpanAttrs
+        42i32 => .SpanEvents
+        43i32 => .SpanLinks
+        44i32 => .SpanEventAttrs
+        45i32 => .SpanLinkAttrs
+        _ => .Unknown
+    }
+}
+
+pub fn ArrowPayloadType.to_i32(t: ArrowPayloadType) -> i32 {
+    match t {
+        .Unknown => 0i32
+        .ResourceAttrs => 1i32
+        .ScopeAttrs => 2i32
+        .UnivariateMetrics => 10i32
+        .NumberDataPoints => 11i32
+        .SummaryDataPoints => 12i32
+        .HistogramDataPoints => 13i32
+        .ExpHistogramDataPoints => 14i32
+        .NumberDpAttrs => 15i32
+        .SummaryDpAttrs => 16i32
+        .HistogramDpAttrs => 17i32
+        .ExpHistogramDpAttrs => 18i32
+        .NumberDpExemplars => 19i32
+        .HistogramDpExemplars => 20i32
+        .ExpHistogramDpExemplars => 21i32
+        .NumberDpExemplarAttrs => 22i32
+        .HistogramDpExemplarAttrs => 23i32
+        .ExpHistogramDpExemplarAttrs => 24i32
+        .MultivariateMetrics => 25i32
+        .MetricAttrs => 26i32
+        .Logs => 30i32
+        .LogAttrs => 31i32
+        .Spans => 40i32
+        .SpanAttrs => 41i32
+        .SpanEvents => 42i32
+        .SpanLinks => 43i32
+        .SpanEventAttrs => 44i32
+        .SpanLinkAttrs => 45i32
+    }
+}
+
+/// Exact `opentelemetry.proto.experimental.arrow.v1.StatusCode` enum.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum StatusCode {
+    Ok
+    Canceled
+    InvalidArgument
+    DeadlineExceeded
+    PermissionDenied
+    ResourceExhausted
+    Aborted
+    Internal
+    Unavailable
+    Unauthenticated
+}
+
+pub fn StatusCode.to_i32(c: StatusCode) -> i32 {
+    match c {
+        .Ok => 0i32
+        .Canceled => 1i32
+        .InvalidArgument => 3i32
+        .DeadlineExceeded => 4i32
+        .PermissionDenied => 7i32
+        .ResourceExhausted => 8i32
+        .Aborted => 10i32
+        .Internal => 13i32
+        .Unavailable => 14i32
+        .Unauthenticated => 16i32
+    }
+}
+
+pub fn StatusCode.from_i32(v: i32) -> Option<StatusCode> {
+    match v {
+        0i32 => .Some(.Ok)
+        1i32 => .Some(.Canceled)
+        3i32 => .Some(.InvalidArgument)
+        4i32 => .Some(.DeadlineExceeded)
+        7i32 => .Some(.PermissionDenied)
+        8i32 => .Some(.ResourceExhausted)
+        10i32 => .Some(.Aborted)
+        13i32 => .Some(.Internal)
+        14i32 => .Some(.Unavailable)
+        16i32 => .Some(.Unauthenticated)
+        _ => .None
+    }
+}
+
+/// Decoded `ArrowPayload` message (`schema_id = 1`, `type = 2`, `record = 3`).
+@derive(Eq, Show)
+pub struct ArrowPayload {
+    pub schema_id: str
+    pub payload_type: ArrowPayloadType
+    pub record: Vec<u8>
+}
+
+/// Decoded `BatchArrowRecords` message (`batch_id = 1`, `arrow_payloads = 2`, `headers = 3`).
+@derive(Eq, Show)
+pub struct BatchArrowRecords {
+    pub batch_id: i64
+    pub payloads: Vec<ArrowPayload>
+    pub headers: Vec<u8>
+}
+
+/// `BatchStatus` acknowledgement (`batch_id = 1`, `status_code = 2`, `status_message = 3`).
+@derive(Eq, Show)
+pub struct BatchStatus {
+    pub batch_id: i64
+    pub status_code: StatusCode
+    pub status_message: str
+}
+
+pub fn BatchStatus.ok(batch_id: i64, status_message: str = "") -> BatchStatus {
+    BatchStatus { batch_id, status_code: StatusCode.Ok, status_message: status_message.clone() }
+}
+
+pub fn BatchStatus.err(batch_id: i64, status_code: StatusCode, status_message: str) -> BatchStatus {
+    BatchStatus { batch_id, status_code, status_message: status_message.clone() }
+}
+
+priv fn proto_err(err: proto.Error, label: str) -> Error {
+    match err.fault {
+        proto.Fault.InvalidUtf8 => Error.InvalidUtf8 {
+            message: "$label: invalid UTF-8 at offset ${err.at}"
+        }
+        proto.Fault.DepthLimit { .. }
+        | proto.Fault.FieldLimit { .. }
+        | proto.Fault.MessageTooLarge { .. }
+        | proto.Fault.UnknownLimit { .. } => Error.LimitExceeded {
+            message: "$label: protobuf limit exceeded at offset ${err.at}"
+        }
+        _ => Error.MalformedWire {
+            message: "$label: protobuf decode error at offset ${err.at}"
+        }
+    }
+}
+
+/// Zero-copy span for one `ArrowPayload` inside a `BatchArrowRecords` wire slice.
+priv struct ArrowPayloadSpan {
+    priv schema_id: str
+    priv payload_type: ArrowPayloadType
+    priv rec_start: u64
+    priv rec_end: u64
+}
+
+/// Zero-copy decoded `BatchArrowRecords` referencing payload bytes in the original wire slice.
+priv struct BatchArrowRecordsSpans {
+    priv batch_id: i64
+    priv payloads: Vec<ArrowPayloadSpan>
+}
+
+priv fn decode_arrow_payload_span(
+    r: proto.Reader,
+    data: [u8],
+    max_record_bytes: u64,
+) -> ArrowPayloadSpan fails { Error } {
+    let schema_id = ""
+    let payload_type = ArrowPayloadType.Unknown
+    let rec_start: u64 = 0u64
+    let rec_end: u64 = 0u64
+    let cur = r
+    while (cur.next(data) catch { e => fail proto_err(e, "ArrowPayload") }) is .Some(f) {
+        match f.number() {
+            1u32 => {
+                schema_id = cur.string(data, f) catch { e => fail proto_err(e, "ArrowPayload.schema_id") }
+                if schema_id.len() > 256u64 {
+                    fail Error.LimitExceeded { message: "ArrowPayload.schema_id exceeds 256 bytes" }
+                }
+            }
+            2u32 => {
+                let raw = cur.enum_i32(data, f) catch { e => fail proto_err(e, "ArrowPayload.type") }
+                payload_type = ArrowPayloadType.from_i32(raw)
+            }
+            3u32 => {
+                let slice: [u8] = cur.bytes_view(data, f) catch { e => fail proto_err(e, "ArrowPayload.record") }
+                if slice.len > max_record_bytes {
+                    fail Error.LimitExceeded { message: "ArrowPayload.record exceeds batch byte limit" }
+                }
+                rec_end = f.end()
+                rec_start = rec_end - slice.len
+            }
+            _ => {}
+        }
+    }
+    if schema_id.is_empty() {
+        fail Error.MalformedWire { message: "ArrowPayload missing mandatory schema_id" }
+    }
+    ArrowPayloadSpan { schema_id, payload_type, rec_start, rec_end }
+}
+
+/// Decodes a protobuf `BatchArrowRecords` message into zero-copy spans over `wire`.
+priv fn decode_batch_arrow_records_spans(
+    wire: [u8],
+    max_payloads: u64,
+    max_bytes: u64,
+) -> BatchArrowRecordsSpans fails { Error } {
+    if wire.len > max_bytes {
+        fail Error.LimitExceeded { message: "BatchArrowRecords exceeds max_batch_bytes" }
+    }
+    let opts = proto.Options {
+        max_message_bytes: max_bytes
+        max_depth: 8u64
+        max_fields: sat_add_u64(sat_mul_u64(max_payloads, 8u64), 64u64)
+        max_unknown_bytes: max_bytes
+        discard_unknown: true
+    }
+    let r = proto.Reader.new(wire, opts) catch { e => fail proto_err(e, "BatchArrowRecords") }
+    let batch_id: i64 = 0i64
+    let payloads: Vec<ArrowPayloadSpan> = []
+    let total_record_bytes: u64 = 0u64
+    while (r.next(wire) catch { e => fail proto_err(e, "BatchArrowRecords") }) is .Some(f) {
+        match f.number() {
+            1u32 => {
+                batch_id = r.int64(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.batch_id") }
+            }
+            2u32 => {
+                if payloads.len() >= max_payloads {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords exceeds max_payloads_per_batch" }
+                }
+                let child = r.child(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.arrow_payloads") }
+                let rem = if max_bytes >= total_record_bytes { max_bytes - total_record_bytes } else { 0u64 }
+                let p = decode_arrow_payload_span(child, wire, rem)?
+                total_record_bytes += p.rec_end - p.rec_start
+                payloads.push(move p)
+            }
+            3u32 => {
+                let h: [u8] = r.bytes_view(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.headers") }
+                if h.len > 65_536u64 {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords.headers exceeds 64 KiB" }
+                }
+            }
+            _ => {}
+        }
+    }
+    BatchArrowRecordsSpans { batch_id, payloads: move payloads }
+}
+
+priv fn decode_arrow_payload(
+    r: proto.Reader,
+    data: [u8],
+    max_record_bytes: u64,
+) -> ArrowPayload fails { Error } {
+    let schema_id = ""
+    let payload_type = ArrowPayloadType.Unknown
+    let record: Vec<u8> = []
+    let cur = r
+    while (cur.next(data) catch { e => fail proto_err(e, "ArrowPayload") }) is .Some(f) {
+        match f.number() {
+            1u32 => {
+                schema_id = cur.string(data, f) catch { e => fail proto_err(e, "ArrowPayload.schema_id") }
+                if schema_id.len() > 256u64 {
+                    fail Error.LimitExceeded { message: "ArrowPayload.schema_id exceeds 256 bytes" }
+                }
+            }
+            2u32 => {
+                let raw = cur.enum_i32(data, f) catch { e => fail proto_err(e, "ArrowPayload.type") }
+                payload_type = ArrowPayloadType.from_i32(raw)
+            }
+            3u32 => {
+                let slice: [u8] = cur.bytes_view(data, f) catch { e => fail proto_err(e, "ArrowPayload.record") }
+                if slice.len > max_record_bytes {
+                    fail Error.LimitExceeded { message: "ArrowPayload.record exceeds batch byte limit" }
+                }
+                let out: Vec<u8> = Vec.with_capacity_u8(slice.len)
+                if slice.len > 0u64 {
+                    out.push_bytes(slice)
+                }
+                record = move out
+            }
+            _ => {}
+        }
+    }
+    if schema_id.is_empty() {
+        fail Error.MalformedWire { message: "ArrowPayload missing mandatory schema_id" }
+    }
+    ArrowPayload { schema_id, payload_type, record: move record }
+}
+
+/// Decodes a protobuf `BatchArrowRecords` message with strict payload-count and byte caps.
+pub fn decode_batch_arrow_records(
+    wire: [u8],
+    max_payloads: u64,
+    max_bytes: u64,
+) -> BatchArrowRecords fails { Error } {
+    if wire.len > max_bytes {
+        fail Error.LimitExceeded { message: "BatchArrowRecords exceeds max_batch_bytes" }
+    }
+    let opts = proto.Options {
+        max_message_bytes: max_bytes
+        max_depth: 8u64
+        max_fields: sat_add_u64(sat_mul_u64(max_payloads, 8u64), 64u64)
+        max_unknown_bytes: max_bytes
+        discard_unknown: true
+    }
+    let r = proto.Reader.new(wire, opts) catch { e => fail proto_err(e, "BatchArrowRecords") }
+    let batch_id: i64 = 0i64
+    let payloads: Vec<ArrowPayload> = []
+    let headers: Vec<u8> = []
+    let total_record_bytes: u64 = 0u64
+    while (r.next(wire) catch { e => fail proto_err(e, "BatchArrowRecords") }) is .Some(f) {
+        match f.number() {
+            1u32 => {
+                batch_id = r.int64(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.batch_id") }
+            }
+            2u32 => {
+                if payloads.len() >= max_payloads {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords exceeds max_payloads_per_batch" }
+                }
+                let child = r.child(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.arrow_payloads") }
+                let rem = if max_bytes >= total_record_bytes { max_bytes - total_record_bytes } else { 0u64 }
+                let p = decode_arrow_payload(child, wire, rem)?
+                total_record_bytes += p.record.len()
+                payloads.push(move p)
+            }
+            3u32 => {
+                let h: [u8] = r.bytes_view(wire, f) catch { e => fail proto_err(e, "BatchArrowRecords.headers") }
+                if h.len > 65_536u64 {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords.headers exceeds 64 KiB" }
+                }
+                let hb: Vec<u8> = Vec.with_capacity_u8(h.len)
+                if h.len > 0u64 {
+                    hb.push_bytes(h)
+                }
+                headers = move hb
+            }
+            _ => {}
+        }
+    }
+    BatchArrowRecords { batch_id, payloads: move payloads, headers: move headers }
+}
+
+/// Encodes a `BatchStatus` acknowledgement into protobuf wire bytes.
+pub fn encode_batch_status(status: BatchStatus) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if status.batch_id != 0i64 {
+        w.int64(1u32, status.batch_id)
+    }
+    let code = status.status_code.to_i32()
+    if code != 0i32 {
+        w.enum_i32(2u32, code)
+    }
+    if !status.status_message.is_empty() {
+        w.string(3u32, status.status_message)
+    }
+    w.finish()
+}
+
+/// Decodes a `BatchStatus` protobuf message (used in tests and differential checks).
+pub fn decode_batch_status(wire: [u8]) -> BatchStatus fails { Error } {
+    let r = proto.Reader.new(wire, proto.Options.standard()) catch { e => fail proto_err(e, "BatchStatus") }
+    let batch_id: i64 = 0i64
+    let status_code = StatusCode.Ok
+    let status_message = ""
+    while (r.next(wire) catch { e => fail proto_err(e, "BatchStatus") }) is .Some(f) {
+        match f.number() {
+            1u32 => batch_id = r.int64(wire, f) catch { e => fail proto_err(e, "BatchStatus.batch_id") }
+            2u32 => {
+                let raw = r.enum_i32(wire, f) catch { e => fail proto_err(e, "BatchStatus.status_code") }
+                let .Some(sc) = StatusCode.from_i32(raw) else {
+                    fail Error.MalformedWire { message: "unknown BatchStatus.status_code $raw" }
+                }
+                status_code = sc
+            }
+            3u32 => status_message = r.string(wire, f) catch { e => fail proto_err(e, "BatchStatus.status_message") }
+            _ => {}
+        }
+    }
+    BatchStatus { batch_id, status_code, status_message }
+}
+
+/// Encodes a `BatchArrowRecords` protobuf message (used in unit tests and benchmarks).
+pub fn encode_batch_arrow_records(batch: BatchArrowRecords) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if batch.batch_id != 0i64 {
+        w.int64(1u32, batch.batch_id)
+    }
+    for i in 0u64..batch.payloads.len() {
+        let p: view ArrowPayload = batch.payloads[i]
+        let pw = proto.Writer.new()
+        if !p.schema_id.is_empty() {
+            pw.string(1u32, p.schema_id)
+        }
+        let pt = p.payload_type.to_i32()
+        if pt != 0i32 {
+            pw.enum_i32(2u32, pt)
+        }
+        if !p.record.is_empty() {
+            pw.bytes(3u32, p.record.view_of())
+        }
+        let pbytes = pw.finish()
+        w.message(2u32, pbytes.view_of())
+    }
+    if !batch.headers.is_empty() {
+        w.bytes(3u32, batch.headers.view_of())
+    }
+    w.finish()
+}

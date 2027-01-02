@@ -4,10 +4,11 @@ SLICE_GRPC_DEPS='        Dep { name: "ids" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "receiver_otlp_grpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }'
 
-write_pure_framing_probe() {
+write_pure_caps_probe() {
   local extra_body="$1"
   rm -rf "$WS/probe"
   mkdir -p "$WS/probe"
@@ -17,12 +18,32 @@ Package {
     caps: []
     deps: [
         Dep { name: "ids" }
+        Dep { name: "decompress" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
     ]
 }
 EOF
-  # Copy production `framing.blood` verbatim under namespace `probe` to prove `caps: []` purity.
+  printf "%s\n" "$extra_body" > "$WS/probe/lib.blood"
+}
+
+write_pure_framing_probe() {
+  local extra_body="$1"
+  rm -rf "$WS/probe"
+  mkdir -p "$WS/probe"
+  cat > "$WS/probe/package.blood" <<EOF
+Package {
+    name: "probe"
+    deps: [
+        Dep { name: "ids" }
+        Dep { name: "decompress" }
+        Dep { name: "redaction" }
+        Dep { name: "ingest" }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
+EOF
+  # Copy production `framing.blood` verbatim under namespace `probe` to prove zero-`needs` effect purity.
   sed '1s/^namespace receiver_otlp_grpc$/namespace probe/' "$ROOT/pkg/receiver_otlp_grpc/framing.blood" > "$WS/probe/framing.blood"
   printf "%s\n" "$extra_body" > "$WS/probe/lib.blood"
 }
@@ -30,6 +51,11 @@ EOF
 run_pure_framing_positive() {
   local label="$1"
   local body="$2"
+  if grep -Eq '^[[:space:]]*provide[[:space:]]*\{|\bneeds[[:space:]]*\{' "$ROOT/pkg/receiver_otlp_grpc/framing.blood"; then
+    echo "FAIL [purity audit] $label: framing.blood must not contain provide or needs clauses"
+    FAIL=$((FAIL + 1))
+    return
+  fi
   write_pure_framing_probe "$body"
   if out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check probe 2>&1); then
     echo "PASS [positive control] $label"
@@ -41,11 +67,11 @@ run_pure_framing_positive() {
   fi
 }
 
-run_pure_framing_negative() {
+run_pure_caps_negative() {
   local label="$1"
   local expect_re="$2"
   local body="$3"
-  write_pure_framing_probe "$body"
+  write_pure_caps_probe "$body"
   set +e
   out=$(cd "$WS" && "$BLOOD" --db "$TMP_BASE/.store" check probe 2>&1)
   rc=$?
@@ -69,19 +95,19 @@ run_pure_framing_negative() {
   fi
 }
 
-# Positive control 1: `framing.blood` compiles verbatim in a `caps: []` package with zero I/O or FFI deps.
-run_pure_framing_positive "grpc_framing_pure_caps_empty_control" 'namespace probe
+# Positive control 1: `framing.blood` has zero `needs`/`provide` clauses and its framing/codec helpers check pure.
+run_pure_framing_positive "grpc_framing_pure_zero_needs_control" 'namespace probe
 
 pub fn verify_pure_framing(wire: [u8]) -> Option<ingest.SignalKind> fails { GrpcError } {
     let _frame = decode_grpc_frame(wire, DEFAULT_MAX_COMPRESSED_BYTES)?
-    let _enc = parse_grpc_encoding_header(.Some("gzip"))?
+    let _enc = parse_grpc_encoding_header(.Some("deflate"))?
     let _msg = percent_encode_grpc_message("ok")
     route_otlp_method(PATH_TRACE_EXPORT)
 }
 '
 
-# 67. Providing live `std.sys.Net` inside the `caps: []` framing package must fail capability checking.
-run_pure_framing_negative "grpc_framing_cannot_provide_net_cap" "service_wiring.*does not declare capability.*\.Net" 'namespace probe
+# 67. Providing live `std.sys.Net` inside a `caps: []` framing package must fail capability checking.
+run_pure_caps_negative "grpc_framing_cannot_provide_net_cap" "service_wiring.*does not declare capability.*\.Net" 'namespace probe
 
 pub fn illegal_net_in_framing() -> std.os.Fd fails { std.sys.IoError } {
     provide { std.sys.Net.Live } {
@@ -90,8 +116,8 @@ pub fn illegal_net_in_framing() -> std.os.Fd fails { std.sys.IoError } {
 }
 '
 
-# 68. Providing live `std.sys.Clock` inside the `caps: []` framing package must fail capability checking.
-run_pure_framing_negative "grpc_framing_cannot_provide_clock_cap" "service_wiring.*does not declare capability.*\.Clock" 'namespace probe
+# 68. Providing live `std.sys.Clock` inside a `caps: []` framing package must fail capability checking.
+run_pure_caps_negative "grpc_framing_cannot_provide_clock_cap" "service_wiring.*does not declare capability.*\.Clock" 'namespace probe
 
 pub fn illegal_clock_in_framing() -> u64 {
     provide { std.sys.Clock.Live } {
@@ -101,7 +127,7 @@ pub fn illegal_clock_in_framing() -> u64 {
 '
 
 # 68b. Calling `std.sys.Net` directly inside a pure framing function (no `needs`) must fail effect checking.
-run_pure_framing_negative "grpc_framing_pure_fn_cannot_call_net" "service_wiring.*needs.*std\.sys\.Net" 'namespace probe
+run_pure_caps_negative "grpc_framing_pure_fn_cannot_call_net" "service_wiring.*needs.*std\.sys\.Net" 'namespace probe
 
 pub fn pure_fn_calling_net() -> std.os.Fd fails { std.sys.IoError } {
     std.sys.Net.connect(std.sys.SocketAddr.localhost(4317u16), .None)?
@@ -150,7 +176,7 @@ pub fn serve_without_sink(
 '
 
 # 70. Receiver package dependencies cannot access `duckdb_sys` or `store` directly.
-run_negative "grpc_receiver_cannot_touch_duckdb" "undeclared_dep.*duckdb_sys" "$SLICE_GRPC_DEPS" 'namespace probe
+run_negative "grpc_receiver_cannot_touch_duckdb" "(unbound_name.*duckdb_sys.*outside this package's declared deps|undeclared_dep.*duckdb_sys)" "$SLICE_GRPC_DEPS" 'namespace probe
 
 pub fn bypass_sink_to_duckdb() -> u64 {
     let _db = duckdb_sys.Database.open_memory()

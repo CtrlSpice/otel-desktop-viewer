@@ -1,0 +1,521 @@
+namespace receiver_otlp_grpc
+
+// Bounded worker pool handling both unary OTLP/gRPC Export calls and per-stream
+// serialized OTAP bidirectional `BatchArrowRecords` batches.
+
+priv enum GrpcWorkItem {
+    Unary {
+        conn_slot: u64
+        conn_gen: u32
+        stream_id: u32
+        signal: ingest.SignalKind
+        encoding: grpc.Compression
+        compressed: bool
+        raw_frame: Vec<u8>
+        payload_offset: u64
+        payload_len: u64
+        reserved_bytes: u64
+        deadline_ns: Option<u64>
+    }
+    Otap {
+        conn_slot: u64
+        conn_gen: u32
+        stream_id: u32
+        encoding: grpc.Compression
+        compressed: bool
+        payload: Vec<u8>
+        reserved_bytes: u64
+        max_dict_bytes: u64
+        deadline_ns: Option<u64>
+        session: otap.Session
+    }
+}
+
+priv enum GrpcOutcome {
+    Ok { proto_response: Vec<u8> }
+    Err { err: GrpcError }
+}
+
+priv enum GrpcCompletion {
+    Unary {
+        conn_slot: u64
+        conn_gen: u32
+        stream_id: u32
+        outcome: GrpcOutcome
+    }
+    Otap {
+        conn_slot: u64
+        conn_gen: u32
+        stream_id: u32
+        session: otap.Session
+        framed_status: Vec<u8>
+        fatal_err: Option<GrpcError>
+    }
+}
+
+priv linear enum DecodedPayload {
+    Traces(redaction.UnredactedTraces)
+    Logs(redaction.UnredactedLogs)
+    Metrics(redaction.UnredactedMetrics)
+}
+
+priv fn decode_error_to_grpc(
+    kind: ingest.SignalKind,
+    err: receiver_otlp_http.DecodeError,
+) -> GrpcError needs { ingest.TelemetrySink } {
+    match err.kind {
+        receiver_otlp_http.DecodeErrorKind.BudgetExceeded => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+            GrpcError.resource_exhausted(err.message)
+        }
+        receiver_otlp_http.DecodeErrorKind.InvalidUtf8 => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.InvalidUtf8 { signal: kind })
+            GrpcError.invalid_argument(err.message)
+        }
+        receiver_otlp_http.DecodeErrorKind.Malformed => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
+            GrpcError.invalid_argument(err.message)
+        }
+    }
+}
+
+priv fn decode_otlp_proto(
+    kind: ingest.SignalKind,
+    payload: [u8],
+    budget: redaction.IngestBudget,
+) -> (DecodedPayload, u64, u64) needs { ingest.TelemetrySink } fails { GrpcError } {
+    let t_dec = std.perf.now_ns()
+    let (decoded, rejected): (DecodedPayload, u64) = match kind {
+        .Traces => {
+            let decoded_traces = receiver_otlp_http.decode_traces_proto_with_budget(payload, budget) catch {
+                e => fail decode_error_to_grpc(kind, e)
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedTraces.into_parts(move decoded_traces)
+            (.Traces(move batch), rej)
+        }
+        .Logs => {
+            let decoded_logs = receiver_otlp_http.decode_logs_proto_with_budget(payload, budget) catch {
+                e => fail decode_error_to_grpc(kind, e)
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedLogs.into_parts(move decoded_logs)
+            (.Logs(move batch), rej)
+        }
+        .Metrics => {
+            let decoded_metrics = receiver_otlp_http.decode_metrics_proto_with_budget(payload, budget) catch {
+                e => fail decode_error_to_grpc(kind, e)
+            }
+            let (batch, rej) = receiver_otlp_http.DecodedMetrics.into_parts(move decoded_metrics)
+            (.Metrics(move batch), rej)
+        }
+        .Profiles | .Evals => {
+            fail GrpcError.unimplemented("signal export method not enabled")
+        }
+    }
+    let decode_ns = std.perf.now_ns() - t_dec
+    (move decoded, rejected, decode_ns)
+}
+
+priv fn record_decomp_rejection(kind: ingest.SignalKind, err: GrpcError) needs { ingest.TelemetrySink } {
+    let sample = if err.status == grpc.Code.ResourceExhausted {
+        ingest.RejectionSample.BudgetExceeded { signal: kind }
+    } else {
+        ingest.RejectionSample.MalformedWire { signal: kind }
+    }
+    ingest.TelemetrySink.record_rejection(sample)
+}
+
+priv fn decompress_payload_for_signal(
+    kind: ingest.SignalKind,
+    raw_payload: [u8],
+    compressed: bool,
+    encoding: grpc.Compression,
+    max_decompressed_bytes: u64,
+) -> (Vec<u8>, u64) needs { ingest.TelemetrySink } fails { GrpcError } {
+    if !compressed {
+        if raw_payload.len > max_decompressed_bytes {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal: kind })
+            fail GrpcError.resource_exhausted("gRPC message exceeds configured decompressed limit")
+        }
+        let copy: Vec<u8> = Vec.with_capacity_u8(raw_payload.len)
+        if raw_payload.len > 0 { copy.push_bytes(raw_payload) }
+        return (move copy, 0)
+    }
+    let t0 = std.perf.now_ns()
+    let out = match encoding {
+        .Identity => {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.MalformedWire { signal: kind })
+            fail GrpcError.internal("compressed gRPC frame received with identity encoding")
+        }
+        .Gzip => decompress_gzip_bounded(raw_payload, max_decompressed_bytes) catch {
+            e => { record_decomp_rejection(kind, e); fail e }
+        }
+        .Deflate => decompress_deflate_bounded(raw_payload, max_decompressed_bytes) catch {
+            e => { record_decomp_rejection(kind, e); fail e }
+        }
+        .Zstd => decompress_zstd_bounded(raw_payload, max_decompressed_bytes) catch {
+            e => { record_decomp_rejection(kind, e); fail e }
+        }
+    }
+    (move out, std.perf.now_ns() - t0)
+}
+
+priv fn submit_decoded(
+    move decoded: DecodedPayload,
+) -> ingest.SubmitReport needs { ingest.TelemetrySink } fails { GrpcError } {
+    match move decoded {
+        .Traces(batch) => ingest.TelemetrySink.submit_traces(move batch) catch { e => fail map_sink_error(e) }
+        .Logs(batch) => ingest.TelemetrySink.submit_logs(move batch) catch { e => fail map_sink_error(e) }
+        .Metrics(batch) => ingest.TelemetrySink.submit_metrics(move batch) catch { e => fail map_sink_error(e) }
+    }
+}
+
+priv fn profile_encoding_label(prefix: str, compressed: bool, encoding: grpc.Compression) -> str {
+    if !compressed {
+        return prefix.clone()
+    }
+    match encoding {
+        .Identity => prefix.clone()
+        .Gzip => "${prefix}-gzip"
+        .Deflate => "${prefix}-deflate"
+        .Zstd => "${prefix}-zstd"
+    }
+}
+
+priv fn emit_profile_line(
+    kind: ingest.SignalKind,
+    encoding_label: str,
+    body_bytes: u64,
+    decompress_ns: u64,
+    decode_ns: u64,
+    report: ingest.SubmitReport,
+    total_rejected: u64,
+    total_ns: u64,
+) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"signal\":\"")
+    out.push_str(signal_name(kind))
+    out.push_str("\",\"encoding\":\"")
+    out.push_str(encoding_label)
+    out.push_str("\",\"body_bytes\":")
+    out.push_u64(body_bytes)
+    out.push_str(",\"decompress_ns\":")
+    out.push_u64(decompress_ns)
+    out.push_str(",\"decode_ns\":")
+    out.push_u64(decode_ns)
+    out.push_str(",\"redact_ns\":")
+    out.push_u64(report.redact_ns)
+    out.push_str(",\"variant_encode_ns\":")
+    out.push_u64(report.variant_encode_ns)
+    out.push_str(",\"signal_write_ns\":")
+    out.push_u64(report.signal_write_ns)
+    out.push_str(",\"search_plan_ns\":")
+    out.push_u64(report.search_plan_ns)
+    out.push_str(",\"search_write_ns\":")
+    out.push_u64(report.search_write_ns)
+    out.push_str(",\"commit_ns\":")
+    out.push_u64(report.commit_ns)
+    out.push_str(",\"total_ns\":")
+    out.push_u64(total_ns)
+    out.push_str(",\"accepted\":")
+    out.push_u64(report.accepted)
+    out.push_str(",\"rejected\":")
+    out.push_u64(total_rejected)
+    out.push_str(",\"coalesced_requests\":")
+    out.push_u64(report.coalesced_requests)
+    out.push_str(",\"commit_seq\":")
+    out.push_u64(report.commit_seq)
+    out.push_byte('}')
+    std.sys.Stdio.eprintln(out.into_str_lossy())
+}
+
+priv fn execute_unary_work(
+    signal: ingest.SignalKind,
+    encoding: grpc.Compression,
+    compressed: bool,
+    raw_frame: Vec<u8>,
+    payload_offset: u64,
+    payload_len: u64,
+    deadline_ns: Option<u64>,
+    config: ServerConfig,
+) -> GrpcOutcome needs { ingest.TelemetrySink, std.sys.Clock, std.sys.Stdio } {
+    if deadline_ns is .Some(dl) {
+        if std.sys.Clock.now() >= dl {
+            return GrpcOutcome.Err { err: GrpcError.deadline_exceeded("grpc-timeout expired") }
+        }
+    }
+    let t_start = std.perf.now_ns()
+    let payload_slice: [u8] = raw_frame.view_of()[payload_offset..(payload_offset + payload_len)]
+    let body_bytes = payload_slice.len
+    let (decoded, decode_rejected, decompress_ns, decode_ns): (DecodedPayload, u64, u64, u64) = if !compressed {
+        if payload_slice.len > config.max_decompressed_bytes {
+            ingest.TelemetrySink.record_rejection(ingest.RejectionSample.BudgetExceeded { signal })
+            return GrpcOutcome.Err { err: GrpcError.resource_exhausted("gRPC message exceeds configured decompressed limit") }
+        }
+        let (d, r, dns) = decode_otlp_proto(signal, payload_slice, config.budget) catch {
+            err => return GrpcOutcome.Err { err: move err }
+        }
+        (move d, r, 0, dns)
+    } else {
+        let (decompressed, decomp_ns) = decompress_payload_for_signal(
+            signal, payload_slice, true, encoding, config.max_decompressed_bytes,
+        ) catch {
+            err => return GrpcOutcome.Err { err: move err }
+        }
+        let (d, r, dns) = decode_otlp_proto(signal, decompressed.view_of(), config.budget) catch {
+            err => return GrpcOutcome.Err { err: move err }
+        }
+        (move d, r, decomp_ns, dns)
+    }
+    let report = submit_decoded(move decoded) catch {
+        err => return GrpcOutcome.Err { err: move err }
+    }
+    if decode_rejected > 0 {
+        ingest.TelemetrySink.record_rejections(
+            ingest.RejectionSample.MalformedWire { signal },
+            decode_rejected,
+        )
+    }
+    let total_rejected = decode_rejected + report.rejected
+    if config.profile {
+        let enc_label = if compressed {
+            profile_encoding_label("grpc", true, encoding)
+        } else {
+            "grpc-protobuf"
+        }
+        emit_profile_line(signal, enc_label, body_bytes, decompress_ns, decode_ns, report, total_rejected, std.perf.now_ns() - t_start)
+    }
+    let msg = partial_success_message(decode_rejected, report.rejected)
+    let resp_bytes = receiver_otlp_http.encode_partial_success_proto(total_rejected, msg)
+    GrpcOutcome.Ok { proto_response: move resp_bytes }
+}
+
+priv fn sink_error_to_otap_status(batch_id: i64, err: ingest.SinkError) -> otap.BatchStatus {
+    match err {
+        ingest.SinkError.Overloaded { .. } => otap.BatchStatus.err(batch_id, otap.StatusCode.ResourceExhausted, "telemetry sink overloaded")
+        ingest.SinkError.ShuttingDown => otap.BatchStatus.err(batch_id, otap.StatusCode.Unavailable, "telemetry sink shutting down")
+        ingest.SinkError.Storage { message } => otap.BatchStatus.err(batch_id, otap.StatusCode.Internal, message)
+    }
+}
+
+priv fn handle_otap_no_data(sig: ingest.SignalKind, move no_data: otap.BatchNoData) -> otap.BatchStatus needs { ingest.TelemetrySink } {
+    match move no_data {
+        .EmptyOk { status } => move status
+        .Rejected { status, is_budget_error } => {
+            let sample = if is_budget_error {
+                ingest.RejectionSample.BudgetExceeded { signal: sig }
+            } else {
+                ingest.RejectionSample.MalformedWire { signal: sig }
+            }
+            ingest.TelemetrySink.record_rejection(sample)
+            move status
+        }
+    }
+}
+
+priv fn finalize_otap_submit(
+    sig: ingest.SignalKind,
+    encoding_label: str,
+    batch_id: i64,
+    decode_rejected: u64,
+    sub_res: Result<ingest.SubmitReport, ingest.SinkError>,
+    body_bytes: u64,
+    decompress_ns: u64,
+    decode_ns: u64,
+    t_start: u64,
+    config: ServerConfig,
+) -> otap.BatchStatus needs { ingest.TelemetrySink, std.sys.Stdio } {
+    match sub_res {
+        .Ok(report) => {
+            if decode_rejected > 0 {
+                ingest.TelemetrySink.record_rejections(
+                    ingest.RejectionSample.MalformedWire { signal: sig },
+                    decode_rejected,
+                )
+            }
+            let total_rejected = decode_rejected + report.rejected
+            if config.profile {
+                emit_profile_line(sig, encoding_label, body_bytes, decompress_ns, decode_ns, report, total_rejected, std.perf.now_ns() - t_start)
+            }
+            otap.BatchStatus.ok(batch_id, partial_success_message(decode_rejected, report.rejected))
+        }
+        .Err(serr) => sink_error_to_otap_status(batch_id, serr)
+    }
+}
+
+/// Reconciles server-wide OTAP dictionary byte reservation after a batch processes.
+/// Returns `.Some(GrpcError)` if a concurrent race exceeded `total_dict_cap`, resetting `session`
+/// to an empty session whose `total_dict_bytes() == 0` so accounting remains exact.
+priv fn reconcile_server_dict_bytes(
+    mut session: otap.Session,
+    before_dict: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    total_dict_cap: u64,
+    config: ServerConfig,
+) -> Option<GrpcError> {
+    let after_dict = session.total_dict_bytes()
+    if after_dict > before_dict {
+        let delta = after_dict - before_dict
+        if !try_reserve_work_bytes(otap_dict_bytes, delta, total_dict_cap) {
+            release_work_bytes(otap_dict_bytes, before_dict)
+            let sig = session.signal()
+            session = otap.Session.new(sig, build_otap_session_config(config))
+            return .Some(GrpcError.resource_exhausted("OTAP server dictionary byte limit exceeded"))
+        }
+    } else if before_dict > after_dict {
+        release_work_bytes(otap_dict_bytes, before_dict - after_dict)
+    }
+    .None
+}
+
+/// Worker-side execution of one OTAP `BatchArrowRecords` frame against its owned `otap.Session`.
+priv fn otap_execute_batch(
+    move session: otap.Session,
+    encoding: grpc.Compression,
+    compressed: bool,
+    payload: Vec<u8>,
+    max_dict_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    deadline_ns: Option<u64>,
+    config: ServerConfig,
+) -> (otap.Session, Vec<u8>, Option<GrpcError>) needs { ingest.TelemetrySink, std.sys.Clock, std.sys.Stdio } {
+    if deadline_ns is .Some(dl) {
+        if std.sys.Clock.now() >= dl {
+            return (move session, [], .Some(GrpcError.deadline_exceeded("grpc-timeout expired")))
+        }
+    }
+    let t_start = std.perf.now_ns()
+    let sig = session.signal()
+    let body_bytes = payload.len()
+    let (wire_bytes, decompress_ns) = decompress_payload_for_signal(
+        sig, payload.view_of(), compressed, encoding, config.max_decompressed_bytes,
+    ) catch {
+        err => return (move session, [], .Some(move err))
+    }
+    let total_dict_cap = effective_otap_total_dict_cap(config)
+    let before_dict = session.total_dict_bytes()
+    let server_used = atomic_load_u64(otap_dict_bytes)
+    let other_server = saturating_sub_u64(server_used, before_dict)
+    let server_rem = saturating_sub_u64(total_dict_cap, other_server)
+    let eff_dict_cap = std.num.min<u64>(max_dict_bytes, server_rem)
+    let enc_label = profile_encoding_label("otap-arrow", compressed, encoding)
+
+    let t_dec = std.perf.now_ns()
+    let status: otap.BatchStatus = match sig {
+        .Traces => {
+            let decoded = session.process_traces_batch_with_dict_cap(wire_bytes.view_of(), eff_dict_cap) catch {
+                no_data => {
+                    let race_err = reconcile_server_dict_bytes(mut session, before_dict, otap_dict_bytes, total_dict_cap, config)
+                    if race_err is .Some(fe) { return (move session, [], .Some(fe)) }
+                    return finish_otap_early(move session, .Some(handle_otap_no_data(sig, move no_data)))
+                }
+            }
+            let decode_ns = std.perf.now_ns() - t_dec
+            let (batch_id, batch, decode_rejected) = decoded.into_parts()
+            let sub_res = try { ingest.TelemetrySink.submit_traces(move batch)? }
+            finalize_otap_submit(sig, enc_label, batch_id, decode_rejected, sub_res, body_bytes, decompress_ns, decode_ns, t_start, config)
+        }
+        .Logs => {
+            let decoded = session.process_logs_batch_with_dict_cap(wire_bytes.view_of(), eff_dict_cap) catch {
+                no_data => {
+                    let race_err = reconcile_server_dict_bytes(mut session, before_dict, otap_dict_bytes, total_dict_cap, config)
+                    if race_err is .Some(fe) { return (move session, [], .Some(fe)) }
+                    return finish_otap_early(move session, .Some(handle_otap_no_data(sig, move no_data)))
+                }
+            }
+            let decode_ns = std.perf.now_ns() - t_dec
+            let (batch_id, batch, decode_rejected) = decoded.into_parts()
+            let sub_res = try { ingest.TelemetrySink.submit_logs(move batch)? }
+            finalize_otap_submit(sig, enc_label, batch_id, decode_rejected, sub_res, body_bytes, decompress_ns, decode_ns, t_start, config)
+        }
+        .Metrics => {
+            let decoded = session.process_metrics_batch_with_dict_cap(wire_bytes.view_of(), eff_dict_cap) catch {
+                no_data => {
+                    let race_err = reconcile_server_dict_bytes(mut session, before_dict, otap_dict_bytes, total_dict_cap, config)
+                    if race_err is .Some(fe) { return (move session, [], .Some(fe)) }
+                    return finish_otap_early(move session, .Some(handle_otap_no_data(sig, move no_data)))
+                }
+            }
+            let decode_ns = std.perf.now_ns() - t_dec
+            let (batch_id, batch, decode_rejected) = decoded.into_parts()
+            let sub_res = try { ingest.TelemetrySink.submit_metrics(move batch)? }
+            finalize_otap_submit(sig, enc_label, batch_id, decode_rejected, sub_res, body_bytes, decompress_ns, decode_ns, t_start, config)
+        }
+        .Profiles | .Evals => {
+            return (move session, [], .Some(GrpcError.unimplemented("OTAP signal not supported")))
+        }
+    }
+    if reconcile_server_dict_bytes(mut session, before_dict, otap_dict_bytes, total_dict_cap, config) is .Some(fe) {
+        return (move session, [], .Some(fe))
+    }
+    let status_proto = otap.encode_batch_status(status)
+    let framed = encode_grpc_frame(status_proto.view_of()) catch {
+        err => return (move session, [], .Some(move err))
+    }
+    (move session, move framed, .None)
+}
+
+priv fn finish_otap_early(
+    move session: otap.Session,
+    status_opt: Option<otap.BatchStatus>,
+) -> (otap.Session, Vec<u8>, Option<GrpcError>) {
+    let .Some(status) = status_opt else {
+        return (move session, [], .Some(GrpcError.internal("missing OTAP status")))
+    }
+    let status_proto = otap.encode_batch_status(status)
+    let framed = encode_grpc_frame(status_proto.view_of()) catch {
+        err => return (move session, [], .Some(move err))
+    }
+    (move session, move framed, .None)
+}
+
+priv fn run_worker_loop(
+    work_ch: std.sync.Channel<GrpcWorkItem>,
+    done_ch: std.sync.Channel<GrpcCompletion>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    waker: std.sys.Waker,
+    config: ServerConfig,
+) needs { ingest.TelemetrySink, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let item = work_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        let comp: GrpcCompletion = match move item {
+            .Unary {
+                conn_slot, conn_gen, stream_id, signal, encoding, compressed,
+                raw_frame, payload_offset, payload_len, reserved_bytes, deadline_ns,
+            } => {
+                let outcome = execute_unary_work(
+                    signal, encoding, compressed, raw_frame, payload_offset, payload_len, deadline_ns, config,
+                )
+                release_work_bytes(queued_bytes, reserved_bytes)
+                GrpcCompletion.Unary { conn_slot, conn_gen, stream_id, outcome: move outcome }
+            }
+            .Otap {
+                conn_slot, conn_gen, stream_id, encoding, compressed,
+                payload, reserved_bytes, max_dict_bytes, deadline_ns, session,
+            } => {
+                let (ret_sess, framed_status, fatal_err) = otap_execute_batch(
+                    move session, encoding, compressed, payload, max_dict_bytes, otap_dict_bytes, deadline_ns, config,
+                )
+                release_work_bytes(queued_bytes, reserved_bytes)
+                GrpcCompletion.Otap {
+                    conn_slot, conn_gen, stream_id,
+                    session: move ret_sess,
+                    framed_status: move framed_status,
+                    fatal_err: move fatal_err,
+                }
+            }
+        }
+        let sent_dict_bytes: u64 = match comp {
+            .Otap { session, .. } => session.total_dict_bytes()
+            .Unary { .. } => 0
+        }
+        let sent = done_ch.send(move comp)
+        if sent is .Err(_) {
+            release_work_bytes(otap_dict_bytes, sent_dict_bytes)
+            break
+        }
+        waker.wake()
+    }
+}

@@ -1,0 +1,454 @@
+namespace receiver_otlp_grpc
+
+// Reactor DoS-hardening tests: global RX cap, Slowloris body-drip timeout, slow-read TX trickle
+// & compaction, rejected DATA no WINDOW_UPDATE, bounded server resets, and OTAP queue/dict caps.
+
+priv fn build_1byte_data_burst() -> Vec<u8> {
+    let cw = std.bytes.Bytes.new()
+    let cli = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cw)
+    let sid = cli.open_stream(make_grpc_client_headers(4317, PATH_TRACE_EXPORT, .None), false, mut cw) catch {
+        http.H2Error { .. } => 1
+    }
+    let hdr: [u8; 5] = [0, 0, 0, 0, 250]
+    for i in 0..5 { let _ = try { cli.send_data(sid, hdr[i..(i + 1)], false, mut cw)? } }
+    let one: [u8; 1] = [0x0au8]
+    for _ in 0..240 { let _ = try { cli.send_data(sid, one, false, mut cw)? } }
+    let out: Vec<u8> = []
+    out.push_bytes(cw.view_of())
+    out
+}
+
+test "global_rx_bytes enforces cap across unparsed c.rx and c.pending across connections" {
+    provide { std.sys.Host } {
+        let sink = fake_sink_new(0)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let cfg = ServerConfig { max_compressed_bytes: 256, max_conn_buffered_bytes: 512, max_total_buffered_rx_bytes: 1_024 }
+        let r = make_test_reactor(cfg, 8, effective_queued_work_cap(cfg))?
+        defer close_reactor(move r)
+        assert r.conn_buf_cap == 512 && r.total_rx_cap == 1_024
+
+        let work_ch = std.sync.Channel.new<GrpcWorkItem>(8)
+        let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move queued_bytes)
+        defer std.sync.Channel.release(move work_ch)
+
+        let burst1 = build_1byte_data_burst()
+        let burst2 = build_1byte_data_burst()
+        let c1 = make_test_conn(r.h2_cfg, r.sip_key, 1_000)?
+        defer drop_test_conn(move c1)
+        let c2 = make_test_conn(r.h2_cfg, r.sip_key, 1_000)?
+        defer drop_test_conn(move c2)
+        let off1: u64 = 0
+        let off2: u64 = 0
+        let saw_combined = false
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            for _ in 0..64 {
+                let u1 = c1.proto.pending_rx_bytes + c1.proto.raw_rx_bytes
+                let take1 = std.num.min<u64>(burst1.len() - off1, std.num.min<u64>(saturating_sub_u64(r.conn_buf_cap, u1), saturating_sub_u64(r.total_rx_cap, r.global_rx_bytes)))
+                if take1 > 0 {
+                    c1.rx.push_bytes(burst1.view_of()[off1..(off1 + take1)])
+                    off1 += take1
+                    sync_unparsed_rx(mut c1.proto, mut r.global_rx_bytes, c1.rx.len() - c1.rx_at)
+                }
+                assert r.global_rx_bytes <= r.total_rx_cap
+                let _ = process_conn_rx(mut c1, mut r, 0, 1, work_ch, queued_bytes, 16, 2_000)
+                if c1.proto.raw_rx_bytes > 0 && c1.proto.pending_rx_bytes > 0 { saw_combined = true }
+
+                let u2 = c2.proto.pending_rx_bytes + c2.proto.raw_rx_bytes
+                let take2 = std.num.min<u64>(burst2.len() - off2, std.num.min<u64>(saturating_sub_u64(r.conn_buf_cap, u2), saturating_sub_u64(r.total_rx_cap, r.global_rx_bytes)))
+                if take2 > 0 {
+                    c2.rx.push_bytes(burst2.view_of()[off2..(off2 + take2)])
+                    off2 += take2
+                    sync_unparsed_rx(mut c2.proto, mut r.global_rx_bytes, c2.rx.len() - c2.rx_at)
+                }
+                assert r.global_rx_bytes <= r.total_rx_cap
+                let _ = process_conn_rx(mut c2, mut r, 1, 1, work_ch, queued_bytes, 16, 2_000)
+                assert r.global_rx_bytes <= r.total_rx_cap
+            }
+        }
+        assert saw_combined
+        clear_conn_rx_buffers(mut c1, mut r.global_rx_bytes, r.otap_dict_bytes)
+        clear_conn_rx_buffers(mut c2, mut r.global_rx_bytes, r.otap_dict_bytes)
+        assert r.global_rx_bytes == 0
+    }
+}
+
+test "Slowloris body-drip without grpc-timeout is terminated at read_body_ms" {
+    provide { std.sys.Host } {
+        let sink = fake_sink_new(0)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let cfg = ServerConfig { read_progress_ms: 5_000, read_body_ms: 30_000 }
+        let r = make_test_reactor(cfg, 4, effective_queued_work_cap(cfg))?
+        defer close_reactor(move r)
+
+        let work_ch = std.sync.Channel.new<GrpcWorkItem>(4)
+        let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move queued_bytes)
+        defer std.sync.Channel.release(move work_ch)
+
+        let t0: u64 = 10_000_000_000
+        let conn = make_test_conn(r.h2_cfg, r.sip_key, t0)?
+        defer drop_test_conn(move conn)
+        let cw = std.bytes.Bytes.new()
+        let cli = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cw)
+        let sid = cli.open_stream(make_grpc_client_headers(4317, PATH_TRACE_EXPORT, .None), false, mut cw)?
+        let hdr: [u8; 5] = [0, 0, 0, 0, 200]
+        cli.send_data(sid, hdr, false, mut cw)?
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            conn.rx.push_bytes(cw.view_of())
+            cw.clear()
+            sync_unparsed_rx(mut conn.proto, mut r.global_rx_bytes, conn.rx.len() - conn.rx_at)
+            let _ = process_conn_rx(mut conn, mut r, 0, 1, work_ch, queued_bytes, MAX_EVENTS_PER_TURN, t0)
+            assert conn.proto.pending.len() == 1 && r.global_rx_bytes == 5
+
+            let one: [u8; 1] = [0x0au8]
+            for step in 1..8 {
+                let ts = t0 + step * 4_000_000_000
+                cli.send_data(sid, one, false, mut cw)?
+                conn.rx.push_bytes(cw.view_of())
+                cw.clear()
+                sync_unparsed_rx(mut conn.proto, mut r.global_rx_bytes, conn.rx.len() - conn.rx_at)
+                let _ = process_conn_rx(mut conn, mut r, 0, 1, work_ch, queued_bytes, MAX_EVENTS_PER_TURN, ts)
+                assert !expire_pending_streams(mut conn.proto, mut r.global_rx_bytes, r.otap_dict_bytes, ms_to_ns(cfg.read_progress_ms), ms_to_ns(cfg.read_body_ms), ts)
+            }
+            assert r.global_rx_bytes == 12
+            assert expire_pending_streams(mut conn.proto, mut r.global_rx_bytes, r.otap_dict_bytes, ms_to_ns(cfg.read_progress_ms), ms_to_ns(cfg.read_body_ms), t0 + 30_000_000_000)
+            assert conn.proto.pending.is_empty() && r.global_rx_bytes == 0
+
+            let replies: Vec<GrpcClientReply> = [empty_reply(sid)]
+            let rx_at: u64 = 0
+            while rx_at < conn.proto.tx.len() {
+                let before = rx_at
+                let ev_opt = cli.receive_stream(conn.proto.tx.view_of(), mut rx_at, mut cw)?
+                if ev_opt is .Some(ev) { let _ = apply_client_event(mut replies, ev) }
+                if rx_at == before { break }
+            }
+            assert replies[0].done && replies[0].grpc_status == "4"
+        }
+        clear_conn_rx_buffers(mut conn, mut r.global_rx_bytes, r.otap_dict_bytes)
+        assert r.global_rx_bytes == 0
+    }
+}
+
+test "slow-read TX trickle does not reset tx_pending_since_ns and closes at write_ms, and TX compacts at >=50%" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.set_nonblocking(peer, true)?
+
+        let cfg = ServerConfig { write_ms: 150 }
+        let r = make_test_reactor(cfg, 4, effective_queued_work_cap(cfg))?
+        defer close_reactor(move r)
+
+        let srv_fd = std.sys.Net.accept_nonblocking(listener)?
+        let tx = std.bytes.Bytes.new()
+        let h2 = http.H2Conn.open_with_key(http.H2Role.Server, r.h2_cfg, r.sip_key, mut tx)
+        let entry = ConnEntry {
+            fd: move srv_fd
+            interest: std.sys.Interest.empty()
+            rx: std.bytes.Bytes.new()
+            proto: ConnProto { h2: move h2, tx: move tx, opened_ns: 1_000_000_000, last_meaningful_ns: 1_000_000_000 }
+        }
+
+        let chunk: Vec<u8> = Vec.filled(65_536, 0x5au8)
+        let t0: u64 = 1_000_000_000
+        for _ in 0..128 {
+            entry.proto.tx.push_bytes(chunk.view_of())
+            flush_conn_tx(mut entry, t0)
+            if entry.proto.tx_pending_since_ns is .Some(_) { break }
+        }
+        assert entry.proto.tx_pending_since_ns == .Some(t0)
+        // Push 1 MiB extra so macOS loopback send-buffer autotuning cannot drain all bytes on a 16 KiB trickle.
+        for _ in 0..16 { entry.proto.tx.push_bytes(chunk.view_of()) }
+        let before_sent = entry.proto.tx_sent
+
+        let sink_buf = std.bytes.Bytes.new()
+        let trickle_res = try { std.sys.Net.recv_upto(peer, mut sink_buf, 16_384)? }
+        if trickle_res is .Err(e) {
+            let ConnEntry { fd: cleanup_fd, .. } = move entry
+            std.sys.Net.close_quiet(move cleanup_fd)
+            fail e
+        }
+        flush_conn_tx(mut entry, t0 + 50_000_000)
+        assert entry.proto.tx_sent < entry.proto.tx.len()
+        assert entry.proto.tx_pending_since_ns == .Some(t0)
+        assert entry.proto.tx_sent >= before_sent
+
+        let total_tx = entry.proto.tx.len()
+        entry.proto.tx_sent = COMPACT_THRESHOLD
+        flush_conn_tx(mut entry, t0 + 60_000_000)
+        if entry.proto.tx_sent < total_tx - entry.proto.tx_sent {
+            assert entry.proto.tx_sent >= COMPACT_THRESHOLD
+        }
+        assert entry.proto.tx_pending_since_ns == .Some(t0)
+
+        let half = entry.proto.tx.len() / 2 + 1
+        entry.proto.tx_sent = half
+        let expected_rem_max = entry.proto.tx.len() - half
+        flush_conn_tx(mut entry, t0 + 70_000_000)
+        assert entry.proto.tx_sent == 0 && entry.proto.tx.len() <= expected_rem_max
+        assert entry.proto.tx_pending_since_ns == .Some(t0)
+
+        r.slots.push_linear(.Some(move entry))
+        r.gens.push(1)
+        r.open_conns = 1
+        sweep_deadlines(mut r, false, t0 + 100_000_000)
+        assert r.open_conns == 1
+        sweep_deadlines(mut r, false, t0 + 160_000_000)
+        assert r.open_conns == 0
+    }
+}
+
+test "rejected DATA streams emit no premature WINDOW_UPDATE, work overload records rejection, and server resets are bounded" {
+    provide { std.sys.Host } {
+        let sink = fake_sink_new(0)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let cfg = ServerConfig { max_compressed_bytes: 1_024 }
+        let r = make_test_reactor(cfg, 4, 16)?
+        defer close_reactor(move r)
+
+        let work_ch = std.sync.Channel.new<GrpcWorkItem>(1)
+        let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move queued_bytes)
+        defer std.sync.Channel.release(move work_ch)
+
+        let conn = make_test_conn(r.h2_cfg, r.sip_key, 1_000)?
+        defer drop_test_conn(move conn)
+        let cw = std.bytes.Bytes.new()
+        let cli = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cw)
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            let s1 = cli.open_stream(make_grpc_client_headers(4317, PATH_TRACE_EXPORT, .None), false, mut cw)?
+            let bad_flag: [u8; 6] = [2, 0, 0, 0, 1, 0xaa]
+            cli.send_data(s1, bad_flag, false, mut cw)?
+            conn.proto.tx.clear()
+            conn.rx.push_bytes(cw.view_of())
+            cw.clear()
+            sync_unparsed_rx(mut conn.proto, mut r.global_rx_bytes, conn.rx.len() - conn.rx_at)
+            let _ = process_conn_rx(mut conn, mut r, 0, 1, work_ch, queued_bytes, MAX_EVENTS_PER_TURN, 2_000)
+            assert !has_stream_window_update(conn.proto.tx.view_of(), s1)
+
+            let s2 = cli.open_stream(make_grpc_client_headers(4317, PATH_TRACE_EXPORT, .None), false, mut cw)?
+            let trailing: [u8; 7] = [0, 0, 0, 0, 1, 0xaa, 0xbb]
+            cli.send_data(s2, trailing, false, mut cw)?
+            conn.proto.tx.clear()
+            conn.rx.push_bytes(cw.view_of())
+            cw.clear()
+            sync_unparsed_rx(mut conn.proto, mut r.global_rx_bytes, conn.rx.len() - conn.rx_at)
+            let _ = process_conn_rx(mut conn, mut r, 0, 1, work_ch, queued_bytes, MAX_EVENTS_PER_TURN, 2_000)
+            assert !has_stream_window_update(conn.proto.tx.view_of(), s2)
+
+            let rej_before = fake_rejection_total(sink)
+            let ps = PendingStream {
+                stream_id: 99, signal: ingest.SignalKind.Traces, encoding: grpc.Compression.Identity,
+                deadline_ns: .None, started_ns: 1_000, last_progress_ns: 1_000,
+                buf: encode_grpc_frame(b"01234567890123456789")?,
+            }
+            dispatch_completed_stream(mut conn.proto, 0, 1, move ps, work_ch, queued_bytes, 16, cfg)
+            assert fake_rejection_total(sink) == rej_before + 1
+
+            let ps_ok = PendingStream {
+                stream_id: 101, signal: ingest.SignalKind.Traces, encoding: grpc.Compression.Identity,
+                deadline_ns: .None, started_ns: 1_000, last_progress_ns: 1_000,
+                buf: encode_grpc_frame(b"ab")?,
+            }
+            dispatch_completed_stream(mut conn.proto, 0, 1, move ps_ok, work_ch, queued_bytes, 1024, cfg)
+            assert atomic_load_u64(queued_bytes) == 7
+
+            let ps_full = PendingStream {
+                stream_id: 103, signal: ingest.SignalKind.Traces, encoding: grpc.Compression.Identity,
+                deadline_ns: .None, started_ns: 1_000, last_progress_ns: 1_000,
+                buf: encode_grpc_frame(b"cd")?,
+            }
+            dispatch_completed_stream(mut conn.proto, 0, 1, move ps_full, work_ch, queued_bytes, 1024, cfg)
+            assert fake_rejection_total(sink) == rej_before + 2 && atomic_load_u64(queued_bytes) == 7
+            let _ = work_ch.try_recv()
+            release_work_bytes(queued_bytes, 7)
+            let _ = remove_in_flight(mut conn.proto, 101)
+
+            for i in 0..(H2_MAX_RESETS + 2) {
+                if !(conn.proto.state is .Open) { break }
+                let _sid = cli.open_stream(make_grpc_client_headers(4317, "/unknown.v1.Svc/Export", .None), false, mut cw)?
+                conn.rx.push_bytes(cw.view_of())
+                cw.clear()
+                sync_unparsed_rx(mut conn.proto, mut r.global_rx_bytes, conn.rx.len() - conn.rx_at)
+                let _ = process_conn_rx(mut conn, mut r, 0, 1, work_ch, queued_bytes, MAX_EVENTS_PER_TURN, 3_000 + i)
+            }
+            assert conn.proto.state is .Closing && conn.proto.h2.draining()
+        }
+        clear_conn_rx_buffers(mut conn, mut r.global_rx_bytes, r.otap_dict_bytes)
+    }
+}
+
+test "OTAP stream bounds 0-byte queued frames and compacts OtapStream.queued head" {
+    provide { std.sys.Host } {
+        let sink = fake_sink_new(0)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        // 1. Cap at 4 queued frames: sending 6 empty 5-byte gRPC frames aborts stream RESOURCE_EXHAUSTED!
+        let cfg = ServerConfig { otap_max_queued_frames: 4 }
+        let r = make_test_reactor(cfg, 4, effective_queued_work_cap(cfg))?
+        defer close_reactor(move r)
+        let work_ch = std.sync.Channel.new<GrpcWorkItem>(16)
+        let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move queued_bytes)
+        defer std.sync.Channel.release(move work_ch)
+
+        let conn = make_test_conn(r.h2_cfg, r.sip_key, 1_000)?
+        defer drop_test_conn(move conn)
+        let cw = std.bytes.Bytes.new()
+        let cli = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cw)
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            let sid = cli.open_stream(make_grpc_client_headers(4317, PATH_OTAP_LOGS_EXP, .None), false, mut cw)?
+            let six_empty: Vec<u8> = []
+            for _ in 0..6 { six_empty.push_bytes([0u8, 0, 0, 0, 0]) }
+            cli.send_data(sid, six_empty.view_of(), false, mut cw)?
+            conn.rx.push_bytes(cw.view_of())
+            cw.clear()
+            sync_unparsed_rx(mut conn.proto, mut r.global_rx_bytes, conn.rx.len() - conn.rx_at)
+            let _ = process_conn_rx(mut conn, mut r, 0, 1, work_ch, queued_bytes, MAX_EVENTS_PER_TURN, 2_000)
+
+            assert conn.proto.otap_streams.is_empty()
+            assert fake_rejection_total(sink) == 1
+            let replies: Vec<GrpcClientReply> = [empty_reply(sid)]
+            let rx_at: u64 = 0
+            while rx_at < conn.proto.tx.len() {
+                let before = rx_at
+                let ev_opt = cli.receive_stream(conn.proto.tx.view_of(), mut rx_at, mut cw)?
+                if ev_opt is .Some(ev) { let _ = apply_client_event(mut replies, ev) }
+                if rx_at == before { break }
+            }
+            assert replies[0].done && replies[0].grpc_status == "8"
+        }
+        clear_conn_rx_buffers(mut conn, mut r.global_rx_bytes, r.otap_dict_bytes)
+        assert r.global_rx_bytes == 0
+
+        // 2. Direct compaction check: once queued_at >= OTAP_QUEUED_COMPACT_THRESHOLD and >= 50%, head compacts.
+        let st = OtapStream {
+            stream_id: 1, signal: ingest.SignalKind.Logs, encoding: grpc.Compression.Identity,
+            deadline_ns: .None, last_progress_ns: 0, rx_buf: [], rx_at: 0,
+            queued: [], queued_at: 0, session: .None, accounted_dict_bytes: 0,
+            peer_end_stream: false, headers_sent: true,
+        }
+        for i in 0..(OTAP_QUEUED_COMPACT_THRESHOLD + 10) {
+            st.queued.push(OtapQueuedFrame { compressed: false, payload: [(i & 0xff).to_u8()] })
+        }
+        st.queued_at = OTAP_QUEUED_COMPACT_THRESHOLD
+        compact_otap_queue(mut st)
+        assert st.queued_at == 0 && st.queued.len() == 10 && st.queued[0].payload[0] == (OTAP_QUEUED_COMPACT_THRESHOLD & 0xff).to_u8()
+    }
+}
+
+test "OTAP connection and server dictionary byte caps bound retention and refund cleanly on abort" {
+    provide { std.sys.Host } {
+        let sink = fake_sink_new(0)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let cfg = ServerConfig {
+            otap_max_dictionary_bytes: 1_024
+            otap_max_conn_dictionary_bytes: 512
+            otap_max_total_dictionary_bytes: 1_024
+        }
+        assert effective_otap_conn_dict_cap(cfg) == 512
+        assert effective_otap_total_dict_cap(cfg) == 1_024
+
+        let r = make_test_reactor(cfg, 4, effective_queued_work_cap(cfg))?
+        defer close_reactor(move r)
+        let work_ch = std.sync.Channel.new<GrpcWorkItem>(16)
+        let queued_bytes = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move queued_bytes)
+        defer std.sync.Channel.release(move work_ch)
+
+        let conn = make_test_conn(r.h2_cfg, r.sip_key, 1_000)?
+        defer drop_test_conn(move conn)
+
+        // 1. Server-wide dict cap reconciliation rejects growth beyond total_dict_cap without leaking reservation.
+        assert try_reserve_work_bytes(r.otap_dict_bytes, 900, 1_024)
+        assert !try_reserve_work_bytes(r.otap_dict_bytes, 200, 1_024)
+        assert atomic_load_u64(r.otap_dict_bytes) == 900
+        release_work_bytes(r.otap_dict_bytes, 900)
+        assert atomic_load_u64(r.otap_dict_bytes) == 0
+
+        // 2. Concurrent completion exceeding connection dict cap aborts stream with RESOURCE_EXHAUSTED
+        // and refunds both per-connection and server-wide dictionary accounting to zero.
+        let cw = std.bytes.Bytes.new()
+        let cli = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cw)
+        provide { FakeTelemetrySink(sink_srv) } {
+            let sid = cli.open_stream(make_grpc_client_headers(4317, PATH_OTAP_LOGS_EXP, .None), false, mut cw)?
+            conn.rx.push_bytes(cw.view_of())
+            cw.clear()
+            sync_unparsed_rx(mut conn.proto, mut r.global_rx_bytes, conn.rx.len() - conn.rx_at)
+            let _ = process_conn_rx(mut conn, mut r, 0, 1, work_ch, queued_bytes, MAX_EVENTS_PER_TURN, 2_000)
+            assert conn.proto.otap_streams.len() == 1
+            // Simulate another concurrent stream on the same connection holding 600B (> 512B conn cap).
+            conn.proto.otap_conn_dict_bytes = 600
+            let .Some(sess) = std.mem.replace(mut conn.proto.otap_streams[0].session, .None) else {
+                assert false
+                return
+            }
+            otap_handle_completion(
+                mut conn.proto, mut r.global_rx_bytes, r.otap_dict_bytes, r.otap_conn_dict_cap,
+                0, 1, sid, move sess, [], .None, work_ch, queued_bytes, r.queued_bytes_cap, cfg,
+            )
+            assert conn.proto.otap_streams.is_empty()
+            assert fake_rejection_total(sink) == 1
+            let replies: Vec<GrpcClientReply> = [empty_reply(sid)]
+            let rx_at: u64 = 0
+            while rx_at < conn.proto.tx.len() {
+                let before = rx_at
+                let ev_opt = cli.receive_stream(conn.proto.tx.view_of(), mut rx_at, mut cw)?
+                if ev_opt is .Some(ev) { let _ = apply_client_event(mut replies, ev) }
+                if rx_at == before { break }
+            }
+            assert replies[0].done && replies[0].grpc_status == "8"
+        }
+        clear_conn_rx_buffers(mut conn, mut r.global_rx_bytes, r.otap_dict_bytes)
+        assert conn.proto.otap_conn_dict_bytes == 0 && atomic_load_u64(r.otap_dict_bytes) == 0
+    }
+}
+
+test "put_slot displacing an occupied ConnEntry releases it and preserves open_conns invariant" {
+    provide { std.sys.Host } {
+        let cfg = ServerConfig {}
+        let r = make_test_reactor(cfg, 4, effective_queued_work_cap(cfg))?
+        defer close_reactor(move r)
+
+        let slot = alloc_slot(mut r)
+        let c1 = make_test_conn(r.h2_cfg, r.sip_key, 1_000)?
+        c1.rx.push_bytes(b"buffered")
+        sync_unparsed_rx(mut c1.proto, mut r.global_rx_bytes, c1.rx.len())
+        put_slot(mut r, slot, move c1)
+        r.open_conns += 1
+        assert r.open_conns == 1 && r.global_rx_bytes == 8
+
+        // Displacing slot 0 with a new ConnEntry must release c1's RX bytes and decrement open_conns
+        // so callers that increment open_conns (or hold a single live slot) stay exact.
+        let c2 = make_test_conn(r.h2_cfg, r.sip_key, 2_000)?
+        put_slot(mut r, slot, move c2)
+        r.open_conns += 1
+        assert r.open_conns == 1 && r.global_rx_bytes == 0
+
+        close_slot(mut r, slot)
+        assert r.open_conns == 0
+    }
+}

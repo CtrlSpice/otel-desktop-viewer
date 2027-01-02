@@ -1,0 +1,322 @@
+namespace receiver_otlp_grpc
+
+// End-to-end live loopback HTTP/2 unary OTLP/gRPC tests: traces/metrics/logs,
+// gzip/deflate/zstd, partial success, HTTP 405/415, errors, concurrency, half-close, and shutdown.
+
+test "live loopback HTTP/2 gRPC server handles traces, metrics, logs, gzip, deflate, partial success, errors, and clean shutdown" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let sink = fake_sink_new(0)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+        let stop_tok = cancel_src.token()
+        let cfg = ServerConfig {
+            max_compressed_bytes: 2_048
+            max_decompressed_bytes: 4_096
+            worker_count: 4
+            drain_ms: 300
+        }
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            scope {
+                let srv = fork { let _ = try { serve(listener, stop_tok, cfg)? } }
+                defer {
+                    cancel_src.cancel()
+                    std.tasks.Task.join_ok(move srv)
+                }
+
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cwire = std.bytes.Bytes.new()
+                let rx = std.bytes.Bytes.new()
+                let rx_at: u64 = 0
+                let client = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cwire)
+                flush_client_wire(fd, mut cwire)?
+
+                // 1. Plain traces export.
+                let trace_proto = make_sample_trace_proto(false)
+                let trace_frame = encode_grpc_frame(trace_proto.view_of())?
+                let r1 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None, trace_frame.view_of(),
+                )?
+                assert r1.status == "200" && r1.grpc_status == "0"
+                let r1_dec = decode_grpc_frame(r1.body.view_of(), 4096)?
+                assert !r1_dec.compressed && r1_dec.payload.is_empty()
+
+                // 2. Gzip-compressed metrics export.
+                let metric_proto = make_sample_metric_proto()
+                let metric_gz = std.compress.gzip.compress(metric_proto.view_of())
+                let metric_frame = make_raw_grpc_frame(1, metric_gz.view_of())
+                let r2 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_METRICS_EXPORT, .Some("gzip"), metric_frame.view_of(),
+                )?
+                assert r2.status == "200" && r2.grpc_status == "0"
+
+                // 3. Deflate-compressed logs export (v0.0.30 pkg/grpc deflate support).
+                let log_proto = make_sample_log_proto()
+                let log_df = std.compress.deflate.deflate_zlib(log_proto.view_of())
+                let log_frame = make_raw_grpc_frame(1, log_df.view_of())
+                let r3 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_LOGS_EXPORT, .Some("deflate"), log_frame.view_of(),
+                )?
+                assert r3.status == "200" && r3.grpc_status == "0"
+
+                // 4. Partial success: 1 malformed zero-ID span + 1 sink-rejected span -> rejected_spans == 2.
+                std.sync.Shared.with(sink) { st => st.report_rejected.store(1, std.sync.Ordering.Release) }
+                let partial_proto = make_sample_trace_proto(true)
+                let partial_frame = encode_grpc_frame(partial_proto.view_of())?
+                let r4 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None, partial_frame.view_of(),
+                )?
+                std.sync.Shared.with(sink) { st => st.report_rejected.store(0, std.sync.Ordering.Release) }
+                assert r4.status == "200" && r4.grpc_status == "0"
+                let r4_dec = decode_grpc_frame(r4.body.view_of(), 4096)?
+                assert parse_rejected_count_from_partial_proto(r4_dec.payload.view_of())? == 2
+
+                // 5. Unknown service/method -> UNIMPLEMENTED (12).
+                let r5 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, "/unknown.v1.Service/Export", .None, trace_frame.view_of(),
+                )?
+                assert r5.grpc_status == "12"
+
+                // 6. Non-POST -> HTTP 405; non-gRPC content-type -> HTTP 415.
+                let r_405 = grpc_unary_call_headers(
+                    fd, mut client, mut cwire, mut rx, mut rx_at,
+                    make_custom_client_headers(port, "GET", PATH_TRACE_EXPORT, "application/grpc+proto"), b"", true,
+                )?
+                assert r_405.status == "405" && r_405.allow == "POST" && r_405.grpc_status.is_empty()
+
+                let r_415 = grpc_unary_call_headers(
+                    fd, mut client, mut cwire, mut rx, mut rx_at,
+                    make_custom_client_headers(port, "POST", PATH_TRACE_EXPORT, "application/json"), trace_frame.view_of(), false,
+                )?
+                assert r_415.status == "415" && r_415.grpc_status.is_empty()
+
+                // 7. Unsupported grpc-encoding -> UNIMPLEMENTED (12) + grpc-accept-encoding.
+                let r6 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .Some("snappy"), trace_frame.view_of(),
+                )?
+                assert r6.grpc_status == "12" && r6.grpc_accept_encoding == grpc.accept_encoding_wire()
+
+                // 8. Compressed flag with identity encoding -> INTERNAL (13).
+                let r_comp_id = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None, metric_frame.view_of(),
+                )?
+                assert r_comp_id.grpc_status == "13"
+
+                // 9. Oversized frame (> 2048 bytes) -> RESOURCE_EXHAUSTED (8).
+                let big_bytes: Vec<u8> = Vec.filled(3_000, 0x41u8)
+                let big_frame = encode_grpc_frame(big_bytes.view_of())?
+                let r7 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None, big_frame.view_of(),
+                )?
+                assert r7.grpc_status == "8"
+
+                // 10. Zip bomb -> RESOURCE_EXHAUSTED (8).
+                let bomb_raw: Vec<u8> = Vec.filled(65_536, 0u8)
+                let bomb_gz = std.compress.gzip.compress(bomb_raw.view_of())
+                assert bomb_gz.len() < 1_024
+                let r8 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .Some("gzip"),
+                    make_raw_grpc_frame(1, bomb_gz.view_of()).view_of(),
+                )?
+                assert r8.grpc_status == "8"
+
+                // 11. Malformed protobuf -> INVALID_ARGUMENT (3).
+                let bad_pb: [u8; 4] = [0xff, 0xff, 0xff, 0xff]
+                let r9 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None,
+                    encode_grpc_frame(bad_pb)?.view_of(),
+                )?
+                assert r9.grpc_status == "3"
+
+                // 12. Overloaded sink -> RESOURCE_EXHAUSTED (8) without double-counting; ShuttingDown -> UNAVAILABLE (14).
+                let rej_before_overload = fake_rejection_total(sink)
+                std.sync.Shared.with(sink) { st => st.mode.store(FAKE_MODE_OVERLOADED, std.sync.Ordering.Release) }
+                let r10 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None, partial_frame.view_of(),
+                )?
+                assert r10.grpc_status == "8" && fake_rejection_total(sink) == rej_before_overload
+
+                std.sync.Shared.with(sink) { st => st.mode.store(FAKE_MODE_SHUTTING_DOWN, std.sync.Ordering.Release) }
+                let r11 = grpc_unary_call_on_conn(
+                    fd, mut client, mut cwire, mut rx, mut rx_at, port, PATH_TRACE_EXPORT, .None, trace_frame.view_of(),
+                )?
+                assert r11.grpc_status == "14"
+
+                // Verify server emits GOAWAY on cancel.
+                cancel_src.cancel()
+                let saw_goaway = false
+                for _ in 0..16 {
+                    if saw_goaway { break }
+                    if rx_at == rx.len() {
+                        rx.clear()
+                        rx_at = 0
+                        let got = std.sys.Net.recv_upto(fd, mut rx, 4096)?
+                        if got == 0 { break }
+                    }
+                    let ev_opt = client.receive_stream(rx.view_of(), mut rx_at, mut cwire)?
+                    if ev_opt is .Some(http.H2StreamEvent.GoAway { .. }) { saw_goaway = true }
+                }
+                assert saw_goaway
+            }
+        }
+
+        let (t_calls, m_calls, l_calls, spans, rej_total): (u64, u64, u64, u64, u64) = std.sync.Shared.with(sink) { st =>
+            let snap = st.rejections.with(|mut ring: ingest.RejectionRing| -> ingest.RejectionSnapshot { ring.snapshot() })
+            (
+                st.traces_calls.load(std.sync.Ordering.Acquire),
+                st.metrics_calls.load(std.sync.Ordering.Acquire),
+                st.logs_calls.load(std.sync.Ordering.Acquire),
+                st.spans_seen.load(std.sync.Ordering.Acquire),
+                snap.total_rejected,
+            )
+        }
+        assert t_calls == 2 && m_calls == 1 && l_calls == 1 && spans == 2 && rej_total >= 5
+    }
+}
+
+test "live loopback HTTP/2 gRPC server multiplexes 12 concurrent streams on one connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let sink = fake_sink_new(15_000_000)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+        let stop_tok = cancel_src.token()
+        let cfg = ServerConfig { worker_count: 6, drain_ms: 500 }
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            scope {
+                let srv = fork { let _ = try { serve(listener, stop_tok, cfg)? } }
+                defer {
+                    cancel_src.cancel()
+                    std.tasks.Task.join_ok(move srv)
+                }
+
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cwire = std.bytes.Bytes.new()
+                let rx = std.bytes.Bytes.new()
+                let rx_at: u64 = 0
+                let client = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cwire)
+
+                let trace_frame = encode_grpc_frame(make_sample_trace_proto(false).view_of())?
+                let replies: Vec<GrpcClientReply> = []
+                for _ in 0..12 {
+                    let id = client.open_stream(make_grpc_client_headers(port, PATH_TRACE_EXPORT, .None), false, mut cwire)?
+                    client.send_data(id, trace_frame.view_of(), true, mut cwire)?
+                    replies.push(empty_reply(id))
+                }
+                flush_client_wire(fd, mut cwire)?
+
+                while !all_replies_done(replies) {
+                    if rx_at == rx.len() {
+                        rx.clear()
+                        rx_at = 0
+                        let got = std.sys.Net.recv_upto(fd, mut rx, 32_768)?
+                        if got == 0 { break }
+                    }
+                    let ev_opt = client.receive_stream(rx.view_of(), mut rx_at, mut cwire)?
+                    flush_client_wire(fd, mut cwire)?
+                    if ev_opt is .Some(ev) { let _ = apply_client_event(mut replies, ev) }
+                }
+                for r in replies { assert r.done && r.status == "200" && r.grpc_status == "0" }
+            }
+        }
+
+        let (calls, max_par): (u64, u64) = std.sync.Shared.with(sink) { st =>
+            (st.traces_calls.load(std.sync.Ordering.Acquire), st.max_in_flight.load(std.sync.Ordering.Acquire))
+        }
+        assert calls == 12 && max_par >= 2
+    }
+}
+
+test "live loopback TCP half-close after unary request still delivers full OK gRPC response" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let sink = fake_sink_new(30_000_000)?
+        let sink_srv = std.sync.Shared.share(sink)
+        defer fake_sink_release(move sink)
+        defer fake_sink_release(move sink_srv)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+        let stop_tok = cancel_src.token()
+        let cfg = ServerConfig { worker_count: 2, read_progress_ms: 2_000, drain_ms: 500 }
+
+        provide { FakeTelemetrySink(sink_srv) } {
+            scope {
+                let srv = fork { let _ = try { serve(listener, stop_tok, cfg)? } }
+                defer {
+                    cancel_src.cancel()
+                    std.tasks.Task.join_ok(move srv)
+                }
+
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cwire = std.bytes.Bytes.new()
+                let rx = std.bytes.Bytes.new()
+                let rx_at: u64 = 0
+                let client = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cwire)
+
+                let trace_frame = encode_grpc_frame(make_sample_trace_proto(false).view_of())?
+                let sid = client.open_stream(make_grpc_client_headers(port, PATH_TRACE_EXPORT, .None), false, mut cwire)?
+                client.send_data(sid, trace_frame.view_of(), true, mut cwire)?
+                flush_client_wire(fd, mut cwire)?
+                std.sys.Net.shutdown_write(fd)?
+
+                let replies: Vec<GrpcClientReply> = [empty_reply(sid)]
+                while !all_replies_done(replies) {
+                    if rx_at == rx.len() {
+                        rx.clear()
+                        rx_at = 0
+                        let got = std.sys.Net.recv_upto(fd, mut rx, 16_384)?
+                        if got == 0 { break }
+                    }
+                    let ev_opt = client.receive_stream(rx.view_of(), mut rx_at, mut cwire)?
+                    cwire.clear()
+                    if ev_opt is .Some(ev) { let _ = apply_client_event(mut replies, ev) }
+                }
+                assert replies[0].done && replies[0].status == "200" && replies[0].grpc_status == "0"
+                let dec = decode_grpc_frame(replies[0].body.view_of(), 4096)?
+                assert !dec.compressed && dec.payload.is_empty()
+
+                let t0 = std.sys.Clock.now()
+                let fd2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd2)
+                let cwire2 = std.bytes.Bytes.new()
+                let rx2 = std.bytes.Bytes.new()
+                let client2 = http.H2Conn.open(http.H2Role.Client, http.H2Config.streaming(), mut cwire2)
+                let _sid2 = client2.open_stream(make_grpc_client_headers(port, PATH_TRACE_EXPORT, .None), false, mut cwire2)?
+                flush_client_wire(fd2, mut cwire2)?
+                std.sys.Net.shutdown_write(fd2)?
+                loop {
+                    rx2.clear()
+                    if std.sys.Net.recv_upto(fd2, mut rx2, 4096)? == 0 { break }
+                }
+                assert std.sys.Clock.now() - t0 < 1_000_000_000
+            }
+        }
+        let (calls, spans): (u64, u64) = std.sync.Shared.with(sink) { st =>
+            (st.traces_calls.load(std.sync.Ordering.Acquire), st.spans_seen.load(std.sync.Ordering.Acquire))
+        }
+        assert calls == 1 && spans == 1
+    }
+}

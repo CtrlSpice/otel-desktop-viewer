@@ -9,14 +9,14 @@ DUCKDB_STAMP := $(DUCKDB_VENDOR)/.stamp
 
 vendor-duckdb: $(DUCKDB_STAMP)
 
-$(DUCKDB_STAMP): ../go.mod
+$(DUCKDB_STAMP): ../go.mod Makefile
 	@set -eu; \
 	platform="$$(go env GOOS)-$$(go env GOARCH)"; \
 	lib_mod="go.duckdb.org/libduckdb/$${platform}"; \
 	inc_mod="github.com/duckdb/duckdb-go-bindings"; \
 	lib_ver="$$(cd .. && go list -m -f '{{.Version}}' "$$lib_mod")"; \
 	inc_ver="$$(cd .. && go list -m -f '{{.Version}}' "$$inc_mod")"; \
-	stamp_key="$${platform}:$${lib_ver}:$${inc_ver}"; \
+	stamp_key="$${platform}:$${lib_ver}:$${inc_ver}:slim4"; \
 	if [ -f "$(DUCKDB_STAMP)" ] && [ "$$(cat "$(DUCKDB_STAMP)")" = "$$stamp_key" ]; then \
 		touch "$(DUCKDB_STAMP)"; \
 		exit 0; \
@@ -30,8 +30,9 @@ $(DUCKDB_STAMP): ../go.mod
 	fi; \
 	rm -rf "$(DUCKDB_VENDOR)"; \
 	mkdir -p "$(DUCKDB_VENDOR)"; \
-	cp -f "$${lib_src}"/*.a "$(DUCKDB_VENDOR)/"; \
-	cp -f "$${lib_src}/static_extension_loader.c" "$(DUCKDB_VENDOR)/"; \
+	for lib in libduckdb_static.a libcore_functions_extension.a libicu_extension.a libjson_extension.a libparquet_extension.a; do \
+		cp -f "$${lib_src}/$${lib}" "$(DUCKDB_VENDOR)/"; \
+	done; \
 	cp -f "$${lib_src}/duckdb_static_extension.h" "$(DUCKDB_VENDOR)/"; \
 	cp -f "$${inc_src}/include/duckdb.h" "$(DUCKDB_VENDOR)/"; \
 	chmod -R u+w "$(DUCKDB_VENDOR)"; \
@@ -52,7 +53,7 @@ bench: $(DUCKDB_STAMP)
 
 verify: $(DUCKDB_STAMP)
 	$(BLOOD) test
-	$(BLOOD) test --fuzz 50 pkg/ids pkg/hostguard pkg/signals pkg/self_telemetry pkg/metrics_math pkg/variant pkg/redaction pkg/session pkg/receiver_otlp_http pkg/receiver_otlp_grpc pkg/mcp_server pkg/read_state pkg/query_ast pkg/shell_state
+	$(BLOOD) test --fuzz 50 pkg/ids pkg/hostguard pkg/signals pkg/self_telemetry pkg/metrics_math pkg/variant pkg/redaction pkg/session pkg/otap pkg/receiver_otlp_http pkg/receiver_otlp_grpc pkg/mcp_server pkg/read_state pkg/query_ast pkg/shell_state
 	$(BLOOD) test --guard pkg/duckdb_sys
 
 build: $(DUCKDB_STAMP)

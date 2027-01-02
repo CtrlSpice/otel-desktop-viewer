@@ -1,0 +1,425 @@
+namespace receiver_otlp_grpc
+
+// Reactor connection & stream state, buffer accounting, HTTP/2 gRPC response encoding,
+// and non-blocking socket / poller synchronization helpers.
+
+/// Explicit connection lifecycle replacing parallel boolean flags.
+@derive(Copy, Eq, Show)
+priv enum ConnState {
+    /// Bidirectional connection accepting reads, new streams, and writes.
+    Open
+    /// Peer sent TCP FIN; no further reads, but in-flight workers still deliver responses.
+    HalfClosed
+    /// Terminal protocol error or truncated EOF; drain queued TX (e.g. GOAWAY) then close.
+    Closing
+    /// Transport failure or TX cap exceeded; close immediately.
+    Dead
+}
+
+priv struct PendingStream {
+    priv stream_id: u32
+    priv signal: ingest.SignalKind
+    priv encoding: grpc.Compression
+    priv deadline_ns: Option<u64>
+    priv started_ns: u64
+    priv last_progress_ns: u64
+    priv buf: Vec<u8>
+    priv declared_len: Option<u64> = .None
+}
+
+/// Protocol and stream state stored separately from `ConnEntry.rx` so zero-copy `DataSlice`
+/// borrows into `rx` never conflict with mutable updates to `h2`, `tx`, or stream queues.
+priv struct ConnProto {
+    priv h2: http.H2Conn
+    priv tx: std.bytes.Bytes
+    priv tx_sent: u64 = 0
+    priv pending: Vec<PendingStream> = []
+    priv in_flight: Vec<u32> = []
+    priv otap_streams: Vec<OtapStream> = []
+    priv otap_conn_dict_bytes: u64 = 0
+    priv pending_rx_bytes: u64 = 0
+    priv raw_rx_bytes: u64 = 0
+    priv opened_ns: u64 = 0
+    priv last_meaningful_ns: u64 = 0
+    priv partial_frame_since_ns: Option<u64> = .None
+    priv tx_pending_since_ns: Option<u64> = .None
+    priv server_resets: u64 = 0
+    priv state: ConnState = .Open
+}
+
+priv linear struct ConnEntry {
+    priv fd: std.os.Fd
+    priv interest: std.sys.Interest
+    priv rx: std.bytes.Bytes
+    priv rx_at: u64 = 0
+    priv proto: ConnProto
+}
+
+priv linear struct Reactor {
+    priv poll: std.sys.Poller
+    priv slots: Vec<Option<ConnEntry>> = Vec.new_linear<Option<ConnEntry>>()
+    priv gens: Vec<u32> = []
+    priv free_slots: Vec<u64> = []
+    priv open_conns: u64 = 0
+    priv global_rx_bytes: u64 = 0
+    priv rx_backpressured: bool = false
+    priv last_sweep_ns: u64 = 0
+    priv max_conns: u64
+    priv conn_buf_cap: u64
+    priv total_rx_cap: u64
+    priv queued_bytes_cap: u64
+    priv otap_conn_dict_cap: u64 = 33_554_432
+    priv otap_total_dict_cap: u64 = 67_108_864
+    priv otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+    priv h2_cfg: http.H2Config
+    priv sip_key: std.crypto.SipKey
+    priv config: ServerConfig
+}
+
+priv fn conn_has_tx(p: ConnProto) -> bool { p.tx_sent < p.tx.len() }
+priv fn conn_total_rx_bytes(p: ConnProto) -> u64 { p.pending_rx_bytes + p.raw_rx_bytes }
+
+priv fn conn_is_idle(p: ConnProto) -> bool {
+    p.pending.is_empty() && p.in_flight.is_empty() && p.otap_streams.is_empty() && !conn_has_tx(p)
+}
+
+priv fn entry_has_unparsed_rx(c: ConnEntry) -> bool {
+    c.rx_at < c.rx.len() && c.proto.state is .Open
+}
+
+priv fn find_pending_stream(pending: Vec<PendingStream>, stream_id: u32) -> Option<u64> {
+    for i in 0..pending.len() {
+        if pending[i].stream_id == stream_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn refund_pending_rx_bytes(mut p: ConnProto, mut global_rx_bytes: u64, n: u64) {
+    if p.pending_rx_bytes >= n { p.pending_rx_bytes -= n } else { p.pending_rx_bytes = 0 }
+    if global_rx_bytes >= n { global_rx_bytes -= n } else { global_rx_bytes = 0 }
+}
+
+/// Keeps `p.raw_rx_bytes` and `global_rx_bytes` synchronized with unparsed bytes in `c.rx`.
+priv fn sync_unparsed_rx(mut p: ConnProto, mut global_rx_bytes: u64, cur_unparsed: u64) {
+    if cur_unparsed > p.raw_rx_bytes {
+        let delta = cur_unparsed - p.raw_rx_bytes
+        p.raw_rx_bytes = cur_unparsed
+        global_rx_bytes += delta
+    } else if cur_unparsed < p.raw_rx_bytes {
+        let delta = p.raw_rx_bytes - cur_unparsed
+        p.raw_rx_bytes = cur_unparsed
+        if global_rx_bytes >= delta { global_rx_bytes -= delta } else { global_rx_bytes = 0 }
+    }
+}
+
+priv fn remove_pending_stream(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    stream_id: u32,
+) -> Option<PendingStream> {
+    let .Some(idx) = find_pending_stream(p.pending, stream_id) else {
+        return .None
+    }
+    let last = p.pending.len() - 1
+    let taken: PendingStream = if idx == last {
+        p.pending.pop() catch { std.NotFound { .. } => return .None }
+    } else {
+        p.pending.swap_remove(idx) catch { std.NotFound { .. } => return .None }
+    }
+    refund_pending_rx_bytes(mut p, mut global_rx_bytes, taken.buf.len())
+    .Some(move taken)
+}
+
+priv fn release_otap_streams_state(
+    mut p: ConnProto,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    let old = std.mem.replace(mut p.otap_streams, [])
+    for st in move old {
+        if st.session is .Some(sess) {
+            release_work_bytes(otap_dict_bytes, sess.total_dict_bytes())
+        }
+    }
+    p.otap_conn_dict_bytes = 0
+}
+
+priv fn clear_all_pending(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    let held = p.pending_rx_bytes
+    p.pending.clear()
+    release_otap_streams_state(mut p, otap_dict_bytes)
+    refund_pending_rx_bytes(mut p, mut global_rx_bytes, held)
+}
+
+priv fn clear_conn_rx_buffers(
+    mut c: ConnEntry,
+    mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    clear_all_pending(mut c.proto, mut global_rx_bytes, otap_dict_bytes)
+    c.rx.zeroize()
+    c.rx_at = 0
+    sync_unparsed_rx(mut c.proto, mut global_rx_bytes, 0)
+}
+
+priv fn remove_in_flight(mut p: ConnProto, stream_id: u32) -> bool {
+    for i in 0..p.in_flight.len() {
+        if p.in_flight[i] == stream_id {
+            let _ = p.in_flight.swap_remove(i) catch { std.NotFound { .. } => return false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn mark_closing(mut p: ConnProto) {
+    if !(p.state is .Dead) {
+        p.state = ConnState.Closing
+    }
+}
+
+priv fn reset_stream_bounded(mut p: ConnProto, stream_id: u32, code: http.H2Code) {
+    p.h2.reset(stream_id, code, mut p.tx)
+    p.server_resets += 1
+    if p.server_resets > H2_MAX_RESETS {
+        p.h2.drain(mut p.tx)
+        mark_closing(mut p)
+    }
+}
+
+priv fn send_http_status_rejection(
+    mut p: ConnProto,
+    stream_id: u32,
+    status: u16,
+    allow: Option<str>,
+    peer_end_stream: bool,
+) {
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":status", "${status}")]
+    if allow is .Some(allow_val) {
+        fields.push(http.H2Field.new("allow", allow_val))
+    }
+    let res = try { p.h2.send_headers(stream_id, move fields, true, mut p.tx)? }
+    match res {
+        .Ok(_) => if !peer_end_stream { reset_stream_bounded(mut p, stream_id, http.H2Code.NoError) }
+        .Err(h2e) => if h2e.stream == 0 { mark_closing(mut p) }
+    }
+}
+
+priv fn send_grpc_error_trailers(
+    mut p: ConnProto,
+    stream_id: u32,
+    err: GrpcError,
+    peer_end_stream: bool,
+) {
+    let st = grpc.Status.new(err.status, clamp_grpc_message_raw(err.message))
+    let fields = grpc.trailers_only_headers(st, grpc.Metadata.new())
+    let res = try { p.h2.send_headers(stream_id, move fields, true, mut p.tx)? }
+    match res {
+        .Ok(_) => if !peer_end_stream { reset_stream_bounded(mut p, stream_id, http.H2Code.NoError) }
+        .Err(h2e) => if h2e.stream == 0 { mark_closing(mut p) }
+    }
+}
+
+priv fn send_grpc_ok_response(
+    mut p: ConnProto,
+    stream_id: u32,
+    proto_response: [u8],
+) {
+    let fast = try { p.h2.send_grpc_ok(stream_id, proto_response, mut p.tx)? }
+    match fast {
+        .Ok(true) => {
+            if p.server_resets > 0 { p.server_resets -= 1 }
+            return
+        }
+        .Ok(false) => {}
+        .Err(h2e) => {
+            if h2e.stream == 0 { mark_closing(mut p) }
+            return
+        }
+    }
+    let framed = encode_grpc_frame(proto_response) catch {
+        err => {
+            send_grpc_error_trailers(mut p, stream_id, err, true)
+            return
+        }
+    }
+    let headers = grpc.response_headers(grpc.Compression.Identity, grpc.Metadata.new())
+    let hres = try { p.h2.send_headers(stream_id, move headers, false, mut p.tx)? }
+    if hres is .Err(h2e) {
+        if h2e.stream == 0 { mark_closing(mut p) }
+        return
+    }
+    let dres = try { p.h2.send_data(stream_id, framed.view_of(), false, mut p.tx)? }
+    if dres is .Err(h2e) {
+        if h2e.stream == 0 { mark_closing(mut p) } else { reset_stream_bounded(mut p, stream_id, http.H2Code.Internal) }
+        return
+    }
+    let trailers = grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new())
+    let tres = try { p.h2.send_trailers(stream_id, move trailers, mut p.tx)? }
+    if tres is .Err(h2e) {
+        if h2e.stream == 0 { mark_closing(mut p) } else { reset_stream_bounded(mut p, stream_id, http.H2Code.Internal) }
+    } else if p.server_resets > 0 {
+        p.server_resets -= 1
+    }
+}
+
+@derive(Copy, Eq)
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn fd_recv_nonblocking(fd: std.os.Fd, mut dst: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
+    let res = try { std.sys.Net.recv_upto(fd, mut dst, max_bytes)? }
+    match res {
+        .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
+        .Err(e) => if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { IoStep.Blocked } else { IoStep.Failed }
+    }
+}
+
+priv fn fd_send_nonblocking(fd: std.os.Fd, src: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let res = try { std.sys.Net.send_from(fd, src, from)? }
+    match res {
+        .Ok(n) => if n == 0 { IoStep.Ended } else { IoStep.Moved { n: n } }
+        .Err(e) => if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { IoStep.Blocked } else { IoStep.Failed }
+    }
+}
+
+priv fn flush_conn_tx(mut c: ConnEntry, now_ns: u64) needs { std.sys.Net } {
+    while c.proto.tx_sent < c.proto.tx.len() {
+        match fd_send_nonblocking(c.fd, c.proto.tx, c.proto.tx_sent) {
+            .Moved { n } => c.proto.tx_sent += n
+            .Blocked => break
+            .Ended | .Failed => {
+                c.proto.state = ConnState.Dead
+                return
+            }
+        }
+    }
+    if c.proto.tx_sent == c.proto.tx.len() {
+        c.proto.tx_sent = 0
+        c.proto.tx_pending_since_ns = .None
+        if c.proto.tx.cap() > IDLE_SCRATCH_CAP {
+            c.proto.tx.zeroize()
+            c.proto.tx = std.bytes.Bytes.new()
+        } else {
+            c.proto.tx.clear()
+        }
+    } else {
+        if c.proto.tx_pending_since_ns is .None {
+            c.proto.tx_pending_since_ns = .Some(now_ns)
+        }
+        let rem = c.proto.tx.len() - c.proto.tx_sent
+        if c.proto.tx_sent >= COMPACT_THRESHOLD && c.proto.tx_sent >= rem {
+            let fresh = std.bytes.Bytes.with_capacity(rem)
+            fresh.push_bytes(c.proto.tx.view_range(c.proto.tx_sent, c.proto.tx.len()))
+            let old = std.mem.replace(mut c.proto.tx, move fresh)
+            old.zeroize()
+            c.proto.tx_sent = 0
+        }
+        if c.proto.tx.len() - c.proto.tx_sent > MAX_TX_BUFFERED_BYTES {
+            c.proto.state = ConnState.Dead
+        }
+    }
+}
+
+priv fn desired_interest(c: ConnEntry, r: Reactor) -> std.sys.Interest {
+    let rx_allowed = conn_total_rx_bytes(c.proto) < r.conn_buf_cap && r.global_rx_bytes < r.total_rx_cap
+    let want_read = c.proto.state is .Open && rx_allowed
+    let want_write = !(c.proto.state is .Dead) && conn_has_tx(c.proto)
+    if want_read && want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_write {
+        std.sys.Interest.of(.Writable)
+    } else if want_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.empty()
+    }
+}
+
+priv fn poll_deregister_fd_quiet(mut poll: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    (try { std.sys.Poll.deregister_fd(mut poll, fd)?; true }) is .Ok(true)
+}
+
+priv fn poll_close_quiet(mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    (try { std.sys.Poll.close(mut poll)?; true }) is .Ok(true)
+}
+
+priv fn sync_conn_interest(mut r: Reactor, mut c: ConnEntry, slot: u64, gen: u32) needs { std.sys.Poll } {
+    let want = desired_interest(c, r)
+    if c.proto.state is .Open
+        && conn_total_rx_bytes(c.proto) < r.conn_buf_cap
+        && r.global_rx_bytes >= r.total_rx_cap {
+        r.rx_backpressured = true
+    }
+    if want == c.interest {
+        return
+    }
+    if want == std.sys.Interest.empty() {
+        let _dereg = poll_deregister_fd_quiet(mut r.poll, c.fd.borrow())
+        c.interest = want
+        return
+    }
+    let tok = slot_token(slot, gen)
+    let res = if c.interest == std.sys.Interest.empty() {
+        try { std.sys.Poll.register_fd(mut r.poll, c.fd.borrow(), tok, want)? }
+    } else {
+        try { std.sys.Poll.modify_fd(mut r.poll, c.fd.borrow(), tok, want)? }
+    }
+    if res is .Ok(_) { c.interest = want } else { c.proto.state = ConnState.Dead }
+}
+
+priv fn expire_pending_streams(
+    mut p: ConnProto,
+    mut global_rx_bytes: u64,
+    otap_dict_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    read_ns: u64,
+    read_body_ns: u64,
+    now_ns: u64,
+) -> bool {
+    let expired_ids: Vec<u32> = []
+    for ps in p.pending {
+        let timed_out_read = now_ns >= saturating_add_u64(ps.last_progress_ns, read_ns)
+        let timed_out_body = now_ns >= saturating_add_u64(ps.started_ns, read_body_ns)
+        let timed_out_rpc = if ps.deadline_ns is .Some(dl) { now_ns >= dl } else { false }
+        if timed_out_read || timed_out_body || timed_out_rpc {
+            expired_ids.push(ps.stream_id)
+        }
+    }
+    let changed = false
+    for sid in expired_ids {
+        if remove_pending_stream(mut p, mut global_rx_bytes, sid) is .Some(_) {
+            send_grpc_error_trailers(mut p, sid, GrpcError.deadline_exceeded("request stream read deadline exceeded"), false)
+            changed = true
+        }
+    }
+    let expired_otap: Vec<u32> = []
+    for i in 0..p.otap_streams.len() {
+        let os: view OtapStream = p.otap_streams[i]
+        let rpc_expired = if os.deadline_ns is .Some(dl) { now_ns >= dl } else { false }
+        let stalled_partial = otap_has_partial_rx(os) && now_ns >= saturating_add_u64(os.last_progress_ns, read_ns)
+        if rpc_expired || stalled_partial {
+            expired_otap.push(os.stream_id)
+        }
+    }
+    for sid in expired_otap {
+        let pend = match find_otap_stream(p.otap_streams, sid) {
+            .Some(idx) => p.otap_streams[idx].peer_end_stream
+            .None => false
+        }
+        otap_abort_stream(
+            mut p, mut global_rx_bytes, otap_dict_bytes, sid,
+            GrpcError.deadline_exceeded("OTAP stream deadline exceeded"), pend,
+        )
+        changed = true
+    }
+    changed
+}

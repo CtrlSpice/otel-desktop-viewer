@@ -1,0 +1,409 @@
+namespace redaction
+
+// ============================================================================
+// Profiles & Evals Linear Unredacted Envelopes (5-signal ingest contract)
+// ============================================================================
+
+/// Raw unredacted profile record carrying structured OTLP profile metadata and an opaque binary payload.
+///
+/// Invariant: human-readable metadata (`schema_url`, `profile_id`, `period_type`, `sample_type`,
+/// `string_table` function/location names, and `attributes`) belongs in its typed fields; `payload`
+/// carries binary/encoded sample data and is ALSO byte-redacted by `Policy.redact_profiles` so no
+/// secret text can bypass `Policy`.
+pub struct RawProfileRecord {
+    priv resource: RawResource
+    priv scope: RawScope
+    priv schema_url: str
+    priv profile_id: str
+    priv time_unix_nano: ids.TimestampNs
+    priv duration_nanos: u64
+    priv period_type: str
+    priv sample_type: str
+    priv string_table: Vec<str>
+    priv attributes: RawMap
+    priv payload: Vec<u8>
+}
+
+pub struct RawProfileRecordBuilder {
+    priv resource: RawResource
+    priv scope: RawScope
+    priv schema_url: str
+    priv profile_id: str
+    priv time_unix_nano: ids.TimestampNs
+    priv duration_nanos: u64
+    priv period_type: str
+    priv sample_type: str
+    priv string_table: Vec<str>
+    priv attributes: RawMap
+    priv payload: Vec<u8>
+}
+
+pub fn RawProfileRecordBuilder.new(
+    move resource: RawResource
+    move scope: RawScope
+    profile_id: str
+) -> RawProfileRecordBuilder {
+    RawProfileRecordBuilder {
+        resource: move resource
+        scope: move scope
+        schema_url: ""
+        profile_id: profile_id.clone()
+        time_unix_nano: ids.TimestampNs.from_u64(0u64)
+        duration_nanos: 0u64
+        period_type: ""
+        sample_type: ""
+        string_table: []
+        attributes: RawMap.empty()
+        payload: []
+    }
+}
+
+pub fn RawProfileRecordBuilder.with_attributes(mut b: RawProfileRecordBuilder, move attributes: RawMap) {
+    b.attributes = move attributes
+}
+
+pub fn RawProfileRecordBuilder.set_schema_url(mut b: RawProfileRecordBuilder, url: str) {
+    b.schema_url = url.clone()
+}
+
+pub fn RawProfileRecordBuilder.set_timing(
+    mut b: RawProfileRecordBuilder
+    time_unix_nano: ids.TimestampNs
+    duration_nanos: u64
+    period_type: str
+) {
+    b.time_unix_nano = time_unix_nano
+    b.duration_nanos = duration_nanos
+    b.period_type = period_type.clone()
+}
+
+pub fn RawProfileRecordBuilder.set_sample_type(mut b: RawProfileRecordBuilder, sample_type: str) {
+    b.sample_type = sample_type.clone()
+}
+
+pub fn RawProfileRecordBuilder.with_string_table(mut b: RawProfileRecordBuilder, move entries: Vec<str>) {
+    b.string_table = move entries
+}
+
+/// Attaches structured binary sample data (byte-redacted by `Policy.redact_profiles` as defense-in-depth).
+pub fn RawProfileRecordBuilder.set_payload(mut b: RawProfileRecordBuilder, move payload: Vec<u8>) {
+    b.payload = move payload
+}
+
+pub fn RawProfileRecordBuilder.build(move b: RawProfileRecordBuilder) -> RawProfileRecord {
+    RawProfileRecord {
+        resource: move b.resource
+        scope: move b.scope
+        schema_url: move b.schema_url
+        profile_id: move b.profile_id
+        time_unix_nano: b.time_unix_nano
+        duration_nanos: b.duration_nanos
+        period_type: move b.period_type
+        sample_type: move b.sample_type
+        string_table: move b.string_table
+        attributes: move b.attributes
+        payload: move b.payload
+    }
+}
+
+pub struct ProfileBatchBuilder {
+    priv records: Vec<RawProfileRecord>
+}
+
+pub fn ProfileBatchBuilder.new() -> ProfileBatchBuilder {
+    ProfileBatchBuilder { records: [] }
+}
+
+pub fn ProfileBatchBuilder.push_record(mut b: ProfileBatchBuilder, move record: RawProfileRecord) {
+    b.records.push(move record)
+}
+
+pub fn ProfileBatchBuilder.build(move b: ProfileBatchBuilder) -> UnredactedProfiles {
+    UnredactedProfiles { records: move b.records }
+}
+
+/// Sealed linear unredacted profiles batch (no `Show`, `Clone`, `Copy`, or raw field getters).
+@sealed
+pub linear struct UnredactedProfiles {
+    priv records: Vec<RawProfileRecord>
+}
+
+pub fn UnredactedProfiles.empty() -> UnredactedProfiles {
+    UnredactedProfiles { records: [] }
+}
+
+pub fn UnredactedProfiles.item_count(p: UnredactedProfiles) -> u64 {
+    p.records.len()
+}
+
+@sealed
+pub struct RedactedProfileRecord {
+    priv resource: RedactedResource
+    priv scope: RedactedScope
+    priv schema_url: str
+    priv profile_id: str
+    priv time_unix_nano: ids.TimestampNs
+    priv duration_nanos: u64
+    priv period_type: str
+    priv sample_type: str
+    priv string_table: Vec<str>
+    priv attributes: RedactedMap
+    priv payload: Vec<u8>
+}
+
+pub fn RedactedProfileRecord.resource(r: RedactedProfileRecord) -> view RedactedResource { r.resource }
+pub fn RedactedProfileRecord.scope(r: RedactedProfileRecord) -> view RedactedScope { r.scope }
+pub fn RedactedProfileRecord.schema_url(r: RedactedProfileRecord) -> view str { r.schema_url }
+pub fn RedactedProfileRecord.profile_id(r: RedactedProfileRecord) -> view str { r.profile_id }
+pub fn RedactedProfileRecord.time_unix_nano(r: RedactedProfileRecord) -> ids.TimestampNs { r.time_unix_nano }
+pub fn RedactedProfileRecord.duration_nanos(r: RedactedProfileRecord) -> u64 { r.duration_nanos }
+pub fn RedactedProfileRecord.period_type(r: RedactedProfileRecord) -> view str { r.period_type }
+pub fn RedactedProfileRecord.sample_type(r: RedactedProfileRecord) -> view str { r.sample_type }
+pub fn RedactedProfileRecord.string_table_len(r: RedactedProfileRecord) -> u64 { r.string_table.len() }
+pub fn RedactedProfileRecord.string_table_at(r: RedactedProfileRecord, i: u64) -> Option<view str> {
+    r.string_table.get_view(i)
+}
+pub fn RedactedProfileRecord.attributes(r: RedactedProfileRecord) -> view RedactedMap { r.attributes }
+/// Returns policy-redacted structured binary sample bytes.
+pub fn RedactedProfileRecord.payload(r: RedactedProfileRecord) -> [u8] { r.payload.view_of() }
+
+@sealed
+pub struct RedactedProfiles {
+    priv records: Vec<RedactedProfileRecord>
+}
+
+pub fn RedactedProfiles.records_len(p: RedactedProfiles) -> u64 { p.records.len() }
+pub fn RedactedProfiles.record_at(p: RedactedProfiles, i: u64) -> Option<view RedactedProfileRecord> {
+    p.records.get_view(i)
+}
+
+impl std.Show for RedactedProfiles {
+    fn show(_p: RedactedProfiles, mut s: str) {
+        s.push("[redacted-profiles]")
+    }
+}
+
+pub struct RawEvalRecord {
+    priv evaluation: str
+    priv name: str
+    priv source: str
+    priv model: str
+    priv observed_timestamp: ids.TimestampNs
+    priv duration_nanos: u64
+    priv attributes: RawMap
+    priv payload: RawValue
+}
+
+pub struct RawEvalRecordBuilder {
+    priv evaluation: str
+    priv name: str
+    priv source: str
+    priv model: str
+    priv observed_timestamp: ids.TimestampNs
+    priv duration_nanos: u64
+    priv attributes: RawMap
+    priv payload: RawValue
+}
+
+pub fn RawEvalRecordBuilder.new(evaluation: str, name: str) -> RawEvalRecordBuilder {
+    RawEvalRecordBuilder {
+        evaluation: evaluation.clone()
+        name: name.clone()
+        source: ""
+        model: ""
+        observed_timestamp: ids.TimestampNs.from_u64(0u64)
+        duration_nanos: 0u64
+        attributes: RawMap.empty()
+        payload: RawValue.empty()
+    }
+}
+
+pub fn RawEvalRecordBuilder.set_origin(mut b: RawEvalRecordBuilder, source: str, model: str) {
+    b.source = source.clone()
+    b.model = model.clone()
+}
+
+pub fn RawEvalRecordBuilder.set_timing(
+    mut b: RawEvalRecordBuilder
+    observed_timestamp: ids.TimestampNs
+    duration_nanos: u64
+) {
+    b.observed_timestamp = observed_timestamp
+    b.duration_nanos = duration_nanos
+}
+
+pub fn RawEvalRecordBuilder.with_attributes(mut b: RawEvalRecordBuilder, move attributes: RawMap) {
+    b.attributes = move attributes
+}
+
+pub fn RawEvalRecordBuilder.set_payload(mut b: RawEvalRecordBuilder, move payload: RawValue) {
+    b.payload = move payload
+}
+
+pub fn RawEvalRecordBuilder.build(move b: RawEvalRecordBuilder) -> RawEvalRecord {
+    RawEvalRecord {
+        evaluation: move b.evaluation
+        name: move b.name
+        source: move b.source
+        model: move b.model
+        observed_timestamp: b.observed_timestamp
+        duration_nanos: b.duration_nanos
+        attributes: move b.attributes
+        payload: move b.payload
+    }
+}
+
+pub struct EvalBatchBuilder {
+    priv records: Vec<RawEvalRecord>
+}
+
+pub fn EvalBatchBuilder.new() -> EvalBatchBuilder {
+    EvalBatchBuilder { records: [] }
+}
+
+pub fn EvalBatchBuilder.push_record(mut b: EvalBatchBuilder, move record: RawEvalRecord) {
+    b.records.push(move record)
+}
+
+pub fn EvalBatchBuilder.build(move b: EvalBatchBuilder) -> UnredactedEvals {
+    UnredactedEvals { records: move b.records }
+}
+
+/// Sealed linear unredacted evals batch (no `Show`, `Clone`, `Copy`, or raw field getters).
+@sealed
+pub linear struct UnredactedEvals {
+    priv records: Vec<RawEvalRecord>
+}
+
+pub fn UnredactedEvals.empty() -> UnredactedEvals {
+    UnredactedEvals { records: [] }
+}
+
+pub fn UnredactedEvals.item_count(e: UnredactedEvals) -> u64 {
+    e.records.len()
+}
+
+@sealed
+pub struct RedactedEvalRecord {
+    priv evaluation: str
+    priv name: str
+    priv source: str
+    priv model: str
+    priv observed_timestamp: ids.TimestampNs
+    priv duration_nanos: u64
+    priv attributes: RedactedMap
+    priv payload: RedactedValue
+}
+
+pub fn RedactedEvalRecord.evaluation(r: RedactedEvalRecord) -> view str { r.evaluation }
+pub fn RedactedEvalRecord.name(r: RedactedEvalRecord) -> view str { r.name }
+pub fn RedactedEvalRecord.source(r: RedactedEvalRecord) -> view str { r.source }
+pub fn RedactedEvalRecord.model(r: RedactedEvalRecord) -> view str { r.model }
+pub fn RedactedEvalRecord.observed_timestamp(r: RedactedEvalRecord) -> ids.TimestampNs { r.observed_timestamp }
+pub fn RedactedEvalRecord.duration_nanos(r: RedactedEvalRecord) -> u64 { r.duration_nanos }
+pub fn RedactedEvalRecord.attributes(r: RedactedEvalRecord) -> view RedactedMap { r.attributes }
+pub fn RedactedEvalRecord.payload(r: RedactedEvalRecord) -> view RedactedValue { r.payload }
+
+@sealed
+pub struct RedactedEvals {
+    priv records: Vec<RedactedEvalRecord>
+}
+
+pub fn RedactedEvals.records_len(e: RedactedEvals) -> u64 { e.records.len() }
+pub fn RedactedEvals.record_at(e: RedactedEvals, i: u64) -> Option<view RedactedEvalRecord> {
+    e.records.get_view(i)
+}
+
+impl std.Show for RedactedEvals {
+    fn show(_e: RedactedEvals, mut s: str) {
+        s.push("[redacted-evals]")
+    }
+}
+
+pub fn Policy.redact_profiles(p: Policy, move raw: UnredactedProfiles) -> RedactedProfiles {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedProfiles { records } = move raw
+    let out: Vec<RedactedProfileRecord> = Vec.with_capacity<RedactedProfileRecord>(records.len())
+    records.drain_with(|move r: RawProfileRecord| {
+        let RawProfileRecord {
+            resource: raw_res,
+            scope: raw_sc,
+            schema_url,
+            profile_id,
+            time_unix_nano,
+            duration_nanos,
+            period_type,
+            sample_type,
+            string_table: raw_strings,
+            attributes: raw_attrs,
+            payload: raw_payload,
+        } = move r
+        let RawMap { entries: attr_entries } = move raw_attrs
+        let res = redact_resource(p, move raw_res, mut sc)
+        let scope = redact_scope(p, move raw_sc, mut sc)
+        let attrs = redact_entries(p, move attr_entries, mut sc, 1u64)
+        let red_schema = redact_str_raw(p, schema_url, mut sc) ?? move schema_url
+        let red_profile_id = redact_str_raw(p, profile_id, mut sc) ?? move profile_id
+        let red_period_type = redact_str_raw(p, period_type, mut sc) ?? move period_type
+        let red_sample_type = redact_str_raw(p, sample_type, mut sc) ?? move sample_type
+        let red_strings: Vec<str> = Vec.with_capacity<str>(raw_strings.len())
+        raw_strings.drain_with(|move entry: str| {
+            let masked = redact_str_raw(p, entry, mut sc) ?? move entry
+            red_strings.push(move masked)
+        })
+        let red_payload: Vec<u8> = match redact_bytes_raw(p, raw_payload.view_of(), mut sc) {
+            .Some(masked) => move masked
+            .None => move raw_payload
+        }
+        out.push(RedactedProfileRecord {
+            resource: move res
+            scope: move scope
+            schema_url: move red_schema
+            profile_id: move red_profile_id
+            time_unix_nano: time_unix_nano
+            duration_nanos: duration_nanos
+            period_type: move red_period_type
+            sample_type: move red_sample_type
+            string_table: move red_strings
+            attributes: move attrs
+            payload: move red_payload
+        })
+    })
+    RedactedProfiles { records: move out }
+}
+
+pub fn Policy.redact_evals(p: Policy, move raw: UnredactedEvals) -> RedactedEvals {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedEvals { records } = move raw
+    let out: Vec<RedactedEvalRecord> = Vec.with_capacity<RedactedEvalRecord>(records.len())
+    records.drain_with(|move r: RawEvalRecord| {
+        let RawEvalRecord {
+            evaluation,
+            name,
+            source,
+            model,
+            observed_timestamp,
+            duration_nanos,
+            attributes: raw_attrs,
+            payload: raw_payload,
+        } = move r
+        let RawMap { entries: attr_entries } = move raw_attrs
+        let attrs = redact_entries(p, move attr_entries, mut sc, 1u64)
+        let payload = redact_raw_value(p, move raw_payload, mut sc, 0u64)
+        let red_eval = redact_str_raw(p, evaluation, mut sc) ?? move evaluation
+        let red_name = redact_str_raw(p, name, mut sc) ?? move name
+        let red_source = redact_str_raw(p, source, mut sc) ?? move source
+        let red_model = redact_str_raw(p, model, mut sc) ?? move model
+        out.push(RedactedEvalRecord {
+            evaluation: move red_eval
+            name: move red_name
+            source: move red_source
+            model: move red_model
+            observed_timestamp: observed_timestamp
+            duration_nanos: duration_nanos
+            attributes: move attrs
+            payload: move payload
+        })
+    })
+    RedactedEvals { records: move out }
+}

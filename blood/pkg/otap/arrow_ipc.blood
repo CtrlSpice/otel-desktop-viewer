@@ -1,0 +1,536 @@
+namespace otap
+
+// Thin OTAP Arrow IPC adapter and typed column accessors built on Blood v0.0.30 `pkg/arrow`.
+// Preserves persistent per-`schema_id` schemas & dictionaries across batches, enforces explicit
+// `max_rows`, `max_columns`, cumulative body bytes, dynamic dictionary bytes, and rejects
+// trailing garbage after `RecordBatch` or EOS markers.
+
+priv const DEFAULT_MAX_ROWS: u64 = 1_048_576u64
+priv const DEFAULT_MAX_COLUMNS: u64 = 512u64
+priv const DEFAULT_MAX_METADATA_BYTES: u64 = 16_777_216u64
+priv const DEFAULT_MAX_DICT_BATCHES: u64 = 64u64
+priv const IPC_CONTINUATION: u32 = 0xFFFF_FFFFu32
+priv const MSG_SCHEMA: u8 = 1u8
+priv const MSG_DICT_BATCH: u8 = 2u8
+priv const MSG_RECORD_BATCH: u8 = 3u8
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if b == 0u64 { 0u64 } else if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+/// Returns true iff `src[pos..]` is empty or an exact Arrow IPC EOS marker with no trailing bytes.
+priv fn is_exact_eos_at_end(src: [u8], pos: u64) -> bool {
+    if pos >= src.len {
+        return true
+    }
+    let rem = src.len - pos
+    if rem == 8u64 {
+        return std.bytes.load_u32_le(src, pos) == IPC_CONTINUATION
+            && std.bytes.load_u32_le(src, pos + 4u64) == 0u32
+    }
+    if rem == 4u64 {
+        return std.bytes.load_u32_le(src, pos) == 0u32
+    }
+    false
+}
+
+/// Estimates retained buffer bytes for an owned `arrow.Array` (saturating, depth-guarded).
+priv fn estimate_array_bytes(arr: arrow.Array, depth: u64) -> u64 {
+    if depth > arrow.MAX_NESTING_DEPTH {
+        return std.u64.MAX
+    }
+    let null_bytes: u64 = if arr.null_count() == 0u64 { 0u64 } else { arrow.bit_ceil_bytes(arr.len()) }
+    match arr {
+        .Null(_) => 0u64
+        .Boolean(b) => sat_add_u64(arrow.bit_ceil_bytes(b.len()), null_bytes)
+        .Primitive(p) => sat_add_u64(sat_mul_u64(p.len(), p.byte_width()), null_bytes)
+        .Binary(b) => {
+            let off_w: u64 = if b.is_large() { 8u64 } else { 4u64 }
+            let off_b = sat_mul_u64(sat_add_u64(b.len(), 1u64), off_w)
+            sat_add_u64(sat_add_u64(off_b, b.data_bytes().len()), null_bytes)
+        }
+        .FixedSizeBinary(f) => sat_add_u64(sat_mul_u64(f.len(), f.byte_width()), null_bytes)
+        .List(l) => {
+            let off_w: u64 = if l.is_large() { 8u64 } else { 4u64 }
+            let off_b = sat_mul_u64(sat_add_u64(l.len(), 1u64), off_w)
+            sat_add_u64(sat_add_u64(off_b, null_bytes), estimate_array_bytes(l.values(), depth + 1u64))
+        }
+        .FixedSizeList(fl) => sat_add_u64(null_bytes, estimate_array_bytes(fl.values(), depth + 1u64))
+        .Struct(st) => {
+            let total = null_bytes
+            for i in 0u64..st.num_fields() {
+                total = sat_add_u64(total, estimate_array_bytes(st.column(i), depth + 1u64))
+            }
+            total
+        }
+        .Dictionary(d) => {
+            let kb = sat_mul_u64(d.keys().len(), d.keys().byte_width())
+            sat_add_u64(sat_add_u64(kb, null_bytes), estimate_array_bytes(d.values(), depth + 1u64))
+        }
+    }
+}
+
+priv fn estimate_dicts_bytes(dicts: [arrow.DictEntry]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..dicts.len {
+        total = sat_add_u64(total, estimate_array_bytes(dicts[i].values, 0u64))
+    }
+    total
+}
+
+priv fn find_dict_bytes(dicts: [arrow.DictEntry], id: i64) -> u64 {
+    for i in 0u64..dicts.len {
+        if dicts[i].id == id { return estimate_array_bytes(dicts[i].values, 0u64) }
+    }
+    0u64
+}
+
+priv fn estimate_record_batch_bytes(rb: arrow.RecordBatch) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..rb.num_columns() {
+        total = sat_add_u64(total, estimate_array_bytes(rb.column(i), 0u64))
+    }
+    total
+}
+
+priv fn clone_dict_entries(dicts: [arrow.DictEntry]) -> Vec<arrow.DictEntry> fails { Error } {
+    let out: Vec<arrow.DictEntry> = Vec.with_capacity<arrow.DictEntry>(dicts.len)
+    for i in 0u64..dicts.len {
+        let vals = dicts[i].values.slice(0u64, dicts[i].values.len()) catch { e => fail Error.Arrow { err: e } }
+        out.push(arrow.DictEntry { id: dicts[i].id, values: move vals })
+    }
+    out
+}
+
+/// Staged schema/dictionary mutation produced when an `ArrowPayload` updates schema or dicts.
+/// Held off-session until all payloads and reconstruction succeed so errors never corrupt state.
+priv struct StagedSlot {
+    priv schema: arrow.Schema
+    priv dicts: Vec<arrow.DictEntry>
+    priv dict_bytes: u64
+}
+
+/// Decodes one `ArrowPayload.record` (optional Schema, 0+ DictionaryBatches, exactly 1 RecordBatch,
+/// optional trailing EOS only) without mutating existing session state.
+/// Deducts decoded body bytes from `rem_body_bytes` to enforce a cumulative batch body budget.
+priv fn decode_otap_arrow_payload(
+    src: [u8],
+    existing_schema: Option<view arrow.Schema>,
+    existing_dicts: [arrow.DictEntry],
+    mut scratch: arrow.IpcDecompressScratch,
+    max_meta_bytes: u64,
+    max_rows: u64,
+    max_columns: u64,
+    mut rem_body_bytes: u64,
+    max_slot_dict_bytes: u64,
+) -> (arrow.RecordBatch, Option<StagedSlot>) fails { Error } {
+    let pos: u64 = 0u64
+    let mutated = false
+    let dict_batches: u64 = 0u64
+    let staged_schema: Option<arrow.Schema> = .None
+    let staged_dicts: Vec<arrow.DictEntry> = []
+
+    while pos < src.len {
+        let hdr_opts = arrow.IpcReadOptions {
+            max_message_bytes: max_meta_bytes
+            max_decompressed_bytes: rem_body_bytes
+        }
+        let msg_opt = arrow.parse_encapsulated_message(src, pos, hdr_opts) catch {
+            e => fail Error.Arrow { err: e }
+        }
+        let .Some(msg) = msg_opt else {
+            if !is_exact_eos_at_end(src, pos) {
+                fail Error.MalformedWire { message: "trailing bytes after Arrow IPC EOS" }
+            }
+            break
+        }
+        pos = msg.next_pos
+        let msg_tbl = arrow.FbTable.root(src[msg.fb_start..(msg.fb_start + msg.fb_len)]) catch {
+            e => fail Error.Arrow { err: e }
+        }
+        let hdr_opt = msg_tbl.get_table(8u64) catch { e => fail Error.Arrow { err: e } }
+        let .Some(hdr_tbl) = hdr_opt else {
+            fail Error.Arrow { err: arrow.Error.InvalidHeader }
+        }
+        let body: [u8] = src[msg.body_start..(msg.body_start + msg.body_len)]
+
+        match msg.header_type {
+            MSG_SCHEMA => {
+                let sch = arrow.decode_schema_fb(hdr_tbl, max_meta_bytes) catch {
+                    e => fail Error.Arrow { err: e }
+                }
+                if sch.num_fields() > max_columns {
+                    fail Error.LimitExceeded { message: "Arrow schema exceeds max_columns limit" }
+                }
+                staged_schema = .Some(move sch)
+                staged_dicts = []
+                mutated = true
+            }
+            MSG_DICT_BATCH => {
+                dict_batches += 1u64
+                if dict_batches > DEFAULT_MAX_DICT_BATCHES {
+                    fail Error.LimitExceeded { message: "ArrowPayload exceeded max dictionary batches per payload" }
+                }
+                if !mutated {
+                    let .Some(ex_sch) = existing_schema else {
+                        fail Error.SchemaViolation { message: "Arrow DictionaryBatch received before Schema" }
+                    }
+                    staged_schema = .Some(ex_sch.to_owned())
+                    staged_dicts = clone_dict_entries(existing_dicts)?
+                    mutated = true
+                }
+                let .Some(cur_sch) = staged_schema else {
+                    fail Error.SchemaViolation { message: "Arrow DictionaryBatch received before Schema" }
+                }
+                let dict_id = hdr_tbl.get_i64(4u64, 0i64) catch { e => fail Error.Arrow { err: e } }
+                let is_delta = hdr_tbl.get_bool(8u64, false) catch { e => fail Error.Arrow { err: e } }
+                let prev_total = estimate_dicts_bytes(staged_dicts.view_of())
+                let prev_id_bytes = find_dict_bytes(staged_dicts.view_of(), dict_id)
+                let other_bytes = if prev_total >= prev_id_bytes { prev_total - prev_id_bytes } else { 0u64 }
+                let existing_copy = if is_delta { prev_id_bytes } else { 0u64 }
+                if existing_copy > rem_body_bytes {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
+                }
+                let dict_cap = std.num.min<u64>(max_slot_dict_bytes, sat_add_u64(other_bytes, rem_body_bytes))
+                let dict_opts = arrow.IpcReadOptions {
+                    max_message_bytes: max_meta_bytes
+                    max_decompressed_bytes: dict_cap
+                }
+                arrow.apply_dictionary_batch_ipc(cur_sch, hdr_tbl, body, mut scratch, mut staged_dicts, dict_opts) catch {
+                    e => fail Error.Arrow { err: e }
+                }
+                if estimate_dicts_bytes(staged_dicts.view_of()) > max_slot_dict_bytes {
+                    fail Error.LimitExceeded { message: "OTAP dictionary memory exceeded limit" }
+                }
+                let post_bytes = find_dict_bytes(staged_dicts.view_of(), dict_id)
+                let work = std.num.max<u64>(std.num.max<u64>(post_bytes, existing_copy), msg.body_len)
+                if work > rem_body_bytes {
+                    fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
+                }
+                rem_body_bytes -= work
+            }
+            MSG_RECORD_BATCH => {
+                if pos < src.len && !is_exact_eos_at_end(src, pos) {
+                    fail Error.MalformedWire { message: "trailing bytes after Arrow IPC RecordBatch" }
+                }
+                let rows_i = hdr_tbl.get_i64(4u64, 0i64) catch { e => fail Error.Arrow { err: e } }
+                if rows_i < 0i64 {
+                    fail Error.Arrow { err: arrow.Error.InvalidBatch }
+                }
+                if rows_i.to_u64() > max_rows {
+                    fail Error.LimitExceeded { message: "Arrow RecordBatch exceeds max_rows limit" }
+                }
+                let rb_opts = arrow.IpcReadOptions {
+                    max_message_bytes: max_meta_bytes
+                    max_decompressed_bytes: rem_body_bytes
+                }
+                if mutated {
+                    let .Some(st_sch) = move staged_schema else {
+                        fail Error.SchemaViolation { message: "Arrow RecordBatch received before Schema" }
+                    }
+                    let rb = arrow.decode_record_batch_ipc(st_sch, hdr_tbl, body, staged_dicts.view_of(), mut scratch, rb_opts) catch {
+                        e => fail Error.Arrow { err: e }
+                    }
+                    let charge = std.num.max<u64>(estimate_record_batch_bytes(rb), msg.body_len)
+                    if charge > rem_body_bytes {
+                        fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
+                    }
+                    rem_body_bytes -= charge
+                    let dbytes = estimate_dicts_bytes(staged_dicts.view_of())
+                    return (move rb, .Some(StagedSlot { schema: move st_sch, dicts: move staged_dicts, dict_bytes: dbytes }))
+                } else {
+                    let .Some(ex_sch) = existing_schema else {
+                        fail Error.SchemaViolation { message: "Arrow RecordBatch received before Schema" }
+                    }
+                    let rb = arrow.decode_record_batch_ipc(ex_sch, hdr_tbl, body, existing_dicts, mut scratch, rb_opts) catch {
+                        e => fail Error.Arrow { err: e }
+                    }
+                    let charge = std.num.max<u64>(estimate_record_batch_bytes(rb), msg.body_len)
+                    if charge > rem_body_bytes {
+                        fail Error.LimitExceeded { message: "BatchArrowRecords exceeded cumulative body byte budget" }
+                    }
+                    rem_body_bytes -= charge
+                    return (move rb, .None)
+                }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.UnsupportedType }
+        }
+    }
+    fail Error.MalformedWire { message: "ArrowPayload missing RecordBatch message" }
+}
+
+// ============================================================================
+// Typed & Zero-Copy Column Accessors Over `arrow.Array`
+// ============================================================================
+
+priv fn with_leaf<R>(
+    col: arrow.Array,
+    row: u64,
+    f: (arrow.Array, u64) -> Option<R> fails E,
+) -> Option<R> fails E {
+    if row >= col.len() || !col.is_valid(row) {
+        return .None
+    }
+    match col {
+        .Dictionary(d) => {
+            let idx = d.key_index(row)
+            let vals: view arrow.Array = d.values()
+            if idx >= vals.len() || !vals.is_valid(idx) {
+                .None
+            } else {
+                f(vals, idx)?
+            }
+        }
+        _ => f(col, row)?
+    }
+}
+
+priv fn col_as_struct(col: arrow.Array) -> Option<view arrow.StructArray> from { col } {
+    match col {
+        .Struct(st) => .Some(st)
+        _ => .None
+    }
+}
+
+priv fn arr_u8_at(col: arrow.Array, row: u64) -> Option<u8> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Primitive(p) => match p.data_type() {
+                .UInt8 => .Some(p.u8_at(idx))
+                .Int8 => {
+                    let v = p.i8_at(idx)
+                    if v < 0i8 { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_u8())
+                }
+                _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_u16_at(col: arrow.Array, row: u64) -> Option<u16> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Primitive(p) => match p.data_type() {
+                .UInt16 => .Some(p.u16_at(idx))
+                .UInt8 => .Some(p.u8_at(idx).to_u16())
+                .Int16 => {
+                    let v = p.i16_at(idx)
+                    if v < 0i16 { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_u16())
+                }
+                .Int32 => {
+                    let v = p.i32_at(idx)
+                    if v < 0i32 || v > 65_535i32 { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_u16())
+                }
+                _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_u32_at(col: arrow.Array, row: u64) -> Option<u32> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Primitive(p) => match p.data_type() {
+                .UInt32 => .Some(p.u32_at(idx))
+                .UInt16 => .Some(p.u16_at(idx).to_u32())
+                .UInt8 => .Some(p.u8_at(idx).to_u32())
+                .Int32 => {
+                    let v = p.i32_at(idx)
+                    if v < 0i32 { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_u32())
+                }
+                .Int64 => {
+                    let v = p.i64_at(idx)
+                    if v < 0i64 || v > 0xFFFF_FFFFi64 { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_u32())
+                }
+                _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_u64_at(col: arrow.Array, row: u64) -> Option<u64> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Primitive(p) => match p.data_type() {
+                .UInt64 => .Some(p.u64_at(idx))
+                .UInt32 => .Some(p.u32_at(idx).to_u64())
+                .UInt16 => .Some(p.u16_at(idx).to_u64())
+                .UInt8 => .Some(p.u8_at(idx).to_u64())
+                .Int64 => {
+                    let v = p.i64_at(idx)
+                    if v < 0i64 { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_u64())
+                }
+                _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_i32_at(col: arrow.Array, row: u64) -> Option<i32> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Primitive(p) => match p.data_type() {
+                .Int32 => .Some(p.i32_at(idx))
+                .Int16 => .Some(p.i16_at(idx).to_i32())
+                .Int8 => .Some(p.i8_at(idx).to_i32())
+                .UInt16 => .Some(p.u16_at(idx).to_i32())
+                .UInt8 => .Some(p.u8_at(idx).to_i32())
+                .UInt32 => {
+                    let v = p.u32_at(idx)
+                    if v > 0x7FFF_FFFFu32 { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_i32())
+                }
+                _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_i64_at(col: arrow.Array, row: u64) -> Option<i64> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Primitive(p) => match p.data_type() {
+                .Int64 | .Timestamp { .. } | .Duration { .. } => .Some(p.i64_at(idx))
+                .Int32 => .Some(p.i32_at(idx).to_i64())
+                .Int16 => .Some(p.i16_at(idx).to_i64())
+                .Int8 => .Some(p.i8_at(idx).to_i64())
+                .UInt32 => .Some(p.u32_at(idx).to_i64())
+                .UInt16 => .Some(p.u16_at(idx).to_i64())
+                .UInt8 => .Some(p.u8_at(idx).to_i64())
+                .UInt64 => {
+                    let v = p.u64_at(idx)
+                    if v > std.i64.MAX.to_u64() { fail Error.Arrow { err: arrow.Error.TypeMismatch } }
+                    .Some(v.to_i64())
+                }
+                _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_f64_at(col: arrow.Array, row: u64) -> Option<f64> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Primitive(p) => match p.data_type() {
+                .Float64 => .Some(p.f64_at(idx))
+                .Float32 => .Some(p.f32_at(idx).to_f64())
+                _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+            }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_bool_at(col: arrow.Array, row: u64) -> Option<bool> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Boolean(b) => .Some(b.value(idx))
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+priv fn arr_str_at(col: arrow.Array, row: u64) -> Option<str> fails { Error } {
+    with_leaf(col, row) { leaf, idx =>
+        match leaf {
+            .Binary(b) => b.get_str(idx) catch { e => fail Error.Arrow { err: e } }
+            _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+        }
+    }?
+}
+
+/// Invokes `f` with a zero-copy `[u8]` slice for row `row` of Binary/LargeBinary/Utf8/FixedSizeBinary
+/// (including Dictionary-encoded columns), passing `b""` if column is absent or null.
+priv fn with_col_bytes<R>(
+    col: Option<view arrow.Array>,
+    row: u64,
+    f: [u8] -> R,
+) -> R fails { Error } {
+    let .Some(c) = col else { return f(b"") }
+    if row >= c.len() || !c.is_valid(row) {
+        return f(b"")
+    }
+    match c {
+        .Binary(b) => f(b.bytes_at(row))
+        .FixedSizeBinary(fs) => f(fs.bytes_at(row))
+        .Dictionary(d) => {
+            let idx = d.key_index(row)
+            let vals: view arrow.Array = d.values()
+            if idx >= vals.len() || !vals.is_valid(idx) {
+                f(b"")
+            } else {
+                match vals {
+                    .Binary(b) => f(b.bytes_at(idx))
+                    .FixedSizeBinary(fs) => f(fs.bytes_at(idx))
+                    _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+                }
+            }
+        }
+        _ => fail Error.Arrow { err: arrow.Error.TypeMismatch }
+    }
+}
+
+priv fn arr_bytes_copy_at(col: Option<view arrow.Array>, row: u64) -> Vec<u8> fails { Error } {
+    with_col_bytes<Vec<u8>>(col, row) { bs =>
+        let out: Vec<u8> = Vec.with_capacity_u8(bs.len)
+        if bs.len > 0u64 { out.push_bytes(bs) }
+        out
+    }?
+}
+
+// Single deduplicated set of optional-column accessors (callers hoist `rb.column_by_name`).
+priv fn opt_col_u8(col: Option<view arrow.Array>, row: u64) -> u8 fails { Error } {
+    match col { .Some(c) => (arr_u8_at(c, row)?) ?? 0u8, .None => 0u8 }
+}
+
+priv fn opt_col_u16(col: Option<view arrow.Array>, row: u64) -> Option<u16> fails { Error } {
+    match col { .Some(c) => arr_u16_at(c, row)?, .None => .None }
+}
+
+priv fn opt_col_u32(col: Option<view arrow.Array>, row: u64) -> u32 fails { Error } {
+    match col { .Some(c) => (arr_u32_at(c, row)?) ?? 0u32, .None => 0u32 }
+}
+
+priv fn opt_col_u32_opt(col: Option<view arrow.Array>, row: u64) -> Option<u32> fails { Error } {
+    match col { .Some(c) => arr_u32_at(c, row)?, .None => .None }
+}
+
+priv fn opt_col_u64(col: Option<view arrow.Array>, row: u64) -> u64 fails { Error } {
+    match col { .Some(c) => (arr_u64_at(c, row)?) ?? 0u64, .None => 0u64 }
+}
+
+priv fn opt_col_i32(col: Option<view arrow.Array>, row: u64) -> i32 fails { Error } {
+    match col { .Some(c) => (arr_i32_at(c, row)?) ?? 0i32, .None => 0i32 }
+}
+
+priv fn opt_col_i64(col: Option<view arrow.Array>, row: u64) -> Option<i64> fails { Error } {
+    match col { .Some(c) => arr_i64_at(c, row)?, .None => .None }
+}
+
+priv fn opt_col_f64(col: Option<view arrow.Array>, row: u64) -> Option<f64> fails { Error } {
+    match col { .Some(c) => arr_f64_at(c, row)?, .None => .None }
+}
+
+priv fn opt_col_bool(col: Option<view arrow.Array>, row: u64) -> bool fails { Error } {
+    match col { .Some(c) => (arr_bool_at(c, row)?) ?? false, .None => false }
+}
+
+priv fn opt_col_str(col: Option<view arrow.Array>, row: u64) -> str fails { Error } {
+    match col { .Some(c) => (arr_str_at(c, row)?) ?? "", .None => "" }
+}

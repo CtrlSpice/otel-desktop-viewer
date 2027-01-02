@@ -1,0 +1,395 @@
+namespace receiver_otlp_grpc
+
+// Framing, gzip/deflate/zstd bounded decompression (including tiny limits),
+// `parse_h2_grpc_headers` unit & fuzz coverage, property checks, and zero-alloc budgets.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_route_otlp_method(path: str) -> Option<ingest.SignalKind> {
+    route_otlp_method(path)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_peek_grpc_frame_len(wire: [u8], max_compressed_bytes: u64) -> Option<u64> fails { GrpcError } {
+    peek_grpc_frame_len(wire, max_compressed_bytes)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_grpc_frame_header(wire: [u8], max_compressed_bytes: u64) -> GrpcFrameView fails { GrpcError } {
+    parse_grpc_frame_header(wire, max_compressed_bytes)?
+}
+
+test "zero-alloc budget on hot gRPC routing and frame header helpers" {
+    assert zero_alloc_route_otlp_method(PATH_TRACE_EXPORT) == .Some(ingest.SignalKind.Traces)
+    assert zero_alloc_route_otlp_method(PATH_METRICS_EXPORT) == .Some(ingest.SignalKind.Metrics)
+    assert zero_alloc_route_otlp_method(PATH_LOGS_EXPORT) == .Some(ingest.SignalKind.Logs)
+    assert zero_alloc_route_otlp_method("/unknown.v1.Service/Export") is .None
+
+    let short: [u8; 4] = [0, 0, 0, 1]
+    assert zero_alloc_peek_grpc_frame_len(short, 1024)? is .None
+
+    let empty_frame: [u8; 5] = [0, 0, 0, 0, 0]
+    assert zero_alloc_peek_grpc_frame_len(empty_frame, 1024)? == .Some(0)
+    let ev = zero_alloc_parse_grpc_frame_header(empty_frame, 1024)?
+    assert !ev.compressed && ev.payload_offset == 5 && ev.payload_len == 0
+
+    let compressed_frame: [u8; 8] = [1, 0, 0, 0, 3, 0x1f, 0x8b, 0x08]
+    assert zero_alloc_peek_grpc_frame_len(compressed_frame, 1024)? == .Some(3)
+    let cv = zero_alloc_parse_grpc_frame_header(compressed_frame, 1024)?
+    assert cv.compressed && cv.payload_offset == 5 && cv.payload_len == 3
+}
+
+test "5-byte gRPC frame encode/decode round-trip and malformed/oversized rejection" {
+    let empty_wire = encode_grpc_frame(b"")?
+    assert empty_wire.len() == 5 && bytes_eq(empty_wire.view_of(), [0u8, 0, 0, 0, 0])
+    let empty_dec = decode_grpc_frame(empty_wire.view_of(), 1024)?
+    assert !empty_dec.compressed && empty_dec.payload.is_empty()
+
+    let payload: [u8] = b"hello-otlp-grpc"
+    let wire = encode_grpc_frame(payload)?
+    assert wire.len() == 5 + payload.len
+    let dec = decode_grpc_frame(wire.view_of(), 1024)?
+    assert !dec.compressed && bytes_eq(dec.payload.view_of(), payload)
+
+    let bad_flag_2 = make_raw_grpc_frame(2, b"abc")
+    match (try { decode_grpc_frame(bad_flag_2.view_of(), 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.InvalidArgument && e.status.to_u8() == 3u8
+        .Ok(_) => assert false
+    }
+    let bad_flag_ff = make_raw_grpc_frame(0xff, b"")
+    match (try { peek_grpc_frame_len(bad_flag_ff.view_of(), 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.InvalidArgument
+        .Ok(_) => assert false
+    }
+
+    assert peek_grpc_frame_len([0u8, 0, 0, 1], 1024)? is .None
+    match (try { decode_grpc_frame([0u8, 0, 0], 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.InvalidArgument
+        .Ok(_) => assert false
+    }
+    let trunc_payload: [u8; 7] = [0, 0, 0, 0, 5, 1, 2]
+    match (try { decode_grpc_frame(trunc_payload, 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.InvalidArgument
+        .Ok(_) => assert false
+    }
+    let with_trailing = encode_grpc_frame(b"ok")?
+    with_trailing.push(0x99)
+    match (try { decode_grpc_frame(with_trailing.view_of(), 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.InvalidArgument
+        .Ok(_) => assert false
+    }
+    let oversized = encode_grpc_frame(b"0123456789")?
+    match (try { decode_grpc_frame(oversized.view_of(), 9)? }) {
+        .Err(e) => assert e.status == grpc.Code.ResourceExhausted && e.status.to_u8() == 8u8
+        .Ok(_) => assert false
+    }
+    assert peek_grpc_frame_len(oversized.view_of(), 10)? == .Some(10)
+}
+
+test "bounded gzip, deflate, and zstd decompression enforce small limits, bombs, and corrupt streams" {
+    let sample: [u8] = b"opentelemetry-grpc-compression-roundtrip-payload"
+    let gz = std.compress.gzip.compress(sample)
+    let df = std.compress.deflate.deflate_zlib(sample)
+    let zs = std.compress.zstd.compress(sample)
+
+    assert bytes_eq(decode_and_decompress_grpc_frame(make_raw_grpc_frame(1, gz.view_of()).view_of(), grpc.Compression.Gzip, 4096, 4096)?.view_of(), sample)
+    assert bytes_eq(decode_and_decompress_grpc_frame(make_raw_grpc_frame(1, df.view_of()).view_of(), grpc.Compression.Deflate, 4096, 4096)?.view_of(), sample)
+    assert bytes_eq(decode_and_decompress_grpc_frame(make_raw_grpc_frame(1, zs.view_of()).view_of(), grpc.Compression.Zstd, 4096, 4096)?.view_of(), sample)
+
+    // Uncompressed flag passes through even when grpc-encoding is compressed.
+    let plain_frame = make_raw_grpc_frame(0, sample)
+    assert bytes_eq(decode_and_decompress_grpc_frame(plain_frame.view_of(), grpc.Compression.Gzip, 4096, 4096)?.view_of(), sample)
+
+    // Exact boundary limit (== sample.len) succeeds; limit == sample.len - 1 fails RESOURCE_EXHAUSTED!
+    assert bytes_eq(decompress_gzip_bounded(gz.view_of(), sample.len)?.view_of(), sample)
+    assert bytes_eq(decompress_deflate_bounded(df.view_of(), sample.len)?.view_of(), sample)
+    assert bytes_eq(decompress_zstd_bounded(zs.view_of(), sample.len)?.view_of(), sample)
+    for tiny_cap in [0u64, 1u64, sample.len - 1u64] {
+        match (try { decompress_gzip_bounded(gz.view_of(), tiny_cap)? }) {
+            .Err(e) => assert e.status == grpc.Code.ResourceExhausted
+            .Ok(_) => assert false
+        }
+        match (try { decompress_deflate_bounded(df.view_of(), tiny_cap)? }) {
+            .Err(e) => assert e.status == grpc.Code.ResourceExhausted
+            .Ok(_) => assert false
+        }
+        match (try { decompress_zstd_bounded(zs.view_of(), tiny_cap)? }) {
+            .Err(e) => assert e.status == grpc.Code.ResourceExhausted
+            .Ok(_) => assert false
+        }
+    }
+
+    // Compressed flag with Identity -> INTERNAL (13).
+    match (try { decode_and_decompress_grpc_frame(make_raw_grpc_frame(1, gz.view_of()).view_of(), grpc.Compression.Identity, 4096, 4096)? }) {
+        .Err(e) => assert e.status == grpc.Code.Internal && e.status.to_u8() == 13u8
+        .Ok(_) => assert false
+    }
+
+    // Empty and corrupt payloads across all 3 codecs -> INVALID_ARGUMENT (3).
+    let bad_samples: Vec<Vec<u8>> = [Vec.new<u8>(), b"not-a-valid-compressed-stream".to_vec()]
+    for bad in bad_samples {
+        match (try { decompress_gzip_bounded(bad.view_of(), 4096)? }) {
+            .Err(e) => assert e.status == grpc.Code.InvalidArgument
+            .Ok(_) => assert false
+        }
+        match (try { decompress_deflate_bounded(bad.view_of(), 4096)? }) {
+            .Err(e) => assert e.status == grpc.Code.InvalidArgument
+            .Ok(_) => assert false
+        }
+        match (try { decompress_zstd_bounded(bad.view_of(), 4096)? }) {
+            .Err(e) => assert e.status == grpc.Code.InvalidArgument
+            .Ok(_) => assert false
+        }
+    }
+
+    // Zip/deflate/zstd bombs -> RESOURCE_EXHAUSTED (8).
+    let zeros: Vec<u8> = Vec.filled(262_144, 0u8)
+    let bomb_gz = std.compress.gzip.compress(zeros.view_of())
+    let bomb_df = std.compress.deflate.deflate_zlib(zeros.view_of())
+    let bomb_zs = std.compress.zstd.compress(zeros.view_of())
+    match (try { decode_and_decompress_grpc_frame(make_raw_grpc_frame(1, bomb_gz.view_of()).view_of(), grpc.Compression.Gzip, 4096, 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.ResourceExhausted
+        .Ok(_) => assert false
+    }
+    match (try { decode_and_decompress_grpc_frame(make_raw_grpc_frame(1, bomb_df.view_of()).view_of(), grpc.Compression.Deflate, 4096, 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.ResourceExhausted
+        .Ok(_) => assert false
+    }
+    match (try { decode_and_decompress_grpc_frame(make_raw_grpc_frame(1, bomb_zs.view_of()).view_of(), grpc.Compression.Zstd, 4096, 1024)? }) {
+        .Err(e) => assert e.status == grpc.Code.ResourceExhausted
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_h2_grpc_headers validates method, content-type, duplicates, encoding, timeout, and paths" {
+    // Valid unary OTLP + OTAP with deflate, zstd, and timeout.
+    let ok_otlp = parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("grpc-encoding", "deflate"),
+        http.H2Field.new("grpc-timeout", "250m"),
+    ])
+    assert ok_otlp == .Ok(ParsedGrpcHead {
+        route: GrpcRoute.OtlpUnary { signal: ingest.SignalKind.Traces }
+        encoding: grpc.Compression.Deflate
+        timeout_ns: .Some(250_000_000)
+    })
+
+    let ok_otap = parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_OTAP_LOGS_EXP),
+        http.H2Field.new("content-type", "application/grpc ; charset=utf-8"),
+        http.H2Field.new("grpc-encoding", "zstd"),
+    ])
+    assert ok_otap == .Ok(ParsedGrpcHead {
+        route: GrpcRoute.OtapBidi { signal: ingest.SignalKind.Logs }
+        encoding: grpc.Compression.Zstd
+        timeout_ns: .None
+    })
+
+    // Non-POST -> HTTP 405; non-gRPC content-type -> HTTP 415.
+    assert parse_h2_grpc_headers([
+        http.H2Field.new(":method", "GET"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+    ]) == .Err(HeadRejection.HttpStatus { status: 405, allow: .Some("POST") })
+    assert parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/json"),
+    ]) == .Err(HeadRejection.HttpStatus { status: 415, allow: .None })
+
+    // Duplicate content-type / grpc-encoding -> INTERNAL (13).
+    match parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("content-type", "application/grpc"),
+    ]) {
+        .Err(.Grpc { err }) => assert err.status == grpc.Code.Internal
+        _ => assert false
+    }
+    match parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-encoding", "gzip"),
+        http.H2Field.new("grpc-encoding", "zstd"),
+    ]) {
+        .Err(.Grpc { err }) => assert err.status == grpc.Code.Internal
+        _ => assert false
+    }
+
+    // Duplicate or malformed grpc-timeout -> INVALID_ARGUMENT (3).
+    match parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-timeout", "bad"),
+    ]) {
+        .Err(.Grpc { err }) => assert err.status == grpc.Code.InvalidArgument
+        _ => assert false
+    }
+    match parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-timeout", "5S"),
+        http.H2Field.new("grpc-timeout", "10S"),
+    ]) {
+        .Err(.Grpc { err }) => assert err.status == grpc.Code.InvalidArgument
+        _ => assert false
+    }
+
+    // Unsupported encoding & unknown path -> UNIMPLEMENTED (12).
+    match parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", PATH_TRACE_EXPORT),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-encoding", "snappy"),
+    ]) {
+        .Err(.Grpc { err }) => assert err.status == grpc.Code.Unimplemented
+        _ => assert false
+    }
+    match parse_h2_grpc_headers([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", "/unknown.v1.Svc/Call"),
+        http.H2Field.new("content-type", "application/grpc"),
+    ]) {
+        .Err(.Grpc { err }) => assert err.status == grpc.Code.Unimplemented
+        _ => assert false
+    }
+}
+
+test "OTLP method routing, grpc-encoding parity, status mapping, and percent-encoding" {
+    assert route_otlp_method(PATH_TRACE_EXPORT) == .Some(ingest.SignalKind.Traces)
+    assert route_otlp_method(PATH_METRICS_EXPORT) == .Some(ingest.SignalKind.Metrics)
+    assert route_otlp_method(PATH_LOGS_EXPORT) == .Some(ingest.SignalKind.Logs)
+    assert route_otlp_method("/opentelemetry.proto.collector.trace.v1.TraceService/Export/") is .None
+    assert route_otlp_method("/v1/traces") is .None
+
+    assert parse_grpc_encoding_header(.None)? == grpc.Compression.Identity
+    assert parse_grpc_encoding_header(.Some("identity"))? == grpc.Compression.Identity
+    assert parse_grpc_encoding_header(.Some("  GZIP "))? == grpc.Compression.Gzip
+    assert parse_grpc_encoding_header(.Some("deflate"))? == grpc.Compression.Deflate
+    assert parse_grpc_encoding_header(.Some("zstd"))? == grpc.Compression.Zstd
+    match (try { parse_grpc_encoding_header(.Some("snappy"))? }) {
+        .Err(e) => assert e.status == grpc.Code.Unimplemented && e.status.to_u8() == 12u8
+        .Ok(_) => assert false
+    }
+
+    assert map_sink_error(ingest.SinkError.Overloaded { retry_after_secs: 2 }).status == grpc.Code.ResourceExhausted
+    assert map_sink_error(ingest.SinkError.ShuttingDown).status == grpc.Code.Unavailable
+    assert map_sink_error(ingest.SinkError.Storage { message: "disk full" }).status == grpc.Code.Internal
+
+    assert head_rejection_from_h2_err(http.H2_GRPC_ERR_OK) is .None
+    assert head_rejection_from_h2_err(http.H2_GRPC_ERR_UNIMPL_METHOD)
+        == .Some(HeadRejection.HttpStatus { status: 405, allow: .Some("POST") })
+    assert head_rejection_from_h2_err(http.H2_GRPC_ERR_UNIMPL_CT)
+        == .Some(HeadRejection.HttpStatus { status: 415, allow: .None })
+
+    let enc = percent_encode_grpc_message(" 100% bad\r\nline ")
+    assert enc == "%20100%25 bad%0D%0Aline%20" && is_valid_h2_field_value(enc)
+
+    let ps_proto = receiver_otlp_http.encode_partial_success_proto(3, partial_success_message(2, 1))
+    let ps_frame = encode_grpc_frame(ps_proto.view_of())?
+    let ps_dec = decode_grpc_frame(ps_frame.view_of(), 4096)?
+    assert !ps_dec.compressed && bytes_eq(ps_dec.payload.view_of(), ps_proto.view_of())
+}
+
+test "verify properties for gRPC framing, bounded codecs, percent-encoding, and routing" {
+    verify.property(.{ name: "grpc_frame_roundtrip_and_rejections", seed: 9101, trials: 100 }) { mut t: std.Tape =>
+        let payload = t.bytes(256)
+        let wire = encode_grpc_frame(payload) catch { GrpcError { .. } => return false }
+        let dec = decode_grpc_frame(wire.view_of(), 512) catch { GrpcError { .. } => return false }
+        if dec.compressed || !bytes_eq(dec.payload.view_of(), payload) { return false }
+        if payload.len() > 0 {
+            let cap = payload.len() - 1
+            match (try { decode_grpc_frame(wire.view_of(), cap)? }) {
+                .Err(e) => if e.status != grpc.Code.ResourceExhausted { return false }
+                .Ok(_) => return false
+            }
+        }
+        let extra: Vec<u8> = []
+        extra.push_bytes(wire.view_of())
+        extra.push(t.uint_span(0, 255).to_u8())
+        match (try { decode_grpc_frame(extra.view_of(), 512)? }) {
+            .Err(e) => if e.status != grpc.Code.InvalidArgument { return false }
+            .Ok(_) => return false
+        }
+        true
+    }
+
+    verify.property(.{ name: "grpc_gzip_deflate_zstd_bounds", seed: 9102, trials: 90 }) { mut t: std.Tape =>
+        let payload = t.bytes(256)
+        let pick = t.pick(3u64)
+        let (enc, comp): (grpc.Compression, Vec<u8>) = match pick {
+            0u64 => (grpc.Compression.Gzip, std.compress.gzip.compress(payload))
+            1u64 => (grpc.Compression.Deflate, std.compress.deflate.deflate_zlib(payload))
+            _ => (grpc.Compression.Zstd, std.compress.zstd.compress(payload))
+        }
+        let frame = make_raw_grpc_frame(1, comp.view_of())
+        let dec = decode_and_decompress_grpc_frame(frame.view_of(), enc, 1024, 512) catch {
+            GrpcError { .. } => return false
+        }
+        if !bytes_eq(dec.view_of(), payload) { return false }
+        if payload.len() > 1 {
+            match (try { decode_and_decompress_grpc_frame(frame.view_of(), enc, 1024, payload.len() - 1)? }) {
+                .Err(e) => if e.status != grpc.Code.ResourceExhausted { return false }
+                .Ok(_) => return false
+            }
+        }
+        true
+    }
+
+    verify.property(.{ name: "grpc_message_percent_encoding_valid_h2", seed: 9103, trials: 120 }) { mut t: std.Tape =>
+        let raw_bytes = t.bytes(640)
+        let raw_buf = std.bytes.Bytes.new()
+        raw_buf.push_bytes(raw_bytes)
+        let encoded = percent_encode_grpc_message(raw_buf.into_str_lossy())
+        is_valid_h2_field_value(encoded) && encoded.len() <= 512 * 3
+    }
+}
+
+test "fuzz gRPC frame decoder, codecs, and parse_h2_grpc_headers from VM tape" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256)
+    let _f1 = match (try { decode_grpc_frame(raw, 256)? }) {
+        .Ok(f) => f.payload.len() <= 256
+        .Err(_) => true
+    }
+    assert _f1
+
+    let enc: grpc.Compression = match t.pick(4) {
+        0 => grpc.Compression.Identity
+        1 => grpc.Compression.Gzip
+        2 => grpc.Compression.Deflate
+        _ => grpc.Compression.Zstd
+    }
+    let lim = t.uint_span(0u64, 512u64)
+    let _f2 = match (try { decode_and_decompress_grpc_frame(raw, enc, 256, lim)? }) {
+        .Ok(out) => out.len() <= lim
+        .Err(_) => true
+    }
+    assert _f2
+
+    // Fuzz `parse_h2_grpc_headers` with arbitrary header names/values (including non-UTF8 bytes).
+    let n_fields = t.uint_span(0u64, 8u64)
+    let hdrs: Vec<http.H2Field> = []
+    for _ in 0u64..n_fields {
+        let k = match t.pick(6u64) {
+            0u64 => b":method".to_vec()
+            1u64 => b":path".to_vec()
+            2u64 => b"content-type".to_vec()
+            3u64 => b"grpc-encoding".to_vec()
+            4u64 => b"grpc-timeout".to_vec()
+            _ => t.bytes(24)
+        }
+        let v = t.bytes(48)
+        hdrs.push(http.H2Field { name: move k, value: move v })
+    }
+    let _parsed = parse_h2_grpc_headers(hdrs)
+
+    let msg_buf = std.bytes.Bytes.new()
+    msg_buf.push_bytes(raw)
+    assert is_valid_h2_field_value(percent_encode_grpc_message(msg_buf.into_str_lossy()))
+}

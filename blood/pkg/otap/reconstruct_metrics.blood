@@ -1,0 +1,175 @@
+namespace otap
+
+// Relational OTAP Univariate Metrics reconstruction:
+// `UNIVARIATE_METRICS` + `RESOURCE_ATTRS` + `SCOPE_ATTRS` + `METRIC_ATTRS` +
+// data-point stores -> `linear redaction.UnredactedMetrics`.
+
+/// Assembled metric data-point maps keyed by metric `u16` ID.
+pub struct MetricDataPointStores {
+    pub number_dps: Map<u16, Vec<redaction.RawNumberPoint>>
+    pub histogram_dps: Map<u16, Vec<redaction.RawHistogramPoint>>
+    pub exp_histogram_dps: Map<u16, Vec<redaction.RawExpHistogramPoint>>
+    pub summary_dps: Map<u16, Vec<redaction.RawSummaryPoint>>
+}
+
+priv struct PendingMetricRes {
+    priv id: u16
+    priv row: ResourceRow
+}
+
+priv struct PendingMetricScope {
+    priv id: u16
+    priv row: ScopeRow
+    priv schema_url: str
+}
+
+/// Reconstructs `UNIVARIATE_METRICS` and all related data-point/attribute tables into
+/// a linear `redaction.UnredactedMetrics` batch.
+/// `metric_type` values follow `pmetric.MetricType`:
+/// `1=Gauge, 2=Sum, 3=Histogram, 4=ExponentialHistogram, 5=Summary`.
+pub fn reconstruct_metrics(
+    metrics_rb: arrow.RecordBatch,
+    res_attrs: AttrStoreU16,
+    scope_attrs: AttrStoreU16,
+    metric_attrs: AttrStoreU16,
+    mut dps: MetricDataPointStores,
+    budget: redaction.IngestBudget,
+    mut tr: redaction.BudgetTracker,
+) -> (redaction.UnredactedMetrics, u64) fails { Error } {
+    let batch_b = redaction.MetricBatchBuilder.with_budget(budget)
+    let rejected: u64 = 0u64
+
+    let res_delta = DeltaU16.new()
+    let scope_delta = DeltaU16.new()
+    let metric_delta = DeltaU16.new()
+    let prev_res_id: Option<u16> = .None
+    let prev_scope_id: Option<u16> = .None
+
+    let pending_res: Option<PendingMetricRes> = .None
+    let pending_scope: Option<PendingMetricScope> = .None
+    let cur_rm: Option<redaction.RawResourceMetricsBuilder> = .None
+    let cur_sm: Option<redaction.RawScopeMetricsBuilder> = .None
+
+    let res_cols = bind_resource_cols(metrics_rb)
+    let sc_cols = bind_scope_cols(metrics_rb)
+    let c_id = metrics_rb.column_by_name("id")
+    let c_schema_url = metrics_rb.column_by_name("schema_url")
+    let c_mtype = metrics_rb.column_by_name("metric_type")
+    let c_name = metrics_rb.column_by_name("name")
+    let c_desc = metrics_rb.column_by_name("description")
+    let c_unit = metrics_rb.column_by_name("unit")
+    let c_temp = metrics_rb.column_by_name("aggregation_temporality")
+    let c_mono = metrics_rb.column_by_name("is_monotonic")
+
+    for row in 0u64..metrics_rb.num_rows() {
+        let res_row = read_resource_row_cols(metrics_rb, res_cols, row)?
+        let res_id = res_delta.next(res_row.delta_id ?? 0u16, "metrics.resource.id")?
+        if prev_res_id != .Some(res_id) {
+            if std.mem.replace(mut cur_sm, .None) is .Some(sm_b) {
+                if std.mem.replace(mut cur_rm, .None) is .Some(rm_b) {
+                    rm_b.push_scope_metrics(sm_b.build())
+                    cur_rm = .Some(move rm_b)
+                }
+            }
+            if std.mem.replace(mut cur_rm, .None) is .Some(rm_b) {
+                batch_b.try_push_resource_metrics(rm_b.build()) catch { e => fail budget_err(e) }
+            }
+            prev_res_id = .Some(res_id)
+            prev_scope_id = .None
+            pending_res = .Some(PendingMetricRes { id: res_id, row: move res_row })
+            pending_scope = .None
+        }
+
+        let sc_row = read_scope_row_cols(metrics_rb, sc_cols, row)?
+        let scope_id = scope_delta.next(sc_row.delta_id ?? 0u16, "metrics.scope.id")?
+        if prev_scope_id != .Some(scope_id) {
+            if std.mem.replace(mut cur_sm, .None) is .Some(sm_b) {
+                if std.mem.replace(mut cur_rm, .None) is .Some(rm_b) {
+                    rm_b.push_scope_metrics(sm_b.build())
+                    cur_rm = .Some(move rm_b)
+                }
+            }
+            prev_scope_id = .Some(scope_id)
+            let scope_schema_url = opt_col_str(c_schema_url, row)?
+            pending_scope = .Some(PendingMetricScope { id: scope_id, row: move sc_row, schema_url: move scope_schema_url })
+        }
+
+        let raw_mid = (opt_col_u16(c_id, row)?) ?? 0u16
+        let metric_id = metric_delta.next(raw_mid, "metrics.id")?
+        let mtype = opt_col_u8(c_mtype, row)?
+        if mtype < 1u8 || mtype > 5u8 {
+            rejected += 1u64
+            continue
+        }
+
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+
+        if cur_rm is .None {
+            if std.mem.replace(mut pending_res, .None) is .Some(pr) {
+                let rattrs = match pr.row.delta_id {
+                    .Some(_) => res_attrs.raw_map_by_id_budgeted(pr.id, mut tr)?
+                    .None => redaction.RawMap.empty()
+                }
+                let r = redaction.RawResource.new(move rattrs, pr.row.dropped_attributes_count)
+                cur_rm = .Some(redaction.RawResourceMetricsBuilder.new(move r, pr.row.schema_url))
+            }
+        }
+        if cur_sm is .None {
+            if std.mem.replace(mut pending_scope, .None) is .Some(ps) {
+                let sattrs = match ps.row.delta_id {
+                    .Some(_) => scope_attrs.raw_map_by_id_budgeted(ps.id, mut tr)?
+                    .None => redaction.RawMap.empty()
+                }
+                let sc = redaction.RawScope.new(ps.row.name, ps.row.version, move sattrs, ps.row.dropped_attributes_count)
+                cur_sm = .Some(redaction.RawScopeMetricsBuilder.new(move sc, ps.schema_url))
+            }
+        }
+
+        let name = opt_col_str(c_name, row)?
+        let desc = opt_col_str(c_desc, row)?
+        let unit = opt_col_str(c_unit, row)?
+        let temporality = opt_col_i32(c_temp, row)?
+        let is_monotonic = opt_col_bool(c_mono, row)?
+
+        let mb = redaction.RawMetricBuilder.new(name, desc, unit)
+        mb.with_metadata(metric_attrs.raw_map_by_id_budgeted(metric_id, mut tr)?)
+        let m: redaction.RawMetric = match mtype {
+            1u8 => {
+                let pts = dps.number_dps.remove(metric_id) ?? []
+                mb.build_gauge(move pts)
+            }
+            2u8 => {
+                let pts = dps.number_dps.remove(metric_id) ?? []
+                mb.build_sum(move pts, temporality, is_monotonic)
+            }
+            3u8 => {
+                let pts = dps.histogram_dps.remove(metric_id) ?? []
+                mb.build_histogram(move pts, temporality)
+            }
+            4u8 => {
+                let pts = dps.exp_histogram_dps.remove(metric_id) ?? []
+                mb.build_exponential_histogram(move pts, temporality)
+            }
+            _ => {
+                let pts = dps.summary_dps.remove(metric_id) ?? []
+                mb.build_summary(move pts)
+            }
+        }
+        if std.mem.replace(mut cur_sm, .None) is .Some(sm_b) {
+            sm_b.push_metric(move m)
+            cur_sm = .Some(move sm_b)
+        }
+    }
+
+    if std.mem.replace(mut cur_sm, .None) is .Some(sm_b) {
+        if std.mem.replace(mut cur_rm, .None) is .Some(rm_b) {
+            rm_b.push_scope_metrics(sm_b.build())
+            cur_rm = .Some(move rm_b)
+        }
+    }
+    if std.mem.replace(mut cur_rm, .None) is .Some(rm_b) {
+        batch_b.try_push_resource_metrics(rm_b.build()) catch { e => fail budget_err(e) }
+    }
+    (batch_b.build(), rejected)
+}

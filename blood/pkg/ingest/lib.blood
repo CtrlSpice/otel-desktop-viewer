@@ -25,12 +25,24 @@ pub fn SessionEpoch.id(e: SessionEpoch) -> u64 {
     e.id
 }
 
-/// Telemetry signal discriminator shared across ingest boundaries.
+/// Telemetry signal discriminator shared across ingest boundaries in canonical 5-signal order.
 @derive(Copy, Eq, Hash, Show)
 pub enum SignalKind {
     Traces
     Logs
     Metrics
+    Profiles
+    Evals
+}
+
+pub fn SignalKind.as_str(kind: SignalKind) -> view str {
+    match kind {
+        .Traces => "traces"
+        .Logs => "logs"
+        .Metrics => "metrics"
+        .Profiles => "profiles"
+        .Evals => "evals"
+    }
 }
 
 /// Closed, typed rejection sample that physically cannot hold raw unredacted strings.
@@ -233,7 +245,7 @@ pub struct SubmitReport {
     pub commit_seq: u64 = 0u64
 }
 
-/// Universal modular receiver sink contract.
+/// Universal modular receiver sink contract covering all 5 telemetry signals.
 ///
 /// Accepts ONLY linear `redaction.Unredacted*` batches so receivers never touch
 /// `Policy`, `store`, or `duckdb_sys` and cannot bypass redaction, backpressure,
@@ -242,8 +254,29 @@ pub shareable service TelemetrySink {
     fn submit_traces(move batch: redaction.UnredactedTraces) -> SubmitReport fails { SinkError }
     fn submit_logs(move batch: redaction.UnredactedLogs) -> SubmitReport fails { SinkError }
     fn submit_metrics(move batch: redaction.UnredactedMetrics) -> SubmitReport fails { SinkError }
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> SubmitReport fails { SinkError }
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> SubmitReport fails { SinkError }
     fn record_rejection(sample: RejectionSample)
     fn record_rejections(sample: RejectionSample, count: u64)
+}
+
+/// Read-only ingest configuration context shared across receivers, decoders, and encoders
+/// so deep call chains do not thread `(Policy, IngestBudget, SipKey)` through every function.
+pub shareable service IngestContext {
+    fn policy() -> redaction.Policy
+    fn budget() -> redaction.IngestBudget
+    fn sip_key() -> std.crypto.SipKey
+}
+
+/// Live `IngestContext` layer carrying an immutable snapshot of policy, budget, and SipHash key.
+pub layer IngestContext.Live(
+    policy: redaction.Policy
+    budget: redaction.IngestBudget
+    sip_key: std.crypto.SipKey
+): IngestContext {
+    fn policy() -> redaction.Policy { policy.clone() }
+    fn budget() -> redaction.IngestBudget { budget }
+    fn sip_key() -> std.crypto.SipKey { sip_key }
 }
 
 /// Minimal read-only health and in-memory rejection diagnostic capability for receiver

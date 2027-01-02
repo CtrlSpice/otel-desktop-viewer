@@ -1,0 +1,403 @@
+namespace otap
+
+// Benchmarks measuring steady-state OTAP Arrow batch decode + reconstruction throughput
+// with schema reuse (batch_id > 1) and full redaction handoff.
+
+/// Benchmarks steady-state decoding and reconstruction of a 64-row OTAP Logs batch
+/// reusing a persisted schema across iterations.
+pub fn bench_otap_logs_batch_64_reuse(mut b: std.perf.Bencher) -> u64 {
+    let pol = match (try { redaction.Policy.default()? }) {
+        .Ok(p) => move p
+        .Err(_) => return 0u64
+    }
+    let sess = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    // Warm up schema on batch_id = 1.
+    let init_bar = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "bench-logs-v1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(true, 64u64, 1_700_000_000_000_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    let _ = match sess.process_batch(encode_batch_arrow_records(init_bar).view_of()) {
+        .Accepted { signal, .. } => match move signal {
+            .Logs(raw) => { let _ = pol.redact_logs(move raw) }
+            .Traces(raw) => { let _ = pol.redact_traces(move raw) }
+            .Metrics(raw) => { let _ = pol.redact_metrics(move raw) }
+        }
+        .EmptyOk { .. } | .Rejected { .. } => {}
+    }
+
+    // Pre-encoded steady-state BatchArrowRecords reusing schema_id (no Schema message).
+    let steady_bar = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "bench-logs-v1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(false, 64u64, 1_700_000_000_010_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    let steady_wire = encode_batch_arrow_records(steady_bar)
+
+    let total_rows: u64 = 0u64
+    while b.step() {
+        match sess.process_batch(steady_wire.view_of()) {
+            .Accepted { signal, .. } => match move signal {
+                .Logs(raw) => {
+                    total_rows = total_rows.wrapping_add(raw.item_count())
+                    let _ = pol.redact_logs(move raw)
+                }
+                .Traces(raw) => { let _ = pol.redact_traces(move raw) }
+                .Metrics(raw) => { let _ = pol.redact_metrics(move raw) }
+            }
+            .EmptyOk { .. } | .Rejected { .. } => {}
+        }
+    }
+    total_rows
+}
+
+/// Pure decode + reconstruction benchmark (measures OTAP session without redaction policy overhead).
+pub fn bench_otap_logs_decode_only_64(mut b: std.perf.Bencher) -> u64 {
+    let pol = match (try { redaction.Policy.default()? }) {
+        .Ok(p) => move p
+        .Err(_) => return 0u64
+    }
+    let sess = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    let init_bar = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "bench-logs-v1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(true, 64u64, 1_700_000_000_000_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    let _ = match sess.process_batch(encode_batch_arrow_records(init_bar).view_of()) {
+        .Accepted { signal, .. } => match move signal {
+            .Logs(raw) => { let _ = pol.redact_logs(move raw) }
+            .Traces(raw) => { let _ = pol.redact_traces(move raw) }
+            .Metrics(raw) => { let _ = pol.redact_metrics(move raw) }
+        }
+        .EmptyOk { .. } | .Rejected { .. } => {}
+    }
+    let steady_bar = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "bench-logs-v1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(false, 64u64, 1_700_000_000_010_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    let steady_wire = encode_batch_arrow_records(steady_bar)
+    let total_bytes: u64 = 0u64
+    while b.step() {
+        if (try { decode_batch_arrow_records(steady_wire.view_of(), 8u64, 65_536u64)? }) is .Ok(bar) {
+            total_bytes = total_bytes.wrapping_add(bar.payloads[0u64].record.len())
+        }
+    }
+    total_bytes
+}
+
+/// Zero-argument profiling entry for `blood profile --alloc` / `--sample`:
+/// processes 1,000 steady-state 64-row OTAP Arrow IPC batches (64,000 log records)
+/// reusing a persisted schema across batches and handing off linear `UnredactedLogs`.
+pub fn profile_otap_logs_64k() -> u8 {
+    let pol = match (try { redaction.Policy.default()? }) {
+        .Ok(p) => move p
+        .Err(_) => return 1u8
+    }
+    let sess = Session.new(ingest.SignalKind.Logs, SessionConfig.default())
+    let init_bar = BatchArrowRecords {
+        batch_id: 1i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "profile-logs-v1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(true, 64u64, 1_700_000_000_000_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    match sess.process_batch(encode_batch_arrow_records(init_bar).view_of()) {
+        .Accepted { signal, .. } => match move signal {
+            .Logs(raw) => { let _ = pol.redact_logs(move raw) }
+            .Traces(raw) => { let _ = pol.redact_traces(move raw) }
+            .Metrics(raw) => { let _ = pol.redact_metrics(move raw) }
+        }
+        .EmptyOk { .. } | .Rejected { .. } => {}
+    }
+    let steady_bar = BatchArrowRecords {
+        batch_id: 2i64
+        payloads: [
+            ArrowPayload {
+                schema_id: "profile-logs-v1"
+                payload_type: ArrowPayloadType.Logs
+                record: build_bench_logs_ipc(false, 64u64, 1_700_000_000_010_000_000i64)
+            },
+        ]
+        headers: []
+    }
+    let steady_wire = encode_batch_arrow_records(steady_bar)
+    let total_rows: u64 = 0u64
+    for _ in 0u64..1_000u64 {
+        match sess.process_batch(steady_wire.view_of()) {
+            .Accepted { signal, .. } => match move signal {
+                .Logs(raw) => {
+                    total_rows = total_rows.wrapping_add(raw.item_count())
+                    let _ = pol.redact_logs(move raw)
+                }
+                .Traces(raw) => { let _ = pol.redact_traces(move raw) }
+                .Metrics(raw) => { let _ = pol.redact_metrics(move raw) }
+            }
+            .EmptyOk { .. } | .Rejected { .. } => {}
+        }
+    }
+    if total_rows == 64_000u64 { 0u8 } else { 1u8 }
+}
+
+priv fn b_push_u16(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xFFu16).to_u8())
+    b.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn b_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8) & 0xFFu32).to_u8())
+    b.push(((v >> 16) & 0xFFu32).to_u8())
+    b.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn b_push_u64(mut b: Vec<u8>, v: u64) {
+    b_push_u32(mut b, (v & 0xFFFF_FFFFu64).to_u32())
+    b_push_u32(mut b, ((v >> 32) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn b_pad8(mut b: Vec<u8>) {
+    while (b.len() % 8u64) != 0u64 { b.push(0u8) }
+}
+
+priv fn b_wrap_ipc(meta: [u8], body: [u8]) -> Vec<u8> {
+    let pm: Vec<u8> = []
+    pm.push_bytes(meta)
+    b_pad8(mut pm)
+    let out: Vec<u8> = []
+    b_push_u32(mut out, 0xFFFF_FFFFu32)
+    b_push_u32(mut out, pm.len().to_u32())
+    out.push_bytes(pm.view_of())
+    out.push_bytes(body)
+    b_pad8(mut out)
+    out
+}
+
+priv struct BenchFb { priv buf: Vec<u8> }
+priv fn BenchFb.new() -> BenchFb { BenchFb { buf: [0u8, 0u8, 0u8, 0u8] } }
+priv fn BenchFb.align4(mut fb: BenchFb) { while (fb.buf.len() % 4u64) != 0u64 { fb.buf.push(0u8) } }
+priv fn BenchFb.align8(mut fb: BenchFb) { while (fb.buf.len() % 8u64) != 0u64 { fb.buf.push(0u8) } }
+
+priv fn BenchFb.write_str(mut fb: BenchFb, s: str) -> u64 {
+    fb.align4()
+    let pos = fb.buf.len()
+    let bytes: [u8] = s
+    b_push_u32(mut fb.buf, bytes.len.to_u32())
+    fb.buf.push_bytes(bytes)
+    fb.buf.push(0u8)
+    pos
+}
+
+priv fn BenchFb.reserve_vec(mut fb: BenchFb, count: u64) -> u64 {
+    fb.align4()
+    let pos = fb.buf.len()
+    b_push_u32(mut fb.buf, count.to_u32())
+    for _ in 0u64..count { b_push_u32(mut fb.buf, 0u32) }
+    pos
+}
+
+priv fn BenchFb.write_table(mut fb: BenchFb, max_voff: u64, body: [u8], slots: [(u64, u16)]) -> u64 {
+    fb.align4()
+    let vpos = fb.buf.len()
+    b_push_u16(mut fb.buf, (max_voff + 2u64).to_u16())
+    b_push_u16(mut fb.buf, (4u64 + body.len).to_u16())
+    let voff: u64 = 4u64
+    while voff <= max_voff {
+        let val: u16 = 0u16
+        for i in 0u64..slots.len {
+            let (so, fo) = slots[i]
+            if so == voff { val = fo }
+        }
+        b_push_u16(mut fb.buf, val)
+        voff += 2u64
+    }
+    fb.align4()
+    let tpos = fb.buf.len()
+    b_push_u32(mut fb.buf, (tpos - vpos).to_u32())
+    fb.buf.push_bytes(body)
+    tpos
+}
+
+priv fn BenchFb.patch(mut fb: BenchFb, field_pos: u64, target_pos: u64) {
+    let rel = (target_pos - field_pos).to_u32()
+    fb.buf[field_pos] = (rel & 0xFFu32).to_u8()
+    fb.buf[field_pos + 1u64] = ((rel >> 8) & 0xFFu32).to_u8()
+    fb.buf[field_pos + 2u64] = ((rel >> 16) & 0xFFu32).to_u8()
+    fb.buf[field_pos + 3u64] = ((rel >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn BenchFb.finish(mut fb: BenchFb, root: u64) -> Vec<u8> {
+    let r = root.to_u32()
+    fb.buf[0u64] = (r & 0xFFu32).to_u8()
+    fb.buf[1u64] = ((r >> 8) & 0xFFu32).to_u8()
+    fb.buf[2u64] = ((r >> 16) & 0xFFu32).to_u8()
+    fb.buf[3u64] = ((r >> 24) & 0xFFu32).to_u8()
+    fb.buf.clone()
+}
+
+priv fn b_msg_root(mut fb: BenchFb, hdr_type: u8, body_len: i64) -> (u64, u64) {
+    let body: Vec<u8> = []
+    b_push_u16(mut body, 4u16)
+    body.push(hdr_type)
+    body.push(0u8)
+    b_push_u32(mut body, 0u32)
+    b_push_u32(mut body, 0u32)
+    b_push_u64(mut body, body_len.to_u64())
+    let p = fb.write_table(10u64, body.view_of(), [(4u64, 4u16), (6u64, 6u16), (8u64, 8u16), (10u64, 16u16)])
+    (p, p + 8u64)
+}
+
+priv fn b_int_field(mut fb: BenchFb, name: str, bits: u32, signed: bool) -> u64 {
+    let body: Vec<u8> = []
+    b_push_u32(mut body, 0u32)
+    body.push(1u8)
+    body.push(2u8)
+    body.push(0u8)
+    body.push(0u8)
+    b_push_u32(mut body, 0u32)
+    let f = fb.write_table(10u64, body.view_of(), [(4u64, 4u16), (6u64, 8u16), (8u64, 9u16), (10u64, 12u16)])
+    let n = fb.write_str(name)
+    fb.patch(f + 4u64, n)
+    let ib: Vec<u8> = []
+    b_push_u32(mut ib, bits)
+    ib.push(if signed { 1u8 } else { 0u8 })
+    let it = fb.write_table(6u64, ib.view_of(), [(4u64, 4u16), (6u64, 8u16)])
+    fb.patch(f + 12u64, it)
+    f
+}
+
+priv fn b_utf8_field(mut fb: BenchFb, name: str) -> u64 {
+    let body: Vec<u8> = []
+    b_push_u32(mut body, 0u32)
+    body.push(1u8)
+    body.push(5u8)
+    body.push(0u8)
+    body.push(0u8)
+    b_push_u32(mut body, 0u32)
+    let f = fb.write_table(10u64, body.view_of(), [(4u64, 4u16), (6u64, 8u16), (8u64, 9u16), (10u64, 12u16)])
+    let n = fb.write_str(name)
+    fb.patch(f + 4u64, n)
+    let ut = fb.write_table(4u64, [], [])
+    fb.patch(f + 12u64, ut)
+    f
+}
+
+priv fn build_bench_logs_ipc(include_schema: bool, row_count: u64, base_ts: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if include_schema {
+        let fb = BenchFb.new()
+        let (root, hslot) = b_msg_root(mut fb, 1u8, 0i64)
+        let sb: Vec<u8> = []
+        b_push_u16(mut sb, 0u16)
+        b_push_u16(mut sb, 0u16)
+        b_push_u32(mut sb, 0u32)
+        let sch = fb.write_table(6u64, sb.view_of(), [(4u64, 4u16), (6u64, 8u16)])
+        fb.patch(hslot, sch)
+        let fv = fb.reserve_vec(4u64)
+        fb.patch(sch + 8u64, fv)
+        let f0 = b_int_field(mut fb, "id", 16u32, false)
+        let f1 = b_int_field(mut fb, "time_unix_nano", 64u32, true)
+        let f2 = b_int_field(mut fb, "severity_number", 32u32, true)
+        let f3 = b_utf8_field(mut fb, "severity_text")
+        fb.patch(fv + 4u64, f0)
+        fb.patch(fv + 8u64, f1)
+        fb.patch(fv + 12u64, f2)
+        fb.patch(fv + 16u64, f3)
+        let meta = fb.finish(root)
+        out.push_bytes(b_wrap_ipc(meta.view_of(), []).view_of())
+    }
+    let ids_buf: Vec<u8> = []
+    let ts_buf: Vec<u8> = []
+    let sev_buf: Vec<u8> = []
+    let txt_off: Vec<u8> = []
+    let txt_data: Vec<u8> = []
+    b_push_u32(mut txt_off, 0u32)
+    for i in 0u64..row_count {
+        b_push_u16(mut ids_buf, if i == 0u64 { 0u16 } else { 1u16 })
+        b_push_u64(mut ts_buf, (base_ts + i.to_i64() * 1_000i64).to_u64())
+        b_push_u32(mut sev_buf, 9u32)
+        txt_data.push_bytes(b"INFO")
+        b_push_u32(mut txt_off, txt_data.len().to_u32())
+    }
+    let body: Vec<u8> = []
+    let o_ids = body.len().to_i64()
+    body.push_bytes(ids_buf.view_of())
+    b_pad8(mut body)
+    let o_ts = body.len().to_i64()
+    body.push_bytes(ts_buf.view_of())
+    b_pad8(mut body)
+    let o_sev = body.len().to_i64()
+    body.push_bytes(sev_buf.view_of())
+    b_pad8(mut body)
+    let o_toff = body.len().to_i64()
+    body.push_bytes(txt_off.view_of())
+    b_pad8(mut body)
+    let o_tdat = body.len().to_i64()
+    body.push_bytes(txt_data.view_of())
+    b_pad8(mut body)
+
+    let fb2 = BenchFb.new()
+    let (r2, h2) = b_msg_root(mut fb2, 3u8, body.len().to_i64())
+    let rb_body: Vec<u8> = []
+    b_push_u64(mut rb_body, row_count)
+    b_push_u32(mut rb_body, 0u32)
+    b_push_u32(mut rb_body, 0u32)
+    let rb = fb2.write_table(8u64, rb_body.view_of(), [(4u64, 4u16), (6u64, 12u16), (8u64, 16u16)])
+    fb2.patch(h2, rb)
+
+    fb2.align8()
+    let nv = fb2.buf.len()
+    b_push_u32(mut fb2.buf, 4u32)
+    for _ in 0u64..4u64 {
+        b_push_u64(mut fb2.buf, row_count)
+        b_push_u64(mut fb2.buf, 0u64)
+    }
+    fb2.patch(rb + 12u64, nv)
+
+    fb2.align8()
+    let bv = fb2.buf.len()
+    let bufs: [(i64, i64); 9] = [
+        (0i64, 0i64), (o_ids, ids_buf.len().to_i64()),
+        (0i64, 0i64), (o_ts, ts_buf.len().to_i64()),
+        (0i64, 0i64), (o_sev, sev_buf.len().to_i64()),
+        (0i64, 0i64), (o_toff, txt_off.len().to_i64()), (o_tdat, txt_data.len().to_i64()),
+    ]
+    b_push_u32(mut fb2.buf, 9u32)
+    for i in 0u64..9u64 {
+        let (bo, bl) = bufs[i]
+        b_push_u64(mut fb2.buf, bo.to_u64())
+        b_push_u64(mut fb2.buf, bl.to_u64())
+    }
+    fb2.patch(rb + 16u64, bv)
+    let meta2 = fb2.finish(r2)
+    out.push_bytes(b_wrap_ipc(meta2.view_of(), body.view_of()).view_of())
+    out
+}

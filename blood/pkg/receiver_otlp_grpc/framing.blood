@@ -1,7 +1,7 @@
 namespace receiver_otlp_grpc
 
-// Pure (`caps: []`) OTLP/gRPC framing, bounded gzip decompression, method routing,
-// and gRPC status/message mapping. Depends only on `std.*` and `ingest.*`.
+// Effect-free OTLP/gRPC and OTAP/gRPC framing, bounded gzip/deflate/zstd decompression,
+// method routing, and gRPC status/message mapping built on Blood v0.0.30 `pkg/grpc`.
 
 /// Length of the gRPC Length-Prefixed-Message header (1-byte compressed flag + 4-byte BE length).
 pub const GRPC_FRAME_HEADER_LEN: u64 = 5
@@ -10,6 +10,14 @@ pub const GRPC_FRAME_HEADER_LEN: u64 = 5
 pub const PATH_TRACE_EXPORT: str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
 pub const PATH_METRICS_EXPORT: str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
 pub const PATH_LOGS_EXPORT: str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+
+/// Exact OTAP v1 bidirectional streaming gRPC method paths (experimental + standard aliases).
+pub const PATH_OTAP_TRACES_EXP: str = "/opentelemetry.proto.experimental.arrow.v1.ArrowTracesService/ArrowTraces"
+pub const PATH_OTAP_LOGS_EXP: str = "/opentelemetry.proto.experimental.arrow.v1.ArrowLogsService/ArrowLogs"
+pub const PATH_OTAP_METRICS_EXP: str = "/opentelemetry.proto.experimental.arrow.v1.ArrowMetricsService/ArrowMetrics"
+pub const PATH_OTAP_TRACES: str = "/opentelemetry.proto.arrow.v1.ArrowTracesService/ArrowTraces"
+pub const PATH_OTAP_LOGS: str = "/opentelemetry.proto.arrow.v1.ArrowLogsService/ArrowLogs"
+pub const PATH_OTAP_METRICS: str = "/opentelemetry.proto.arrow.v1.ArrowMetricsService/ArrowMetrics"
 
 /// Default maximum compressed gRPC message payload size (32 MiB, matching `receiver_otlp_http`).
 pub const DEFAULT_MAX_COMPRESSED_BYTES: u64 = 33_554_432
@@ -20,80 +28,42 @@ pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864
 priv const MAX_GRPC_MESSAGE_RAW_BYTES: u64 = 512
 priv const MAX_U32_LEN: u64 = 0xffff_ffff
 
-/// Subset of canonical gRPC status codes emitted by the OTLP/gRPC receiver.
-@derive(Copy, Eq, Hash, Ord, Show)
-pub enum GrpcStatus {
-    Ok
-    InvalidArgument
-    DeadlineExceeded
-    ResourceExhausted
-    Unimplemented
-    Internal
-    Unavailable
+/// Routed gRPC method target on `:4317`: unary OTLP Export or bidirectional OTAP stream.
+@derive(Copy, Eq, Hash, Show)
+pub enum GrpcRoute {
+    OtlpUnary { signal: ingest.SignalKind }
+    OtapBidi { signal: ingest.SignalKind }
 }
 
-/// Numeric gRPC status code on the wire (`grpc-status` trailer value).
-pub fn GrpcStatus.code(s: GrpcStatus) -> u32 {
-    match s {
-        .Ok => 0
-        .InvalidArgument => 3
-        .DeadlineExceeded => 4
-        .ResourceExhausted => 8
-        .Unimplemented => 12
-        .Internal => 13
-        .Unavailable => 14
-    }
-}
-
-/// Canonical ASCII decimal wire representation of `s`.
-pub fn GrpcStatus.code_str(s: GrpcStatus) -> str {
-    match s {
-        .Ok => "0"
-        .InvalidArgument => "3"
-        .DeadlineExceeded => "4"
-        .ResourceExhausted => "8"
-        .Unimplemented => "12"
-        .Internal => "13"
-        .Unavailable => "14"
-    }
-}
-
-/// Supported gRPC message compression encodings (`grpc-encoding` header).
-@derive(Copy, Eq, Hash, Ord, Show)
-pub enum GrpcEncoding {
-    Identity
-    Gzip
-}
-
-/// Typed gRPC error carrying status code and diagnostic message (never carrying raw telemetry secrets).
+/// Typed gRPC error carrying canonical `grpc.Code` and diagnostic message (never carrying raw secrets).
 @derive(Eq, Show)
 pub struct GrpcError {
-    pub status: GrpcStatus
+    pub status: grpc.Code
     pub message: str
 }
 
 pub fn GrpcError.invalid_argument(msg: str) -> GrpcError {
-    GrpcError { status: GrpcStatus.InvalidArgument, message: msg.clone() }
+    GrpcError { status: grpc.Code.InvalidArgument, message: msg.clone() }
 }
 
 pub fn GrpcError.deadline_exceeded(msg: str) -> GrpcError {
-    GrpcError { status: GrpcStatus.DeadlineExceeded, message: msg.clone() }
+    GrpcError { status: grpc.Code.DeadlineExceeded, message: msg.clone() }
 }
 
 pub fn GrpcError.resource_exhausted(msg: str) -> GrpcError {
-    GrpcError { status: GrpcStatus.ResourceExhausted, message: msg.clone() }
+    GrpcError { status: grpc.Code.ResourceExhausted, message: msg.clone() }
 }
 
 pub fn GrpcError.unimplemented(msg: str) -> GrpcError {
-    GrpcError { status: GrpcStatus.Unimplemented, message: msg.clone() }
+    GrpcError { status: grpc.Code.Unimplemented, message: msg.clone() }
 }
 
 pub fn GrpcError.internal(msg: str) -> GrpcError {
-    GrpcError { status: GrpcStatus.Internal, message: msg.clone() }
+    GrpcError { status: grpc.Code.Internal, message: msg.clone() }
 }
 
 pub fn GrpcError.unavailable(msg: str) -> GrpcError {
-    GrpcError { status: GrpcStatus.Unavailable, message: msg.clone() }
+    GrpcError { status: grpc.Code.Unavailable, message: msg.clone() }
 }
 
 /// Application-level rejection for an invalid HTTP/2 gRPC request head.
@@ -121,41 +91,47 @@ pub struct DecodedGrpcFrame {
     pub payload: Vec<u8>
 }
 
-/// Exact OTLP/gRPC v1 Export method router. Returns `.None` for any path other than the
-/// three canonical OTLP TraceService, MetricsService, and LogsService Export paths.
+/// Exact OTLP/gRPC v1 Export method router.
 pub fn route_otlp_method(path: str) -> Option<ingest.SignalKind> {
-    if path == PATH_TRACE_EXPORT {
-        return .Some(ingest.SignalKind.Traces)
+    if path == PATH_TRACE_EXPORT { return .Some(ingest.SignalKind.Traces) }
+    if path == PATH_METRICS_EXPORT { return .Some(ingest.SignalKind.Metrics) }
+    if path == PATH_LOGS_EXPORT { return .Some(ingest.SignalKind.Logs) }
+    .None
+}
+
+/// Unified `:4317` gRPC method router supporting both unary OTLP Export and bidirectional OTAP streams.
+pub fn route_grpc_method(path: str) -> Option<GrpcRoute> {
+    if route_otlp_method(path) is .Some(signal) {
+        return .Some(GrpcRoute.OtlpUnary { signal })
     }
-    if path == PATH_METRICS_EXPORT {
-        return .Some(ingest.SignalKind.Metrics)
+    if path == PATH_OTAP_TRACES_EXP || path == PATH_OTAP_TRACES {
+        return .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Traces })
     }
-    if path == PATH_LOGS_EXPORT {
-        return .Some(ingest.SignalKind.Logs)
+    if path == PATH_OTAP_LOGS_EXP || path == PATH_OTAP_LOGS {
+        return .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Logs })
+    }
+    if path == PATH_OTAP_METRICS_EXP || path == PATH_OTAP_METRICS {
+        return .Some(GrpcRoute.OtapBidi { signal: ingest.SignalKind.Metrics })
     }
     .None
 }
 
-/// Parses a `grpc-encoding` header value. Only absent (`.None`), `"identity"`, and `"gzip"`
-/// (ASCII case-insensitive, trimmed) are accepted; empty/whitespace-only present values and
-/// all other tokens fail `UNIMPLEMENTED (12)` to match `http.h2.grpc_encoding`.
-pub fn parse_grpc_encoding_header(raw: Option<str>) -> GrpcEncoding fails { GrpcError } {
+/// Parses a `grpc-encoding` header value using `grpc.Compression.from_wire`.
+/// Accepts absent (`.None`), `"identity"`, `"gzip"`, `"deflate"`, and `"zstd"` (trimmed,
+/// ASCII case-insensitive); rejects all other values `UNIMPLEMENTED (12)`.
+pub fn parse_grpc_encoding_header(raw: Option<str>) -> grpc.Compression fails { GrpcError } {
     let .Some(value) = raw else {
-        return GrpcEncoding.Identity
+        return grpc.Compression.Identity
     }
     let trimmed: [u8] = std.bytes.trim_ascii(value)
-    if std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "identity") {
-        return GrpcEncoding.Identity
+    match grpc.Compression.from_wire(trimmed) {
+        .Some(c) => c
+        .None => fail GrpcError.unimplemented("unsupported grpc-encoding")
     }
-    if std.bytes.eq_ignore_ascii_case(trimmed, 0, trimmed.len, "gzip") {
-        return GrpcEncoding.Gzip
-    }
-    fail GrpcError.unimplemented("unsupported grpc-encoding")
 }
 
 /// Peeks the 5-byte gRPC frame header while streaming `DATA` frames so invalid flags or
 /// oversized messages fail immediately before buffering the full payload.
-/// Returns `.None` when fewer than 5 bytes have arrived so far.
 pub fn peek_grpc_frame_len(wire: [u8], max_compressed_bytes: u64) -> Option<u64> fails { GrpcError } {
     if wire.len < GRPC_FRAME_HEADER_LEN {
         return .None
@@ -163,19 +139,38 @@ pub fn peek_grpc_frame_len(wire: [u8], max_compressed_bytes: u64) -> Option<u64>
     if wire[0] > 1 {
         fail GrpcError.invalid_argument("invalid gRPC compression flag")
     }
-    let msg_len: u64 = (wire[1].to_u64() << 24)
-        | (wire[2].to_u64() << 16)
-        | (wire[3].to_u64() << 8)
-        | wire[4].to_u64()
+    let msg_len: u64 = std.bytes.load_u32_be(wire, 1u64).to_u64()
     if msg_len > max_compressed_bytes {
         fail GrpcError.resource_exhausted("gRPC message exceeds configured size limit")
     }
     .Some(msg_len)
 }
 
+/// Extracts the next complete 5-byte gRPC Length-Prefixed-Message starting at `offset` in a
+/// streaming buffer (allowing subsequent frames to follow immediately).
+pub fn extract_next_grpc_frame(
+    buf: [u8],
+    offset: u64,
+    max_compressed_bytes: u64,
+) -> Option<GrpcFrameView> fails { GrpcError } {
+    if offset >= buf.len {
+        return .None
+    }
+    let rem: [u8] = buf[offset..buf.len]
+    let .Some(msg_len) = peek_grpc_frame_len(rem, max_compressed_bytes)? else {
+        return .None
+    }
+    if rem.len - GRPC_FRAME_HEADER_LEN < msg_len {
+        return .None
+    }
+    .Some(GrpcFrameView {
+        compressed: rem[0] == 1
+        payload_offset: offset + GRPC_FRAME_HEADER_LEN
+        payload_len: msg_len
+    })
+}
+
 /// Validates a complete unary gRPC Length-Prefixed-Message frame without copying its payload.
-/// Rejects invalid compression flags (`> 1`), truncated headers or payloads, trailing bytes
-/// (`INVALID_ARGUMENT`), and declared lengths exceeding `max_compressed_bytes` (`RESOURCE_EXHAUSTED`).
 pub fn parse_grpc_frame_header(wire: [u8], max_compressed_bytes: u64) -> GrpcFrameView fails { GrpcError } {
     let .Some(msg_len) = peek_grpc_frame_len(wire, max_compressed_bytes)? else {
         fail GrpcError.invalid_argument("truncated gRPC message frame")
@@ -201,55 +196,67 @@ pub fn decode_grpc_frame(wire: [u8], max_compressed_bytes: u64) -> DecodedGrpcFr
     if view.payload_len > 0 {
         out.push_bytes(wire[view.payload_offset..(view.payload_offset + view.payload_len)])
     }
-    DecodedGrpcFrame {
-        compressed: view.compressed
-        payload: move out
-    }
+    DecodedGrpcFrame { compressed: view.compressed, payload: move out }
 }
 
-/// Encodes an uncompressed protobuf response payload into a 5-byte gRPC Length-Prefixed-Message.
+/// Encodes an uncompressed protobuf response payload into a 5-byte gRPC Length-Prefixed-Message
+/// via `grpc.frame_message`.
 pub fn encode_grpc_frame(payload: [u8]) -> Vec<u8> fails { GrpcError } {
-    let n = payload.len
-    if n > MAX_U32_LEN {
-        fail GrpcError.resource_exhausted("gRPC response exceeds 32-bit frame length")
+    let limits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: MAX_U32_LEN
+        max_send_message_bytes: MAX_U32_LEN
     }
-    let out: Vec<u8> = Vec.with_capacity_u8(GRPC_FRAME_HEADER_LEN + n)
-    out.push(0)
-    out.push(((n >> 24) & 0xff).to_u8())
-    out.push(((n >> 16) & 0xff).to_u8())
-    out.push(((n >> 8) & 0xff).to_u8())
-    out.push((n & 0xff).to_u8())
-    if n > 0 {
-        out.push_bytes(payload)
+    grpc.frame_message(payload, grpc.Compression.Identity, limits) catch {
+        st => fail GrpcError { status: st.code, message: st.message }
     }
-    out
 }
 
-priv fn gzip_error_to_grpc(err: std.compress.gzip.Error) -> GrpcError {
+priv fn decompress_error_to_grpc(err: decompress.Error) -> GrpcError {
     match err {
-        std.compress.gzip.Error.OutputTooLarge => GrpcError.resource_exhausted(
+        decompress.Error.OutputTooLarge { .. } | decompress.Error.WindowTooLarge => GrpcError.resource_exhausted(
             "decompressed gRPC message exceeds configured limit",
         )
-        std.compress.gzip.Error.BadMagic => GrpcError.invalid_argument("invalid gzip header")
-        std.compress.gzip.Error.Truncated => GrpcError.invalid_argument("truncated gzip stream")
-        std.compress.gzip.Error.ChecksumMismatch => GrpcError.invalid_argument("gzip checksum mismatch")
-        std.compress.gzip.Error.Corrupt => GrpcError.invalid_argument("corrupt gzip stream")
+        decompress.Error.UnsupportedEncoding => GrpcError.unimplemented("unsupported grpc-encoding")
+        decompress.Error.BadHeader => GrpcError.invalid_argument("invalid compressed header")
+        decompress.Error.Truncated => GrpcError.invalid_argument("truncated compressed stream")
+        decompress.Error.ChecksumMismatch => GrpcError.invalid_argument("compressed checksum mismatch")
+        decompress.Error.Corrupt => GrpcError.invalid_argument("corrupt compressed stream")
     }
 }
 
 /// Decompresses a gzip-compressed gRPC message payload with a strict anti-zip-bomb ceiling.
-/// Fails `RESOURCE_EXHAUSTED (8)` on overflow and `INVALID_ARGUMENT (3)` on corrupt/truncated gzip.
 pub fn decompress_gzip_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { GrpcError } {
-    std.compress.gzip.decompress(input, max_decompressed_bytes) catch {
-        e => fail gzip_error_to_grpc(e)
+    decompress.decompress_gzip_bounded(input, max_decompressed_bytes) catch {
+        e => fail decompress_error_to_grpc(e)
     }
 }
 
-/// Parses a 5-byte gRPC frame and resolves optional gzip compression according to `encoding`,
+/// Decompresses a deflate (RFC 1950 zlib) gRPC message payload with a strict anti-zip-bomb ceiling.
+pub fn decompress_deflate_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { GrpcError } {
+    if input.len == 0 {
+        fail GrpcError.invalid_argument("empty deflate stream")
+    }
+    decompress.decompress_deflate_bounded(input, max_decompressed_bytes) catch {
+        e => fail decompress_error_to_grpc(e)
+    }
+}
+
+/// Decompresses a zstd-compressed gRPC message payload with a strict anti-zip-bomb ceiling,
+/// matching `decompress.Error` variants directly.
+pub fn decompress_zstd_bounded(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { GrpcError } {
+    if input.len == 0 {
+        fail GrpcError.invalid_argument("empty zstd stream")
+    }
+    decompress.decompress_zstd_bounded(input, max_decompressed_bytes) catch {
+        e => fail decompress_error_to_grpc(e)
+    }
+}
+
+/// Parses a 5-byte gRPC frame and resolves optional gzip/deflate/zstd compression according to `encoding`,
 /// enforcing both `max_compressed_bytes` and `max_decompressed_bytes`.
 pub fn decode_and_decompress_grpc_frame(
     wire: [u8],
-    encoding: GrpcEncoding,
+    encoding: grpc.Compression,
     max_compressed_bytes: u64,
     max_decompressed_bytes: u64,
 ) -> Vec<u8> fails { GrpcError } {
@@ -268,6 +275,8 @@ pub fn decode_and_decompress_grpc_frame(
     match encoding {
         .Identity => fail GrpcError.internal("compressed gRPC frame received with identity encoding")
         .Gzip => decompress_gzip_bounded(raw_payload, max_decompressed_bytes)?
+        .Deflate => decompress_deflate_bounded(raw_payload, max_decompressed_bytes)?
+        .Zstd => decompress_zstd_bounded(raw_payload, max_decompressed_bytes)?
     }
 }
 
@@ -283,9 +292,7 @@ pub fn map_sink_error(err: ingest.SinkError) -> GrpcError {
 /// Formats the OTLP partial-success error message matching `receiver_otlp_http`.
 pub fn partial_success_message(decode_rejected: u64, sink_rejected: u64) -> str {
     let total = decode_rejected + sink_rejected
-    if total == 0 {
-        return ""
-    }
+    if total == 0 { return "" }
     if decode_rejected > 0 && sink_rejected > 0 {
         return "dropped ${decode_rejected} malformed records and ${sink_rejected} unsupported records"
     }
@@ -295,11 +302,7 @@ pub fn partial_success_message(decode_rejected: u64, sink_rejected: u64) -> str 
     "dropped ${sink_rejected} unsupported records"
 }
 
-/// Maps `http.H2GrpcHead.status_err_kind` application-level error codes (`3..=10`) to a
-/// `HeadRejection`: HTTP `405` on non-POST methods, HTTP `415` on non-gRPC `content-type`,
-/// and gRPC Trailers-Only errors for path/encoding/timeout/pseudo-header rejections.
-/// Returns `.None` for `0` (OK) and HTTP/2 transport-level reset codes (`1`, `2`), which
-/// `H2Conn.receive_grpc` has already handled with `RST_STREAM`.
+/// Maps `http.H2GrpcHead.status_err_kind` application-level error codes (`3..=10`) to a `HeadRejection`.
 pub fn head_rejection_from_h2_err(status_err_kind: u8) -> Option<HeadRejection> {
     match status_err_kind {
         3 => .Some(HeadRejection.HttpStatus { status: 405, allow: .Some("POST") })
@@ -314,32 +317,15 @@ pub fn head_rejection_from_h2_err(status_err_kind: u8) -> Option<HeadRejection> 
     }
 }
 
-priv fn hex_upper_nibble(v: u8) -> u8 {
-    if v < 10 { 48 + v } else { 55 + v }
+priv fn clamp_grpc_message_raw(raw: str) -> str {
+    if raw.len() <= MAX_GRPC_MESSAGE_RAW_BYTES {
+        return raw.clone()
+    }
+    let lim = raw.floor_char_boundary(MAX_GRPC_MESSAGE_RAW_BYTES)
+    raw[0u64..lim].clone()
 }
 
-/// Percent-encodes `raw` per gRPC over HTTP/2 (`grpc-message` specification) and bounds its raw
-/// length to 512 bytes so error trailers always satisfy HTTP/2 field-value validity (`h2_value`)
-/// and fit comfortably inside peer header-list caps. Leading and trailing spaces are also
-/// percent-encoded so HTTP/2 OWS trimming rules never reject the trailer value.
+/// Percent-encodes `raw` per gRPC over HTTP/2 via `grpc.encode_status_message`, bounded to 512 raw bytes.
 pub fn percent_encode_grpc_message(raw: str) -> str {
-    let bytes: [u8] = raw
-    let lim = if bytes.len > MAX_GRPC_MESSAGE_RAW_BYTES { MAX_GRPC_MESSAGE_RAW_BYTES } else { bytes.len }
-    if lim == 0 {
-        return ""
-    }
-    let out = std.bytes.Bytes.with_capacity(lim)
-    for i in 0..lim {
-        let b = bytes[i]
-        let edge_space = b == 0x20 && (i == 0 || i + 1 == lim)
-        let safe = !edge_space && b >= 0x20 && b <= 0x7E && b != 0x25
-        if safe {
-            out.push_byte(b)
-        } else {
-            out.push_byte(0x25)
-            out.push_byte(hex_upper_nibble((b >> 4) & 0x0f))
-            out.push_byte(hex_upper_nibble(b & 0x0f))
-        }
-    }
-    out.into_str_lossy()
+    grpc.encode_status_message(clamp_grpc_message_raw(raw))
 }

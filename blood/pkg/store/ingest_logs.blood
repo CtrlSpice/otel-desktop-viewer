@@ -18,17 +18,109 @@ priv struct StagedLog {
     service_name: str
 }
 
-priv fn stage_logs_into(
+priv fn append_staged_log_query_row(
+    app: duckdb_sys.Appender
+    lr: view StagedLog
+    res: view StagedResource
+    sc: view StagedScope
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    app.begin_row() catch { e => fail map_db_err(e) }
+    app.append_str(lr.id_str) catch { e => fail map_db_err(e) }
+    app.append_u64(lr.timestamp) catch { e => fail map_db_err(e) }
+    app.append_u64(lr.observed_timestamp) catch { e => fail map_db_err(e) }
+    match lr.trace_uuid {
+        .Some(tid) => app.append_str(tid) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+    append_opt_u64(app, lr.span_id)?
+    app.append_str(lr.severity_text) catch { e => fail map_db_err(e) }
+    app.append_i32(lr.severity_number) catch { e => fail map_db_err(e) }
+    app.append_blob(lr.body_blob.view_of()) catch { e => fail map_db_err(e) }
+    append_resource_cols(app, res)?
+    append_scope_cols(app, sc)?
+    app.append_blob(lr.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.dropped_attrs) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.flags) catch { e => fail map_db_err(e) }
+    app.append_str(lr.event_name) catch { e => fail map_db_err(e) }
+    app.append_str(lr.service_name) catch { e => fail map_db_err(e) }
+    app.end_row() catch { e => fail map_db_err(e) }
+}
+
+priv fn write_one_log_record(
+    lr: redaction.RedactedLogRecord
+    res_row: view StagedResource
+    sc_row: view StagedScope
+    res_id: ids.EntityUuid
+    sc_id: ids.EntityUuid
+    svc_name: str
+    app: duckdb_sys.Appender
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut ugen: UuidGen
+    mut plan_builder: searchindex.PlanBuilder
+    mut variant_encode_ns: u64
+    mut signal_write_ns: u64
+    mut search_plan_ns: u64
+) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let log_id = next_uuid(mut ugen)?
+
+    let t_w = std.perf.now_ns()
+    app.begin_row() catch { e => fail map_db_err(e) }
+    app.append_str(log_id.to_uuid()) catch { e => fail map_db_err(e) }
+    app.append_u64(lr.time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+    app.append_u64(lr.observed_time_unix_nano().as_u64()) catch { e => fail map_db_err(e) }
+    match lr.trace_id() {
+        .Some(tid) => app.append_str(tid.to_uuid()) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+    match lr.span_id() {
+        .Some(sid) => app.append_u64(sid.to_u64()) catch { e => fail map_db_err(e) }
+        .None => app.append_null() catch { e => fail map_db_err(e) }
+    }
+    app.append_str(lr.severity_text()) catch { e => fail map_db_err(e) }
+    app.append_i32(lr.severity_number()) catch { e => fail map_db_err(e) }
+    signal_write_ns += std.perf.now_ns() - t_w
+
+    let t_eb = std.perf.now_ns()
+    enc.encode_value_into(lr.body(), mut vbuf) catch { e => fail map_variant_err(e) }
+    variant_encode_ns += std.perf.now_ns() - t_eb
+
+    let t_w2 = std.perf.now_ns()
+    app.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
+    append_resource_cols(app, res_row)?
+    append_scope_cols(app, sc_row)?
+    signal_write_ns += std.perf.now_ns() - t_w2
+
+    let t_ea = std.perf.now_ns()
+    enc.encode_map_into(lr.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
+    variant_encode_ns += std.perf.now_ns() - t_ea
+
+    let t_w3 = std.perf.now_ns()
+    app.append_blob(vbuf.as_blob()) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.dropped_attributes_count()) catch { e => fail map_db_err(e) }
+    app.append_u32(lr.flags()) catch { e => fail map_db_err(e) }
+    app.append_str(lr.event_name()) catch { e => fail map_db_err(e) }
+    app.append_str(svc_name) catch { e => fail map_db_err(e) }
+    app.end_row() catch { e => fail map_db_err(e) }
+    signal_write_ns += std.perf.now_ns() - t_w3
+
+    let tp = std.perf.now_ns()
+    plan_builder.add_log(res_id, sc_id, log_id, lr)
+    search_plan_ns += std.perf.now_ns() - tp
+}
+
+priv fn stream_logs_to_appender(
     logs: redaction.RedactedLogs
+    app: duckdb_sys.Appender
     mut ctx_stager: ContextStager
     mut enc: variant.Encoder
     mut vbuf: variant.EncodedVariantBuf
     mut ugen: UuidGen
     mut plan_builder: searchindex.PlanBuilder
-    mut logs_buf: Vec<StagedLog>
     mut variant_encode_ns: u64
+    mut signal_write_ns: u64
     mut search_plan_ns: u64
-) -> u64 needs { std.sys.Random } fails { Error } {
+) -> u64 needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let accepted: u64 = 0
 
     for ri in 0..logs.resource_logs_len() {
@@ -49,14 +141,7 @@ priv fn stage_logs_into(
                 let (res_local_id, res_id) = match res_interned {
                     .Some(pair) => pair
                     .None => {
-                        let (lid, rid, _) = intern_resource(
-                            mut ctx_stager
-                            res
-                            res_schema
-                            mut enc
-                            mut vbuf
-                            mut variant_encode_ns
-                        )?
+                        let (lid, rid, _) = intern_resource(mut ctx_stager, res, res_schema, mut enc, mut vbuf, mut variant_encode_ns)?
                         let tp = std.perf.now_ns()
                         plan_builder.add_resource_with_schema(rid, res, res_schema)
                         search_plan_ns += std.perf.now_ns() - tp
@@ -67,14 +152,7 @@ priv fn stage_logs_into(
                 let (sc_local_id, sc_id) = match sc_interned {
                     .Some(pair) => pair
                     .None => {
-                        let (lid, scid) = intern_scope(
-                            mut ctx_stager
-                            sc
-                            sc_schema
-                            mut enc
-                            mut vbuf
-                            mut variant_encode_ns
-                        )?
+                        let (lid, scid) = intern_scope(mut ctx_stager, sc, sc_schema, mut enc, mut vbuf, mut variant_encode_ns)?
                         let tp = std.perf.now_ns()
                         plan_builder.add_scope_with_schema(scid, sc, sc_schema)
                         search_plan_ns += std.perf.now_ns() - tp
@@ -82,46 +160,13 @@ priv fn stage_logs_into(
                         (lid, scid)
                     }
                 }
-
-                let log_id = next_uuid(mut ugen)?
-                let t_enc = std.perf.now_ns()
-                enc.encode_value_into(lr.body(), mut vbuf) catch { e => fail map_variant_err(e) }
-                let body_blob: Vec<u8> = []
-                body_blob.push_bytes(vbuf.as_blob())
-                enc.encode_map_into(lr.attributes(), mut vbuf) catch { e => fail map_variant_err(e) }
-                let attrs_blob: Vec<u8> = []
-                attrs_blob.push_bytes(vbuf.as_blob())
-                variant_encode_ns += std.perf.now_ns() - t_enc
-
-                let trace_opt: Option<str> = match lr.trace_id() {
-                    .Some(tid) => .Some(tid.to_uuid())
-                    .None => .None
-                }
-                let span_opt: Option<u64> = match lr.span_id() {
-                    .Some(sid) => .Some(sid.to_u64())
-                    .None => .None
-                }
-                logs_buf.push(StagedLog {
-                    id_str: log_id.to_uuid()
-                    timestamp: lr.time_unix_nano().as_u64()
-                    observed_timestamp: lr.observed_time_unix_nano().as_u64()
-                    trace_uuid: move trace_opt
-                    span_id: span_opt
-                    severity_text: lr.severity_text().to_owned()
-                    severity_number: lr.severity_number()
-                    body_blob: move body_blob
-                    res_local_id: res_local_id
-                    sc_local_id: sc_local_id
-                    attrs_blob: move attrs_blob
-                    dropped_attrs: lr.dropped_attributes_count()
-                    flags: lr.flags()
-                    event_name: lr.event_name().to_owned()
-                    service_name: svc_name.clone()
-                })
-
-                let tp = std.perf.now_ns()
-                plan_builder.add_log(res_id, sc_id, log_id, lr)
-                search_plan_ns += std.perf.now_ns() - tp
+                let res_row: view StagedResource = ctx_stager.res_rows.items.get(res_local_id.to_u64())
+                let sc_row: view StagedScope = ctx_stager.sc_rows.items.get(sc_local_id.to_u64())
+                write_one_log_record(
+                    lr, res_row, sc_row, res_id, sc_id, svc_name, app,
+                    mut enc, mut vbuf, mut ugen, mut plan_builder,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                )?
                 accepted += 1
             }
         }
@@ -129,72 +174,82 @@ priv fn stage_logs_into(
     accepted
 }
 
-priv fn append_staged_log_row(
+priv fn stream_unredacted_logs_to_appender(
+    mut stream: redaction.RedactingLogStream
     app: duckdb_sys.Appender
-    lr: view StagedLog
-) needs { duckdb_sys.DuckDb } fails { Error } {
-    app.begin_row() catch { e => fail map_db_err(e) }
-    app.append_str(lr.id_str) catch { e => fail map_db_err(e) }
-    app.append_u64(lr.timestamp) catch { e => fail map_db_err(e) }
-    app.append_u64(lr.observed_timestamp) catch { e => fail map_db_err(e) }
-    match lr.trace_uuid {
-        .Some(tid) => app.append_str(tid) catch { e => fail map_db_err(e) }
-        .None => app.append_null() catch { e => fail map_db_err(e) }
-    }
-    match lr.span_id {
-        .Some(sid) => app.append_u64(sid) catch { e => fail map_db_err(e) }
-        .None => app.append_null() catch { e => fail map_db_err(e) }
-    }
-    app.append_str(lr.severity_text) catch { e => fail map_db_err(e) }
-    app.append_i32(lr.severity_number) catch { e => fail map_db_err(e) }
-    app.append_blob(lr.body_blob.view_of()) catch { e => fail map_db_err(e) }
-    app.append_u32(lr.res_local_id) catch { e => fail map_db_err(e) }
-    app.append_u32(lr.sc_local_id) catch { e => fail map_db_err(e) }
-    app.append_blob(lr.attrs_blob.view_of()) catch { e => fail map_db_err(e) }
-    app.append_u32(lr.dropped_attrs) catch { e => fail map_db_err(e) }
-    app.append_u32(lr.flags) catch { e => fail map_db_err(e) }
-    app.append_str(lr.event_name) catch { e => fail map_db_err(e) }
-    app.append_str(lr.service_name) catch { e => fail map_db_err(e) }
-    app.end_row() catch { e => fail map_db_err(e) }
-}
+    mut ctx_stager: ContextStager
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut ugen: UuidGen
+    mut plan_builder: searchindex.PlanBuilder
+    mut redact_ns: u64
+    mut variant_encode_ns: u64
+    mut signal_write_ns: u64
+    mut search_plan_ns: u64
+) -> u64 needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let accepted: u64 = 0
 
-priv fn insert_staged_logs_sql(
-    conn: duckdb_sys.Connection
-) needs { duckdb_sys.DuckDb } fails { Error } {
-    conn_exec(
-        conn
-        "insert into logs select l.id::uuid, l.timestamp, l.observed_timestamp, l.trace_id::uuid, l.span_id, l.severity_text, l.severity_number, variant_bytes_to_variant(l.body), {'id': r.id::uuid, 'payload_id': r.payload_id::uuid, 'schema_url': r.schema_url, 'attributes': variant_bytes_to_variant(r.attributes), 'dropped_attributes_count': r.dropped}::otel_resource, {'id': sc.id::uuid, 'name': sc.name, 'version': sc.version, 'schema_url': sc.schema_url, 'attributes': variant_bytes_to_variant(sc.attributes), 'dropped_attributes_count': sc.dropped}::otel_scope, variant_bytes_to_variant(l.attributes), l.dropped_attrs, l.flags, l.event_name, l.service_name from stage_logs l join stage_resources r on r.local_id = l.res_local_id join stage_scopes sc on sc.local_id = l.sc_local_id"
-    )?
-}
+    while stream.next_resource() {
+        let res_interned: Option<(u32, ids.EntityUuid)> = .None
+        let svc_name: str = ""
 
-priv fn flush_staged_logs(
-    conn: duckdb_sys.Connection
-    logs_buf: Vec<StagedLog>
-    precreated_temps: bool
-    mut touched: u32
-) needs { duckdb_sys.DuckDb } fails { Error } {
-    touched = touched | TEMP_STAGE_LOGS
-    clear_or_create_temp(
-        conn
-        precreated_temps
-        "stage_logs"
-        "create or replace temp table stage_logs (id varchar, timestamp ubigint, observed_timestamp ubigint, trace_id varchar, span_id ubigint, severity_text varchar, severity_number integer, body blob, res_local_id uinteger, sc_local_id uinteger, attributes blob, dropped_attrs uinteger, flags uinteger, event_name varchar, service_name varchar)"
-    )?
-    let app = conn_appender_create(conn, "temp", "stage_logs")?
-    let fill = try {
-        for i in 0..logs_buf.len() {
-            let lr: view StagedLog = logs_buf.items.get(i)
-            append_staged_log_row(app, lr)?
+        while stream.next_scope() {
+            let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+
+            loop {
+                let tr = std.perf.now_ns()
+                let has_lr = stream.next_log()
+                redact_ns += std.perf.now_ns() - tr
+                if !has_lr {
+                    break
+                }
+
+                let (res_local_id, res_id) = match res_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        let tr_res = std.perf.now_ns()
+                        stream.redact_current_resource()
+                        redact_ns += std.perf.now_ns() - tr_res
+                        let res = stream.current_resource()
+                        let res_schema = stream.resource_schema_url().to_owned()
+                        svc_name = searchindex.service_name_with_key(res.attributes(), ctx_stager.sip_key)
+                        let (lid, rid, _) = intern_resource(mut ctx_stager, res, res_schema, mut enc, mut vbuf, mut variant_encode_ns)?
+                        let tp = std.perf.now_ns()
+                        plan_builder.add_resource_with_schema(rid, res, res_schema)
+                        search_plan_ns += std.perf.now_ns() - tp
+                        res_interned = .Some((lid, rid))
+                        (lid, rid)
+                    }
+                }
+                let (sc_local_id, sc_id) = match sc_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        let tr_sc = std.perf.now_ns()
+                        stream.redact_current_scope()
+                        redact_ns += std.perf.now_ns() - tr_sc
+                        let sc = stream.current_scope()
+                        let sc_schema = stream.scope_schema_url().to_owned()
+                        let (lid, scid) = intern_scope(mut ctx_stager, sc, sc_schema, mut enc, mut vbuf, mut variant_encode_ns)?
+                        let tp = std.perf.now_ns()
+                        plan_builder.add_scope_with_schema(scid, sc, sc_schema)
+                        search_plan_ns += std.perf.now_ns() - tp
+                        sc_interned = .Some((lid, scid))
+                        (lid, scid)
+                    }
+                }
+                let res_row: view StagedResource = ctx_stager.res_rows.items.get(res_local_id.to_u64())
+                let sc_row: view StagedScope = ctx_stager.sc_rows.items.get(sc_local_id.to_u64())
+                let lr = stream.current_log()
+                write_one_log_record(
+                    lr, res_row, sc_row, res_id, sc_id, svc_name, app,
+                    mut enc, mut vbuf, mut ugen, mut plan_builder,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                )?
+                accepted += 1
+            }
         }
     }
-    match fill {
-        .Err(e) => {
-            app_close_quiet(move app)
-            fail e
-        }
-        .Ok(_) => app_close(move app)?
-    }
-    insert_staged_logs_sql(conn)?
+    accepted
 }
 
 priv fn write_logs_inner(
@@ -202,8 +257,8 @@ priv fn write_logs_inner(
     logs: redaction.RedactedLogs
 ) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
     let variant_encode_ns: u64 = 0
+    let signal_write_ns: u64 = 0
     let search_plan_ns: u64 = 0
-    let touched: u32 = 0u32
 
     let ugen = make_uuid_gen()
     let sip_key = next_sip_key(mut ugen)?
@@ -212,47 +267,113 @@ priv fn write_logs_inner(
     let vbuf = variant.EncodedVariantBuf.new()
     let plan_builder = searchindex.PlanBuilder.with_options(true, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
 
-    let logs_buf: Vec<StagedLog> = []
-    let accepted = stage_logs_into(
-        logs
-        mut ctx_stager
-        mut enc
-        mut vbuf
-        mut ugen
-        mut plan_builder
-        mut logs_buf
-        mut variant_encode_ns
-        mut search_plan_ns
-    )?
+    let t_open = std.perf.now_ns()
+    let app = open_logs_query_appender(conn)?
+    signal_write_ns += std.perf.now_ns() - t_open
 
-    let t_write_start = std.perf.now_ns()
-    if accepted > 0 {
-        let write_res = try {
-            flush_context_tables(ctx_stager, conn, false, mut touched)?
-            flush_staged_logs(conn, logs_buf, false, mut touched)?
+    let stream_res = try {
+        stream_logs_to_appender(
+            logs, app, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
+            mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+        )?
+    }
+    let accepted = match stream_res {
+        .Err(e) => {
+            app_close_quiet(move app)
+            fail e
         }
-        match write_res {
-            .Err(e) => fail e
-            .Ok(_) => {}
+        .Ok(n) => {
+            let t_close = std.perf.now_ns()
+            app_close(move app)?
+            signal_write_ns += std.perf.now_ns() - t_close
+            n
         }
     }
-    let signal_write_ns = std.perf.now_ns() - t_write_start
 
     let t_plan_finish = std.perf.now_ns()
     let plan = plan_builder.finish()
     search_plan_ns += std.perf.now_ns() - t_plan_finish
 
     (
-        move plan,
-        accepted,
-        0,
-        StageTimings {
-            variant_encode_ns: variant_encode_ns
-            signal_write_ns: signal_write_ns
-            search_plan_ns: search_plan_ns
-            search_write_ns: 0
-            commit_ns: 0
+        move plan, accepted, 0,
+        StageTimings { redact_ns: 0, variant_encode_ns, signal_write_ns, search_plan_ns, search_write_ns: 0, commit_ns: 0 }
+    )
+}
+
+priv linear struct LogsStreamSession {
+    ugen: UuidGen
+    sip_key: std.crypto.SipKey
+    app: duckdb_sys.Appender
+    open_ns: u64
+}
+
+priv fn open_logs_stream_session(
+    conn: duckdb_sys.Connection
+) -> LogsStreamSession needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let ugen = make_uuid_gen()
+    let sip_key = next_sip_key(mut ugen)?
+    let t_open = std.perf.now_ns()
+    let app = open_logs_query_appender(conn)?
+    LogsStreamSession { ugen: move ugen, sip_key, app: move app, open_ns: std.perf.now_ns() - t_open }
+}
+
+priv fn write_unredacted_logs_inner(
+    conn: duckdb_sys.Connection
+    policy: redaction.Policy
+    move raw: redaction.UnredactedLogs
+) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let redact_ns: u64 = 0
+    let variant_encode_ns: u64 = 0
+    let signal_write_ns: u64 = 0
+    let search_plan_ns: u64 = 0
+
+    let LogsStreamSession { ugen, sip_key, app, open_ns } = open_logs_stream_session(conn) catch {
+        e => {
+            redaction.abort_unredacted_logs(move raw)
+            fail e
         }
+    }
+    signal_write_ns += open_ns
+    let ctx_stager = make_context_stager(sip_key)
+    let enc = variant.Encoder.with_sip_key(sip_key)
+    let vbuf = variant.EncodedVariantBuf.new()
+    let plan_builder = searchindex.PlanBuilder.with_options(true, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
+
+    let stream = policy.stream_logs(move raw)
+    let stream_res = try {
+        stream_unredacted_logs_to_appender(
+            mut stream, app, mut ctx_stager, mut enc, mut vbuf, mut ugen, mut plan_builder,
+            mut redact_ns, mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+        )?
+    }
+    let accepted = match stream_res {
+        .Err(e) => {
+            redaction.RedactingLogStream.abort(move stream)
+            app_close_quiet(move app)
+            fail e
+        }
+        .Ok(n) => {
+            let proof = redaction.RedactingLogStream.finish(move stream) catch {
+                se => {
+                    app_close_quiet(move app)
+                    fail Error { message: "log redaction stream incomplete: ${se}" }
+                }
+            }
+            let _ = redaction.RedactProof.consume(move proof)
+            let t_close = std.perf.now_ns()
+            app_close(move app)?
+            signal_write_ns += std.perf.now_ns() - t_close
+            n
+        }
+    }
+
+    let t_plan_finish = std.perf.now_ns()
+    let plan = plan_builder.finish()
+    search_plan_ns += std.perf.now_ns() - t_plan_finish
+
+    (
+        move plan, accepted, 0,
+        StageTimings { redact_ns, variant_encode_ns, signal_write_ns, search_plan_ns, search_write_ns: 0, commit_ns: 0 }
     )
 }
 
@@ -268,12 +389,44 @@ pub fn OpenTx.write_logs(
             fail e
         }
         .Ok((plan, accepted, rejected, timings)) => SignalWrittenTx {
-            conn: move conn
-            plan: move plan
-            accepted: accepted
-            rejected: rejected
-            caller_outcomes: [CallerOutcome { accepted: accepted, rejected: rejected }]
-            timings: timings
+            conn: move conn, plan: move plan, accepted, rejected,
+            caller_outcomes: [CallerOutcome { accepted, rejected }], timings,
         }
     }
+}
+
+pub fn OpenTx.write_unredacted_logs(
+    move tx: OpenTx
+    policy: redaction.Policy
+    move raw: redaction.UnredactedLogs
+) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let OpenTx { conn } = tx
+    let res = try { write_unredacted_logs_inner(conn, policy, move raw)? }
+    match res {
+        .Err(e) => {
+            rollback_and_disconnect(move conn)
+            fail e
+        }
+        .Ok((plan, accepted, rejected, timings)) => SignalWrittenTx {
+            conn: move conn, plan: move plan, accepted, rejected,
+            caller_outcomes: [CallerOutcome { accepted, rejected }], timings,
+        }
+    }
+}
+
+pub fn Store.ingest_unredacted_logs(
+    s: Store
+    policy: redaction.Policy
+    move raw: redaction.UnredactedLogs
+) -> IngestReport needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let tx0 = match try s.begin_ingest() {
+        .Ok(tx) => move tx
+        .Err(e) => {
+            redaction.abort_unredacted_logs(move raw)
+            fail e
+        }
+    }
+    let tx1 = tx0.write_unredacted_logs(policy, move raw)?
+    let tx2 = tx1.write_search_index()?
+    tx2.commit()?
 }

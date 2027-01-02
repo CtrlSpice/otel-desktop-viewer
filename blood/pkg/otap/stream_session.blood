@@ -1,0 +1,534 @@
+namespace otap
+
+// Stateful, transactional, bounded OTAP bidirectional stream session (`Session`).
+// Persists per-`schema_id` Arrow schemas & dictionaries across batches while enforcing
+// `max_schemas`, dynamic `max_dictionary_bytes`, cumulative batch body budgets, and
+// `IngestBudget`, emitting ONLY linear `redaction.Unredacted*` batches.
+
+pub const DEFAULT_MAX_SCHEMAS: u64 = 32u64
+pub const DEFAULT_MAX_DICTIONARY_BYTES: u64 = 16_777_216u64
+pub const DEFAULT_MAX_PAYLOADS_PER_BATCH: u64 = 32u64
+pub const MAX_PAYLOADS_PER_BATCH: u64 = 1_024u64
+pub const DEFAULT_MAX_BATCH_BYTES: u64 = 67_108_864u64
+
+/// Configuration validation failure for `SessionConfig`.
+@derive(Copy, Eq, Show)
+pub enum SessionConfigError {
+    ZeroLimit
+}
+
+/// Sealed OTAP stream session configuration.
+/// Private fields prevent external callers from forging zero or unbounded limits.
+@derive(Eq, Show)
+pub struct SessionConfig {
+    priv max_schemas: u64
+    priv max_dictionary_bytes: u64
+    priv max_payloads_per_batch: u64
+    priv max_batch_bytes: u64
+    priv budget: redaction.IngestBudget
+}
+
+pub fn SessionConfig.default() -> SessionConfig {
+    SessionConfig {
+        max_schemas: DEFAULT_MAX_SCHEMAS
+        max_dictionary_bytes: DEFAULT_MAX_DICTIONARY_BYTES
+        max_payloads_per_batch: DEFAULT_MAX_PAYLOADS_PER_BATCH
+        max_batch_bytes: DEFAULT_MAX_BATCH_BYTES
+        budget: redaction.IngestBudget.default()
+    }
+}
+
+pub fn SessionConfig.new(
+    max_schemas: u64,
+    max_dictionary_bytes: u64,
+    max_payloads_per_batch: u64,
+    max_batch_bytes: u64,
+    budget: redaction.IngestBudget,
+) -> SessionConfig fails { SessionConfigError } {
+    if max_schemas == 0u64
+        || max_dictionary_bytes == 0u64
+        || max_payloads_per_batch == 0u64
+        || max_batch_bytes == 0u64 {
+        fail SessionConfigError.ZeroLimit
+    }
+    let capped_payloads = std.num.min<u64>(max_payloads_per_batch, MAX_PAYLOADS_PER_BATCH)
+    SessionConfig {
+        max_schemas
+        max_dictionary_bytes
+        max_payloads_per_batch: capped_payloads
+        max_batch_bytes
+        budget
+    }
+}
+
+pub fn SessionConfig.max_schemas(c: SessionConfig) -> u64 { c.max_schemas }
+pub fn SessionConfig.max_dictionary_bytes(c: SessionConfig) -> u64 { c.max_dictionary_bytes }
+pub fn SessionConfig.max_payloads_per_batch(c: SessionConfig) -> u64 { c.max_payloads_per_batch }
+pub fn SessionConfig.max_batch_bytes(c: SessionConfig) -> u64 { c.max_batch_bytes }
+pub fn SessionConfig.budget(c: SessionConfig) -> redaction.IngestBudget { c.budget }
+
+/// Linear reconstructed telemetry signal ready for `ingest.TelemetrySink`.
+pub linear enum DecodedSignal {
+    Traces(redaction.UnredactedTraces)
+    Logs(redaction.UnredactedLogs)
+    Metrics(redaction.UnredactedMetrics)
+}
+
+/// Linear outcome of processing one `BatchArrowRecords` message on a `Session`.
+/// Because `Accepted` holds a linear `DecodedSignal`, callers must consume it
+/// (e.g., submit to `ingest.TelemetrySink`) and cannot silently drop unredacted telemetry.
+pub linear enum BatchOutcome {
+    Accepted {
+        batch_id: i64
+        signal: DecodedSignal
+        decode_rejected: u64
+    }
+    EmptyOk {
+        status: BatchStatus
+    }
+    Rejected {
+        status: BatchStatus
+        is_budget_error: bool
+    }
+}
+
+priv struct StreamSlot {
+    priv payload_type: ArrowPayloadType
+    priv schema: arrow.Schema
+    priv dicts: Vec<arrow.DictEntry>
+    priv dict_bytes: u64
+    priv is_flat_logs: bool
+}
+
+/// Sealed per-gRPC-stream OTAP session maintaining Arrow schemas & dictionaries across batches.
+pub struct Session {
+    priv signal: ingest.SignalKind
+    priv config: SessionConfig
+    priv streams: Map<str, StreamSlot>
+    priv scratch: arrow.IpcDecompressScratch
+    priv total_dict_bytes: u64
+    priv batches_processed: u64
+}
+
+pub fn Session.new(signal: ingest.SignalKind, config: SessionConfig) -> Session {
+    Session {
+        signal
+        config: config.clone()
+        streams: Map.new<str, StreamSlot>()
+        scratch: arrow.IpcDecompressScratch.new()
+        total_dict_bytes: 0u64
+        batches_processed: 0u64
+    }
+}
+
+pub fn Session.signal(s: Session) -> ingest.SignalKind { s.signal }
+pub fn Session.active_schemas(s: Session) -> u64 { s.streams.len() }
+pub fn Session.total_dict_bytes(s: Session) -> u64 { s.total_dict_bytes }
+pub fn Session.batches_processed(s: Session) -> u64 { s.batches_processed }
+
+priv fn payload_allowed_for_signal(sig: ingest.SignalKind, ptype: ArrowPayloadType) -> bool {
+    match sig {
+        .Traces => ptype is .ResourceAttrs | .ScopeAttrs | .SpanAttrs | .SpanEventAttrs
+            | .SpanLinkAttrs | .Spans | .SpanEvents | .SpanLinks
+        .Logs => ptype is .ResourceAttrs | .ScopeAttrs | .LogAttrs | .Logs
+        .Metrics => ptype is .ResourceAttrs | .ScopeAttrs | .MetricAttrs | .NumberDpAttrs
+            | .SummaryDpAttrs | .HistogramDpAttrs | .ExpHistogramDpAttrs
+            | .NumberDpExemplarAttrs | .HistogramDpExemplarAttrs | .ExpHistogramDpExemplarAttrs
+            | .UnivariateMetrics | .NumberDataPoints | .SummaryDataPoints
+            | .HistogramDataPoints | .ExpHistogramDataPoints
+            | .NumberDpExemplars | .HistogramDpExemplars | .ExpHistogramDpExemplars
+        .Profiles | .Evals => false
+    }
+}
+
+priv struct DecodedPayload {
+    priv payload_type: ArrowPayloadType
+    priv batch: arrow.RecordBatch
+}
+
+priv struct PendingSlotCommit {
+    priv schema_id: str
+    priv payload_type: ArrowPayloadType
+    priv staged: StagedSlot
+}
+
+priv fn evict_payload_type(mut s: Session, ptype: ArrowPayloadType) {
+    let to_remove: Vec<str> = []
+    let keys = s.streams.keys_view()
+    for i in 0u64..keys.len {
+        let k = keys[i]
+        if s.streams.get_view(k) is .Some(slot) {
+            if slot.payload_type == ptype {
+                to_remove.push(k.clone())
+            }
+        }
+    }
+    for i in 0u64..to_remove.len() {
+        if s.streams.remove(to_remove[i]) is .Some(old) {
+            if s.total_dict_bytes >= old.dict_bytes {
+                s.total_dict_bytes -= old.dict_bytes
+            } else {
+                s.total_dict_bytes = 0u64
+            }
+        }
+    }
+}
+
+/// Applies staged schema/dictionary updates only after a batch decodes and reconstructs cleanly.
+priv fn commit_staged_updates(mut s: Session, move commits: Vec<PendingSlotCommit>) {
+    for c in move commits {
+        let PendingSlotCommit { schema_id, payload_type, staged } = move c
+        if s.streams.remove(schema_id) is .Some(old) {
+            if s.total_dict_bytes >= old.dict_bytes {
+                s.total_dict_bytes -= old.dict_bytes
+            } else {
+                s.total_dict_bytes = 0u64
+            }
+        } else {
+            // New schema_id for this payload_type evicts any superseded schema_id (upstream consumer.go).
+            evict_payload_type(mut s, payload_type)
+        }
+        let StagedSlot { schema, dicts, dict_bytes } = move staged
+        let is_flat_logs = payload_type == ArrowPayloadType.Logs && is_flat_logs_schema(schema)
+        s.total_dict_bytes += dict_bytes
+        s.streams.insert(move schema_id, StreamSlot { payload_type, schema: move schema, dicts: move dicts, dict_bytes, is_flat_logs })
+    }
+}
+
+/// Transactionally validates and decodes all `ArrowPayload`s in `bar` WITHOUT mutating `s.streams`.
+/// Enforces `max_schemas`, cumulative `max_batch_bytes`, and dynamic `max_dict_bytes`.
+priv fn decode_payloads(
+    mut s: Session,
+    bar: BatchArrowRecordsSpans,
+    wire: [u8],
+    max_dict_bytes_cap: u64,
+) -> (Vec<DecodedPayload>, Vec<PendingSlotCommit>) fails { Error } {
+    let max_dict_cap = if max_dict_bytes_cap < s.config.max_dictionary_bytes {
+        max_dict_bytes_cap
+    } else {
+        s.config.max_dictionary_bytes
+    }
+
+    // 1. Pre-flight validation: no duplicates, signal-valid types, no cross-type reuse, and schema count cap.
+    let seen = Set.new<ArrowPayloadType>()
+    let replaced_types = Set.new<ArrowPayloadType>()
+    let added_schemas: u64 = 0u64
+    for i in 0u64..bar.payloads.len() {
+        let p: view ArrowPayloadSpan = bar.payloads[i]
+        if !seen.insert(p.payload_type) {
+            fail Error.DuplicatePayload { payload_type: p.payload_type }
+        }
+        if !payload_allowed_for_signal(s.signal, p.payload_type) {
+            fail Error.UnexpectedPayload { payload_type: p.payload_type }
+        }
+        if s.streams.get_view(p.schema_id) is .Some(existing) {
+            if existing.payload_type != p.payload_type {
+                fail Error.SchemaViolation { message: "schema_id reused for a different ArrowPayloadType" }
+            }
+        } else {
+            added_schemas += 1u64
+            let _ = replaced_types.insert(p.payload_type)
+        }
+    }
+
+    let evicted_schemas: u64 = 0u64
+    let evicted_dict_bytes: u64 = 0u64
+    let keys = s.streams.keys_view()
+    for i in 0u64..keys.len {
+        if s.streams.get_view(keys[i]) is .Some(slot) {
+            if replaced_types.contains(slot.payload_type) {
+                evicted_schemas += 1u64
+                evicted_dict_bytes += slot.dict_bytes
+            }
+        }
+    }
+    let final_schemas = s.streams.len() - evicted_schemas + added_schemas
+    if final_schemas > s.config.max_schemas {
+        fail Error.LimitExceeded { message: "OTAP stream exceeded max_schemas limit" }
+    }
+
+    // 2. Decode every payload under cumulative body & dynamic dictionary caps without mutating `s.streams`.
+    let running_dict_bytes: u64 = if s.total_dict_bytes >= evicted_dict_bytes {
+        s.total_dict_bytes - evicted_dict_bytes
+    } else {
+        0u64
+    }
+    let rem_body_bytes: u64 = s.config.max_batch_bytes
+    let max_meta: u64 = if s.config.max_batch_bytes < DEFAULT_MAX_METADATA_BYTES {
+        s.config.max_batch_bytes
+    } else {
+        DEFAULT_MAX_METADATA_BYTES
+    }
+    let max_rows: u64 = if s.config.budget.max_items() < DEFAULT_MAX_ROWS {
+        s.config.budget.max_items()
+    } else {
+        DEFAULT_MAX_ROWS
+    }
+
+    let out: Vec<DecodedPayload> = Vec.with_capacity<DecodedPayload>(bar.payloads.len())
+    let commits: Vec<PendingSlotCommit> = []
+    for i in 0u64..bar.payloads.len() {
+        let p: view ArrowPayloadSpan = bar.payloads[i]
+        let rec: [u8] = wire[p.rec_start..p.rec_end]
+        let old_dict_bytes: u64 = match s.streams.get_view(p.schema_id) {
+            .Some(slot) => slot.dict_bytes
+            .None => 0u64
+        }
+        let other_dict_bytes = if running_dict_bytes >= old_dict_bytes {
+            running_dict_bytes - old_dict_bytes
+        } else {
+            0u64
+        }
+        let slot_dict_cap = if max_dict_cap >= other_dict_bytes {
+            max_dict_cap - other_dict_bytes
+        } else {
+            0u64
+        }
+        let (rb, staged_opt) = match s.streams.get_view(p.schema_id) {
+            .Some(slot) => decode_otap_arrow_payload(
+                rec,
+                .Some(slot.schema),
+                slot.dicts.view_of(),
+                mut s.scratch,
+                max_meta,
+                max_rows,
+                DEFAULT_MAX_COLUMNS,
+                mut rem_body_bytes,
+                slot_dict_cap,
+            )?
+            .None => decode_otap_arrow_payload(
+                rec,
+                .None,
+                [],
+                mut s.scratch,
+                max_meta,
+                max_rows,
+                DEFAULT_MAX_COLUMNS,
+                mut rem_body_bytes,
+                slot_dict_cap,
+            )?
+        }
+        if move staged_opt is .Some(st) {
+            if st.dict_bytes > slot_dict_cap {
+                fail Error.LimitExceeded { message: "OTAP stream dictionary memory exceeded max_dictionary_bytes" }
+            }
+            running_dict_bytes = other_dict_bytes + st.dict_bytes
+            commits.push(PendingSlotCommit {
+                schema_id: p.schema_id.clone()
+                payload_type: p.payload_type
+                staged: move st
+            })
+        }
+        out.push(DecodedPayload { payload_type: p.payload_type, batch: move rb })
+    }
+    (move out, move commits)
+}
+
+priv fn reconstruct_trace_batch(
+    budget: redaction.IngestBudget,
+    move payloads: Vec<DecodedPayload>,
+) -> Option<(redaction.UnredactedTraces, u64)> fails { Error } {
+    let tr = redaction.BudgetTracker.new(budget)
+    let res_attrs = AttrStoreU16.new()
+    let scope_attrs = AttrStoreU16.new()
+    let span_attrs = AttrStoreU16.new()
+    let ev_attrs = AttrStoreU32.new()
+    let lk_attrs = AttrStoreU32.new()
+    let spans_p: Option<DecodedPayload> = .None
+    let events_p: Option<DecodedPayload> = .None
+    let links_p: Option<DecodedPayload> = .None
+
+    for p in move payloads {
+        match p.payload_type {
+            .ResourceAttrs => load_attrs_u16(p.batch, mut res_attrs, mut tr)?
+            .ScopeAttrs => load_attrs_u16(p.batch, mut scope_attrs, mut tr)?
+            .SpanAttrs => load_attrs_u16(p.batch, mut span_attrs, mut tr)?
+            .SpanEventAttrs => load_attrs_u32(p.batch, mut ev_attrs, mut tr)?
+            .SpanLinkAttrs => load_attrs_u32(p.batch, mut lk_attrs, mut tr)?
+            .Spans => spans_p = .Some(move p)
+            .SpanEvents => events_p = .Some(move p)
+            .SpanLinks => links_p = .Some(move p)
+            other => fail Error.UnexpectedPayload { payload_type: other }
+        }
+    }
+    let .Some(sp) = move spans_p else { return .None }
+    let events_by_span = match move events_p {
+        .Some(ep) => load_span_events(ep.batch, mut ev_attrs, mut tr)?
+        .None => Map.new<u16, Vec<DecodedEvent>>()
+    }
+    let links_by_span = match move links_p {
+        .Some(lp) => load_span_links(lp.batch, mut lk_attrs, mut tr)?
+        .None => Map.new<u16, Vec<DecodedLink>>()
+    }
+    let (batch, rej) = reconstruct_traces(
+        sp.batch,
+        res_attrs,
+        scope_attrs,
+        span_attrs,
+        mut events_by_span,
+        mut links_by_span,
+        budget,
+        mut tr,
+    )?
+    .Some((move batch, rej))
+}
+
+priv fn reconstruct_log_batch(
+    budget: redaction.IngestBudget,
+    move payloads: Vec<DecodedPayload>,
+) -> Option<(redaction.UnredactedLogs, u64)> fails { Error } {
+    let tr = redaction.BudgetTracker.new(budget)
+    let res_attrs = AttrStoreU16.new()
+    let scope_attrs = AttrStoreU16.new()
+    let log_attrs = AttrStoreU16.new()
+    let logs_p: Option<DecodedPayload> = .None
+    for p in move payloads {
+        match p.payload_type {
+            .ResourceAttrs => load_attrs_u16(p.batch, mut res_attrs, mut tr)?
+            .ScopeAttrs => load_attrs_u16(p.batch, mut scope_attrs, mut tr)?
+            .LogAttrs => load_attrs_u16(p.batch, mut log_attrs, mut tr)?
+            .Logs => logs_p = .Some(move p)
+            other => fail Error.UnexpectedPayload { payload_type: other }
+        }
+    }
+    let .Some(lp) = move logs_p else { return .None }
+    let (batch, rej) = reconstruct_logs(
+        lp.batch,
+        res_attrs,
+        scope_attrs,
+        log_attrs,
+        budget,
+        mut tr,
+    )?
+    .Some((move batch, rej))
+}
+
+priv fn reconstruct_metric_batch(
+    budget: redaction.IngestBudget,
+    move payloads: Vec<DecodedPayload>,
+) -> Option<(redaction.UnredactedMetrics, u64)> fails { Error } {
+    let tr = redaction.BudgetTracker.new(budget)
+    let res_attrs = AttrStoreU16.new()
+    let scope_attrs = AttrStoreU16.new()
+    let metric_attrs = AttrStoreU16.new()
+    let ndp_attrs = AttrStoreU32.new()
+    let sdp_attrs = AttrStoreU32.new()
+    let hdp_attrs = AttrStoreU32.new()
+    let ehdp_attrs = AttrStoreU32.new()
+    let nex_attrs = AttrStoreU32.new()
+    let hex_attrs = AttrStoreU32.new()
+    let ehex_attrs = AttrStoreU32.new()
+
+    let metrics_p: Option<DecodedPayload> = .None
+    let ndp_p: Option<DecodedPayload> = .None
+    let sdp_p: Option<DecodedPayload> = .None
+    let hdp_p: Option<DecodedPayload> = .None
+    let ehdp_p: Option<DecodedPayload> = .None
+    let nex_p: Option<DecodedPayload> = .None
+    let hex_p: Option<DecodedPayload> = .None
+    let ehex_p: Option<DecodedPayload> = .None
+
+    for p in move payloads {
+        match p.payload_type {
+            .ResourceAttrs => load_attrs_u16(p.batch, mut res_attrs, mut tr)?
+            .ScopeAttrs => load_attrs_u16(p.batch, mut scope_attrs, mut tr)?
+            .MetricAttrs => load_attrs_u16(p.batch, mut metric_attrs, mut tr)?
+            .NumberDpAttrs => load_attrs_u32(p.batch, mut ndp_attrs, mut tr)?
+            .SummaryDpAttrs => load_attrs_u32(p.batch, mut sdp_attrs, mut tr)?
+            .HistogramDpAttrs => load_attrs_u32(p.batch, mut hdp_attrs, mut tr)?
+            .ExpHistogramDpAttrs => load_attrs_u32(p.batch, mut ehdp_attrs, mut tr)?
+            .NumberDpExemplarAttrs => load_attrs_u32(p.batch, mut nex_attrs, mut tr)?
+            .HistogramDpExemplarAttrs => load_attrs_u32(p.batch, mut hex_attrs, mut tr)?
+            .ExpHistogramDpExemplarAttrs => load_attrs_u32(p.batch, mut ehex_attrs, mut tr)?
+            .UnivariateMetrics => metrics_p = .Some(move p)
+            .NumberDataPoints => ndp_p = .Some(move p)
+            .SummaryDataPoints => sdp_p = .Some(move p)
+            .HistogramDataPoints => hdp_p = .Some(move p)
+            .ExpHistogramDataPoints => ehdp_p = .Some(move p)
+            .NumberDpExemplars => nex_p = .Some(move p)
+            .HistogramDpExemplars => hex_p = .Some(move p)
+            .ExpHistogramDpExemplars => ehex_p = .Some(move p)
+            other => fail Error.UnexpectedPayload { payload_type: other }
+        }
+    }
+    let .Some(mp) = move metrics_p else { return .None }
+    let nex = match move nex_p {
+        .Some(p) => load_exemplars(p.batch, mut nex_attrs, mut tr)?
+        .None => Map.new<u32, Vec<redaction.RawExemplar>>()
+    }
+    let hex = match move hex_p {
+        .Some(p) => load_exemplars(p.batch, mut hex_attrs, mut tr)?
+        .None => Map.new<u32, Vec<redaction.RawExemplar>>()
+    }
+    let ehex = match move ehex_p {
+        .Some(p) => load_exemplars(p.batch, mut ehex_attrs, mut tr)?
+        .None => Map.new<u32, Vec<redaction.RawExemplar>>()
+    }
+    let ndps = match move ndp_p {
+        .Some(p) => load_number_dps(p.batch, ndp_attrs, mut nex, mut tr)?
+        .None => Map.new<u16, Vec<redaction.RawNumberPoint>>()
+    }
+    let hdps = match move hdp_p {
+        .Some(p) => load_histogram_dps(p.batch, hdp_attrs, mut hex, mut tr)?
+        .None => Map.new<u16, Vec<redaction.RawHistogramPoint>>()
+    }
+    let ehdps = match move ehdp_p {
+        .Some(p) => load_exp_histogram_dps(p.batch, ehdp_attrs, mut ehex, mut tr)?
+        .None => Map.new<u16, Vec<redaction.RawExpHistogramPoint>>()
+    }
+    let sdps = match move sdp_p {
+        .Some(p) => load_summary_dps(p.batch, mut sdp_attrs, mut tr)?
+        .None => Map.new<u16, Vec<redaction.RawSummaryPoint>>()
+    }
+    let stores = MetricDataPointStores {
+        number_dps: move ndps
+        histogram_dps: move hdps
+        exp_histogram_dps: move ehdps
+        summary_dps: move sdps
+    }
+    let (batch, rej) = reconstruct_metrics(
+        mp.batch,
+        res_attrs,
+        scope_attrs,
+        metric_attrs,
+        mut stores,
+        budget,
+        mut tr,
+    )?
+    .Some((move batch, rej))
+}
+
+/// Processes one serialized `BatchArrowRecords` protobuf message against `s`.
+/// Delegates to the typed per-signal batch API so validation and commit logic live in one place.
+pub fn Session.process_batch(mut s: Session, wire: [u8]) -> BatchOutcome {
+    match s.signal {
+        .Traces => match (try { s.process_traces_batch(wire)? }) {
+            .Ok(d) => {
+                let (batch_id, batch, decode_rejected) = d.into_parts()
+                BatchOutcome.Accepted { batch_id, signal: DecodedSignal.Traces(move batch), decode_rejected }
+            }
+            .Err(.EmptyOk { status }) => BatchOutcome.EmptyOk { status }
+            .Err(.Rejected { status, is_budget_error }) => BatchOutcome.Rejected { status, is_budget_error }
+        }
+        .Logs => match (try { s.process_logs_batch(wire)? }) {
+            .Ok(d) => {
+                let (batch_id, batch, decode_rejected) = d.into_parts()
+                BatchOutcome.Accepted { batch_id, signal: DecodedSignal.Logs(move batch), decode_rejected }
+            }
+            .Err(.EmptyOk { status }) => BatchOutcome.EmptyOk { status }
+            .Err(.Rejected { status, is_budget_error }) => BatchOutcome.Rejected { status, is_budget_error }
+        }
+        .Metrics => match (try { s.process_metrics_batch(wire)? }) {
+            .Ok(d) => {
+                let (batch_id, batch, decode_rejected) = d.into_parts()
+                BatchOutcome.Accepted { batch_id, signal: DecodedSignal.Metrics(move batch), decode_rejected }
+            }
+            .Err(.EmptyOk { status }) => BatchOutcome.EmptyOk { status }
+            .Err(.Rejected { status, is_budget_error }) => BatchOutcome.Rejected { status, is_budget_error }
+        }
+        .Profiles | .Evals => BatchOutcome.Rejected {
+            status: BatchStatus.err(0i64, StatusCode.InvalidArgument, "OTAP signal not supported")
+            is_budget_error: false
+        }
+    }
+}

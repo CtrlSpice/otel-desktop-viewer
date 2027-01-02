@@ -1,0 +1,431 @@
+namespace otap
+
+// Relational OTAP Log reconstruction:
+// `LOGS` + `RESOURCE_ATTRS` + `SCOPE_ATTRS` + `LOG_ATTRS` -> `linear redaction.UnredactedLogs`.
+
+priv struct BodyCols {
+    priv col_idx: Option<u64>
+    priv type_idx: Option<u64>
+    priv str_idx: Option<u64>
+    priv int_idx: Option<u64>
+    priv double_idx: Option<u64>
+    priv bool_idx: Option<u64>
+    priv bytes_idx: Option<u64>
+    priv ser_idx: Option<u64>
+}
+
+priv fn bind_body_cols(rb: arrow.RecordBatch) -> BodyCols {
+    let .Some(cidx) = rb.schema().index_of("body") else {
+        return BodyCols {
+            col_idx: .None, type_idx: .None, str_idx: .None, int_idx: .None,
+            double_idx: .None, bool_idx: .None, bytes_idx: .None, ser_idx: .None,
+        }
+    }
+    let .Some(s) = col_as_struct(rb.column(cidx)) else {
+        return BodyCols {
+            col_idx: .None, type_idx: .None, str_idx: .None, int_idx: .None,
+            double_idx: .None, bool_idx: .None, bytes_idx: .None, ser_idx: .None,
+        }
+    }
+    BodyCols {
+        col_idx: .Some(cidx)
+        type_idx: struct_field_index(s, "type")
+        str_idx: struct_field_index(s, "str")
+        int_idx: struct_field_index(s, "int")
+        double_idx: struct_field_index(s, "double")
+        bool_idx: struct_field_index(s, "bool")
+        bytes_idx: struct_field_index(s, "bytes")
+        ser_idx: struct_field_index(s, "ser")
+    }
+}
+
+priv fn read_log_body_cols(
+    rb: arrow.RecordBatch,
+    cols: BodyCols,
+    row: u64,
+    mut tr: redaction.BudgetTracker,
+) -> redaction.RawValue fails { Error } {
+    let .Some(cidx) = cols.col_idx else { return redaction.RawValue.empty() }
+    let .Some(s) = col_as_struct(rb.column(cidx)) else { return redaction.RawValue.empty() }
+    if row >= s.len() || !s.is_valid(row) {
+        return redaction.RawValue.empty()
+    }
+    let vtype: u8 = match cols.type_idx { .Some(i) => (arr_u8_at(s.column(i), row)?) ?? 0u8, .None => 0u8 }
+    let c_str: Option<view arrow.Array> = match cols.str_idx { .Some(i) => .Some(s.column(i)), .None => .None }
+    let c_int: Option<view arrow.Array> = match cols.int_idx { .Some(i) => .Some(s.column(i)), .None => .None }
+    let c_double: Option<view arrow.Array> = match cols.double_idx { .Some(i) => .Some(s.column(i)), .None => .None }
+    let c_bool: Option<view arrow.Array> = match cols.bool_idx { .Some(i) => .Some(s.column(i)), .None => .None }
+    let c_bytes: Option<view arrow.Array> = match cols.bytes_idx { .Some(i) => .Some(s.column(i)), .None => .None }
+    let c_ser: Option<view arrow.Array> = match cols.ser_idx { .Some(i) => .Some(s.column(i)), .None => .None }
+    let val = decode_any_val_columns(vtype, c_str, c_int, c_double, c_bool, c_bytes, c_ser, row, mut tr)?
+    any_val_to_raw_budgeted(val, mut tr, 1u64)?
+}
+
+priv struct PendingLogRes {
+    priv id: u16
+    priv row: ResourceRow
+}
+
+priv struct PendingLogScope {
+    priv id: u16
+    priv row: ScopeRow
+    priv schema_url: str
+}
+
+/// Reconstructs relational OTAP log tables into a linear `redaction.UnredactedLogs` batch.
+/// Charges `BudgetTracker` incrementally inside the row loop and skips empty Resource/Scope groups.
+/// Returns `(batch, rejected_malformed_logs)`.
+pub fn reconstruct_logs(
+    logs_rb: arrow.RecordBatch,
+    res_attrs: AttrStoreU16,
+    scope_attrs: AttrStoreU16,
+    log_attrs: AttrStoreU16,
+    budget: redaction.IngestBudget,
+    mut tr: redaction.BudgetTracker,
+) -> (redaction.UnredactedLogs, u64) fails { Error } {
+    let batch_b = redaction.LogBatchBuilder.with_budget(budget)
+    let rejected: u64 = 0u64
+
+    let res_delta = DeltaU16.new()
+    let scope_delta = DeltaU16.new()
+    let log_delta = DeltaU16.new()
+    let prev_res_id: Option<u16> = .None
+    let prev_scope_id: Option<u16> = .None
+
+    let pending_res: Option<PendingLogRes> = .None
+    let pending_scope: Option<PendingLogScope> = .None
+    let cur_rl: Option<redaction.RawResourceLogsBuilder> = .None
+    let cur_sl: Option<redaction.RawScopeLogsBuilder> = .None
+
+    let res_cols = bind_resource_cols(logs_rb)
+    let sc_cols = bind_scope_cols(logs_rb)
+    let body_cols = bind_body_cols(logs_rb)
+    let c_id = logs_rb.column_by_name("id")
+    let c_schema_url = logs_rb.column_by_name("schema_url")
+    let c_tid = logs_rb.column_by_name("trace_id")
+    let c_sid = logs_rb.column_by_name("span_id")
+    let c_time = logs_rb.column_by_name("time_unix_nano")
+    let c_obs = logs_rb.column_by_name("observed_time_unix_nano")
+    let c_sev_num = logs_rb.column_by_name("severity_number")
+    let c_sev_txt = logs_rb.column_by_name("severity_text")
+    let c_dac = logs_rb.column_by_name("dropped_attributes_count")
+    let c_flags = logs_rb.column_by_name("flags")
+    let c_ev_name = logs_rb.column_by_name("event_name")
+
+    for row in 0u64..logs_rb.num_rows() {
+        let res_row = read_resource_row_cols(logs_rb, res_cols, row)?
+        let res_id = res_delta.next(res_row.delta_id ?? 0u16, "logs.resource.id")?
+        if prev_res_id != .Some(res_id) {
+            if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+                if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+                    rl_b.push_scope_logs(sl_b.build())
+                    cur_rl = .Some(move rl_b)
+                }
+            }
+            if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+                batch_b.try_push_resource_logs(rl_b.build()) catch { e => fail budget_err(e) }
+            }
+            prev_res_id = .Some(res_id)
+            prev_scope_id = .None
+            pending_res = .Some(PendingLogRes { id: res_id, row: move res_row })
+            pending_scope = .None
+        }
+
+        let sc_row = read_scope_row_cols(logs_rb, sc_cols, row)?
+        let scope_id = scope_delta.next(sc_row.delta_id ?? 0u16, "logs.scope.id")?
+        if prev_scope_id != .Some(scope_id) {
+            if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+                if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+                    rl_b.push_scope_logs(sl_b.build())
+                    cur_rl = .Some(move rl_b)
+                }
+            }
+            prev_scope_id = .Some(scope_id)
+            let scope_schema_url = opt_col_str(c_schema_url, row)?
+            pending_scope = .Some(PendingLogScope { id: scope_id, row: move sc_row, schema_url: move scope_schema_url })
+        }
+
+        let log_id_num: Option<u16> = match opt_col_u16(c_id, row)? {
+            .Some(d) => .Some(log_delta.next(d, "logs.id")?)
+            .None => .None
+        }
+
+        let tid_res = with_col_bytes<Result<Option<ids.TraceId>, ids.InvalidTraceId>>(c_tid, row) { raw_tid =>
+            try { ids.TraceId.from_optional_bytes(raw_tid)? }
+        }?
+        let sid_res = with_col_bytes<Result<Option<ids.SpanId>, ids.InvalidSpanId>>(c_sid, row) { raw_sid =>
+            try { ids.SpanId.from_optional_bytes(raw_sid)? }
+        }?
+        let (.Ok(tid_opt), .Ok(sid_opt)) = (tid_res, sid_res) else {
+            rejected += 1u64
+            continue
+        }
+
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+
+        if cur_rl is .None {
+            if std.mem.replace(mut pending_res, .None) is .Some(pr) {
+                let rattrs = match pr.row.delta_id {
+                    .Some(_) => res_attrs.raw_map_by_id_budgeted(pr.id, mut tr)?
+                    .None => redaction.RawMap.empty()
+                }
+                let r = redaction.RawResource.new(move rattrs, pr.row.dropped_attributes_count)
+                cur_rl = .Some(redaction.RawResourceLogsBuilder.new(move r, pr.row.schema_url))
+            }
+        }
+        if cur_sl is .None {
+            if std.mem.replace(mut pending_scope, .None) is .Some(ps) {
+                let sattrs = match ps.row.delta_id {
+                    .Some(_) => scope_attrs.raw_map_by_id_budgeted(ps.id, mut tr)?
+                    .None => redaction.RawMap.empty()
+                }
+                let sc = redaction.RawScope.new(ps.row.name, ps.row.version, move sattrs, ps.row.dropped_attributes_count)
+                cur_sl = .Some(redaction.RawScopeLogsBuilder.new(move sc, ps.schema_url))
+            }
+        }
+
+        let corr = signals.SpanLink.from_optional_lossy(tid_opt, sid_opt)
+        let (final_tid, final_sid): (Option<ids.TraceId>, Option<ids.SpanId>) = match corr {
+            .Some(link) => (.Some(link.trace_id), link.span_id)
+            .None => (.None, .None)
+        }
+
+        let lb = redaction.RawLogRecordBuilder.new()
+        lb.set_time(ts_from_opt_i64(opt_col_i64(c_time, row)?))
+        lb.set_observed_time(ts_from_opt_i64(opt_col_i64(c_obs, row)?))
+        lb.set_severity(opt_col_i32(c_sev_num, row)?, opt_col_str(c_sev_txt, row)?)
+        lb.set_body(read_log_body_cols(logs_rb, body_cols, row, mut tr)?)
+        lb.set_dropped_attributes_count(opt_col_u32(c_dac, row)?)
+        lb.set_flags(opt_col_u32(c_flags, row)?)
+        lb.set_trace_context(final_tid, final_sid)
+        lb.set_event_name(opt_col_str(c_ev_name, row)?)
+        if log_id_num is .Some(num_id) {
+            lb.with_attributes(log_attrs.raw_map_by_id_budgeted(num_id, mut tr)?)
+        }
+        if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+            sl_b.push_log_record(lb.build())
+            cur_sl = .Some(move sl_b)
+        }
+    }
+
+    if std.mem.replace(mut cur_sl, .None) is .Some(sl_b) {
+        if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+            rl_b.push_scope_logs(sl_b.build())
+            cur_rl = .Some(move rl_b)
+        }
+    }
+    if std.mem.replace(mut cur_rl, .None) is .Some(rl_b) {
+        batch_b.try_push_resource_logs(rl_b.build()) catch { e => fail budget_err(e) }
+    }
+    (batch_b.build(), rejected)
+}
+
+/// Returns true iff `schema` contains only flat, uncompressed-layout-compatible columns
+/// supported by `reconstruct_logs_layout` (no `resource`/`scope`/`body` structs or dicts).
+priv fn is_flat_logs_schema(schema: arrow.Schema) -> bool {
+    for i in 0u64..schema.num_fields() {
+        let f: view arrow.Field = schema.fields[i]
+        let ok_base = match f.data_type {
+            .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64
+            | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float32 | .Float64
+            | .Timestamp { .. } | .Utf8 | .LargeUtf8 | .Binary | .LargeBinary
+            | .FixedSizeBinary { .. } => true
+            _ => false
+        }
+        if !ok_base { return false }
+        match f.name {
+            "resource" | "scope" | "body" => return false
+            "id" => if !(f.data_type is .UInt16) { return false }
+            "time_unix_nano" | "observed_time_unix_nano" => {
+                if !(f.data_type is .Int64 | .Timestamp { .. }) { return false }
+            }
+            "severity_number" => if !(f.data_type is .Int32) { return false }
+            "dropped_attributes_count" | "flags" => {
+                if !(f.data_type is .UInt32) { return false }
+            }
+            "severity_text" | "event_name" | "schema_url" => {
+                if !(f.data_type is .Utf8 | .LargeUtf8) { return false }
+            }
+            "trace_id" | "span_id" => {
+                if !(f.data_type is .Binary | .LargeBinary) { return false }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Attempts zero-copy `arrow.decode_batch_layout_ipc` for a single uncompressed RecordBatch
+/// reusing a known flat `Logs` schema. Returns `.None` if the payload carries Schema/DictBatch
+/// or compression so the caller falls back to the general transactional `decode_payloads` path.
+priv fn try_decode_flat_logs_layout(
+    src: [u8],
+    schema: arrow.Schema,
+    max_meta_bytes: u64,
+    max_rows: u64,
+    max_body_bytes: u64,
+) -> Option<arrow.BatchLayout> fails { Error } {
+    if src.is_empty() { return .None }
+    let hdr_opts = arrow.IpcReadOptions {
+        max_message_bytes: max_meta_bytes
+        max_decompressed_bytes: max_body_bytes
+    }
+    let msg_opt = arrow.parse_encapsulated_message(src, 0u64, hdr_opts) catch {
+        e => fail Error.Arrow { err: e }
+    }
+    let .Some(msg) = msg_opt else { return .None }
+    if msg.header_type != MSG_RECORD_BATCH {
+        return .None
+    }
+    if msg.next_pos < src.len && !is_exact_eos_at_end(src, msg.next_pos) {
+        fail Error.MalformedWire { message: "trailing bytes after Arrow IPC RecordBatch" }
+    }
+    let msg_tbl = arrow.FbTable.root(src[msg.fb_start..(msg.fb_start + msg.fb_len)]) catch {
+        e => fail Error.Arrow { err: e }
+    }
+    let hdr_opt = msg_tbl.get_table(8u64) catch { e => fail Error.Arrow { err: e } }
+    let .Some(hdr_tbl) = hdr_opt else {
+        fail Error.Arrow { err: arrow.Error.InvalidHeader }
+    }
+    let comp_opt = hdr_tbl.get_table(10u64) catch { e => fail Error.Arrow { err: e } }
+    if comp_opt is .Some(_) {
+        return .None
+    }
+    let rows_i = hdr_tbl.get_i64(4u64, 0i64) catch { e => fail Error.Arrow { err: e } }
+    if rows_i < 0i64 { fail Error.Arrow { err: arrow.Error.InvalidBatch } }
+    if rows_i.to_u64() > max_rows {
+        fail Error.LimitExceeded { message: "Arrow RecordBatch exceeds max_rows limit" }
+    }
+    if msg.body_len > max_body_bytes {
+        fail Error.LimitExceeded { message: "OTAP batch body bytes exceeded max_batch_bytes" }
+    }
+    let layout = arrow.decode_batch_layout_ipc(schema, hdr_tbl, src, msg.body_start, msg.body_len) catch {
+        e => fail Error.Arrow { err: e }
+    }
+    .Some(move layout)
+}
+
+priv fn layout_prim_opt(layout: arrow.BatchLayout, src: [u8], name: str) -> Option<arrow.PrimitiveView> from { src } fails { Error } {
+    let .Some(idx) = layout.schema().index_of(name) else { return .None }
+    let pv = layout.primitive_view(src, idx) catch { e => fail Error.Arrow { err: e } }
+    .Some(pv)
+}
+
+priv fn layout_bin_opt(layout: arrow.BatchLayout, src: [u8], name: str) -> Option<arrow.BinaryView> from { src } fails { Error } {
+    let .Some(idx) = layout.schema().index_of(name) else { return .None }
+    let bv = layout.binary_view(src, idx) catch { e => fail Error.Arrow { err: e } }
+    .Some(bv)
+}
+
+priv fn layout_utf8_at(bv_opt: Option<arrow.BinaryView>, row: u64) -> str fails { Error } {
+    let .Some(bv) = bv_opt else { return "" }
+    if !bv.is_valid(row) { return "" }
+    std.text.from_utf8_slice(bv.bytes_at(row)) catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { message: "invalid UTF-8 in Arrow Utf8 view" }
+    }
+}
+
+/// Zero-copy fast-path log reconstruction directly over `arrow.BatchLayout` views.
+/// Semantics match `reconstruct_logs` identically for flat single-payload `Logs` batches.
+priv fn reconstruct_logs_layout(
+    layout: arrow.BatchLayout,
+    src: [u8],
+    budget: redaction.IngestBudget,
+) -> (redaction.UnredactedLogs, u64) fails { Error } {
+    let tr = redaction.BudgetTracker.new(budget)
+    let batch_b = redaction.LogBatchBuilder.with_budget(budget)
+    let rejected: u64 = 0u64
+    let num_rows = layout.num_rows()
+    if num_rows == 0u64 {
+        return (batch_b.build(), 0u64)
+    }
+
+    let c_id = layout_prim_opt(layout, src, "id")?
+    let c_schema_url = layout_bin_opt(layout, src, "schema_url")?
+    let c_tid = layout_bin_opt(layout, src, "trace_id")?
+    let c_sid = layout_bin_opt(layout, src, "span_id")?
+    let c_time = layout_prim_opt(layout, src, "time_unix_nano")?
+    let c_obs = layout_prim_opt(layout, src, "observed_time_unix_nano")?
+    let c_sev_num = layout_prim_opt(layout, src, "severity_number")?
+    let c_sev_txt = layout_bin_opt(layout, src, "severity_text")?
+    let c_dac = layout_prim_opt(layout, src, "dropped_attributes_count")?
+    let c_flags = layout_prim_opt(layout, src, "flags")?
+    let c_ev_name = layout_bin_opt(layout, src, "event_name")?
+
+    let log_delta = DeltaU16.new()
+    let scope_schema_url = layout_utf8_at(c_schema_url, 0u64)?
+    let sl_opt: Option<redaction.RawScopeLogsBuilder> = .None
+
+    for row in 0u64..num_rows {
+        if c_id is .Some(pv) {
+            if pv.is_valid(row) {
+                let raw_d = std.bytes.load_u16_le(pv.raw_values(), row * 2u64)
+                let _ = log_delta.next(raw_d, "logs.id")?
+            }
+        }
+        let tid_res: Result<Option<ids.TraceId>, ids.InvalidTraceId> = match c_tid {
+            .Some(bv) => if bv.is_valid(row) { try { ids.TraceId.from_optional_bytes(bv.bytes_at(row))? } } else { .Ok(.None) }
+            .None => .Ok(.None)
+        }
+        let sid_res: Result<Option<ids.SpanId>, ids.InvalidSpanId> = match c_sid {
+            .Some(bv) => if bv.is_valid(row) { try { ids.SpanId.from_optional_bytes(bv.bytes_at(row))? } } else { .Ok(.None) }
+            .None => .Ok(.None)
+        }
+        let (.Ok(tid_opt), .Ok(sid_opt)) = (tid_res, sid_res) else {
+            rejected += 1u64
+            continue
+        }
+
+        tr.charge_item() catch { e => fail budget_err(e) }
+        tr.charge_node() catch { e => fail budget_err(e) }
+
+        let corr = signals.SpanLink.from_optional_lossy(tid_opt, sid_opt)
+        let (final_tid, final_sid): (Option<ids.TraceId>, Option<ids.SpanId>) = match corr {
+            .Some(link) => (.Some(link.trace_id), link.span_id)
+            .None => (.None, .None)
+        }
+
+        let lb = redaction.RawLogRecordBuilder.new()
+        if c_time is .Some(pv) {
+            if pv.is_valid(row) { lb.set_time(ts_from_opt_i64(.Some(pv.i64_at(row)))) }
+        }
+        if c_obs is .Some(pv) {
+            if pv.is_valid(row) { lb.set_observed_time(ts_from_opt_i64(.Some(pv.i64_at(row)))) }
+        }
+        let sev_n: i32 = match c_sev_num {
+            .Some(pv) => if pv.is_valid(row) { pv.i32_at(row) } else { 0i32 }
+            .None => 0i32
+        }
+        lb.set_severity(sev_n, layout_utf8_at(c_sev_txt, row)?)
+        lb.set_body(redaction.RawValue.empty())
+        if c_dac is .Some(pv) {
+            if pv.is_valid(row) { lb.set_dropped_attributes_count(std.bytes.load_u32_le(pv.raw_values(), row * 4u64)) }
+        }
+        if c_flags is .Some(pv) {
+            if pv.is_valid(row) { lb.set_flags(std.bytes.load_u32_le(pv.raw_values(), row * 4u64)) }
+        }
+        lb.set_trace_context(final_tid, final_sid)
+        lb.set_event_name(layout_utf8_at(c_ev_name, row)?)
+
+        let sl_b = match std.mem.replace(mut sl_opt, .None) {
+            .Some(existing) => move existing
+            .None => redaction.RawScopeLogsBuilder.new(
+                redaction.RawScope.new("", "", redaction.RawMap.empty(), 0u32),
+                scope_schema_url,
+            )
+        }
+        sl_b.push_log_record(lb.build())
+        sl_opt = .Some(move sl_b)
+    }
+
+    if move sl_opt is .Some(sl_b) {
+        let rl_b = redaction.RawResourceLogsBuilder.new(
+            redaction.RawResource.new(redaction.RawMap.empty(), 0u32),
+            "",
+        )
+        rl_b.push_scope_logs(sl_b.build())
+        batch_b.try_push_resource_logs(rl_b.build()) catch { e => fail budget_err(e) }
+    }
+    (batch_b.build(), rejected)
+}
