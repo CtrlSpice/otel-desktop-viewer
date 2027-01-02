@@ -13,7 +13,7 @@ priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } fails
 }
 
 test "eval_import_io: generic json, jsonl, promptfoo sqlite, inspect sqlite, harbor dir, parquet, and symlink rejection" {
-    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+    provide { std.sys.Host, safe_fs.SafeFsLive, duckdb_sys.DuckDb.Live } {
         let dir = make_temp_dir("e2e")?
         let policy = redaction.Policy.default()?
         let coord = session.Coordinator.open_pinned(":memory:", "../desktopexporter/internal/store/queries/ddl")?
@@ -211,7 +211,7 @@ priv fn str_bytes(s: str) -> Vec<u8> {
 }
 
 test "eval_import_io: inspect .eval zip (stored+deflate+zstd), corrupt summaries rollback, and harbor multi-trial ATIF" {
-    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+    provide { std.sys.Host, safe_fs.SafeFsLive, duckdb_sys.DuckDb.Live } {
         let dir = make_temp_dir("zip_harbor")?
         let policy = redaction.Policy.default()?
         let coord = session.Coordinator.open_pinned(":memory:", "../desktopexporter/internal/store/queries/ddl")?
@@ -281,7 +281,7 @@ test "eval_import_io: inspect .eval zip (stored+deflate+zstd), corrupt summaries
 }
 
 test "eval_import_io: parquet timestamp bounds, sqlite virtual table trick, and high-event sqlite" {
-    provide { std.sys.Host, duckdb_sys.DuckDb.Live } {
+    provide { std.sys.Host, safe_fs.SafeFsLive, duckdb_sys.DuckDb.Live } {
         // Extreme i64 timestamp values must never overflow signed subtraction or negation.
         let s_min = format_unix_ns_rfc3339(-62_135_596_800i64, 0u64)
         assert s_min == "0001-01-01T00:00:00Z"

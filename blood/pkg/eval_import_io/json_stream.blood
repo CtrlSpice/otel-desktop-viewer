@@ -25,20 +25,19 @@ priv fn fd_line_reader_reset(mut r: FdLineReader) {
     r.eof = false
 }
 
-priv fn fd_line_reader_fill(fd: std.os.Fd, mut r: FdLineReader) -> bool needs { std.sys.Fs } fails { IoImportError } {
+priv fn fd_line_reader_fill(file: safe_fs.SafeFile, mut r: FdLineReader) -> bool needs { safe_fs.SafeFs } fails { IoImportError } {
     if r.eof { return false }
-    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
-    let n = std.sys.Fs.read_at(fd, r.file_off, 65_536u64, mut chunk) catch {
-        e => fail io_container_err("read_at failed: ${e}")
+    let chunk = safe_fs.SafeFs.read_at(file, r.file_off, 65_536u64) catch {
+        e => fail map_safe_fs_err(e, "read_at failed")
     }
-    if n == 0u64 {
+    if chunk.is_empty() {
         r.eof = true
         r.buf = []
         r.buf_pos = 0u64
         return false
     }
-    r.file_off += n
-    r.buf = chunk.view_of().to_vec()
+    r.file_off += chunk.len()
+    r.buf = move chunk
     r.buf_pos = 0u64
     true
 }
@@ -48,17 +47,17 @@ priv fn fd_line_reader_fill(fd: std.os.Fd, mut r: FdLineReader) -> bool needs { 
 /// When `abort_on_overflow` is true, returns immediately on overflow; otherwise discards
 /// the rest of the line without allocating.
 priv fn fd_line_reader_next(
-    fd: std.os.Fd
+    file: safe_fs.SafeFile
     mut r: FdLineReader
     max_bytes: u64
     abort_on_overflow: bool
-) -> (Option<Vec<u8>>, bool) needs { std.sys.Fs } fails { IoImportError } {
+) -> (Option<Vec<u8>>, bool) needs { safe_fs.SafeFs } fails { IoImportError } {
     let out = std.bytes.Bytes.new()
     let has_any = false
     let exceeded = false
     loop {
         if r.buf_pos >= r.buf.len() {
-            if !fd_line_reader_fill(fd, mut r)? {
+            if !fd_line_reader_fill(file, mut r)? {
                 if exceeded { return (.None, true) }
                 if !has_any { return (.None, false) }
                 return (.Some(out.view_of().to_vec()), false)
@@ -117,12 +116,12 @@ priv fn stream_promptfoo_jsonl(
     raw_path: str
     file_stem: str
     source_path: Option<str>
-) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
     let sip_key = em.sip_key
     let line_json_cap = MAX_JSONL_LINE_BYTES * 4u64
-    let (fd, info, _abs) = open_regular_file(raw_path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let obs = mod_time_nanos(info.modified)
+    let (file, _clean) = open_safe_regular(raw_path)?
+    defer safe_fs.SafeFs.close_file(move file)
+    let obs = file.meta().modified_ns
 
     let reader = new_fd_line_reader()
     let distinct_groups: std.SecureMap<eval_import.PromptfooGroupKey, bool> = std.SecureMap.with_key<eval_import.PromptfooGroupKey, bool>(sip_key)
@@ -132,7 +131,7 @@ priv fn stream_promptfoo_jsonl(
     let first_line = true
     let seen_valid = false
     loop {
-        let (line_opt, overflowed) = fd_line_reader_next(fd, mut reader, MAX_JSONL_LINE_BYTES, !seen_valid)?
+        let (line_opt, overflowed) = fd_line_reader_next(file, mut reader, MAX_JSONL_LINE_BYTES, !seen_valid)?
         if overflowed {
             if !seen_valid {
                 fail io_container_err("JSONL line exceeds ${MAX_JSONL_LINE_BYTES} bytes")
@@ -178,7 +177,7 @@ priv fn stream_promptfoo_jsonl(
     let global_ord: u64 = 0u64
     let buf: Vec<JsonlRow> = Vec.with_capacity<JsonlRow>(store.MAX_EVAL_RESULTS_PER_RECORD)
     loop {
-        let (line_opt, overflowed) = fd_line_reader_next(fd, mut reader, MAX_JSONL_LINE_BYTES, false)?
+        let (line_opt, overflowed) = fd_line_reader_next(file, mut reader, MAX_JSONL_LINE_BYTES, false)?
         if overflowed {
             buf.push(JsonlRow {
                 value: .Unrecorded
@@ -355,12 +354,12 @@ priv fn stream_generic_jsonl(
     raw_path: str
     file_stem: str
     source_path: Option<str>
-) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
     let sip_key = em.sip_key
     let line_json_cap = MAX_JSONL_LINE_BYTES * 4u64
-    let (fd, info, _abs) = open_regular_file(raw_path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let obs = mod_time_nanos(info.modified)
+    let (file, _clean) = open_safe_regular(raw_path)?
+    defer safe_fs.SafeFs.close_file(move file)
+    let obs = file.meta().modified_ns
     let eval_name = file_stem.trim().clone()
     if eval_name.is_empty() { eval_name = "jsonl" }
     let defaults = eval_import.TabularExpGroupKey {
@@ -378,7 +377,7 @@ priv fn stream_generic_jsonl(
     let base_ord: u64 = 0u64
     let buf: Vec<JsonlRow> = Vec.with_capacity<JsonlRow>(store.MAX_EVAL_RESULTS_PER_RECORD)
     loop {
-        let (line_opt, overflowed) = fd_line_reader_next(fd, mut reader, MAX_JSONL_LINE_BYTES, !seen_valid)?
+        let (line_opt, overflowed) = fd_line_reader_next(file, mut reader, MAX_JSONL_LINE_BYTES, !seen_valid)?
         if overflowed {
             let msg = "JSONL line exceeds ${MAX_JSONL_LINE_BYTES} bytes"
             if !seen_valid { fail io_container_err(msg) }

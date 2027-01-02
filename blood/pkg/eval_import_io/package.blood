@@ -1,9 +1,11 @@
 Package {
     name: "eval_import_io"
+    ffi: Ffi {}
     deps: [
         Dep { name: "eval_import" }
         Dep { name: "ids" }
         Dep { name: "redaction" }
+        Dep { name: "safe_fs", allow_ffi: true }
         Dep { name: "duckdb_sys", allow_ffi: true }
         Dep { name: "store", allow_ffi: true }
         Dep { name: "session", allow_ffi: true }

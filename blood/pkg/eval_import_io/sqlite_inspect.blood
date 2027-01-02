@@ -1,0 +1,343 @@
+namespace eval_import_io
+
+// Inspect AI SQLite Importer (exact Go `streamInspectSQLite` parity, bounded & O(N)).
+
+priv fn load_inspect_sqlite_attachments(
+    mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
+) -> std.SecureMap<str, str> needs { std.sys.Fs } fails { IoImportError } {
+    let attachments: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
+    let acols = sqlite_table_columns(mut db, "attachments", sip_key)?
+    if !acols.contains_str("id") || !acols.contains_str("content") {
+        return attachments
+    }
+    let pager = sqlite_table_pager_open(mut db, "attachments", "id, content", 2u64, SQLITE_PAGE_SIZE, "Inspect attachments")?
+    let total_rows: u64 = 0u64
+    let tot_att_bytes: u64 = 0u64
+
+    loop {
+        let .Some(ars) = sqlite_table_pager_next_page(mut pager, mut db)? else { break }
+        for r in 0u64..ars.len() {
+            total_rows += 1u64
+            if total_rows > MAX_INSPECT_SQLITE_ATTACHMENT_ROWS {
+                fail io_container_err("Inspect attachments table exceeds ${MAX_INSPECT_SQLITE_ATTACHMENT_ROWS} rows")
+            }
+            if (bsqlite_cell_str(ars, r, 0u64) is .Some(aid)) && (bsqlite_cell_str(ars, r, 1u64) is .Some(content)) {
+                let delta = aid.len().saturating_add(content.len())
+                if delta > MAX_INSPECT_SQLITE_ATTACHMENT_BYTES || tot_att_bytes > MAX_INSPECT_SQLITE_ATTACHMENT_BYTES - delta {
+                    fail io_container_err("Inspect attachments table exceeds ${MAX_INSPECT_SQLITE_ATTACHMENT_BYTES} bytes")
+                }
+                tot_att_bytes += delta
+                attachments.insert(move aid, move content)
+            }
+        }
+    }
+    attachments
+}
+
+priv fn load_inspect_sqlite_events(
+    mut db: bsqlite.Database
+    sip_key: std.crypto.SipKey
+) -> (std.SecureMap<str, u64>, Vec<Vec<eval_import.EvalValue>>) needs { std.sys.Fs } fails { IoImportError } {
+    let event_slots: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let event_arena: Vec<Vec<eval_import.EvalValue>> = []
+    let ecols = sqlite_table_columns(mut db, "events", sip_key)?
+    let sref_col = first_present_col(ecols, ["sample_id", "id"])
+    let data_col = first_present_col(ecols, ["data", "event", "json", "payload"])
+    if sref_col.is_empty() || data_col.is_empty() {
+        return (move event_slots, move event_arena)
+    }
+    let epoch_expr = if ecols.contains_str("epoch") { "coalesce(epoch, 1)" } else { "1" }
+    let pager = sqlite_table_pager_open(
+        mut db, "events", "${sref_col}, ${epoch_expr}, ${data_col}", 3u64, SQLITE_PAGE_SIZE, "Inspect events"
+    )?
+    let total_rows: u64 = 0u64
+    let tot_ev_raw_bytes: u64 = 0u64
+    let max_ev_decoded_bytes: u64 = MAX_INSPECT_SQLITE_EVENT_BYTES * 2u64
+    let remaining_decoded_bytes: u64 = max_ev_decoded_bytes
+
+    loop {
+        let .Some(ers) = sqlite_table_pager_next_page(mut pager, mut db)? else { break }
+        for r in 0u64..ers.len() {
+            total_rows += 1u64
+            if total_rows > MAX_INSPECT_SQLITE_EVENT_ROWS {
+                fail io_container_err("Inspect events table exceeds ${MAX_INSPECT_SQLITE_EVENT_ROWS} rows")
+            }
+            let .Some(raw_ev) = bsqlite_cell_str(ers, r, 2u64) else { continue }
+            if raw_ev.trim().is_empty() { continue }
+            if raw_ev.len() > MAX_INSPECT_SQLITE_EVENT_BYTES || tot_ev_raw_bytes > MAX_INSPECT_SQLITE_EVENT_BYTES - raw_ev.len() {
+                fail io_container_err("Inspect events table exceeds ${MAX_INSPECT_SQLITE_EVENT_BYTES} bytes")
+            }
+            tot_ev_raw_bytes += raw_ev.len()
+            if remaining_decoded_bytes == 0u64 {
+                fail io_container_err("Inspect events table decoded payload exceeds ${max_ev_decoded_bytes} bytes")
+            }
+            let raw_bytes: [u8] = raw_ev
+            let (ev_val, used) = eval_import.decode_json_eval_value_bounded_with_usage(
+                raw_bytes, remaining_decoded_bytes, sip_key
+            ) catch {
+                e => fail io_container_err("decode Inspect event JSON: ${e.message()}")
+            }
+            if used > remaining_decoded_bytes {
+                fail io_container_err("Inspect events table decoded payload exceeds ${max_ev_decoded_bytes} bytes")
+            }
+            remaining_decoded_bytes -= used
+            let sid_key = bsqlite_cell_sample_id_key(ers, r, 0u64)
+            let epoch = bsqlite_cell_i64(ers, r, 1u64) ?? 1i64
+            if !sid_key.is_empty() {
+                let k = "${sid_key}#${epoch}"
+                let slot = match event_slots.get_cloned_str(k) {
+                    .Some(s) => s
+                    .None => {
+                        let s = event_arena.len()
+                        event_slots.insert(move k, s)
+                        event_arena.push([])
+                        s
+                    }
+                }
+                event_arena[slot].push(move ev_val)
+            }
+        }
+    }
+    (move event_slots, move event_arena)
+}
+
+priv fn stream_inspect_sqlite(
+    mut em: EvalBatchEmitter
+    raw_path: str
+    file_stem: str
+    source_path: Option<str>
+) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+    let sip_key = em.sip_key
+    let (opened, info) = open_sqlite_path(raw_path, sip_key)?
+    defer close_opened_sqlite(move opened)
+    let observed_nanos = info.modified_ns
+
+    let tables = sqlite_table_names(mut opened.db, sip_key)?
+    if tables.contains_str("eval_logs") {
+        let cols = sqlite_table_columns(mut opened.db, "eval_logs", sip_key)?
+        let jcol = first_present_col(cols, ["data", "log", "json", "payload", "header"])
+        if jcol.is_empty() {
+            fail io_container_err("Inspect eval_logs table has no JSON column")
+        }
+        let pager = sqlite_table_pager_open(mut opened.db, "eval_logs", jcol, 1u64, 64u64, "eval_logs")?
+        let total_logs: u64 = 0u64
+
+        loop {
+            let .Some(rs) = sqlite_table_pager_next_page(mut pager, mut opened.db)? else { break }
+            for r in 0u64..rs.len() {
+                total_logs += 1u64
+                if total_logs > MAX_INSPECT_SQLITE_LOG_ROWS {
+                    fail IoImportError.BudgetExceeded { message: "Inspect eval_logs table exceeds ${MAX_INSPECT_SQLITE_LOG_ROWS} rows" }
+                }
+                let .Some(raw_s) = bsqlite_cell_str(rs, r, 0u64) else { continue }
+                if raw_s.trim().is_empty() { continue }
+                if raw_s.len() > eval_import.MAX_SINGLE_JSON_FILE_BYTES {
+                    fail io_container_err("eval_logs row exceeds ${eval_import.MAX_SINGLE_JSON_FILE_BYTES} bytes")
+                }
+                let doc = eval_import.decode_json_str_eval_value_bounded(raw_s, eval_import.MAX_SINGLE_JSON_FILE_BYTES * 2u64, sip_key) catch {
+                    e => fail io_container_err("decode eval_logs row: ${e.message()}")
+                }
+                let batch = eval_import.map_inspect_document(doc, file_stem, source_path, observed_nanos, sip_key) catch {
+                    e => fail from_eval_err(e)
+                }
+                emit_eval_batch(mut em, move batch)?
+            }
+        }
+        return
+    }
+
+    if !tables.contains_str("samples") {
+        fail io_container_err("Inspect SQLite database missing samples table")
+    }
+    let base_header = read_inspect_sqlite_header(mut opened.db, tables, file_stem, source_path, observed_nanos, sip_key)?
+
+    let attachments: std.SecureMap<str, str> = if tables.contains_str("attachments") {
+        load_inspect_sqlite_attachments(mut opened.db, sip_key)?
+    } else {
+        std.SecureMap.with_key<str, str>(sip_key)
+    }
+
+    let (event_slots, event_arena): (std.SecureMap<str, u64>, Vec<Vec<eval_import.EvalValue>>) = if tables.contains_str("events") {
+        load_inspect_sqlite_events(mut opened.db, sip_key)?
+    } else {
+        (std.SecureMap.with_key<str, u64>(sip_key), [])
+    }
+
+    let scols = sqlite_table_columns(mut opened.db, "samples", sip_key)?
+    let c0 = col_or_null(scols, ["id", "sample_id"])
+    let c1 = col_or_null(scols, ["epoch"])
+    let c2 = col_or_null(scols, ["data", "sample", "json"])
+    let c3 = col_or_null(scols, ["summary"])
+    let c4 = col_or_null(scols, ["input"])
+    let c5 = col_or_null(scols, ["target"])
+    let c6 = col_or_null(scols, ["output"])
+    let c7 = col_or_null(scols, ["scores", "score"])
+    let c8 = col_or_null(scols, ["metadata"])
+    let c9 = col_or_null(scols, ["error"])
+    let pager = sqlite_table_pager_open(
+        mut opened.db, "samples", "${c0}, ${c1}, ${c2}, ${c3}, ${c4}, ${c5}, ${c6}, ${c7}, ${c8}, ${c9}",
+        10u64, store.MAX_EVAL_RESULTS_PER_RECORD, "Inspect samples"
+    )?
+
+    let sent_header = false
+    let buf: Vec<eval_import.RawResultInput> = Vec.with_capacity<eval_import.RawResultInput>(store.MAX_EVAL_RESULTS_PER_RECORD)
+    let run_budget: i64 = MAX_ARCHIVE_ATTACHMENT_EXP_BYTES
+    let next_ord: u64 = 0u64
+
+    loop {
+        let .Some(srs) = sqlite_table_pager_next_page(mut pager, mut opened.db)? else { break }
+        for r in 0u64..srs.len() {
+            let ord = next_ord
+            next_ord += 1u64
+            match try {
+                build_inspect_sample_from_sqlite_row(srs, r, event_slots, event_arena, attachments, mut run_budget, sip_key)?
+            } {
+                .Err(e) => {
+                    if run_budget < 0i64 || (e is .BudgetExceeded { .. }) { fail e }
+                    buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some(e.message()) })
+                }
+                .Ok((sval, ex_evs)) => {
+                    buf.push(eval_import.map_inspect_sample(sval, ex_evs.view_of(), ord, base_header.observed_timestamp, sip_key))
+                }
+            }
+            if buf.len() >= store.MAX_EVAL_RESULTS_PER_RECORD {
+                flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, false)?
+            }
+        }
+    }
+    flush_inspect_archive_chunk(mut em, base_header, mut sent_header, mut buf, true)?
+}
+
+priv fn read_inspect_sqlite_header(
+    mut db: bsqlite.Database
+    tables: std.SecureMap<str, bool>
+    file_stem: str
+    source_path: Option<str>
+    observed_nanos: u64
+    sip_key: std.crypto.SipKey
+) -> eval_import.RawEvalBatch needs { std.sys.Fs } fails { IoImportError } {
+    let candidates: [str; 5] = ["header", "eval", "start", "meta", "metadata"]
+    for i in 0u64..5u64 {
+        let tbl = candidates[i]
+        if !tables.contains_str(tbl) { continue }
+        let cols = sqlite_table_columns(mut db, tbl, sip_key)?
+        let jcol = first_present_col(cols, ["data", "header", "json", "value", "eval"])
+        if jcol.is_empty() { continue }
+        let rs = db.query("select ${jcol} from ${tbl} limit 1") catch {
+            e => fail io_container_err("query Inspect ${tbl} header: ${bsqlite.error_text(e)}")
+        }
+        if rs.len() == 0u64 { continue }
+        let .Some(raw_s) = bsqlite_cell_str(rs, 0u64, 0u64) else { continue }
+        if raw_s.trim().is_empty() { continue }
+        if raw_s.len() > MAX_SQLITE_HEADER_JSON_BYTES {
+            fail IoImportError.BudgetExceeded { message: "Inspect ${tbl} header exceeds ${MAX_SQLITE_HEADER_JSON_BYTES} bytes" }
+        }
+        let val = eval_import.decode_json_str_eval_value_bounded(raw_s, MAX_SQLITE_HEADER_JSON_BYTES * 2u64, sip_key) catch {
+            e => fail io_container_err("invalid Inspect ${tbl} JSON: ${e.message()}")
+        }
+        if !(val is .Map(_)) {
+            fail io_container_err("invalid Inspect ${tbl} JSON: header JSON must be an object")
+        }
+        let wrapped = if !val.field1("eval").is_recorded() && val.field(["eval_id", "task"]).is_recorded() {
+            eval_import.EvalValue.map([eval_import.EvalMapEntry { key: "eval", value: move val }])
+        } else {
+            move val
+        }
+        if try { eval_import.parse_inspect_header(wrapped, file_stem, source_path, observed_nanos)? } is .Ok(parsed) {
+            return parsed
+        }
+    }
+    let (evaluation, eval_id) = eval_import.derive_inspect_stem_identity(file_stem)
+    eval_import.RawEvalBatch {
+        evaluation: move evaluation
+        name: file_stem.clone()
+        source: "inspect_ai"
+        source_eval_id: move eval_id
+        source_path: source_path.clone()
+        observed_timestamp: observed_nanos
+    }
+}
+
+priv fn build_inspect_sample_from_sqlite_row(
+    rs: bsqlite.RowSet
+    row: u64
+    event_slots: std.SecureMap<str, u64>
+    event_arena: Vec<Vec<eval_import.EvalValue>>
+    attachments: std.SecureMap<str, str>
+    mut run_budget: i64
+    sip_key: std.crypto.SipKey
+) -> (eval_import.EvalValue, Vec<eval_import.EvalValue>) fails { IoImportError } {
+    let entries: Vec<eval_import.EvalMapEntry> = []
+    if bsqlite_cell_str(rs, row, 2u64) is .Some(ds) {
+        if !ds.trim().is_empty() {
+            if ds.len() > MAX_SQLITE_ROW_JSON_BYTES {
+                fail IoImportError.BudgetExceeded { message: "Inspect sample data exceeds ${MAX_SQLITE_ROW_JSON_BYTES} bytes" }
+            }
+            let v = eval_import.decode_json_str_eval_value_bounded(ds, MAX_SQLITE_ROW_JSON_BYTES * 2u64, sip_key) catch { e => fail from_eval_err(e) }
+            let .Some(m) = v.as_map() else { fail io_container_err("sample data column is not a JSON object") }
+            entries = move m
+        }
+    } else if bsqlite_cell_str(rs, row, 3u64) is .Some(ss) {
+        if !ss.trim().is_empty() {
+            if ss.len() > MAX_SQLITE_ROW_JSON_BYTES {
+                fail IoImportError.BudgetExceeded { message: "Inspect sample summary exceeds ${MAX_SQLITE_ROW_JSON_BYTES} bytes" }
+            }
+            let v = eval_import.decode_json_str_eval_value_bounded(ss, MAX_SQLITE_ROW_JSON_BYTES * 2u64, sip_key) catch { e => fail from_eval_err(e) }
+            let .Some(m) = v.as_map() else { fail io_container_err("sample summary column is not a JSON object") }
+            entries = move m
+        }
+    }
+
+    if !eval_import.eval_map_get(entries.view_of(), "id").is_recorded() {
+        if bsqlite_cell_sample_id_val(rs, row, 0u64) is .Some(idv) {
+            eval_import.eval_map_set(mut entries, "id", move idv)
+        }
+    }
+    let epoch: i64 = 1i64
+    if bsqlite_cell_i64(rs, row, 1u64) is .Some(ep) {
+        epoch = ep
+        if !eval_import.eval_map_get(entries.view_of(), "epoch").is_recorded() {
+            eval_import.eval_map_set(mut entries, "epoch", .Int64(ep))
+        }
+    } else if eval_import.eval_map_get(entries.view_of(), "epoch").as_int64() is .Some(ep) {
+        epoch = ep
+    }
+
+    if !eval_import.eval_map_get(entries.view_of(), "input").is_recorded() {
+        parse_sqlite_json_col(mut entries, "input", bsqlite_cell_str(rs, row, 4u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+    }
+    if !eval_import.eval_map_get(entries.view_of(), "target").is_recorded() {
+        parse_sqlite_json_col(mut entries, "target", bsqlite_cell_str(rs, row, 5u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+    }
+    if !eval_import.eval_map_get(entries.view_of(), "output").is_recorded() {
+        parse_sqlite_json_col(mut entries, "output", bsqlite_cell_str(rs, row, 6u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+    }
+    if !eval_import.eval_map_get(entries.view_of(), "scores").is_recorded() {
+        parse_sqlite_json_col(mut entries, "scores", bsqlite_cell_str(rs, row, 7u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+    }
+    if !eval_import.eval_map_get(entries.view_of(), "metadata").is_recorded() {
+        parse_sqlite_json_col(mut entries, "metadata", bsqlite_cell_str(rs, row, 8u64), false, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+    }
+    if !eval_import.eval_map_get(entries.view_of(), "error").is_recorded() {
+        parse_sqlite_json_col(mut entries, "error", bsqlite_cell_str(rs, row, 9u64), true, MAX_SQLITE_ROW_JSON_BYTES, sip_key)?
+    }
+
+    let sid_key = bsqlite_cell_sample_id_key(rs, row, 0u64)
+    if sid_key.is_empty() {
+        sid_key = eval_import.scalar_to_opt_string(eval_import.eval_map_get(entries.view_of(), "id")) ?? ""
+        sid_key = sid_key.trim().clone()
+    }
+    let ev_slice: [eval_import.EvalValue] = if !sid_key.is_empty() {
+        match event_slots.get_cloned_str("${sid_key}#${epoch}") {
+            .Some(slot) => event_arena.items.get(slot).view_of()
+            .None => []
+        }
+    } else {
+        []
+    }
+
+    eval_import.resolve_inspect_sample_attachments(
+        eval_import.EvalValue.map(move entries), attachments, ev_slice, mut run_budget, sip_key
+    ) catch { e => fail from_eval_err(e) }
+}

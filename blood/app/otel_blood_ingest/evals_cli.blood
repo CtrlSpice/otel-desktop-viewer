@@ -88,6 +88,7 @@ pub fn run_import_subcommand_capture(
     args: [str]
 ) -> (u8, str, str) needs {
     duckdb_sys.DuckDb
+    safe_fs.SafeFs
     std.sys.Clock
     std.sys.Fs
     std.sys.Random

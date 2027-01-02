@@ -12,6 +12,7 @@ pub enum MemEntry {
 /// Deterministic, zero-I/O in-memory filesystem backing `SafeFs.Memory`.
 pub struct MemSafeFs {
     priv entries: Map<str, MemEntry>
+    priv next_tmp_seq: u64
 }
 
 priv fn norm_mem_path(path: str) -> str fails { Error } {
@@ -48,7 +49,8 @@ pub fn MemSafeFs.new() -> MemSafeFs {
     let entries: Map<str, MemEntry> = Map.new<str, MemEntry>()
     entries.insert("/", MemEntry.Dir { mode: DIR_MODE_PRIVATE })
     entries.insert(".", MemEntry.Dir { mode: DIR_MODE_PRIVATE })
-    MemSafeFs { entries: move entries }
+    entries.insert("/tmp", MemEntry.Dir { mode: 511u32 })
+    MemSafeFs { entries: move entries, next_tmp_seq: 0u64 }
 }
 
 /// Plants a directory with an explicit mode so unit tests can assert `ensure_dir` `0700` tightening.
@@ -89,12 +91,21 @@ priv fn expect_mem_dir(dir: view SafeDir) -> view str fails { Error } {
     }
 }
 
+priv fn mem_entry_meta(e: view MemEntry) -> EntryMeta {
+    match e {
+        .Dir { .. } => EntryMeta { kind: .Dir, len: 0u64, modified_ns: 0u64 }
+        .Regular { bytes, .. } => EntryMeta { kind: .File, len: bytes.len(), modified_ns: 0u64 }
+        .Symlink { .. } => EntryMeta { kind: .Symlink, len: 0u64, modified_ns: 0u64 }
+        .Special { .. } => EntryMeta { kind: .Other, len: 0u64, modified_ns: 0u64 }
+    }
+}
+
 priv fn check_no_symlink_ancestors(fs: MemSafeFs, norm: str) fails { Error } {
     if norm == "/" || norm == "." {
         return
     }
     let abs = norm.starts_with("/")
-    let cur: str = if abs { "" } else { "" }
+    let cur: str = ""
     let first = true
     for seg in norm.split("/") {
         if seg.is_empty() {
@@ -152,9 +163,29 @@ priv fn mem_ensure_dir(mut fs: MemSafeFs, path: str) -> str fails { Error } {
             .None => fs.entries.insert(cur.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE })
         }
     }
-    // Match `SafeFs.Live.ensure_dir` / `ensure_subdir`: enforce `0700` on the target directory.
     fs.entries.insert(norm.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE })
     norm
+}
+
+priv fn mem_list_direct_children(fs: MemSafeFs, base: str) -> Vec<str> {
+    let prefix = if base == "/" { "/" } else if base == "." { "" } else { "${base}/" }
+    let out: Vec<str> = []
+    let ks = fs.entries.keys_view()
+    for i in 0u64..ks.len {
+        let k = ks[i]
+        if k == base { continue }
+        if base == "." {
+            if !k.starts_with("/") && !k.contains("/") && k != "." {
+                out.push(k.clone())
+            }
+        } else if k.starts_with(prefix) {
+            let tail = k[prefix.len()..k.len()]
+            if !tail.is_empty() && !tail.contains("/") {
+                out.push(tail.clone())
+            }
+        }
+    }
+    out
 }
 
 /// Deterministic in-memory `SafeFs` layer (uses `Libc` only if closing a misplaced Live OS handle).
@@ -183,6 +214,108 @@ pub layer SafeFs.Memory(state: std.sync.Shared<std.sync.Mutex<MemSafeFs>>): Safe
         let child = join_mem_child(base.to_owned(), name)
         let p = std.sync.Shared.with_mutex(state) { mut fs => try mem_ensure_dir(mut fs, child) }?
         SafeDir { repr: .Mem(move p) }
+    }
+
+    fn stat_path(path: str) -> EntryMeta fails { Error } {
+        let norm = norm_mem_path(path)?
+        std.sync.Shared.with_mutex(state) { mut fs =>
+            try {
+                match fs.entries.get_view(norm) {
+                    .Some(e) => mem_entry_meta(e)
+                    .None => fail Error.NotFound { path: norm.clone() }
+                }
+            }
+        }?
+    }
+
+    fn stat_entry(dir: SafeDir, name: str) -> EntryMeta fails { Error } {
+        validate_leaf_name(name)?
+        let base = expect_mem_dir(dir)?
+        let full = join_mem_child(base.to_owned(), name)
+        std.sync.Shared.with_mutex(state) { mut fs =>
+            try {
+                match fs.entries.get_view(full) {
+                    .Some(e) => mem_entry_meta(e)
+                    .None => fail Error.NotFound { path: full.clone() }
+                }
+            }
+        }?
+    }
+
+    fn stat_dir(dir: SafeDir) -> EntryMeta fails { Error } {
+        let base = expect_mem_dir(dir)?.to_owned()
+        std.sync.Shared.with_mutex(state) { mut fs =>
+            try {
+                match fs.entries.get_view(base) {
+                    .Some(e) => mem_entry_meta(e)
+                    .None => fail Error.NotFound { path: base.clone() }
+                }
+            }
+        }?
+    }
+
+    fn list_dir(dir: SafeDir) -> Vec<str> fails { Error } {
+        let base = expect_mem_dir(dir)?.to_owned()
+        std.sync.Shared.with_mutex(state) { mut fs => mem_list_direct_children(fs, base) }
+    }
+
+    fn open_regular(dir: SafeDir, name: str) -> SafeFile fails { Error } {
+        validate_leaf_name(name)?
+        let base = expect_mem_dir(dir)?
+        let full = join_mem_child(base.to_owned(), name)
+        let bytes = std.sync.Shared.with_mutex(state) { mut fs =>
+            try {
+                match fs.entries.get_view(full) {
+                    .Some(.Regular { bytes, .. }) => bytes.clone()
+                    .Some(.Symlink { .. }) => fail Error.SymlinkRefused { path: full.clone() }
+                    .Some(_) => fail Error.NotRegularFile { path: full.clone() }
+                    .None => fail Error.NotFound { path: full.clone() }
+                }
+            }
+        }?
+        let meta = EntryMeta { kind: .File, len: bytes.len(), modified_ns: 0u64 }
+        SafeFile { repr: .Mem(move bytes), meta: meta }
+    }
+
+    fn read_at(file: SafeFile, offset: u64, max_len: u64) -> Vec<u8> fails { Error } {
+        let .Mem(bytes) = file.repr else {
+            fail Error.Io { path: "", message: "SafeFs.Memory received OS file handle" }
+        }
+        if offset >= bytes.len() || max_len == 0u64 {
+            return []
+        }
+        let avail = bytes.len() - offset
+        let take = if max_len < avail { max_len } else { avail }
+        bytes.view_range(offset, offset + take).to_vec()
+    }
+
+    fn copy_to_private(
+        src: SafeFile
+        dst_dir: SafeDir
+        dst_name: str
+        max_bytes: u64
+    ) -> (SafeFile, u64) fails { Error } {
+        validate_leaf_name(dst_name)?
+        let .Mem(src_bytes) = src.repr else {
+            fail Error.Io { path: dst_name.clone(), message: "SafeFs.Memory received OS file handle" }
+        }
+        let base = expect_mem_dir(dst_dir)?
+        let full = join_mem_child(base.to_owned(), dst_name)
+        if src_bytes.len() > max_bytes {
+            fail Error.TooLarge { path: dst_name.clone(), limit: max_bytes }
+        }
+        let copied = src_bytes.len()
+        let copy_buf = src_bytes.clone()
+        std.sync.Shared.with_mutex(state) { mut fs =>
+            try {
+                if fs.entries.contains(full) {
+                    fail Error.AlreadyExists { path: full.clone() }
+                }
+                fs.entries.insert(full.clone(), MemEntry.Regular { bytes: src_bytes.clone(), mode: FILE_MODE_PRIVATE })
+            }
+        }?
+        let meta = EntryMeta { kind: .File, len: copied, modified_ns: 0u64 }
+        (SafeFile { repr: .Mem(move copy_buf), meta: meta }, copied)
     }
 
     fn read_file_bounded(dir: SafeDir, name: str, max_bytes: u64) -> Vec<u8> fails { Error } {
@@ -236,6 +369,53 @@ pub layer SafeFs.Memory(state: std.sync.Shared<std.sync.Mutex<MemSafeFs>>): Safe
                 }
             }
         }?
+    }
+
+    fn create_temp_dir(prefix: str) -> SafeTempDir fails { Error } {
+        validate_leaf_name(prefix)?
+        let (leaf, full_path) = std.sync.Shared.with_mutex(state) { mut fs =>
+            fs.next_tmp_seq += 1u64
+            let l = "${prefix}_${fs.next_tmp_seq}"
+            let fp = "/tmp/${l}"
+            fs.entries.insert(fp.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE })
+            (move l, move fp)
+        }
+        SafeTempDir {
+            dir: SafeDir { repr: .Mem(full_path.clone()) }
+            leaf: move leaf
+            full_path: move full_path
+        }
+    }
+
+    fn remove_temp_dir(move tmp: SafeTempDir) {
+        let SafeTempDir { dir, leaf: _, full_path } = tmp
+        let SafeDir { repr } = dir
+        match move repr {
+            .Mem(_) => {}
+            .Os(d) => std.os.DirFd.close_quiet(move d)
+        }
+        let prefix = "${full_path}/"
+        std.sync.Shared.with_mutex(state) { mut fs =>
+            let to_drop: Vec<str> = []
+            let ks = fs.entries.keys_view()
+            for i in 0u64..ks.len {
+                let k = ks[i]
+                if k == full_path || k.starts_with(prefix) {
+                    to_drop.push(k.clone())
+                }
+            }
+            for i in 0u64..to_drop.len() {
+                let _ = fs.entries.remove(to_drop.items.get(i))
+            }
+        }
+    }
+
+    fn close_file(move file: SafeFile) {
+        let SafeFile { repr, meta: _ } = file
+        match move repr {
+            .Mem(_) => {}
+            .Os(fd) => std.os.close_quiet(move fd)
+        }
     }
 
     fn close_dir(move dir: SafeDir) {

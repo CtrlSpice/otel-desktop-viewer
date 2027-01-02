@@ -120,7 +120,12 @@ priv fn ensure_dir_live(path: str) -> std.os.DirFd needs { std.os.Libc } fails {
     validate_path(path)?
     let clean = strip_trailing_slashes(path)
     match try std.os.DirFd.open_dir_nofollow(clean) {
-        .Ok(d) => return fchmod_dir_private(move d, clean)?
+        .Ok(d) => {
+            if clean == "/" || clean == "." {
+                return move d
+            }
+            return fchmod_dir_private(move d, clean)?
+        }
         .Err(e) => {
             if e.code != std.os.ENOENT {
                 fail map_dir_path_errno(clean, e)
@@ -226,6 +231,60 @@ pub layer SafeFs.Live: SafeFs needs { std.os.Libc, std.sys.Random } {
         SafeDir { repr: .Os(move sub) }
     }
 
+    fn stat_path(path: str) -> EntryMeta fails { Error } {
+        stat_path_live(path)?
+    }
+
+    fn stat_entry(dir: SafeDir, name: str) -> EntryMeta fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        stat_entry_live(base, name)?
+    }
+
+    fn stat_dir(dir: SafeDir) -> EntryMeta fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: ".", message: "SafeFs.Live received non-OS directory handle" }
+        }
+        stat_dir_live(base)?
+    }
+
+    fn list_dir(dir: SafeDir) -> Vec<str> fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: ".", message: "SafeFs.Live received non-OS directory handle" }
+        }
+        list_dir_live(base)?
+    }
+
+    fn open_regular(dir: SafeDir, name: str) -> SafeFile fails { Error } {
+        let .Os(base) = dir.repr else {
+            fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        open_regular_live(base, name)?
+    }
+
+    fn read_at(file: SafeFile, offset: u64, max_len: u64) -> Vec<u8> fails { Error } {
+        let .Os(fd) = file.repr else {
+            fail Error.Io { path: "", message: "SafeFs.Live received non-OS file handle" }
+        }
+        read_fd_at_live(fd, offset, max_len)?
+    }
+
+    fn copy_to_private(
+        src: SafeFile
+        dst_dir: SafeDir
+        dst_name: str
+        max_bytes: u64
+    ) -> (SafeFile, u64) fails { Error } {
+        let .Os(src_fd) = src.repr else {
+            fail Error.Io { path: dst_name.clone(), message: "SafeFs.Live received non-OS file handle" }
+        }
+        let .Os(dst_base) = dst_dir.repr else {
+            fail Error.Io { path: dst_name.clone(), message: "SafeFs.Live received non-OS directory handle" }
+        }
+        copy_fd_to_private_live(src_fd, dst_base, dst_name, max_bytes)?
+    }
+
     fn read_file_bounded(dir: SafeDir, name: str, max_bytes: u64) -> Vec<u8> fails { Error } {
         validate_leaf_name(name)?
         let .Os(base) = dir.repr else {
@@ -289,6 +348,22 @@ pub layer SafeFs.Live: SafeFs needs { std.os.Libc, std.sys.Random } {
         let name_bytes = std.bytes.of_str(name)
         std.os.DirFd.unlink_at_bytes(base, name_bytes.view_of(), 0i32) catch {
             e => fail map_errno(e, name)
+        }
+    }
+
+    fn create_temp_dir(prefix: str) -> SafeTempDir fails { Error } {
+        create_temp_dir_live(prefix)?
+    }
+
+    fn remove_temp_dir(move tmp: SafeTempDir) {
+        remove_temp_dir_live(move tmp)
+    }
+
+    fn close_file(move file: SafeFile) {
+        let SafeFile { repr, meta: _ } = file
+        match move repr {
+            .Os(fd) => std.os.close_quiet(move fd)
+            .Mem(_) => {}
         }
     }
 

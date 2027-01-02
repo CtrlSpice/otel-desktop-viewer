@@ -1,0 +1,239 @@
+namespace eval_import_io
+
+pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000u64
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 134_217_728u64 // 128 MiB
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 536_870_912u64 // 512 MiB
+pub const MAX_SQLITE_FILE_BYTES: u64 = 536_870_912u64 // 512 MiB
+pub const MAX_HARBOR_VISITED_NODES: u64 = 50_000u64
+pub const MAX_HARBOR_ARTIFACT_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_HARBOR_REWARD_DETAILS_BYTES: u64 = 1_048_576u64 // 1 MiB
+pub const MAX_HARBOR_TOTAL_ARTIFACT_BYTES: u64 = 536_870_912u64 // 512 MiB
+pub const MAX_HARBOR_BATCH_RAW_BYTES: u64 = 16_777_216u64 // 16 MiB
+pub const MAX_HARBOR_BATCH_DECODED_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_HARBOR_TRIAL_DECODED_BYTES: u64 = 268_435_456u64 // 256 MiB
+pub const MAX_HARBOR_TRIAL_BATCH_COUNT: u64 = 64u64
+pub const MAX_JSONL_LINE_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_PARQUET_UNCOMPRESSED_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+pub const MAX_PARQUET_COLUMNS: u64 = 2_048u64
+pub const MAX_PARQUET_FOOTER_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_INSPECT_SQLITE_ATTACHMENT_ROWS: u64 = 50_000u64
+pub const MAX_INSPECT_SQLITE_ATTACHMENT_BYTES: u64 = 33_554_432u64 // 32 MiB
+pub const MAX_INSPECT_SQLITE_EVENT_ROWS: u64 = 200_000u64
+pub const MAX_INSPECT_SQLITE_EVENT_BYTES: u64 = 134_217_728u64 // 128 MiB
+pub const MAX_ARCHIVE_ATTACHMENT_EXP_BYTES: i64 = 268_435_456i64 // 256 MiB
+
+/// Error type for filesystem, archive, SQLite, Parquet, and storage failures during evaluation import.
+@derive(Eq, Show)
+pub enum IoImportError {
+    InvalidContainer { message: str, already_recorded: bool = false }
+    BudgetExceeded { message: str }
+    Storage { message: str }
+}
+
+pub fn IoImportError.message(e: IoImportError) -> str {
+    match e {
+        .InvalidContainer { message, .. } => message.clone()
+        .BudgetExceeded { message } => message.clone()
+        .Storage { message } => message.clone()
+    }
+}
+
+pub fn IoImportError.is_container_error(e: IoImportError) -> bool {
+    e is .InvalidContainer { .. }
+}
+
+pub fn IoImportError.is_already_recorded(e: IoImportError) -> bool {
+    match e {
+        .InvalidContainer { already_recorded, .. } => already_recorded
+        _ => false
+    }
+}
+
+priv fn from_eval_err(e: eval_import.ImportError) -> IoImportError {
+    match e {
+        .BudgetExceeded { message } => .BudgetExceeded { message: message.clone() }
+        other => .InvalidContainer { message: other.message(), already_recorded: false }
+    }
+}
+
+priv fn io_container_err(msg: str) -> IoImportError {
+    .InvalidContainer { message: msg.clone(), already_recorded: false }
+}
+
+priv fn map_safe_fs_err(e: safe_fs.Error, ctx: str) -> IoImportError {
+    match e {
+        .TooLarge { path, limit } => io_container_err("${path} exceeds ${limit} bytes")
+        .SymlinkRefused { path } => io_container_err("symlink ${path} is not supported")
+        .NotRegularFile { path } => io_container_err("${path} is not a regular file")
+        .NotDirectory { path } => io_container_err("${path} is not a directory")
+        other => io_container_err("${ctx}: ${other}")
+    }
+}
+
+/// Draws a fresh cryptographic SipHash key from the OS CSPRNG at the I/O boundary.
+priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { IoImportError } {
+    std.crypto.SipKey.random() catch {
+        e => fail io_container_err("generate random hash seed: ${e}")
+    }
+}
+
+/// Opens a regular file via `SafeFs`, rejecting symlinks, directories, FIFOs, and devices.
+priv fn open_safe_regular(
+    raw_path: str
+) -> (safe_fs.SafeFile, str) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    let file = safe_fs.open_regular_path(cleaned) catch { e => fail map_safe_fs_err(e, "open ${cleaned}") }
+    (move file, move cleaned)
+}
+
+/// Reads an entire regular file bounded by `max_bytes` via `SafeFs`, returning bytes and metadata.
+pub fn read_regular_file_bounded(
+    raw_path: str
+    max_bytes: u64
+) -> (Vec<u8>, safe_fs.EntryMeta) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    safe_fs.read_regular_bounded_with_meta(cleaned, max_bytes) catch {
+        e => fail map_safe_fs_err(e, "read ${cleaned}")
+    }
+}
+
+/// Exact port of Go `checkPreDetectFileBounds` using `SafeFs`.
+pub fn check_pre_detect_file_bounds(
+    raw_path: str
+) needs { safe_fs.SafeFs } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    let info = safe_fs.SafeFs.stat_path(cleaned) catch { e => fail map_safe_fs_err(e, "lstat ${cleaned}") }
+    if info.kind is .Symlink {
+        fail io_container_err("symlink ${cleaned} is not supported")
+    }
+    if info.kind is .Dir {
+        return
+    }
+    if !(info.kind is .File) {
+        fail io_container_err("${cleaned} is not a regular file or directory")
+    }
+    if info.len <= eval_import.MAX_SINGLE_JSON_FILE_BYTES {
+        return
+    }
+    let ext = eval_import.lowercase_ext(cleaned)
+    if ext == ".eval" || ext == ".parquet" || ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" || ext == ".jsonl" || ext == ".ndjson" {
+        return
+    }
+    let (file, _clean) = open_safe_regular(cleaned)?
+    defer safe_fs.SafeFs.close_file(move file)
+    let head = safe_fs.SafeFs.read_at(file, 0u64, 32u64) catch { e => fail map_safe_fs_err(e, "read ${cleaned}") }
+    if eval_import.has_sqlite_magic(head.view_of())
+        || eval_import.has_parquet_magic(head.view_of())
+        || eval_import.has_zip_magic(head.view_of())
+    {
+        return
+    }
+    fail io_container_err("${raw_path} exceeds ${eval_import.MAX_SINGLE_JSON_FILE_BYTES} bytes")
+}
+
+/// Exact port of Go `DetectPathFormat`, holding the `SafeFs` `O_NOFOLLOW` descriptor directly
+/// into SQLite inspection and JSON sniffing with zero path-reopen TOCTOU.
+pub fn detect_path_format(
+    raw_path: str
+) -> eval_import.SourceFormat needs { safe_fs.SafeFs, std.sys.Fs, std.sys.Random } fails { IoImportError } {
+    let cleaned = eval_import.validate_input_path(raw_path) catch { e => fail from_eval_err(e) }
+    let info = safe_fs.SafeFs.stat_path(cleaned) catch { e => fail map_safe_fs_err(e, "lstat ${cleaned}") }
+    if info.kind is .Symlink {
+        fail io_container_err("symlink ${cleaned} is not supported")
+    }
+    if info.kind is .Dir {
+        return .HarborDir
+    }
+    if !(info.kind is .File) {
+        fail io_container_err("${cleaned} is not a regular file or directory")
+    }
+
+    let sip_key = random_sip_key()?
+    let ext = eval_import.lowercase_ext(cleaned)
+    let (parent_path, leaf_name) = safe_fs.split_parent_and_leaf(cleaned) catch { e => fail map_safe_fs_err(e, "split ${cleaned}") }
+    let parent_dir = safe_fs.SafeFs.open_dir(parent_path) catch { e => fail map_safe_fs_err(e, "open parent ${cleaned}") }
+    defer safe_fs.SafeFs.close_dir(move parent_dir)
+    let file = safe_fs.SafeFs.open_regular(parent_dir, leaf_name) catch { e => fail map_safe_fs_err(e, "open ${cleaned}") }
+    defer safe_fs.SafeFs.close_file(move file)
+
+    let finfo = file.meta()
+    let head = safe_fs.SafeFs.read_at(file, 0u64, 32u64) catch { e => fail map_safe_fs_err(e, "read ${cleaned}") }
+
+    // 1. SQLite magic or explicit SQLite extension: inspect directly from the open SafeFile!
+    if eval_import.has_sqlite_magic(head.view_of()) {
+        return detect_sqlite_format_from_file(parent_dir, leaf_name, file, cleaned, sip_key)?
+    }
+
+    if ext == ".db" || ext == ".sqlite" || ext == ".sqlite3" {
+        fail io_container_err("${cleaned} does not have a valid SQLite header")
+    }
+
+    // 2. Parquet magic or explicit .parquet extension.
+    if eval_import.has_parquet_magic(head.view_of()) || ext == ".parquet" {
+        return .Parquet
+    }
+
+    // 3. Inspect .eval archive or ZIP magic.
+    if ext == ".eval" || eval_import.has_zip_magic(head.view_of()) {
+        return .InspectArchive
+    }
+
+    // 4. Streaming JSON / JSONL inspection on the exact open SafeFile.
+    if ext != ".jsonl" && ext != ".ndjson" && finfo.len > eval_import.MAX_SINGLE_JSON_FILE_BYTES {
+        fail io_container_err("${raw_path} exceeds ${eval_import.MAX_SINGLE_JSON_FILE_BYTES} bytes")
+    }
+
+    let cap: u64 = if ext == ".jsonl" || ext == ".ndjson" {
+        MAX_JSONL_LINE_BYTES
+    } else {
+        eval_import.MAX_SINGLE_JSON_FILE_BYTES
+    }
+    let fmt = if ext == ".jsonl" || ext == ".ndjson" {
+        let line = read_first_non_empty_jsonl_line(file, MAX_JSONL_LINE_BYTES)?
+        eval_import.detect_json_bytes_format(line.view_of(), ext, sip_key) catch { e => fail from_eval_err(e) }
+    } else {
+        let body = safe_fs.SafeFs.read_at(file, 0u64, cap + 1u64) catch { e => fail map_safe_fs_err(e, "read ${cleaned}") }
+        if body.len() > cap {
+            fail io_container_err("${raw_path} exceeds ${cap} bytes")
+        }
+        eval_import.detect_json_bytes_format(body.view_of(), ext, sip_key) catch { e => fail from_eval_err(e) }
+    }
+    if (fmt == .PromptfooJSON || fmt == .InspectJSON || fmt == .HarborFile) && finfo.len > eval_import.MAX_SINGLE_JSON_FILE_BYTES {
+        fail io_container_err("${raw_path} exceeds ${eval_import.MAX_SINGLE_JSON_FILE_BYTES} bytes")
+    }
+    fmt
+}
+
+priv fn read_first_non_empty_jsonl_line(
+    file: safe_fs.SafeFile
+    max_line_bytes: u64
+) -> Vec<u8> needs { safe_fs.SafeFs } fails { IoImportError } {
+    let reader = new_fd_line_reader()
+    let first = true
+    loop {
+        let (line_opt, overflowed) = fd_line_reader_next(file, mut reader, max_line_bytes, true)?
+        if overflowed {
+            fail io_container_err("JSONL line exceeds ${max_line_bytes} bytes")
+        }
+        let .Some(raw_line) = line_opt else {
+            fail io_container_err("empty JSONL input")
+        }
+        let slice = if first {
+            first = false
+            eval_import.strip_utf8_bom(raw_line.view_of())
+        } else {
+            raw_line.view_of()
+        }
+        let has_non_ws = for i in 0u64..slice.len {
+            let c = slice[i]
+            if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_non_ws {
+            return slice.to_vec()
+        }
+    }
+}

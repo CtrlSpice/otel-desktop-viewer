@@ -274,5 +274,35 @@ test "SafeFs.Live rejects trailing-slash symlinks, FIFOs, enforces 0700 on exist
             .Err(e) => e.code == std.os.EBADF
             .Ok(_) => false
         }
+
+        // ensure_dir(".") preserves cwd mode instead of fchmod(0700) on ".".
+        let cwd_before = std.sys.Fs.lstat(".")?.mode & 0x0fffu16
+        let dot_dir = SafeFs.ensure_dir(".")?
+        SafeFs.close_dir(move dot_dir)
+        let cwd_after = std.sys.Fs.lstat(".")?.mode & 0x0fffu16
+        assert cwd_before == cwd_after
+
+        // SafeFile, read_at, stat_entry, list_dir, copy_to_private, and linear SafeTempDir.
+        let stage_path: str = ""
+        {
+            let stage = SafeFs.create_temp_dir("blood_safefs_test")?
+            defer SafeFs.remove_temp_dir(move stage)
+            stage_path = stage.path().to_owned()
+            assert (std.sys.Fs.lstat(stage_path)?.mode & 0x0fffu16) == 448u16
+            let src = open_regular_path("${root_path}/secret.txt")?
+            defer SafeFs.close_file(move src)
+            let head = SafeFs.read_at(src, 0u64, 1u64)?
+            assert head == std.bytes.of_str("o")
+            let (copied_file, copied_len) = SafeFs.copy_to_private(src, stage.dir(), "copy.txt", 64u64)?
+            defer SafeFs.close_file(move copied_file)
+            assert copied_len == 2u64
+            let copied_bytes = read_open_file_bounded(copied_file, "copy.txt", 64u64)?
+            assert copied_bytes == std.bytes.of_str("ok")
+            let st_copy = SafeFs.stat_entry(stage.dir(), "copy.txt")?
+            assert st_copy.kind == .File && st_copy.len == 2u64
+            let names = SafeFs.list_dir(stage.dir())?
+            assert names.contains("copy.txt")
+        }
+        assert !std.sys.Fs.exists(stage_path)?
     }
 }

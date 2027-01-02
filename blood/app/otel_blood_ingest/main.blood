@@ -745,6 +745,7 @@ priv fn is_read_or_session_subcommand(s: str) -> bool {
 
 priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     duckdb_sys.DuckDb
+    safe_fs.SafeFs
     metrics_math.TimeZone
     std.sys.Dns
     std.sys.Fs
@@ -790,6 +791,7 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         std.sys.Host
+        safe_fs.SafeFsLive
         tls.awslc.Sys
         tls.awslc.Live
         duckdb_sys.DuckDbLive

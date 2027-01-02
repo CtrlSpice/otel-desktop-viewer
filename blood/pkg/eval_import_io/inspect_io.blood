@@ -68,11 +68,11 @@ priv fn stream_inspect_archive(
     raw_path: str
     file_stem: str
     source_path: Option<str>
-) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
     let sip_key = em.sip_key
     let entry_json_cap = MAX_ARCHIVE_ENTRY_BYTES * 2u64
     let (zip_bytes, info) = read_regular_file_bounded(raw_path, MAX_ARCHIVE_TOTAL_BYTES)?
-    let obs = mod_time_nanos(info.modified)
+    let obs = info.modified_ns
     let idx = eval_import.parse_zip_index(
         zip_bytes.view_of()
         MAX_ARCHIVE_ENTRIES

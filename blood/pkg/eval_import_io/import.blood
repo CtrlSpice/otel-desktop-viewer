@@ -8,7 +8,7 @@ pub fn import_path(
     raw_path: str
     policy: redaction.Policy
     options: ImportOptions
-) -> ImportSummary needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+) -> ImportSummary needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
     if try { check_pre_detect_file_bounds(raw_path)? } is .Err(e) {
         let _ = try { coord.record_eval_container_failure(1u64)? }
         fail e
@@ -58,7 +58,7 @@ priv fn dispatch_format_import(
     stem: str
     explicit_display: str
     source_path: Option<str>
-) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
     let json_decode_cap = eval_import.MAX_SINGLE_JSON_FILE_BYTES * 4u64
     let sip_key = em.sip_key
     match format {
@@ -67,7 +67,7 @@ priv fn dispatch_format_import(
         .HarborFile => {
             let (raw, info) = read_regular_file_bounded(raw_path, eval_import.MAX_SINGLE_JSON_FILE_BYTES)?
             let doc = eval_import.decode_json_eval_value_bounded(raw.view_of(), json_decode_cap, sip_key) catch { e => fail from_eval_err(e) }
-            let batches = eval_import.map_harbor_single_document(doc, stem, source_path, mod_time_nanos(info.modified), sip_key) catch { e => fail from_eval_err(e) }
+            let batches = eval_import.map_harbor_single_document(doc, stem, source_path, info.modified_ns, sip_key) catch { e => fail from_eval_err(e) }
             for i in 0u64..batches.len() {
                 emit_eval_batch(mut em, batches.items.get(i).clone())?
             }
@@ -78,7 +78,7 @@ priv fn dispatch_format_import(
         .PromptfooJSON => {
             let (raw, info) = read_regular_file_bounded(raw_path, eval_import.MAX_SINGLE_JSON_FILE_BYTES)?
             let doc = eval_import.decode_json_eval_value_bounded(raw.view_of(), json_decode_cap, sip_key) catch { e => fail from_eval_err(e) }
-            let batches = eval_import.map_promptfoo_document(doc, stem, source_path, mod_time_nanos(info.modified), sip_key) catch { e => fail from_eval_err(e) }
+            let batches = eval_import.map_promptfoo_document(doc, stem, source_path, info.modified_ns, sip_key) catch { e => fail from_eval_err(e) }
             for i in 0u64..batches.len() {
                 emit_eval_batch(mut em, batches.items.get(i).clone())?
             }
@@ -93,7 +93,7 @@ priv fn dispatch_format_import(
         .InspectJSON => {
             let (raw, info) = read_regular_file_bounded(raw_path, eval_import.MAX_SINGLE_JSON_FILE_BYTES)?
             let doc = eval_import.decode_json_eval_value_bounded(raw.view_of(), json_decode_cap, sip_key) catch { e => fail from_eval_err(e) }
-            let batch = eval_import.map_inspect_document(doc, stem, source_path, mod_time_nanos(info.modified), sip_key) catch { e => fail from_eval_err(e) }
+            let batch = eval_import.map_inspect_document(doc, stem, source_path, info.modified_ns, sip_key) catch { e => fail from_eval_err(e) }
             emit_eval_batch(mut em, move batch)?
         }
 
@@ -101,7 +101,7 @@ priv fn dispatch_format_import(
 
         .GenericJSON => {
             let (raw, info) = read_regular_file_bounded(raw_path, eval_import.MAX_SINGLE_JSON_FILE_BYTES)?
-            let obs = mod_time_nanos(info.modified)
+            let obs = info.modified_ns
             let is_arr = eval_import.peek_json_root_is_array(raw.view_of()) catch { e => fail from_eval_err(e) }
             if is_arr {
                 stream_generic_json_array_bytes(mut em, raw.view_of(), obs, stem, source_path)?

@@ -20,6 +20,23 @@ pub enum Error {
     Io { path: str, message: str }
 }
 
+/// Non-following entry classification returned by `SafeFs` metadata operations.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+    Other
+}
+
+/// Entry metadata returned by `SafeFs` without following symlinks.
+@derive(Copy, Eq, Show)
+pub struct EntryMeta {
+    pub kind: EntryKind
+    pub len: u64
+    pub modified_ns: u64
+}
+
 priv linear enum SafeDirRepr {
     Os(std.os.DirFd)
     Mem(str)
@@ -32,6 +49,40 @@ pub linear struct SafeDir {
     priv repr: SafeDirRepr
 }
 
+priv linear enum SafeFileRepr {
+    Os(std.os.Fd)
+    Mem(Vec<u8>)
+}
+
+/// Sealed linear regular-file handle opened with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW` and
+/// verified via `fstat` to be a regular file. Must be consumed via `SafeFs.close_file`.
+@sealed
+pub linear struct SafeFile {
+    priv repr: SafeFileRepr
+    priv meta: EntryMeta
+}
+
+pub fn SafeFile.meta(f: SafeFile) -> EntryMeta {
+    f.meta
+}
+
+/// Sealed linear private `0700` temporary staging directory created with 128-bit CSPRNG entropy.
+/// Must be cleaned up and consumed via `SafeFs.remove_temp_dir`.
+@sealed
+pub linear struct SafeTempDir {
+    priv dir: SafeDir
+    priv leaf: str
+    priv full_path: str
+}
+
+pub fn SafeTempDir.dir(t: SafeTempDir) -> view SafeDir {
+    t.dir
+}
+
+pub fn SafeTempDir.path(t: SafeTempDir) -> view str {
+    t.full_path
+}
+
 /// Hardened filesystem capability with `O_NOFOLLOW`, `0700` private directories, `0600` atomic
 /// writes, and bounded regular-file reads rejecting symlinks, FIFOs, and devices.
 /// `open_dir`/`open_subdir` open existing directories without changing permissions;
@@ -41,11 +92,24 @@ pub shareable service SafeFs {
     fn ensure_dir(path: str) -> SafeDir fails { Error }
     fn open_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error }
     fn ensure_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error }
+    fn stat_path(path: str) -> EntryMeta fails { Error }
+    fn stat_entry(dir: SafeDir, name: str) -> EntryMeta fails { Error }
+    fn stat_dir(dir: SafeDir) -> EntryMeta fails { Error }
+    fn list_dir(dir: SafeDir) -> Vec<str> fails { Error }
+    fn open_regular(dir: SafeDir, name: str) -> SafeFile fails { Error }
+    fn read_at(file: SafeFile, offset: u64, max_len: u64) -> Vec<u8> fails { Error }
+    fn copy_to_private(src: SafeFile, dst_dir: SafeDir, dst_name: str, max_bytes: u64) -> (SafeFile, u64) fails { Error }
     fn read_file_bounded(dir: SafeDir, name: str, max_bytes: u64) -> Vec<u8> fails { Error }
     fn write_file_atomic(dir: SafeDir, name: str, data: [u8]) fails { Error }
     fn remove_file(dir: SafeDir, name: str) fails { Error }
+    fn create_temp_dir(prefix: str) -> SafeTempDir fails { Error }
+    fn remove_temp_dir(move tmp: SafeTempDir)
+    fn close_file(move file: SafeFile)
     fn close_dir(move dir: SafeDir)
 }
+
+/// Bundled live `SafeFs` layer combining `std.os.Libc` + `SafeFs.Live`.
+pub bundle SafeFsLive = { std.os.Libc, SafeFs.Live }
 
 /// Strips trailing `/` bytes while preserving the root path `"/"`.
 priv fn strip_trailing_slashes(path: str) -> str {
@@ -104,6 +168,31 @@ pub fn split_parent_and_leaf(path: str) -> (str, str) fails { Error } {
     (move parent, move leaf)
 }
 
+/// Opens the parent directory with `O_NOFOLLOW` and opens `path` as a verified linear `SafeFile`.
+pub fn open_regular_path(path: str) -> SafeFile needs { SafeFs } fails { Error } {
+    let (parent, leaf) = split_parent_and_leaf(path)?
+    let dir = SafeFs.open_dir(parent)?
+    defer SafeFs.close_dir(move dir)
+    SafeFs.open_regular(dir, leaf)?
+}
+
+/// Reads an entire already-opened `SafeFile` bounded by `max_bytes`.
+pub fn read_open_file_bounded(
+    file: SafeFile
+    label: str
+    max_bytes: u64
+) -> Vec<u8> needs { SafeFs } fails { Error } {
+    let meta = file.meta()
+    if meta.len > max_bytes {
+        fail Error.TooLarge { path: label.clone(), limit: max_bytes }
+    }
+    let data = SafeFs.read_at(file, 0u64, max_bytes + 1u64)?
+    if data.len() > max_bytes {
+        fail Error.TooLarge { path: label.clone(), limit: max_bytes }
+    }
+    data
+}
+
 /// Opens the parent directory with `O_NOFOLLOW` and reads `path` as a bounded regular file.
 pub fn read_regular_bounded(
     path: str
@@ -113,6 +202,18 @@ pub fn read_regular_bounded(
     let dir = SafeFs.open_dir(parent)?
     defer SafeFs.close_dir(move dir)
     SafeFs.read_file_bounded(dir, leaf, max_bytes)?
+}
+
+/// Opens `path` with `O_NOFOLLOW`, reads its bounded contents, and returns both bytes and metadata.
+pub fn read_regular_bounded_with_meta(
+    path: str
+    max_bytes: u64
+) -> (Vec<u8>, EntryMeta) needs { SafeFs } fails { Error } {
+    let file = open_regular_path(path)?
+    defer SafeFs.close_file(move file)
+    let meta = file.meta()
+    let data = read_open_file_bounded(file, path, max_bytes)?
+    (move data, meta)
 }
 
 /// Ensures the parent directory (`0700`) and atomically writes `path` (`0600`).

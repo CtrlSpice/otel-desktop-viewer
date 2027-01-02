@@ -260,16 +260,16 @@ priv fn sql_escape_single_quotes(s: str) -> str {
     s.replace("'", "''")
 }
 
-priv fn validate_staged_parquet_fd(
-    fd: std.os.Fd
+priv fn validate_staged_parquet_file(
+    file: safe_fs.SafeFile
     file_len: u64
-) -> eval_import.ParquetBoundsReport needs { std.sys.Fs } fails { IoImportError } {
+) -> eval_import.ParquetBoundsReport needs { safe_fs.SafeFs } fails { IoImportError } {
     if file_len < 12u64 {
         fail io_container_err("invalid parquet file: file shorter than 12 bytes")
     }
-    let head4 = read_fd_slice_at(fd, 0u64, 4u64)?
+    let head4 = safe_fs.SafeFs.read_at(file, 0u64, 4u64) catch { e => fail map_safe_fs_err(e, "read parquet header") }
     let has_leading = eval_import.has_parquet_magic(head4.view_of())
-    let tail8 = read_fd_slice_at(fd, file_len - 8u64, 8u64)?
+    let tail8 = safe_fs.SafeFs.read_at(file, file_len - 8u64, 8u64) catch { e => fail map_safe_fs_err(e, "read parquet trailer") }
     if tail8.len() != 8u64 {
         fail io_container_err("invalid parquet file: failed to read 8-byte trailer")
     }
@@ -284,7 +284,9 @@ priv fn validate_staged_parquet_fd(
     if footer_len == 0u64 || footer_len > MAX_PARQUET_FOOTER_BYTES || footer_len + 12u64 > file_len {
         fail io_container_err("invalid parquet file: footer length ${footer_len} out of bounds")
     }
-    let footer_and_tail = read_fd_slice_at(fd, file_len - 8u64 - footer_len, footer_len + 8u64)?
+    let footer_and_tail = safe_fs.SafeFs.read_at(file, file_len - 8u64 - footer_len, footer_len + 8u64) catch {
+        e => fail map_safe_fs_err(e, "read parquet footer")
+    }
     eval_import.validate_parquet_footer_bytes(
         footer_and_tail.view_of()
         has_leading
@@ -293,39 +295,41 @@ priv fn validate_staged_parquet_fd(
     ) catch { e => fail from_eval_err(e) }
 }
 
-/// Validates a Parquet file by streaming from its `O_NOFOLLOW` descriptor into a private `0700`
-/// staging directory (`0600` file), validating PAR1 magic + Thrift FileMetaData on that exact staged
-/// descriptor, and streaming rows through a hardened isolated in-memory DuckDB `ChunkStream`
-/// enforcing cumulative decoded-byte caps (zero TOCTOU, zero globbing, bounded memory/threads).
+/// Validates a Parquet file by streaming from its `SafeFs` `O_NOFOLLOW` descriptor into a private
+/// `0700` `SafeTempDir` (`0600` file), validating PAR1 magic + Thrift FileMetaData on that staged
+/// descriptor, and streaming rows through an isolated in-memory DuckDB `ChunkStream`.
 priv fn stream_generic_parquet(
     mut em: EvalBatchEmitter
     raw_path: str
     file_stem: str
     source_path: Option<str>
-) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
+) needs { duckdb_sys.DuckDb, safe_fs.SafeFs, std.sys.Clock, std.sys.Random } fails { IoImportError } {
     let sip_key = em.sip_key
-    let stage_dir = create_private_stage_dir()?
-    defer { let _ = try { std.sys.Fs.remove_tree(stage_dir)? } }
-    let staged_path = std.path.join(stage_dir, "input.parquet")
+    let stage = safe_fs.SafeFs.create_temp_dir("blood_eval_pq") catch {
+        e => fail map_safe_fs_err(e, "create parquet staging dir")
+    }
+    defer safe_fs.SafeFs.remove_temp_dir(move stage)
+    let staged_path = "${stage.path()}/input.parquet"
 
     let (bounds, obs): (eval_import.ParquetBoundsReport, u64) = {
-        let (src_fd, info, _abs_path) = open_regular_file(raw_path)?
-        defer std.sys.Fs.close_quiet(move src_fd)
+        let (src_file, _clean) = open_safe_regular(raw_path)?
+        defer safe_fs.SafeFs.close_file(move src_file)
+        let info = src_file.meta()
         if info.len < 12u64 {
             fail io_container_err("invalid parquet file: file shorter than 12 bytes")
         }
         if info.len > MAX_PARQUET_UNCOMPRESSED_BYTES {
             fail io_container_err("parquet file size ${info.len} exceeds limit")
         }
-        let (staged_fd, copied_len) = stage_fd_to_private_file(
-            src_fd
-            staged_path
+        let (staged_file, copied_len) = safe_fs.SafeFs.copy_to_private(
+            src_file
+            stage.dir()
+            "input.parquet"
             MAX_PARQUET_UNCOMPRESSED_BYTES
-            "parquet file"
-        )?
-        defer std.sys.Fs.close_quiet(move staged_fd)
-        let report = validate_staged_parquet_fd(staged_fd, copied_len)?
-        (move report, mod_time_nanos(info.modified))
+        ) catch { e => fail map_safe_fs_err(e, "stage parquet file") }
+        defer safe_fs.SafeFs.close_file(move staged_file)
+        let report = validate_staged_parquet_file(staged_file, copied_len)?
+        (move report, info.modified_ns)
     }
 
     let meta_by_name: std.SecureMap<str, eval_import.ParquetColumnMeta> = std.SecureMap.with_key<str, eval_import.ParquetColumnMeta>(sip_key)
