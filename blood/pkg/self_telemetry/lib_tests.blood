@@ -310,7 +310,7 @@ test "SelfTelemetry.Disabled allocates zero heap bytes across every instrumentat
     provide { SelfTelemetry.Disabled } {
         assert zero_alloc_disabled_hooks("tools/call", "boom")
     }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         provide { SelfTelemetry.Configured(.None, .Disabled) } {
             assert zero_alloc_disabled_hooks("tools/call", "boom")
         }

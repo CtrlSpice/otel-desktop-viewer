@@ -1,0 +1,382 @@
+namespace store
+
+/// Upgrades a verified v27..v29 database transactionally through all pending steps to v30,
+/// strips legacy JSON/wire SQL macros, installs pure columnar macros, and locks down external access.
+pub fn UpgradePendingDb.upgrade_to_v30(
+    move u: UpgradePendingDb
+    ddl_dir: str
+) -> VerifiedV30Db needs { duckdb_sys.DuckDb, std.sys.Fs } fails { MigrationError } {
+    let UpgradePendingDb { db, path, current_version } = u
+    let chain = shipped_migrations()
+    let pending = match try { plan_migrations(current_version, SCHEMA_VERSION, chain.view_of())? } {
+        .Ok(p) => p
+        .Err(e) => {
+            duckdb_sys.Database.close(move db)
+            fail e
+        }
+    }
+    let conn_res = try {
+        duckdb_sys.Connection.connect(db) catch {
+            e => fail MigrationError.DdlFailed { message: "connect for migration: ${e.message}" }
+        }
+    }
+    let conn = match conn_res {
+        .Err(e) => {
+            duckdb_sys.Database.close(move db)
+            fail e
+        }
+        .Ok(c) => c
+    }
+
+    let mig_res = try {
+        conn_exec(conn, "set variant_minimum_shredding_size = 0") catch {
+            e => fail MigrationError.DdlFailed { message: e.message }
+        }
+        conn_exec(conn, "set threads = 1") catch {
+            e => fail MigrationError.DdlFailed { message: e.message }
+        }
+        conn_exec(conn, "set preserve_insertion_order = false") catch {
+            e => fail MigrationError.DdlFailed { message: e.message }
+        }
+
+        let before_30: Vec<MigrationStep> = []
+        let step_30: Option<MigrationStep> = .None
+        for i in 0u64..pending.len() {
+            let step = pending.items.get(i).clone()
+            if step.version < 30i64 {
+                before_30.push(move step)
+            } else if step.version == 30i64 {
+                step_30 = .Some(move step)
+            }
+        }
+
+        if !before_30.is_empty() {
+            conn_exec(conn, "begin transaction") catch {
+                e => fail MigrationError.DdlFailed { message: e.message }
+            }
+            let pre_res = try {
+                let last_ver: i64 = current_version
+                for i in 0u64..before_30.len() {
+                    let st = before_30.items.get(i)
+                    conn.exec(st.sql) catch {
+                        e => fail MigrationError.MigrationFailed {
+                            from_version: st.version - 1i64
+                            to_version: st.version
+                            step: st.name.clone()
+                            message: e.message
+                        }
+                    }
+                    last_ver = st.version
+                }
+                conn_exec(conn, "update schema_meta set version = ${last_ver}") catch {
+                    e => fail MigrationError.DdlFailed { message: "update schema_meta to ${last_ver}: ${e.message}" }
+                }
+                conn_exec(conn, "commit") catch {
+                    e => fail MigrationError.DdlFailed { message: "commit pre-030 migrations: ${e.message}" }
+                }
+            }
+            match pre_res {
+                .Err(e) => {
+                    let _ = cleanup_exec(conn, "rollback")
+                    fail e
+                }
+                .Ok(_) => {}
+            }
+            conn_exec(conn, "checkpoint") catch {
+                e => fail MigrationError.DdlFailed { message: "checkpoint after pre-030 migrations: ${e.message}" }
+            }
+        }
+
+        if step_30 is .Some(s30) {
+            apply_migration_030(conn, s30, ddl_dir)?
+        }
+
+        let _ = cleanup_exec(conn, "reset threads")
+        let _ = cleanup_exec(conn, "reset preserve_insertion_order")
+        lock_down_external_access(conn) catch {
+            e => fail MigrationError.DdlFailed { message: e.message }
+        }
+    }
+
+    if mig_res is .Err(_) {
+        let _ = cleanup_exec(conn, "reset threads")
+        let _ = cleanup_exec(conn, "reset preserve_insertion_order")
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+
+    match mig_res {
+        .Err(e) => {
+            duckdb_sys.Database.close(move db)
+            fail e
+        }
+        .Ok(_) => VerifiedV30Db {
+            db: move db
+            path: move path
+            upgraded_from: current_version
+        }
+    }
+}
+
+/// Runs the required transition for any `InspectedDb` variant to yield a `VerifiedV30Db`.
+pub fn InspectedDb.into_verified_v30(
+    move inspected: InspectedDb
+    ddl_dir: str
+) -> VerifiedV30Db needs { duckdb_sys.DuckDb, std.sys.Fs } fails { MigrationError } {
+    match inspected {
+        .Fresh(f) => FreshDb.initialize_v30(move f, ddl_dir)?
+        .NeedsUpgrade(u) => UpgradePendingDb.upgrade_to_v30(move u, ddl_dir)?
+        .CurrentV30(c) => CurrentV30Db.refresh_columnar_v30(move c, ddl_dir)?
+    }
+}
+
+/// Opens, inspects, upgrades (if v27..29), and verifies a database into a `VerifiedV30Db`.
+pub fn open_verified_v30(
+    path: str
+    ddl_dir: str
+) -> VerifiedV30Db needs { duckdb_sys.DuckDb, std.sys.Fs } fails { MigrationError } {
+    let uninspected = UninspectedDb.open(path) catch {
+        e => fail MigrationError.DdlFailed { message: e.message }
+    }
+    let inspected = UninspectedDb.inspect(move uninspected)?
+    InspectedDb.into_verified_v30(move inspected, ddl_dir)?
+}
+
+// ============================================================================
+// Migration 030 (v29 -> v30):
+//   1. Split nested eval_records.steps -> eval_step_rows + eval_step_payloads
+//   2. Backfill search_tokens + search_token_postings via searchindex tokenizer
+//   3. Reclaim non-attribute rows from search_postings, search_paths, search_values
+//   4. Strip legacy wire SQL macros, register UDFs, apply pure columnar v30 DDL
+// ============================================================================
+
+priv fn map_mig30_err(step_name: str, msg: str) -> MigrationError {
+    MigrationError.MigrationFailed {
+        from_version: 29i64
+        to_version: 30i64
+        step: step_name.clone()
+        message: msg.clone()
+    }
+}
+
+priv fn cleanup_partial_migration_030(
+    conn: duckdb_sys.Connection
+    step_name: str
+) needs { duckdb_sys.DuckDb } fails { MigrationError } {
+    let sql = "drop view if exists eval_steps; drop view if exists eval_grades; drop view if exists eval_results; drop view if exists eval_cases; drop view if exists eval_experiments; drop table if exists _mig30_rec_steps; drop table if exists _mig30_eval_step_rows_new; drop table if exists _mig30_latest_results; drop table if exists _mig30_stage_tokens; drop table if exists _mig30_path_token_ids; drop table if exists _mig30_path_tokens; drop table if exists _mig30_val_tokens; drop table if exists _mig30_live_vals; drop table if exists _mig30_search_postings_new; drop table if exists _mig30_search_values_new; drop table if exists eval_step_payloads; drop table if exists eval_step_rows; drop table if exists search_token_postings; drop table if exists search_tokens; drop sequence if exists search_token_ids;"
+    conn_exec(conn, sql) catch { e => fail map_mig30_err(step_name, e.message) }
+}
+
+priv fn cleanup_partial_reclaim_030(
+    conn: duckdb_sys.Connection
+    step_name: str
+) needs { duckdb_sys.DuckDb } fails { MigrationError } {
+    let sql = "drop table if exists _mig30_live_vals; drop table if exists _mig30_search_postings_new; drop table if exists _mig30_search_values_new;"
+    conn_exec(conn, sql) catch { e => fail map_mig30_err(step_name, e.message) }
+}
+
+priv fn column_exists(
+    conn: duckdb_sys.Connection
+    table_name: str
+    col_name: str
+) -> bool needs { duckdb_sys.DuckDb } fails { Error } {
+    let t_lit = sql_quote_literal(table_name)
+    let c_lit = sql_quote_literal(col_name)
+    let opt = conn_query_u64(
+        conn
+        "select count(*) from duckdb_columns() where database_name = current_database() and schema_name = current_schema() and table_name = ${t_lit} and column_name = ${c_lit}"
+    )?
+    (opt ?? 0u64) > 0u64
+}
+
+priv fn normalize_eval_step_turn_links(
+    conn: duckdb_sys.Connection
+    table_name: str
+    step_name: str
+) needs { duckdb_sys.DuckDb } fails { MigrationError } {
+    let sql = "update ${table_name} as s set turn_step_id = normalized.next_turn_step_id, parent_step_id = normalized.next_parent_step_id from (select child.experiment_id, child.result_id, child.id as step_id, model_row.id::varchar as next_turn_step_id, model_row.parent_step_id as next_parent_step_id from ${table_name} child join ${table_name} model_row on model_row.experiment_id = child.experiment_id and model_row.result_id = child.result_id and model_row.id <> child.id and lower(coalesce(model_row.kind, '')) = 'model' and (lower(trim(model_row.id::varchar)) = lower(trim(child.parent_step_id)) or (model_row.source_step_id is not null and trim(model_row.source_step_id) <> '' and trim(model_row.source_step_id) = trim(child.parent_step_id))) where lower(coalesce(child.kind, '')) in ('tool', 'observation') and nullif(trim(child.turn_step_id), '') is null and nullif(trim(child.parent_step_id), '') is not null qualify row_number() over (partition by child.experiment_id, child.result_id, child.id order by case when lower(trim(model_row.id::varchar)) = lower(trim(child.parent_step_id)) then 0 else 1 end, model_row.step_order asc, model_row.id asc) = 1) normalized where s.experiment_id = normalized.experiment_id and s.result_id = normalized.result_id and s.id = normalized.step_id"
+    conn_exec(conn, sql) catch { e => fail map_mig30_err(step_name, e.message) }
+}
+
+priv fn ensure_eval_step_turn_column_030(
+    conn: duckdb_sys.Connection
+) needs { duckdb_sys.DuckDb } fails { MigrationError } {
+    let has_rows = table_exists(conn, "eval_step_rows") catch {
+        e => fail MigrationError.DdlFailed { message: e.message }
+    }
+    if !has_rows {
+        return
+    }
+    let has_turn = column_exists(conn, "eval_step_rows", "turn_step_id") catch {
+        e => fail MigrationError.DdlFailed { message: e.message }
+    }
+    if has_turn {
+        return
+    }
+    let has_payloads = table_exists(conn, "eval_step_payloads") catch {
+        e => fail MigrationError.DdlFailed { message: e.message }
+    }
+    conn_exec(
+        conn
+        "drop view if exists eval_steps; drop table if exists _mig30_eval_step_rows_new; create table _mig30_eval_step_rows_new (id uuid not null, experiment_id uuid not null, result_id uuid not null, case_id uuid not null, source_step_id varchar, parent_step_id varchar, turn_step_id varchar, ordinal ubigint, step_order uinteger not null, kind varchar, name varchar, status varchar, error_message varchar, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, cache_tokens ubigint, reasoning_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id uuid, span_id ubigint)"
+    ) catch { e => fail MigrationError.DdlFailed { message: e.message } }
+
+    let turn_expr = if has_payloads {
+        "case when p.extras is not null and variant_type(p.extras) = 'OBJECT' then coalesce(case when variant_type(p.extras['turn_step_id']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['turn_step_id'] as varchar)), '') else null end, case when variant_type(p.extras['turnStepID']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['turnStepID'] as varchar)), '') else null end, case when variant_type(p.extras['model_step_id']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['model_step_id'] as varchar)), '') else null end, case when variant_type(p.extras['modelStepID']) = 'VARCHAR' then nullif(trim(try_cast(p.extras['modelStepID'] as varchar)), '') else null end) else null::varchar end"
+    } else {
+        "null::varchar"
+    }
+    let from_clause = if has_payloads {
+        "from eval_step_rows s left join eval_step_payloads p on p.experiment_id = s.experiment_id and p.step_id = s.id"
+    } else {
+        "from eval_step_rows s"
+    }
+    conn_exec(
+        conn
+        "insert into _mig30_eval_step_rows_new (id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id, ordinal, step_order, kind, name, status, error_message, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency, trace_id, span_id) select s.id, s.experiment_id, s.result_id, s.case_id, s.source_step_id, s.parent_step_id, ${turn_expr}, s.ordinal, s.step_order, s.kind, s.name, s.status, s.error_message, s.observed_timestamp, s.start_time, s.end_time, s.duration, s.input_tokens, s.output_tokens, s.cache_tokens, s.reasoning_tokens, s.total_tokens, s.cost, s.cost_currency, s.trace_id, s.span_id ${from_clause}"
+    ) catch { e => fail MigrationError.DdlFailed { message: e.message } }
+    normalize_eval_step_turn_links(conn, "_mig30_eval_step_rows_new", "ensure_eval_step_turn_column_030")?
+    conn_exec(conn, "drop table eval_step_rows; alter table _mig30_eval_step_rows_new rename to eval_step_rows") catch {
+        e => fail MigrationError.DdlFailed { message: e.message }
+    }
+}
+
+priv fn migrate_eval_steps_030(
+    conn: duckdb_sys.Connection
+    step_name: str
+) needs { duckdb_sys.DuckDb } fails { MigrationError } {
+    let has_evals = table_exists(conn, "eval_records") catch {
+        e => fail map_mig30_err(step_name, e.message)
+    }
+    if !has_evals {
+        return
+    }
+    let has_steps_col = column_exists(conn, "eval_records", "steps") catch {
+        e => fail map_mig30_err(step_name, e.message)
+    }
+    if !has_steps_col {
+        return
+    }
+
+    let rec_rs = conn_query(conn, "select record_id::varchar from eval_records order by received_order asc") catch {
+        e => fail map_mig30_err(step_name, e.message)
+    }
+    let rec_ids_res = try {
+        let out: Vec<str> = []
+        for r in 0u64..rec_rs.row_count() {
+            if !rec_rs.is_null(0u64, r) {
+                let id = rec_rs.get_str(0u64, r) catch { e => fail map_mig30_err(step_name, e.message) }
+                out.push(move id)
+            }
+        }
+        out
+    }
+    duckdb_sys.ResultSet.destroy(move rec_rs)
+    let rec_ids = match rec_ids_res {
+        .Err(e) => fail e
+        .Ok(v) => v
+    }
+    if rec_ids.is_empty() {
+        return
+    }
+
+    conn_exec(conn, "begin transaction") catch { e => fail map_mig30_err(step_name, e.message) }
+    let latest_res = try {
+        conn_exec(
+            conn
+            "create or replace temp table _mig30_latest_results as select record_id, r.id as result_id from (select record_id, received_order, unnest(results) as r from eval_records) raw_results qualify row_number() over(partition by r.id order by received_order desc) = 1"
+        ) catch { e => fail map_mig30_err(step_name, e.message) }
+        conn_exec(conn, "commit") catch { e => fail map_mig30_err(step_name, e.message) }
+    }
+    match latest_res {
+        .Err(e) => {
+            let _ = cleanup_exec(conn, "rollback")
+            fail e
+        }
+        .Ok(_) => {}
+    }
+
+    for i in 0u64..rec_ids.len() {
+        let rec_id = rec_ids.items.get(i).clone()
+        let rec_lit = sql_quote_literal(rec_id)
+        conn_exec(conn, "begin transaction") catch { e => fail map_mig30_err(step_name, e.message) }
+        let rec_step_res = try {
+            conn_exec(
+                conn
+                "create or replace temp table _mig30_rec_steps as select u.s.id, s_rows.experiment_id, u.s.result_id, u.s.case_id, u.s.source_step_id, case when variant_type(u.s.extras) = 'OBJECT' and variant_type(u.s.extras['parent_step_id']) = 'VARCHAR' then try_cast(u.s.extras['parent_step_id'] as varchar) else null::varchar end as parent_step_id, case when variant_type(u.s.extras) = 'OBJECT' and variant_type(u.s.extras['turn_step_id']) = 'VARCHAR' then nullif(trim(try_cast(u.s.extras['turn_step_id'] as varchar)), '') else null::varchar end as turn_step_id, u.s.ordinal, (u.step_idx - 1)::uinteger as step_order, u.s.kind, u.s.name, u.s.status, u.s.error_message, u.s.observed_timestamp, u.s.start_time, u.s.end_time, u.s.duration, u.s.input_tokens, u.s.output_tokens, case when variant_type(u.s.extras) = 'OBJECT' then case when contains(variant_type(u.s.extras['cached_tokens']), 'INT') then try_cast(u.s.extras['cached_tokens'] as ubigint) when contains(variant_type(u.s.extras['cache_tokens']), 'INT') then try_cast(u.s.extras['cache_tokens'] as ubigint) when contains(variant_type(u.s.extras['cache_read_tokens']), 'INT') then try_cast(u.s.extras['cache_read_tokens'] as ubigint) else null::ubigint end else null::ubigint end as cache_tokens, case when variant_type(u.s.extras) = 'OBJECT' and contains(variant_type(u.s.extras['reasoning_tokens']), 'INT') then try_cast(u.s.extras['reasoning_tokens'] as ubigint) else null::ubigint end as reasoning_tokens, u.s.total_tokens, u.s.cost, u.s.cost_currency, u.s.trace_id, u.s.span_id, u.s.input, u.s.output, u.s.extras from (select id as experiment_id, record_id, steps from eval_records where record_id = ${rec_lit}::uuid) s_rows cross join unnest(s_rows.steps) with ordinality u(s, step_idx) join _mig30_latest_results win on win.record_id = s_rows.record_id and win.result_id = u.s.result_id"
+            ) catch { e => fail map_mig30_err(step_name, e.message) }
+            normalize_eval_step_turn_links(conn, "_mig30_rec_steps", step_name)?
+            conn_exec(
+                conn
+                "insert into eval_step_rows (id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id, ordinal, step_order, kind, name, status, error_message, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency, trace_id, span_id) select id, experiment_id, result_id, case_id, source_step_id, parent_step_id, turn_step_id, ordinal, step_order, kind, name, status, error_message, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, cache_tokens, reasoning_tokens, total_tokens, cost, cost_currency, trace_id, span_id from _mig30_rec_steps"
+            ) catch { e => fail map_mig30_err(step_name, e.message) }
+            conn_exec(
+                conn
+                "insert into eval_step_payloads (experiment_id, step_id, input, output, extras) select experiment_id, id, input, output, extras from _mig30_rec_steps where input is not null or output is not null or extras is not null"
+            ) catch { e => fail map_mig30_err(step_name, e.message) }
+            conn_exec(conn, "drop table if exists _mig30_rec_steps") catch { e => fail map_mig30_err(step_name, e.message) }
+            conn_exec(conn, "commit") catch { e => fail map_mig30_err(step_name, e.message) }
+        }
+        match rec_step_res {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                let _ = cleanup_exec(conn, "drop table if exists _mig30_rec_steps")
+                let _ = cleanup_exec(conn, "drop table if exists _mig30_latest_results")
+                fail e
+            }
+            .Ok(_) => {}
+        }
+        conn_exec(conn, "checkpoint") catch { e => fail map_mig30_err(step_name, e.message) }
+    }
+    let _ = cleanup_exec(conn, "drop table if exists _mig30_latest_results")
+}
+
+priv const MIG30_TOKEN_BATCH_SIZE: i64 = 5000i64
+
+priv struct PathTokenPair {
+    id: i64
+    token: str
+}
+
+priv fn stage_and_insert_tokens_030(
+    conn: duckdb_sys.Connection
+    unique_tokens: Map<str, u8>
+    step_name: str
+) needs { duckdb_sys.DuckDb } fails { MigrationError } {
+    if unique_tokens.is_empty() {
+        return
+    }
+    conn_exec(
+        conn
+        "create or replace temp table _mig30_stage_tokens (token_hash ubigint, token_len uinteger, sig0 ubigint, sig1 ubigint, sig2 ubigint, sig3 ubigint, token varchar)"
+    ) catch { e => fail map_mig30_err(step_name, e.message) }
+    let tapp = conn_appender_create(conn, "temp", "_mig30_stage_tokens") catch { e => fail map_mig30_err(step_name, e.message) }
+    let tfill = try {
+        for (tok, _) in unique_tokens.entries() {
+            let h = searchindex.token_hash(tok)
+            let sig = searchindex.signature_mask(tok)
+            tapp.begin_row() catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.append_u64(h) catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.append_u32(tok.len().to_u32()) catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.append_u64(sig[0]) catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.append_u64(sig[1]) catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.append_u64(sig[2]) catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.append_u64(sig[3]) catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.append_str(tok) catch { e => fail map_mig30_err(step_name, e.message) }
+            tapp.end_row() catch { e => fail map_mig30_err(step_name, e.message) }
+        }
+    }
+    match tfill {
+        .Err(e) => {
+            app_close_quiet(move tapp)
+            fail e
+        }
+        .Ok(_) => app_close(move tapp) catch { e => fail map_mig30_err(step_name, e.message) }
+    }
+    conn_exec(
+        conn
+        "insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) select s.token_hash, s.token_len, s.sig0, s.sig1, s.sig2, s.sig3, s.token from _mig30_stage_tokens s where not exists (select 1 from search_tokens t where t.token_hash = s.token_hash and t.token = s.token)"
+    ) catch { e => fail map_mig30_err(step_name, e.message) }
+    conn_exec(conn, "drop table if exists _mig30_stage_tokens") catch {
+        e => fail map_mig30_err(step_name, e.message)
+    }
+}

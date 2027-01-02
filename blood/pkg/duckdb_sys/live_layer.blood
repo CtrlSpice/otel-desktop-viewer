@@ -1,0 +1,514 @@
+namespace duckdb_sys
+
+// Live DuckDB C-API layer implementation delegating columnar reads, read-only SQL, and list appenders.
+
+priv fn live_appender_create_query(
+    conn: Connection
+    sql: str
+    col_types: [ColType]
+    table_name: str
+    col_names: [str]
+) -> Appender needs { RawDuckDb } fails { DbError } {
+    validate_col_names(col_names, col_types.len())?
+    let types: Vec<RawLogicalType> = Vec.with_capacity<RawLogicalType>(col_types.len())
+    let build_types = try {
+        for t in col_types {
+            types.push(make_col_logical_type(t)?)
+        }
+    }
+    if build_types is .Err(e) {
+        for i in 0..types.len() {
+            destroy_lt(types.items.get(i))
+        }
+        fail e
+    }
+
+    let app_opt: Option<RawAppender> = .None
+    let create_res = try {
+        provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            let c_tbl: Option<std.ffi.CStr> = if table_name.is_empty() {
+                .None
+            } else {
+                .Some(to_cstr(table_name)?)
+            }
+            let name_ptrs: Vec<u64> = Vec.with_capacity<u64>(col_names.len())
+            for name in col_names {
+                let cs = to_cstr(name)?
+                name_ptrs.push(cs.as_ptr())
+            }
+            let types_opt: Option<[RawLogicalType]> = if types.is_empty() { .None } else { .Some(types.view_of()) }
+            let names_opt: Option<[u64]> = if name_ptrs.is_empty() { .None } else { .Some(name_ptrs.view_of()) }
+            let rc: i32 = RawDuckDb.appender_create_query(
+                conn.raw, c_sql, types.len(), types_opt, c_tbl, names_opt, mut app_opt
+            )
+            if rc != DUCKDB_SUCCESS {
+                let err = match app_opt {
+                    .Some(a) => {
+                        let e = appender_error(a, "duckdb_appender_create_query failed")
+                        let _ = RawDuckDb.appender_destroy(mut app_opt)
+                        e
+                    }
+                    .None => DbError { message: "duckdb_appender_create_query failed" }
+                }
+                fail err
+            }
+        }
+    }
+
+    for i in 0..types.len() {
+        destroy_lt(types.items.get(i))
+    }
+    if create_res is .Err(e) {
+        fail e
+    }
+    let .Some(app) = app_opt else {
+        fail DbError { message: "duckdb_appender_create_query returned null appender" }
+    }
+    Appender { raw: app }
+}
+
+priv fn live_appender_create(
+    conn: Connection
+    schema: str
+    table: str
+) -> Appender needs { RawDuckDb } fails { DbError } {
+    if table.is_empty() {
+        fail DbError { message: "appender table name cannot be empty" }
+    }
+    let app_opt: Option<RawAppender> = .None
+    let rc: i32 = provide { std.mem.Arena } {
+        let c_tbl = to_cstr(table)?
+        if schema == "temp" {
+            RawDuckDb.appender_create_ext(conn.raw, .Some(c"temp"), .Some(c"main"), c_tbl, mut app_opt)
+        } else if schema.is_empty() {
+            RawDuckDb.appender_create(conn.raw, .None, c_tbl, mut app_opt)
+        } else {
+            let c_sch = to_cstr(schema)?
+            RawDuckDb.appender_create(conn.raw, .Some(c_sch), c_tbl, mut app_opt)
+        }
+    }
+    if rc != DUCKDB_SUCCESS {
+        let err = match app_opt {
+            .Some(a) => {
+                let e = appender_error(a, "duckdb_appender_create failed")
+                let _ = RawDuckDb.appender_destroy(mut app_opt)
+                e
+            }
+            .None => DbError { message: "duckdb_appender_create failed" }
+        }
+        fail err
+    }
+    let .Some(app) = app_opt else {
+        fail DbError { message: "duckdb_appender_create returned null appender" }
+    }
+    Appender { raw: app }
+}
+
+pub layer DuckDb.Live: DuckDb needs { RawDuckDb } {
+    fn open(path: str) -> Database fails { DbError } {
+        if RawDuckDb.init_extensions() != 0 {
+            fail DbError { message: "failed to register static DuckDB extensions" }
+        }
+        let db_opt: Option<RawDb> = .None
+        let err_opt: Option<std.ffi.MutPtr<u8>> = .None
+        let rc: i32 = if path.is_empty() || path == ":memory:" {
+            RawDuckDb.open_ext(.None, mut db_opt, .None, mut err_opt)
+        } else {
+            provide { std.mem.Arena } {
+                let c_path = to_cstr(path)?
+                RawDuckDb.open_ext(.Some(c_path), mut db_opt, .None, mut err_opt)
+            }
+        }
+        if rc != DUCKDB_SUCCESS {
+            let msg = take_duckdb_err_opt(err_opt, "duckdb_open_ext failed")
+            if db_opt is .Some(_) {
+                RawDuckDb.close(mut db_opt)
+            }
+            fail DbError { message: msg }
+        }
+        if err_opt is .Some(p) {
+            RawDuckDb.free(p)
+        }
+        let .Some(db) = db_opt else {
+            fail DbError { message: "duckdb_open_ext returned null database handle" }
+        }
+        Database { raw: db }
+    }
+
+    fn close(move db: Database) {
+        let Database { raw } = db
+        if !raw_db_is_null(raw) {
+            let opt: Option<RawDb> = .Some(raw)
+            RawDuckDb.close(mut opt)
+        }
+    }
+
+    fn connect(db: Database) -> Connection fails { DbError } {
+        if raw_db_is_null(db.raw) {
+            fail DbError { message: "invalid database handle" }
+        }
+        let conn_opt: Option<RawConn> = .None
+        let rc: i32 = RawDuckDb.connect(db.raw, mut conn_opt)
+        if rc != DUCKDB_SUCCESS {
+            if conn_opt is .Some(_) {
+                RawDuckDb.disconnect(mut conn_opt)
+            }
+            fail DbError { message: "duckdb_connect failed" }
+        }
+        let .Some(conn) = conn_opt else {
+            fail DbError { message: "duckdb_connect returned null connection handle" }
+        }
+        Connection { raw: conn }
+    }
+
+    fn disconnect(move conn: Connection) {
+        let Connection { raw } = conn
+        if !raw_conn_is_null(raw) {
+            let opt: Option<RawConn> = .Some(raw)
+            RawDuckDb.disconnect(mut opt)
+        }
+    }
+
+    fn exec(conn: Connection, sql: str) fails { DbError } {
+        if raw_conn_is_null(conn.raw) {
+            fail DbError { message: "invalid connection handle" }
+        }
+        let res: RawResult = raw_result_zeroed()
+        let rc: i32 = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.query(conn.raw, c_sql, mut res)
+        }
+        if rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut res), "duckdb_query failed")
+            RawDuckDb.destroy_result(mut res)
+            fail DbError { message: msg }
+        }
+        drain_result_discard(mut res)?
+    }
+
+    fn query(conn: Connection, sql: str) -> ResultSet fails { DbError } {
+        if raw_conn_is_null(conn.raw) {
+            fail DbError { message: "invalid connection handle" }
+        }
+        let res: RawResult = raw_result_zeroed()
+        let rc: i32 = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.query(conn.raw, c_sql, mut res)
+        }
+        if rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut res), "duckdb_query failed")
+            RawDuckDb.destroy_result(mut res)
+            fail DbError { message: msg }
+        }
+        materialize_result(mut res)?
+    }
+
+    fn query_readonly(conn: Connection, sql: str, max_rows: u64) -> (ResultSet, bool) fails { DbError } {
+        live_query_readonly(conn, sql, max_rows)?
+    }
+
+    fn query_stream(conn: Connection, sql: str) -> ChunkStream fails { DbError } {
+        if raw_conn_is_null(conn.raw) {
+            fail DbError { message: "invalid connection handle" }
+        }
+        let res: RawResult = raw_result_zeroed()
+        let rc: i32 = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.query(conn.raw, c_sql, mut res)
+        }
+        if rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut res), "duckdb_query failed")
+            RawDuckDb.destroy_result(mut res)
+            fail DbError { message: msg }
+        }
+        stream_init_from_raw(mut res)?
+    }
+
+    fn stream_col_count(stream: ChunkStream) -> u64 { stream.col_count }
+
+    fn stream_col_name(stream: ChunkStream, col: u64) -> str {
+        if col >= stream.col_count { return "" }
+        stream.col_names.items.get(col).clone()
+    }
+
+    fn stream_next_chunk_nested(
+        mut stream: ChunkStream
+        mut used_bytes: u64
+        max_bytes: u64
+    ) -> Option<Vec<Vec<NestedValue>>> fails { DbError } {
+        stream_read_next_chunk(mut stream, mut used_bytes, max_bytes)?
+    }
+
+    fn stream_destroy(move stream: ChunkStream) {
+        let ChunkStream { raw, .. } = stream
+        RawDuckDb.destroy_result(mut raw)
+    }
+
+    fn res_destroy(move res: ResultSet) {
+        let ResultSet { chunks, .. } = res
+        destroy_chunks(mut chunks)
+    }
+
+    fn res_row_count(res: ResultSet) -> u64 { res.row_count }
+    fn res_col_count(res: ResultSet) -> u64 { res.col_count }
+
+    fn res_col_name(res: ResultSet, col: u64) -> str {
+        if col >= res.col_count { return "" }
+        res.col_names.items.get(col).clone()
+    }
+
+    fn res_col_type_name(res: ResultSet, col: u64) -> str {
+        if col >= res.col_count { return "UNKNOWN" }
+        if res.col_is_variant_parts.items.get(col) { return "VARIANT" }
+        duckdb_type_name(res.col_types.items.get(col))
+    }
+
+    fn res_is_null(res: ResultSet, col: u64, row: u64) -> bool {
+        let .Some((vec, idx)) = locate_cell(res, col, row) else { return true }
+        !vec_row_valid(vec, idx)
+    }
+
+    fn res_get_str(res: ResultSet, col: u64, row: u64) -> str fails { DbError } { live_res_get_str(res, col, row)? }
+    fn res_get_blob(res: ResultSet, col: u64, row: u64) -> Vec<u8> { live_res_get_blob(res, col, row) }
+    fn res_get_i64(res: ResultSet, col: u64, row: u64) -> i64 { read_cell_i64(res, col, row) }
+    fn res_get_u64(res: ResultSet, col: u64, row: u64) -> u64 { live_res_get_u64(res, col, row) }
+    fn res_get_f64(res: ResultSet, col: u64, row: u64) -> f64 { live_res_get_f64(res, col, row) }
+    fn res_get_bool(res: ResultSet, col: u64, row: u64) -> bool { read_cell_i64(res, col, row) != 0i64 }
+    fn res_get_uuid_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> { live_res_get_uuid_parts(res, col, row) }
+    fn res_get_u128_parts(res: ResultSet, col: u64, row: u64) -> Option<(u64, u64)> { live_res_get_u128_parts(res, col, row) }
+    fn res_get_i128_parts(res: ResultSet, col: u64, row: u64) -> Option<(i64, u64)> { live_res_get_i128_parts(res, col, row) }
+    fn res_get_u64_list(res: ResultSet, col: u64, row: u64) -> Vec<u64> { live_res_get_u64_list(res, col, row) }
+    fn res_get_f64_list(res: ResultSet, col: u64, row: u64) -> Vec<f64> { live_res_get_f64_list(res, col, row) }
+    fn res_get_variant_parts(res: ResultSet, col: u64, row: u64) -> Option<(Vec<u8>, Vec<u8>)> { live_res_get_variant_parts(res, col, row) }
+    fn res_get_cell(res: ResultSet, col: u64, row: u64) -> CellValue fails { DbError } { live_res_get_cell(res, col, row)? }
+
+    fn prepare(conn: Connection, sql: str) -> Statement fails { DbError } {
+        if raw_conn_is_null(conn.raw) {
+            fail DbError { message: "invalid connection handle" }
+        }
+        let stmt_opt: Option<RawStmt> = .None
+        let rc: i32 = provide { std.mem.Arena } {
+            let c_sql = to_cstr(sql)?
+            RawDuckDb.prepare(conn.raw, c_sql, mut stmt_opt)
+        }
+        if rc != DUCKDB_SUCCESS {
+            let err = match stmt_opt {
+                .Some(s) => {
+                    let e = stmt_error(s, "duckdb_prepare failed")
+                    RawDuckDb.destroy_prepare(mut stmt_opt)
+                    e
+                }
+                .None => DbError { message: "duckdb_prepare failed" }
+            }
+            fail err
+        }
+        let .Some(stmt) = stmt_opt else {
+            fail DbError { message: "duckdb_prepare returned null statement handle" }
+        }
+        Statement { raw: stmt }
+    }
+
+    fn stmt_destroy(move stmt: Statement) {
+        let Statement { raw } = stmt
+        if !raw_stmt_is_null(raw) {
+            let opt: Option<RawStmt> = .Some(raw)
+            RawDuckDb.destroy_prepare(mut opt)
+        }
+    }
+
+    fn stmt_clear_bindings(stmt: Statement) fails { DbError } {
+        if RawDuckDb.clear_bindings(stmt.raw) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_clear_bindings failed") }
+    }
+
+    fn bind_null(stmt: Statement, idx: u64) fails { DbError } {
+        if RawDuckDb.bind_null(stmt.raw, idx) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_null failed") }
+    }
+
+    fn bind_bool(stmt: Statement, idx: u64, val: bool) fails { DbError } {
+        if RawDuckDb.bind_boolean(stmt.raw, idx, val) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_boolean failed") }
+    }
+
+    fn bind_u8(stmt: Statement, idx: u64, val: u8) fails { DbError } {
+        if RawDuckDb.bind_uint8(stmt.raw, idx, val) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_uint8 failed") }
+    }
+
+    fn bind_i32(stmt: Statement, idx: u64, val: i32) fails { DbError } {
+        if RawDuckDb.bind_int32(stmt.raw, idx, val) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_int32 failed") }
+    }
+
+    fn bind_u32(stmt: Statement, idx: u64, val: u32) fails { DbError } {
+        if RawDuckDb.bind_uint32(stmt.raw, idx, val) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_uint32 failed") }
+    }
+
+    fn bind_i64(stmt: Statement, idx: u64, val: i64) fails { DbError } {
+        if RawDuckDb.bind_int64(stmt.raw, idx, val) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_int64 failed") }
+    }
+
+    fn bind_u64(stmt: Statement, idx: u64, val: u64) fails { DbError } {
+        if RawDuckDb.bind_uint64(stmt.raw, idx, val) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_uint64 failed") }
+    }
+
+    fn bind_f64(stmt: Statement, idx: u64, val: f64) fails { DbError } {
+        if RawDuckDb.bind_double(stmt.raw, idx, val) != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_double failed") }
+    }
+
+    fn bind_str(stmt: Statement, idx: u64, val: str) fails { DbError } {
+        let bytes: [u8] = val
+        let rc: i32 = if bytes.len == 0u64 {
+            let dummy: [u8; 1] = [0u8]
+            RawDuckDb.bind_varchar_length(stmt.raw, idx, dummy, 0u64)
+        } else {
+            RawDuckDb.bind_varchar_length(stmt.raw, idx, bytes, bytes.len)
+        }
+        if rc != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_varchar_length failed") }
+    }
+
+    fn bind_blob(stmt: Statement, idx: u64, data: [u8]) fails { DbError } {
+        let rc: i32 = if data.len == 0u64 {
+            let dummy: [u8; 1] = [0u8]
+            RawDuckDb.bind_blob(stmt.raw, idx, dummy, 0u64)
+        } else {
+            RawDuckDb.bind_blob(stmt.raw, idx, data, data.len)
+        }
+        if rc != DUCKDB_SUCCESS { fail stmt_error(stmt.raw, "duckdb_bind_blob failed") }
+    }
+
+    fn stmt_exec(stmt: Statement) fails { DbError } {
+        let res: RawResult = raw_result_zeroed()
+        let rc: i32 = RawDuckDb.execute_prepared(stmt.raw, mut res)
+        if rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut res), "duckdb_execute_prepared failed")
+            RawDuckDb.destroy_result(mut res)
+            fail DbError { message: msg }
+        }
+        drain_result_discard(mut res)?
+    }
+
+    fn stmt_query(stmt: Statement) -> ResultSet fails { DbError } {
+        let res: RawResult = raw_result_zeroed()
+        let rc: i32 = RawDuckDb.execute_prepared(stmt.raw, mut res)
+        if rc != DUCKDB_SUCCESS {
+            let msg = cstr_to_owned_or(RawDuckDb.result_error(mut res), "duckdb_execute_prepared failed")
+            RawDuckDb.destroy_result(mut res)
+            fail DbError { message: msg }
+        }
+        materialize_result(mut res)?
+    }
+
+    fn appender_create_query(
+        conn: Connection
+        sql: str
+        col_types: [ColType]
+        table_name: str
+        col_names: [str]
+    ) -> Appender fails { DbError } {
+        live_appender_create_query(conn, sql, col_types, table_name, col_names)?
+    }
+
+    fn appender_create(conn: Connection, schema: str, table: str) -> Appender fails { DbError } {
+        live_appender_create(conn, schema, table)?
+    }
+
+    fn append_begin_row(app: Appender) fails { DbError } {
+        if RawDuckDb.appender_begin_row(app.raw) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_appender_begin_row failed") }
+    }
+
+    fn append_end_row(app: Appender) fails { DbError } {
+        if RawDuckDb.appender_end_row(app.raw) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_appender_end_row failed") }
+    }
+
+    fn append_null(app: Appender) fails { DbError } {
+        if RawDuckDb.append_null(app.raw) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_null failed") }
+    }
+
+    fn append_bool(app: Appender, val: bool) fails { DbError } {
+        if RawDuckDb.append_bool(app.raw, val) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_bool failed") }
+    }
+
+    fn append_u8(app: Appender, val: u8) fails { DbError } {
+        if RawDuckDb.append_uint8(app.raw, val) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_uint8 failed") }
+    }
+
+    fn append_i32(app: Appender, val: i32) fails { DbError } {
+        if RawDuckDb.append_int32(app.raw, val) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_int32 failed") }
+    }
+
+    fn append_u32(app: Appender, val: u32) fails { DbError } {
+        if RawDuckDb.append_uint32(app.raw, val) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_uint32 failed") }
+    }
+
+    fn append_i64(app: Appender, val: i64) fails { DbError } {
+        if RawDuckDb.append_int64(app.raw, val) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_int64 failed") }
+    }
+
+    fn append_u64(app: Appender, val: u64) fails { DbError } {
+        if RawDuckDb.append_uint64(app.raw, val) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_uint64 failed") }
+    }
+
+    fn append_f64(app: Appender, val: f64) fails { DbError } {
+        if RawDuckDb.append_double(app.raw, val) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_double failed") }
+    }
+
+    fn append_str(app: Appender, val: str) fails { DbError } {
+        let bytes: [u8] = val
+        let rc: i32 = if bytes.len == 0u64 {
+            let dummy: [u8; 1] = [0u8]
+            RawDuckDb.append_varchar_length(app.raw, dummy, 0u64)
+        } else {
+            RawDuckDb.append_varchar_length(app.raw, bytes, bytes.len)
+        }
+        if rc != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_varchar_length failed") }
+    }
+
+    fn append_blob(app: Appender, data: [u8]) fails { DbError } {
+        let rc: i32 = if data.len == 0u64 {
+            let dummy: [u8; 1] = [0u8]
+            RawDuckDb.append_blob(app.raw, dummy, 0u64)
+        } else {
+            RawDuckDb.append_blob(app.raw, data, data.len)
+        }
+        if rc != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_append_blob failed") }
+    }
+
+    fn append_bool_list(app: Appender, vals: [bool]) fails { DbError } { raw_append_bool_list(app.raw, vals)? }
+    fn append_u32_list(app: Appender, vals: [u32]) fails { DbError } { raw_append_u32_list(app.raw, vals)? }
+    fn append_u64_list(app: Appender, vals: [u64]) fails { DbError } { raw_append_u64_list(app.raw, vals)? }
+    fn append_f64_list(app: Appender, vals: [f64]) fails { DbError } { raw_append_f64_list(app.raw, vals)? }
+    fn append_str_list(app: Appender, vals: [str]) fails { DbError } { raw_append_str_list(app.raw, vals)? }
+    fn append_blob_list(app: Appender, vals: [Vec<u8>]) fails { DbError } { raw_append_blob_list(app.raw, vals)? }
+
+    fn appender_flush(app: Appender) fails { DbError } {
+        if RawDuckDb.appender_flush(app.raw) != DUCKDB_SUCCESS { fail appender_error(app.raw, "duckdb_appender_flush failed") }
+    }
+
+    fn appender_close(move app: Appender) fails { DbError } {
+        let Appender { raw } = app
+        if raw_app_is_null(raw) { return }
+        let rc: i32 = RawDuckDb.appender_close(raw)
+        if rc != DUCKDB_SUCCESS {
+            let err = appender_error(raw, "duckdb_appender_close failed")
+            let opt: Option<RawAppender> = .Some(raw)
+            let _ = RawDuckDb.appender_destroy(mut opt)
+            fail err
+        }
+        let opt: Option<RawAppender> = .Some(raw)
+        let _ = RawDuckDb.appender_destroy(mut opt)
+    }
+
+    fn appender_close_quiet(move app: Appender) {
+        let Appender { raw } = app
+        if !raw_app_is_null(raw) {
+            let _ = RawDuckDb.appender_close(raw)
+            let opt: Option<RawAppender> = .Some(raw)
+            let _ = RawDuckDb.appender_destroy(mut opt)
+        }
+    }
+
+    fn register_otel_udfs(conn: Connection) fails { DbError } {
+        if raw_conn_is_null(conn.raw) {
+            fail DbError { message: "invalid connection handle" }
+        }
+        register_all_otel_udfs(conn.raw)?
+    }
+}

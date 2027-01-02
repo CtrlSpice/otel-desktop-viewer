@@ -29,8 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      BLOOD_VERSION: '0.0.26'
-      BLOOD_SHA256: '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6'
+      BLOOD_VERSION: '0.0.30'
+      BLOOD_SHA256: '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab'
       BLOOD_JOBS: '2'
       CGO_ENABLED: '1'
 
@@ -98,7 +98,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: blood/pkg/duckdb_sys/vendor/duckdb
-          key: blood-duckdb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          key: blood-duckdb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'blood/Makefile') }}
 
       - name: Vendor DuckDB static libraries
         shell: bash

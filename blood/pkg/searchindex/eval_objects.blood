@@ -596,3 +596,34 @@ priv fn intern_eval_path(mut arena: PathArena, path: Vec<EvalPathSeg>) -> PathId
     }
     cur
 }
+
+/// Adds an `EvalSearchObject` into a `PlanBuilder` for batch search catalogue persistence.
+pub fn PlanBuilder.add_eval_object(mut b: PlanBuilder, o: EvalSearchObject) {
+    if b.owner_ids.contains_str(o.ref_key) {
+        return
+    }
+    b.sc_entries.clear()
+    for i in 0u64..o.entries.len() {
+        let e: view EvalSearchEntry = o.entries.items.get(i)
+        let pid = intern_eval_path(mut b.path_arena, e.path)
+        b.sc_entries.push(CatalogueEntry {
+            path_id: pid
+            kind: e.kind.clone()
+            text: e.text.clone()
+            identity: e.identity.clone()
+            is_container: e.is_container
+            is_attribute: e.is_attribute
+        })
+    }
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: o.ref_key.clone()
+        signal: o.signal.clone()
+        owner: o.owner.clone()
+        root_key: o.root_key.clone()
+        record_key: o.record_key.clone()
+        parent_ref: o.parent_ref.clone()
+        resource_ref: ""
+        scope_ref: ""
+        root_uuid: o.root_uuid
+    })
+}

@@ -1,0 +1,324 @@
+namespace duckdb_sys
+
+// ============================================================================
+// UDF 1: otel_token_mask (matches texttokens/tokens.go + sqlfunctions/search_tokens.go)
+// ============================================================================
+
+priv fn ascii_class_of(b: u8) -> u8 {
+    if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+        return CLS_PLAIN
+    }
+    if b == '_' || b == '.' || b == ':' || b == '/' || b == '?' || b == '=' || b == '&'
+        || b == '%' || b == '#' || b == '@' || b == '+' || b == '~' || b == '-'
+    {
+        return CLS_SEP
+    }
+    CLS_DELIM
+}
+
+priv struct CompiledTerm {
+    word_bits: u64
+    word_idxs: Vec<u64>
+    empty: bool
+}
+
+priv struct CompiledTerms {
+    word_bytes: Vec<u8>
+    word_ends: Vec<u64>
+    all_word_mask: u64
+    terms: Vec<CompiledTerm>
+    wide: bool
+    empty: bool
+}
+
+priv fn word_slice_at(word_bytes: [u8], word_ends: [u64], idx: u64) -> [u8] from { word_bytes } {
+    let start: u64 = if idx == 0u64 { 0u64 } else { word_ends[idx - 1u64] }
+    let end: u64 = word_ends[idx]
+    word_bytes[start..end]
+}
+
+priv fn skip_json_ws(src: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < src.len {
+        let c: u8 = src[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_hex4(src: [u8], pos: u64) -> Result<u32, str> {
+    if pos + 4u64 > src.len {
+        return .Err("otel_token_mask invalid spec: truncated \\u escape")
+    }
+    let v: u32 = 0u32
+    for i in 0..4u64 {
+        let c: u8 = src[pos + i]
+        let d: u32 = if c >= '0' && c <= '9' {
+            (c - '0').to_u32()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u32() + 10u32
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u32() + 10u32
+        } else {
+            return .Err("otel_token_mask invalid spec: invalid hex in \\u escape")
+        }
+        v = (v << 4u32) | d
+    }
+    .Ok(v)
+}
+
+priv fn push_utf8_codepoint(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push(0xEFu8)
+        out.push(0xBFu8)
+        out.push(0xBDu8)
+    }
+}
+
+priv fn parse_json_string(src: [u8], start: u64) -> Result<(Vec<u8>, u64), str> {
+    if start >= src.len || src[start] != '"' {
+        return .Err("otel_token_mask invalid spec: expected string")
+    }
+    let out: Vec<u8> = []
+    let i: u64 = start + 1u64
+    while i < src.len {
+        let c: u8 = src[i]
+        if c == '"' {
+            return .Ok((move out, i + 1u64))
+        }
+        if c < 0x20u8 {
+            return .Err("otel_token_mask invalid spec: unescaped control character")
+        }
+        if c == '\\' {
+            i += 1u64
+            if i >= src.len {
+                return .Err("otel_token_mask invalid spec: truncated escape")
+            }
+            let esc: u8 = src[i]
+            if esc == '"' { out.push('"'); i += 1u64 }
+            else if esc == '\\' { out.push('\\'); i += 1u64 }
+            else if esc == '/' { out.push('/'); i += 1u64 }
+            else if esc == 'b' { out.push(8u8); i += 1u64 }
+            else if esc == 'f' { out.push(12u8); i += 1u64 }
+            else if esc == 'n' { out.push('\n'); i += 1u64 }
+            else if esc == 'r' { out.push('\r'); i += 1u64 }
+            else if esc == 't' { out.push('\t'); i += 1u64 }
+            else if esc == 'u' {
+                let u1: u32 = match parse_hex4(src, i + 1u64) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                i += 5u64
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if i + 6u64 <= src.len && src[i] == '\\' && src[i + 1u64] == 'u' {
+                        let u2: u32 = match parse_hex4(src, i + 2u64) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            i += 6u64
+                            let cp: u32 = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                            push_utf8_codepoint(mut out, cp)
+                            continue
+                        }
+                    }
+                    push_utf8_codepoint(mut out, 0xFFFDu32)
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    push_utf8_codepoint(mut out, 0xFFFDu32)
+                } else {
+                    push_utf8_codepoint(mut out, u1)
+                }
+            } else {
+                return .Err("otel_token_mask invalid spec: unknown escape")
+            }
+            continue
+        }
+        out.push(c)
+        i += 1u64
+    }
+    .Err("otel_token_mask invalid spec: unterminated string")
+}
+
+// Parses JSON `[][]string` (matching Go json.Unmarshal into [][]string) and compiles up to 64 terms.
+priv fn compile_token_spec(spec: [u8]) -> Result<CompiledTerms, str> {
+    let i: u64 = skip_json_ws(spec, 0u64)
+    if i + 4u64 <= spec.len && spec[i] == 'n' && spec[i + 1u64] == 'u' && spec[i + 2u64] == 'l' && spec[i + 3u64] == 'l' {
+        let tail: u64 = skip_json_ws(spec, i + 4u64)
+        if tail != spec.len {
+            return .Err("otel_token_mask invalid spec: trailing tokens after null")
+        }
+        return .Ok(CompiledTerms { word_bytes: [], word_ends: [], all_word_mask: 0u64, terms: [], wide: false, empty: true })
+    }
+    if i >= spec.len || spec[i] != '[' {
+        return .Err("otel_token_mask invalid spec: expected '['")
+    }
+    i = skip_json_ws(spec, i + 1u64)
+
+    let raw_terms: Vec<Vec<Vec<u8>>> = []
+    if i < spec.len && spec[i] == ']' {
+        i = skip_json_ws(spec, i + 1u64)
+    } else {
+        loop {
+            i = skip_json_ws(spec, i)
+            let term_words: Vec<Vec<u8>> = []
+            if i + 4u64 <= spec.len && spec[i] == 'n' && spec[i + 1u64] == 'u' && spec[i + 2u64] == 'l' && spec[i + 3u64] == 'l' {
+                i += 4u64
+            } else {
+                if i >= spec.len || spec[i] != '[' {
+                    return .Err("otel_token_mask invalid spec: expected inner '['")
+                }
+                i = skip_json_ws(spec, i + 1u64)
+                if i < spec.len && spec[i] == ']' {
+                    i += 1u64
+                } else {
+                    loop {
+                        i = skip_json_ws(spec, i)
+                        if i + 4u64 <= spec.len && spec[i] == 'n' && spec[i + 1u64] == 'u' && spec[i + 2u64] == 'l' && spec[i + 3u64] == 'l' {
+                            let empty_w: Vec<u8> = []
+                            term_words.push(move empty_w)
+                            i = skip_json_ws(spec, i + 4u64)
+                        } else {
+                            let (w, next_i): (Vec<u8>, u64) = match parse_json_string(spec, i) {
+                                .Ok(pair) => pair
+                                .Err(e) => return .Err(e)
+                            }
+                            term_words.push(move w)
+                            i = skip_json_ws(spec, next_i)
+                        }
+                        if i >= spec.len {
+                            return .Err("otel_token_mask invalid spec: unexpected EOF in inner array")
+                        }
+                        if spec[i] == ',' {
+                            i += 1u64
+                            continue
+                        }
+                        if spec[i] == ']' {
+                            i += 1u64
+                            break
+                        }
+                        return .Err("otel_token_mask invalid spec: expected ',' or ']'")
+                    }
+                }
+            }
+            raw_terms.push(move term_words)
+            i = skip_json_ws(spec, i)
+            if i >= spec.len {
+                return .Err("otel_token_mask invalid spec: unexpected EOF in outer array")
+            }
+            if spec[i] == ',' {
+                i += 1u64
+                continue
+            }
+            if spec[i] == ']' {
+                i = skip_json_ws(spec, i + 1u64)
+                break
+            }
+            return .Err("otel_token_mask invalid spec: expected ',' or ']' in outer array")
+        }
+    }
+    if i != spec.len {
+        return .Err("otel_token_mask invalid spec: trailing bytes")
+    }
+
+    let limit: u64 = if raw_terms.len() < MAX_MASK_TERMS { raw_terms.len() } else { MAX_MASK_TERMS }
+    let word_bytes: Vec<u8> = []
+    let word_ends: Vec<u64> = []
+    let terms: Vec<CompiledTerm> = Vec.with_capacity<CompiledTerm>(limit)
+    let has_active: bool = false
+
+    for ti in 0..limit {
+        let tw: Vec<Vec<u8>> = raw_terms.items.get(ti).clone()
+        if tw.is_empty() {
+            terms.push(CompiledTerm { word_bits: 0u64, word_idxs: [], empty: true })
+            continue
+        }
+        let invalid: bool = for wi in 0..tw.len() {
+            if tw.items.get(wi).is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        if invalid {
+            terms.push(CompiledTerm { word_bits: 0u64, word_idxs: [], empty: true })
+            continue
+        }
+        has_active = true
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(tw.len())
+        for wi in 0..tw.len() {
+            let w: Vec<u8> = tw.items.get(wi).clone()
+            let found_w: Option<u64> = .None
+            for existing in 0..word_ends.len() {
+                let ew: [u8] = word_slice_at(word_bytes.view_of(), word_ends.view_of(), existing)
+                if bytes_eq(ew, w.view_of()) {
+                    found_w = .Some(existing)
+                    break
+                }
+            }
+            let idx: u64 = match found_w {
+                .Some(k) => k
+                .None => {
+                    let next_idx: u64 = word_ends.len()
+                    word_bytes.push_bytes(w.view_of())
+                    word_ends.push(word_bytes.len())
+                    next_idx
+                }
+            }
+            idxs.push(idx)
+        }
+        terms.push(CompiledTerm { word_bits: 0u64, word_idxs: move idxs, empty: false })
+    }
+
+    if !has_active || word_ends.is_empty() {
+        return .Ok(CompiledTerms { word_bytes: [], word_ends: [], all_word_mask: 0u64, terms: move terms, wide: false, empty: true })
+    }
+
+    let word_count: u64 = word_ends.len()
+    let wide: bool = word_count > 64u64
+    let all_word_mask: u64 = 0u64
+    if !wide {
+        all_word_mask = if word_count == 64u64 {
+            std.u64.MAX
+        } else {
+            (1u64 << word_count) - 1u64
+        }
+        for ti in 0..terms.len() {
+            let ct: CompiledTerm = terms.items.get(ti).clone()
+            if ct.empty {
+                continue
+            }
+            let bits: u64 = 0u64
+            for k in 0..ct.word_idxs.len() {
+                bits = bits | (1u64 << ct.word_idxs.items.get(k))
+            }
+            terms.items.set(ti, CompiledTerm { word_bits: bits, word_idxs: move ct.word_idxs, empty: false })
+        }
+    }
+
+    .Ok(CompiledTerms {
+        word_bytes: move word_bytes
+        word_ends: move word_ends
+        all_word_mask
+        terms: move terms
+        wide
+        empty: false
+    })
+}

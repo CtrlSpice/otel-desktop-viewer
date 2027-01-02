@@ -572,6 +572,16 @@ priv layer NoopSink(policy: redaction.Policy): ingest.TelemetrySink {
         }
     }
 
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+
     fn record_rejection(_sample: ingest.RejectionSample) {}
     fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
 }
@@ -1640,14 +1650,14 @@ test "fuzz OTLP JSON and Protobuf item decoders from VM tape" (_seed: u64, mut t
 
 test "fuzz gzip bounded decompression from VM tape" (_seed: u64, mut t: std.Tape) {
     let raw = t.bytes(256u64)
-    let _raw_ok = match try { decompress_gzip_bounded(raw, 512u64)? } {
+    let _raw_ok = match try { decompress.decompress_gzip_bounded(raw, 512u64)? } {
         .Ok(out) => out.len() <= 512u64
         .Err(_) => true
     }
     assert _raw_ok
     let payload = t.bytes(128u64)
     let gz = std.compress.gzip.compress(payload)
-    let rt_ok = match try { decompress_gzip_bounded(gz, 512u64)? } {
+    let rt_ok = match try { decompress.decompress_gzip_bounded(gz, 512u64)? } {
         .Ok(out) => bytes_eq(out, payload)
         .Err(_) => false
     }
@@ -1659,7 +1669,7 @@ test "gzip bounded decompression round-trips valid payloads and rejects malforme
         let payload = t.bytes(256u64)
         let gz = std.compress.gzip.compress(payload)
         let max_out = 512u64
-        let roundtrip_ok = match try { decompress_gzip_bounded(gz, max_out)? } {
+        let roundtrip_ok = match try { decompress.decompress_gzip_bounded(gz, max_out)? } {
             .Ok(out) => bytes_eq(out, payload)
             .Err(_) => false
         }
@@ -1668,7 +1678,7 @@ test "gzip bounded decompression round-trips valid payloads and rejects malforme
         }
         if payload.len() > 4u64 {
             let cap = payload.len() - 1u64
-            let too_big_rejected = match try { decompress_gzip_bounded(gz, cap)? } {
+            let too_big_rejected = match try { decompress.decompress_gzip_bounded(gz, cap)? } {
                 .Ok(_) => false
                 .Err(_) => true
             }
@@ -1679,7 +1689,7 @@ test "gzip bounded decompression round-trips valid payloads and rejects malforme
         // Truncated valid gzip must fail cleanly without trapping.
         if gz.len() > 2u64 {
             let cut = t.uint_span(1u64, gz.len() - 1u64)
-            let trunc_ok = match try { decompress_gzip_bounded(gz[0u64..cut], max_out)? } {
+            let trunc_ok = match try { decompress.decompress_gzip_bounded(gz[0u64..cut], max_out)? } {
                 .Ok(_) => false
                 .Err(_) => true
             }
@@ -1692,7 +1702,7 @@ test "gzip bounded decompression round-trips valid payloads and rejects malforme
 
     verify.property(.{ name: "gzip_arbitrary_bytes", seed: 7006u64, trials: 100u64 }) { mut t: std.Tape =>
         let raw = t.bytes(256u64)
-        match try { decompress_gzip_bounded(raw, 1024u64)? } {
+        match try { decompress.decompress_gzip_bounded(raw, 1024u64)? } {
             .Ok(out) => out.len() <= 1024u64
             .Err(_) => true
         }

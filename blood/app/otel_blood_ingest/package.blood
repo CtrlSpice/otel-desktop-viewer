@@ -13,12 +13,14 @@ Package {
         Dep { name: "eval_import" }
         Dep { name: "store", allow_ffi: true }
         Dep { name: "session", allow_ffi: true }
-        Dep { name: "eval_import_io", allow_ffi: true, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "eval_import_io", allow_ffi: true, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "query", allow_ffi: true }
         Dep { name: "coalescer", allow_ffi: true }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "receiver_otlp_grpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "mcp_server", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
 }

@@ -7,6 +7,6 @@ Package {
         Dep { name: "duckdb_sys", allow_ffi: true }
         Dep { name: "store", allow_ffi: true }
         Dep { name: "session", allow_ffi: true }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

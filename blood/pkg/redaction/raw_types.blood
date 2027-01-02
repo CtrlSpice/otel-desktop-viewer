@@ -1,0 +1,238 @@
+namespace redaction
+
+// --- Write-only raw input types (priv fields, no Show, no read getters) ---
+
+priv enum RawValueRepr {
+    Empty
+    Bool(bool)
+    Int(i64)
+    Double(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    Array(Vec<RawValue>)
+    Map(Vec<RawEntry>)
+}
+
+priv struct RawEntry {
+    key: str
+    value: RawValue
+}
+
+pub struct RawValue {
+    priv repr: RawValueRepr
+}
+
+pub struct RawMap {
+    priv entries: Vec<RawEntry>
+}
+
+pub struct RawMapBuilder {
+    priv entries: Vec<RawEntry>
+}
+
+pub struct RawResource {
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub struct RawScope {
+    priv name: str
+    priv version: str
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub struct RawEvent {
+    priv name: str
+    priv time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+}
+
+pub struct RawLink {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+}
+
+pub struct RawSpan {
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv parent_span_id: Option<ids.SpanId>
+    priv trace_state: str
+    priv name: str
+    priv kind: i32
+    priv start_time_unix_nano: ids.TimestampNs
+    priv end_time_unix_nano: ids.TimestampNs
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv events: Vec<RawEvent>
+    priv dropped_events_count: u32
+    priv links: Vec<RawLink>
+    priv dropped_links_count: u32
+    priv status_code: i32
+    priv status_message: str
+    priv flags: u32
+}
+
+pub struct RawScopeSpans {
+    priv scope: RawScope
+    priv spans: Vec<RawSpan>
+    priv schema_url: str
+}
+
+pub struct RawResourceSpans {
+    priv resource: RawResource
+    priv scope_spans: Vec<RawScopeSpans>
+    priv schema_url: str
+}
+
+pub struct RawLogRecord {
+    priv time_unix_nano: ids.TimestampNs
+    priv observed_time_unix_nano: ids.TimestampNs
+    priv severity_number: i32
+    priv severity_text: str
+    priv body: RawValue
+    priv attributes: Vec<RawEntry>
+    priv dropped_attributes_count: u32
+    priv flags: u32
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+    priv event_name: str
+}
+
+pub struct RawScopeLogs {
+    priv scope: RawScope
+    priv log_records: Vec<RawLogRecord>
+    priv schema_url: str
+}
+
+pub struct RawResourceLogs {
+    priv resource: RawResource
+    priv scope_logs: Vec<RawScopeLogs>
+    priv schema_url: str
+}
+
+pub struct RawExemplar {
+    priv filtered_attributes: Vec<RawEntry>
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+}
+
+pub struct RawNumberPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub struct RawHistogramPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv bucket_counts: Vec<u64>
+    priv explicit_bounds: Vec<f64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub struct RawExpHistogramPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv scale: i32
+    priv zero_count: u64
+    priv positive_offset: i32
+    priv positive_buckets: Vec<u64>
+    priv negative_offset: i32
+    priv negative_buckets: Vec<u64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv zero_threshold: f64
+    priv exemplars: Vec<RawExemplar>
+    priv flags: u32
+}
+
+pub struct RawSummaryPoint {
+    priv attributes: Vec<RawEntry>
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: f64
+    priv quantile_values: Vec<QuantileValue>
+    priv flags: u32
+}
+
+priv enum RawMetricData {
+    Gauge { data_points: Vec<RawNumberPoint> }
+    Sum { data_points: Vec<RawNumberPoint>, aggregation_temporality: i32, is_monotonic: bool }
+    Histogram { data_points: Vec<RawHistogramPoint>, aggregation_temporality: i32 }
+    ExponentialHistogram { data_points: Vec<RawExpHistogramPoint>, aggregation_temporality: i32 }
+    Summary { data_points: Vec<RawSummaryPoint> }
+}
+
+pub struct RawMetric {
+    priv name: str
+    priv description: str
+    priv unit: str
+    priv metadata: Vec<RawEntry>
+    priv data: RawMetricData
+}
+
+pub struct RawScopeMetrics {
+    priv scope: RawScope
+    priv metrics: Vec<RawMetric>
+    priv schema_url: str
+}
+
+pub struct RawResourceMetrics {
+    priv resource: RawResource
+    priv scope_metrics: Vec<RawScopeMetrics>
+    priv schema_url: str
+}
+
+// --- Linear unredacted wrappers (no Show, no Clone, no Copy, no read getters) ---
+
+@sealed
+pub linear struct UnredactedText {
+    priv raw: str
+}
+
+@sealed
+pub linear struct UnredactedValue {
+    priv raw: RawValue
+}
+
+@sealed
+pub linear struct UnredactedMap {
+    priv raw: Vec<RawEntry>
+}
+
+@sealed
+pub linear struct UnredactedTraces {
+    priv resource_spans: Vec<RawResourceSpans>
+}
+
+@sealed
+pub linear struct UnredactedLogs {
+    priv resource_logs: Vec<RawResourceLogs>
+}
+
+@sealed
+pub linear struct UnredactedMetrics {
+    priv resource_metrics: Vec<RawResourceMetrics>
+}
+
