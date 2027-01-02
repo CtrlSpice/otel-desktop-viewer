@@ -6,6 +6,8 @@ Package {
         Dep { name: "redaction" }
         Dep { name: "variant" }
         Dep { name: "searchindex" }
+        Dep { name: "decompress" }
+        Dep { name: "zip", source: .Blood }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

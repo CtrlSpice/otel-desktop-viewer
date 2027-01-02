@@ -1,0 +1,395 @@
+namespace eval_import
+
+// Hardened Inspect `.eval` ZIP archive reader backed by first-party `pkg/zip` (`zip.Archive`
+// with `validate_paths: true`, ZIP64, overlap, duplicate, symlink, and zip-bomb caps) plus a
+// `pkg/decompress`-backed fallback solely when an archive uses Method 93 (Zstd), which Python
+// `inspect_ai` emits for `.eval` bundles.
+
+priv const ZIP_SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const ZIP_SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
+priv const ZIP_SIG_ZIP64_EOCD: u32 = 0x0606_4b50u32
+priv const ZIP_SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50u32
+priv const ZIP_U16_MAX: u16 = 0xFFFFu16
+priv const ZIP_U32_MAX: u32 = 0xFFFF_FFFFu32
+priv const ZIP_METHOD_STORED: u16 = 0u16
+priv const ZIP_METHOD_DEFLATED: u16 = 8u16
+priv const ZIP_METHOD_ZSTD: u16 = 93u16
+
+priv struct ZstdZipEntry {
+    method: u16
+    crc32: u32
+    uncompressed_size: u64
+    raw_compressed: Vec<u8>
+}
+
+priv enum ArchiveBackend {
+    Std(zip.Archive)
+    Zstd(Vec<ZstdZipEntry>)
+}
+
+/// Validated, zip-slip/symlink/zip-bomb hardened `.eval` ZIP archive index.
+pub struct InspectArchive {
+    priv backend: ArchiveBackend
+    priv entry_paths: Vec<str>
+    priv path_to_idx: std.SecureMap<str, u64>
+    pub total_declared_uncompressed: u64
+}
+
+pub fn InspectArchive.entry_paths(a: InspectArchive) -> [str] {
+    a.entry_paths.view_of()
+}
+
+pub fn InspectArchive.has_entry(a: InspectArchive, path: str) -> bool {
+    a.path_to_idx.contains_str(path)
+}
+
+pub fn InspectArchive.list_prefix(a: InspectArchive, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..a.entry_paths.len() {
+        let p = a.entry_paths.items.get(i)
+        if p.starts_with(prefix) {
+            out.push(p.clone())
+        }
+    }
+    out.sort_by(|x: str, y: str| -> std.Ordering {
+        let xb: [u8] = x
+        let yb: [u8] = y
+        std.bytes.cmp(xb, yb)
+    })
+    out
+}
+
+priv fn check_unix_regular_or_dir(external_attrs: u32, raw_name: str, version_made_by: u16) -> bool fails { ImportError } {
+    let unix_mode: u32 = (external_attrs >> 16u32) & 0xF000u32
+    if unix_mode != 0u32 && unix_mode != 0x8000u32 && unix_mode != 0x4000u32 {
+        fail ImportError.InvalidContainer { message: "non-regular archive entry (symlink or special file) is not supported" }
+    }
+    let creator_os: u8 = (version_made_by >> 8u16).to_u8()
+    let is_unix_dir = (creator_os == 3u8 || unix_mode != 0u32) && unix_mode == 0x4000u32
+    is_unix_dir || raw_name.ends_with("/")
+}
+
+/// Validates and indexes a ZIP archive using `pkg/zip` (`validate_paths: true` + zip-bomb caps),
+/// falling back to `pkg/decompress` only when the archive contains Method 93 (Zstd) entries.
+pub fn InspectArchive.open(
+    data: [u8]
+    max_entries: u64
+    max_entry_bytes: u64
+    max_total_bytes: u64
+    sip_key: std.crypto.SipKey
+) -> InspectArchive fails { ImportError } {
+    let lim_entries = if max_entries == 0u64 { zip.DEFAULT_MAX_ENTRIES } else { max_entries }
+    let lim_entry = if max_entry_bytes == 0u64 { zip.DEFAULT_MAX_ENTRY_BYTES } else { max_entry_bytes }
+    let lim_total = if max_total_bytes == 0u64 { zip.DEFAULT_MAX_INFLATED_BYTES } else { max_total_bytes }
+    let opts = zip.Options {
+        max_entries: lim_entries
+        max_archive_bytes: if data.len > zip.DEFAULT_MAX_ARCHIVE_BYTES { data.len } else { zip.DEFAULT_MAX_ARCHIVE_BYTES }
+        max_entry_bytes: lim_entry
+        max_inflated_bytes: lim_total
+        max_inflate_bytes: lim_entry
+        validate_paths: true
+    }
+
+    let arc = zip.Archive.from_bytes_with(data, opts) catch {
+        zip.Error.Unsupported { feature: .CompressionMethod { method: 93u16 } } => {
+            return open_zstd_zip_fallback(data, max_entries, max_entry_bytes, max_total_bytes, sip_key)?
+        }
+        e => fail ImportError.InvalidContainer { message: "invalid ZIP archive: ${e}" }
+    }
+    let paths: Vec<str> = []
+    let idx_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let total_uncomp: u64 = 0u64
+    {
+        let entries = arc.entries()
+        for i in 0u64..entries.len {
+            let e = entries[i]
+            let is_dir = check_unix_regular_or_dir(e.external_attrs, e.path, e.version_made_by)?
+            if is_dir {
+                let _ = sanitize_archive_entry_path_kind(e.path, true)?
+                continue
+            }
+            let clean = sanitize_archive_entry_path_kind(e.path, false)?
+            if idx_map.contains_str(clean) {
+                fail ImportError.InvalidContainer { message: "duplicate archive entry path: ${clean}" }
+            }
+            if max_entry_bytes > 0u64 && e.uncompressed_size > max_entry_bytes {
+                fail ImportError.InvalidContainer { message: "archive entry ${clean} exceeds maximum entry size" }
+            }
+            if max_total_bytes > 0u64 && (e.uncompressed_size > max_total_bytes || total_uncomp > max_total_bytes - e.uncompressed_size) {
+                fail ImportError.InvalidContainer { message: "archive decompressed size exceeds maximum total limit" }
+            }
+            total_uncomp += e.uncompressed_size
+            idx_map.insert(clean.clone(), i)
+            paths.push(move clean)
+        }
+    }
+    InspectArchive {
+        backend: .Std(move arc)
+        entry_paths: move paths
+        path_to_idx: move idx_map
+        total_declared_uncompressed: total_uncomp
+    }
+}
+
+/// Decompresses and CRC32-verifies one indexed entry under per-entry and cumulative byte caps.
+pub fn InspectArchive.read_entry(
+    a: InspectArchive
+    path: str
+    max_entry_bytes: u64
+    mut total_read: u64
+    max_total_bytes: u64
+) -> Vec<u8> fails { ImportError } {
+    let .Some(idx) = a.path_to_idx.get_cloned_str(path) else {
+        fail ImportError.InvalidContainer { message: "archive entry not found: ${path}" }
+    }
+    let remaining_total: u64 = if max_total_bytes > 0u64 {
+        if total_read > max_total_bytes {
+            fail ImportError.InvalidContainer { message: "archive total decompressed size limit exceeded" }
+        }
+        max_total_bytes - total_read
+    } else {
+        std.u64.MAX
+    }
+    let eff_cap: u64 = if max_entry_bytes > 0u64 && max_entry_bytes < remaining_total {
+        max_entry_bytes
+    } else {
+        remaining_total
+    }
+
+    let out: Vec<u8> = match a.backend {
+        .Std(arc) => {
+            let opts = zip.Options {
+                max_entries: zip.DEFAULT_MAX_ENTRIES
+                max_archive_bytes: zip.DEFAULT_MAX_ARCHIVE_BYTES
+                max_entry_bytes: eff_cap
+                max_inflated_bytes: if max_total_bytes > 0u64 { max_total_bytes } else { zip.DEFAULT_MAX_INFLATED_BYTES }
+                max_inflate_bytes: eff_cap
+                validate_paths: true
+            }
+            arc.bytes_at(idx, opts) catch {
+                e => fail ImportError.InvalidContainer { message: "archive entry ${path}: ${e}" }
+            }
+        }
+        .Zstd(entries) => {
+            let e: view ZstdZipEntry = entries.items.get(idx)
+            let raw = e.raw_compressed.view_of()
+            let plain: Vec<u8> = if e.method == ZIP_METHOD_STORED {
+                if raw.len > eff_cap {
+                    fail ImportError.InvalidContainer { message: "archive entry ${path} exceeds decompressed size limit" }
+                }
+                raw.to_vec()
+            } else if e.method == ZIP_METHOD_DEFLATED {
+                std.compress.deflate.inflate_raw(raw, eff_cap) catch {
+                    err => fail ImportError.InvalidContainer { message: "deflate error in ${path}: ${err}" }
+                }
+            } else if e.method == ZIP_METHOD_ZSTD {
+                decompress.decompress_zstd_bounded(raw, eff_cap) catch {
+                    err => fail ImportError.InvalidContainer { message: "zstd error in ${path}: ${err}" }
+                }
+            } else {
+                fail ImportError.InvalidContainer { message: "unsupported ZIP compression method ${e.method}" }
+            }
+            if plain.len() > eff_cap || plain.len() != e.uncompressed_size {
+                fail ImportError.InvalidContainer { message: "archive entry ${path} uncompressed size mismatch" }
+            }
+            if std.hash.crc32(plain.view_of()) != e.crc32 {
+                fail ImportError.InvalidContainer { message: "archive entry ${path} CRC32 checksum mismatch" }
+            }
+            move plain
+        }
+    }
+    if out.len() > eff_cap {
+        fail ImportError.InvalidContainer { message: "archive entry ${path} exceeds decompressed size limit" }
+    }
+    total_read += out.len()
+    out
+}
+
+priv fn zzip_le16(b: [u8], pos: u64) -> u16 {
+    b[pos].to_u16() | (b[pos + 1u64].to_u16() << 8u16)
+}
+
+priv fn zzip_le32(b: [u8], pos: u64) -> u32 {
+    b[pos].to_u32() | (b[pos + 1u64].to_u32() << 8u32) | (b[pos + 2u64].to_u32() << 16u32) | (b[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn zzip_le64(b: [u8], pos: u64) -> u64 {
+    zzip_le32(b, pos).to_u64() | (zzip_le32(b, pos + 4u64).to_u64() << 32u64)
+}
+
+priv fn zzip_parse_zip64_extra(
+    extra: [u8], mut uncomp: u64, mut comp: u64, mut local_off: u64,
+    need_uncomp: bool, need_comp: bool, need_local: bool
+) fails { ImportError } {
+    let pos: u64 = 0u64
+    while pos + 4u64 <= extra.len {
+        let hid = zzip_le16(extra, pos)
+        let dsz = zzip_le16(extra, pos + 2u64).to_u64()
+        pos += 4u64
+        if dsz > extra.len - pos { fail ImportError.InvalidContainer { message: "invalid ZIP64 extra field" } }
+        if hid == 0x0001u16 {
+            let p = pos
+            let end = pos + dsz
+            if need_uncomp {
+                if p + 8u64 > end { fail ImportError.InvalidContainer { message: "truncated ZIP64 extra field" } }
+                uncomp = zzip_le64(extra, p); p += 8u64
+            }
+            if need_comp {
+                if p + 8u64 > end { fail ImportError.InvalidContainer { message: "truncated ZIP64 extra field" } }
+                comp = zzip_le64(extra, p); p += 8u64
+            }
+            if need_local {
+                if p + 8u64 > end { fail ImportError.InvalidContainer { message: "truncated ZIP64 extra field" } }
+                local_off = zzip_le64(extra, p)
+            }
+            return
+        }
+        pos += dsz
+    }
+    fail ImportError.InvalidContainer { message: "missing ZIP64 extra field" }
+}
+
+/// Compact Method-93 (Zstd) fallback reader invoked only when `pkg/zip` signals Method 93.
+priv fn open_zstd_zip_fallback(
+    data: [u8]
+    max_entries: u64
+    max_entry_bytes: u64
+    max_total_bytes: u64
+    sip_key: std.crypto.SipKey
+) -> InspectArchive fails { ImportError } {
+    if data.len < 22u64 { fail ImportError.InvalidContainer { message: "invalid ZIP archive: too short" } }
+    let min_off: u64 = if data.len > 65_557u64 { data.len - 65_557u64 } else { 0u64 }
+    let eocd_off: Option<u64> = .None
+    let scan = data.len - 22u64
+    loop {
+        if zzip_le32(data, scan) == ZIP_SIG_EOCD && scan + 22u64 + zzip_le16(data, scan + 20u64).to_u64() == data.len {
+            eocd_off = .Some(scan)
+            break
+        }
+        if scan == min_off { break }
+        scan -= 1u64
+    }
+    let .Some(eocd) = eocd_off else { fail ImportError.InvalidContainer { message: "invalid ZIP archive: missing EOCD" } }
+
+    let disk_no = zzip_le16(data, eocd + 4u64)
+    let cd_disk = zzip_le16(data, eocd + 6u64)
+    let ent_disk = zzip_le16(data, eocd + 8u64).to_u64()
+    let total_entries = zzip_le16(data, eocd + 10u64).to_u64()
+    let dir_size = zzip_le32(data, eocd + 12u64).to_u64()
+    let dir_offset = zzip_le32(data, eocd + 16u64).to_u64()
+    let cd_max_end = eocd
+
+    if total_entries == ZIP_U16_MAX.to_u64() || ent_disk == ZIP_U16_MAX.to_u64() || dir_size == ZIP_U32_MAX.to_u64() || dir_offset == ZIP_U32_MAX.to_u64() || disk_no == ZIP_U16_MAX || cd_disk == ZIP_U16_MAX {
+        if eocd < 20u64 || zzip_le32(data, eocd - 20u64) != ZIP_SIG_ZIP64_LOCATOR {
+            fail ImportError.InvalidContainer { message: "invalid ZIP64 locator" }
+        }
+        let loc = eocd - 20u64
+        let z64 = zzip_le64(data, loc + 8u64)
+        if zzip_le32(data, loc + 4u64) != 0u32 || zzip_le32(data, loc + 16u64) > 1u32 || z64 > loc || loc - z64 < 56u64 || zzip_le32(data, z64) != ZIP_SIG_ZIP64_EOCD {
+            fail ImportError.InvalidContainer { message: "invalid or multi-disk ZIP64 EOCD" }
+        }
+        let rsz = zzip_le64(data, z64 + 4u64)
+        total_entries = zzip_le64(data, z64 + 32u64)
+        if rsz < 44u64 || rsz > loc - z64 - 12u64 || zzip_le32(data, z64 + 16u64) != 0u32 || zzip_le32(data, z64 + 20u64) != 0u32 || zzip_le64(data, z64 + 24u64) != total_entries {
+            fail ImportError.InvalidContainer { message: "invalid or multi-disk ZIP64 EOCD" }
+        }
+        dir_size = zzip_le64(data, z64 + 40u64)
+        dir_offset = zzip_le64(data, z64 + 48u64)
+        cd_max_end = z64
+    } else if disk_no != 0u16 || cd_disk != 0u16 || ent_disk != total_entries {
+        fail ImportError.InvalidContainer { message: "multi-disk ZIP archives are not supported" }
+    }
+
+    if (max_entries > 0u64 && total_entries > max_entries) || dir_offset > cd_max_end || dir_size > cd_max_end - dir_offset || total_entries > dir_size / 46u64 {
+        fail ImportError.InvalidContainer { message: "ZIP central directory bounds exceeded" }
+    }
+
+    let cd_end = dir_offset + dir_size
+    let pos = dir_offset
+    let entries: Vec<ZstdZipEntry> = Vec.with_capacity<ZstdZipEntry>(total_entries)
+    let paths: Vec<str> = Vec.with_capacity<str>(total_entries)
+    let idx_map: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(sip_key, total_entries)
+    let total_uncomp: u64 = 0u64
+
+    for _ in 0u64..total_entries {
+        if pos > cd_end || cd_end - pos < 46u64 || zzip_le32(data, pos) != ZIP_SIG_CENTRAL {
+            fail ImportError.InvalidContainer { message: "invalid ZIP central directory entry" }
+        }
+        let ver_made = zzip_le16(data, pos + 4u64)
+        let flags = zzip_le16(data, pos + 8u64)
+        let method = zzip_le16(data, pos + 10u64)
+        let crc = zzip_le32(data, pos + 16u64)
+        let comp32 = zzip_le32(data, pos + 20u64)
+        let uncomp32 = zzip_le32(data, pos + 24u64)
+        let nlen = zzip_le16(data, pos + 28u64).to_u64()
+        let xlen = zzip_le16(data, pos + 30u64).to_u64()
+        let clen = zzip_le16(data, pos + 32u64).to_u64()
+        let ext_attr = zzip_le32(data, pos + 38u64)
+        let loff32 = zzip_le32(data, pos + 42u64)
+        let nstart = pos + 46u64
+        if nlen + xlen + clen > cd_end - nstart { fail ImportError.InvalidContainer { message: "ZIP central entry out of bounds" } }
+        let name_bytes = data[nstart..(nstart + nlen)]
+        let raw_name = std.text.from_utf8_slice(name_bytes) catch {
+            std.Malformed { .. } => fail ImportError.InvalidContainer { message: "archive entry path is not valid UTF-8" }
+        }
+        let extra = data[(nstart + nlen)..(nstart + nlen + xlen)]
+        pos = nstart + nlen + xlen + clen
+
+        let comp = comp32.to_u64()
+        let uncomp = uncomp32.to_u64()
+        let loff = loff32.to_u64()
+        if uncomp32 == ZIP_U32_MAX || comp32 == ZIP_U32_MAX || loff32 == ZIP_U32_MAX {
+            zzip_parse_zip64_extra(extra, mut uncomp, mut comp, mut loff, uncomp32 == ZIP_U32_MAX, comp32 == ZIP_U32_MAX, loff32 == ZIP_U32_MAX)?
+        }
+        if check_unix_regular_or_dir(ext_attr, raw_name, ver_made)? {
+            let _ = sanitize_archive_entry_path_kind(raw_name, true)?
+            continue
+        }
+        if (flags & 1u16) != 0u16 { fail ImportError.InvalidContainer { message: "encrypted ZIP entries are not supported" } }
+        if method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATED && method != ZIP_METHOD_ZSTD {
+            fail ImportError.InvalidContainer { message: "unsupported ZIP compression method ${method}" }
+        }
+        let clean = sanitize_archive_entry_path_kind(raw_name, false)?
+        if idx_map.contains_str(clean) { fail ImportError.InvalidContainer { message: "duplicate archive entry path: ${clean}" } }
+        if max_entry_bytes > 0u64 && uncomp > max_entry_bytes { fail ImportError.InvalidContainer { message: "archive entry ${clean} exceeds maximum entry size" } }
+        if max_total_bytes > 0u64 && (uncomp > max_total_bytes || total_uncomp > max_total_bytes - uncomp) {
+            fail ImportError.InvalidContainer { message: "archive decompressed size exceeds maximum total limit" }
+        }
+        if loff > dir_offset || dir_offset - loff < 30u64 || zzip_le32(data, loff) != ZIP_SIG_LOCAL {
+            fail ImportError.InvalidContainer { message: "invalid ZIP local file header" }
+        }
+        let lflags = zzip_le16(data, loff + 6u64)
+        let lmethod = zzip_le16(data, loff + 8u64)
+        let lnlen = zzip_le16(data, loff + 26u64).to_u64()
+        let lxlen = zzip_le16(data, loff + 28u64).to_u64()
+        if (lflags & 1u16) != 0u16 || lmethod != method || lnlen != nlen || lnlen + lxlen > dir_offset - loff - 30u64 {
+            fail ImportError.InvalidContainer { message: "ZIP local header mismatch" }
+        }
+        if (lflags & 0x0008u16) == 0u16 && zzip_le32(data, loff + 14u64) != crc {
+            fail ImportError.InvalidContainer { message: "ZIP local header CRC mismatch" }
+        }
+        let lname = data[(loff + 30u64)..(loff + 30u64 + lnlen)]
+        if std.bytes.cmp(lname, name_bytes) != std.Ordering.Equal {
+            fail ImportError.InvalidContainer { message: "ZIP local header filename mismatch" }
+        }
+        let dstart = loff + 30u64 + lnlen + lxlen
+        if comp > dir_offset - dstart { fail ImportError.InvalidContainer { message: "ZIP entry payload out of bounds" } }
+
+        total_uncomp += uncomp
+        let slot = entries.len()
+        entries.push(ZstdZipEntry {
+            method: method, crc32: crc, uncompressed_size: uncomp,
+            raw_compressed: data[dstart..(dstart + comp)].to_vec()
+        })
+        idx_map.insert(clean.clone(), slot)
+        paths.push(move clean)
+    }
+    if pos != cd_end { fail ImportError.InvalidContainer { message: "ZIP central directory has trailing bytes" } }
+    InspectArchive {
+        backend: .Zstd(move entries)
+        entry_paths: move paths
+        path_to_idx: move idx_map
+        total_declared_uncompressed: total_uncomp
+    }
+}

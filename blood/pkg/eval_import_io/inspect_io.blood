@@ -23,43 +23,6 @@ priv fn sort_str_vec(mut items: Vec<str>) {
     items.sort_by(cmp_str_ascii)
 }
 
-priv fn build_zip_entry_index(
-    idx: eval_import.ZipIndex
-    sip_key: std.crypto.SipKey
-) -> std.SecureMap<str, u64> {
-    let map: std.SecureMap<str, u64> = std.SecureMap.with_key_and_capacity<str, u64>(sip_key, idx.entries.len())
-    for i in 0u64..idx.entries.len() {
-        let p = idx.entries.items.get(i).path
-        if !map.contains_str(p) {
-            map.insert(p.clone(), i)
-        }
-    }
-    map
-}
-
-priv fn zip_lookup_entry(
-    idx: eval_import.ZipIndex
-    entry_index: std.SecureMap<str, u64>
-    name: str
-) -> Option<eval_import.ZipEntryMeta> {
-    match entry_index.get_cloned_str(name) {
-        .Some(pos) => .Some(idx.entries.items.get(pos).clone())
-        .None => .None
-    }
-}
-
-priv fn zip_list_prefix(idx: eval_import.ZipIndex, prefix: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0u64..idx.entries.len() {
-        let n = idx.entries.items.get(i).path
-        if n.starts_with(prefix) {
-            out.push(n.clone())
-        }
-    }
-    sort_str_vec(mut out)
-    out
-}
-
 /// Exact 2-pass streaming `.eval` ZIP archive importer matching Go `streamInspectArchive`.
 /// Validates every sample & summary entry (decompression, CRC32, summary JSON, attachment budget)
 /// BEFORE emitting any chunks to DuckDB so late corrupt entries abort cleanly with zero partial writes.
@@ -73,49 +36,42 @@ priv fn stream_inspect_archive(
     let entry_json_cap = MAX_ARCHIVE_ENTRY_BYTES * 2u64
     let (zip_bytes, info) = read_regular_file_bounded(raw_path, MAX_ARCHIVE_TOTAL_BYTES)?
     let obs = info.modified_ns
-    let idx = eval_import.parse_zip_index(
-        zip_bytes.view_of()
-        MAX_ARCHIVE_ENTRIES
-        MAX_ARCHIVE_ENTRY_BYTES
-        MAX_ARCHIVE_TOTAL_BYTES
-        sip_key
+    let arc = eval_import.InspectArchive.open(
+        zip_bytes.view_of(), MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES, sip_key
     ) catch { e => fail from_eval_err(e) }
-    let entry_index = build_zip_entry_index(idx, sip_key)
 
     let total_read: u64 = 0u64
-    let header_entry = match zip_lookup_entry(idx, entry_index, "header.json") {
-        .Some(e) => move e
-        .None => match zip_lookup_entry(idx, entry_index, "_journal/start.json") {
-            .Some(e) => move e
-            .None => fail io_container_err("Inspect archive missing header.json and _journal/start.json")
-        }
+    let header_name = if arc.has_entry("header.json") {
+        "header.json"
+    } else if arc.has_entry("_journal/start.json") {
+        "_journal/start.json"
+    } else {
+        fail io_container_err("Inspect archive missing header.json and _journal/start.json")
     }
-    let header_bytes = eval_import.read_zip_entry(
-        zip_bytes.view_of()
-        header_entry
-        MAX_ARCHIVE_ENTRY_BYTES
-        mut total_read
-        MAX_ARCHIVE_TOTAL_BYTES
-    ) catch { e => fail from_eval_err(e) }
-    let header_val = eval_import.decode_json_eval_value_bounded(header_bytes.view_of(), entry_json_cap, sip_key) catch { e => fail from_eval_err(e) }
-    let base_header = eval_import.parse_inspect_header(header_val, file_stem, source_path, obs) catch { e => fail from_eval_err(e) }
+    let header_bytes = arc.read_entry(header_name, MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+        e => fail from_eval_err(e)
+    }
+    let header_val = eval_import.decode_json_eval_value_bounded(header_bytes.view_of(), entry_json_cap, sip_key) catch {
+        e => fail from_eval_err(e)
+    }
+    let base_header = eval_import.parse_inspect_header(header_val, file_stem, source_path, obs) catch {
+        e => fail from_eval_err(e)
+    }
 
-    if zip_lookup_entry(idx, entry_index, "reductions.json") is .Some(red_entry) {
-        let red_bytes = eval_import.read_zip_entry(
-            zip_bytes.view_of()
-            red_entry
-            MAX_ARCHIVE_ENTRY_BYTES
-            mut total_read
-            MAX_ARCHIVE_TOTAL_BYTES
-        ) catch { e => fail from_eval_err(e) }
-        let red_val = eval_import.decode_json_eval_value_bounded(red_bytes.view_of(), entry_json_cap, sip_key) catch { e => fail from_eval_err(e) }
+    if arc.has_entry("reductions.json") {
+        let red_bytes = arc.read_entry("reductions.json", MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+            e => fail from_eval_err(e)
+        }
+        let red_val = eval_import.decode_json_eval_value_bounded(red_bytes.view_of(), entry_json_cap, sip_key) catch {
+            e => fail from_eval_err(e)
+        }
         eval_import.merge_inspect_reductions_metadata(mut base_header, move red_val)
     }
 
     let post_header_read = total_read
-    let sample_entries = zip_list_prefix(idx, "samples/")
-    let summary_entries = zip_list_prefix(idx, "_journal/summaries/")
-    let summaries_entry = zip_lookup_entry(idx, entry_index, "summaries.json")
+    let sample_entries = arc.list_prefix("samples/")
+    let summary_entries = arc.list_prefix("_journal/summaries/")
+    let has_summaries = arc.has_entry("summaries.json")
     let empty_att: std.SecureMap<str, str> = std.SecureMap.with_key<str, str>(sip_key)
 
     // Pass 1: Validate every sample and summary entry upfront before committing any chunks.
@@ -123,14 +79,9 @@ priv fn stream_inspect_archive(
     for i in 0u64..sample_entries.len() {
         let ename = sample_entries.items.get(i)
         if !ascii_ends_with_ci(ename, ".json") { continue }
-        let .Some(ent) = zip_lookup_entry(idx, entry_index, ename) else { continue }
-        let raw_sample = eval_import.read_zip_entry(
-            zip_bytes.view_of()
-            ent
-            MAX_ARCHIVE_ENTRY_BYTES
-            mut total_read
-            MAX_ARCHIVE_TOTAL_BYTES
-        ) catch { e => fail from_eval_err(e) }
+        let raw_sample = arc.read_entry(ename, MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+            e => fail from_eval_err(e)
+        }
         if try { eval_import.decode_json_eval_value_bounded(raw_sample.view_of(), entry_json_cap, sip_key)? } is .Ok(sv) {
             if sv is .Map(_) {
                 let att_res = try { eval_import.resolve_inspect_sample_attachments(sv, empty_att, [], mut val_budget, sip_key)? }
@@ -141,14 +92,10 @@ priv fn stream_inspect_archive(
         }
     }
 
-    if summaries_entry is .Some(se) {
-        let sum_bytes = eval_import.read_zip_entry(
-            zip_bytes.view_of()
-            se
-            MAX_ARCHIVE_ENTRY_BYTES
-            mut total_read
-            MAX_ARCHIVE_TOTAL_BYTES
-        ) catch { e => fail from_eval_err(e) }
+    if has_summaries {
+        let sum_bytes = arc.read_entry("summaries.json", MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+            e => fail from_eval_err(e)
+        }
         if !sum_bytes.is_empty() {
             validate_inspect_summary_bytes(sum_bytes.view_of(), "summaries.json", empty_att, mut val_budget, entry_json_cap, sip_key)?
         }
@@ -156,14 +103,9 @@ priv fn stream_inspect_archive(
         for i in 0u64..summary_entries.len() {
             let jname = summary_entries.items.get(i)
             if !ascii_ends_with_ci(jname, ".json") { continue }
-            let .Some(je) = zip_lookup_entry(idx, entry_index, jname) else { continue }
-            let sum_bytes = eval_import.read_zip_entry(
-                zip_bytes.view_of()
-                je
-                MAX_ARCHIVE_ENTRY_BYTES
-                mut total_read
-                MAX_ARCHIVE_TOTAL_BYTES
-            ) catch { e => fail from_eval_err(e) }
+            let sum_bytes = arc.read_entry(jname, MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+                e => fail from_eval_err(e)
+            }
             validate_inspect_summary_bytes(sum_bytes.view_of(), jname, empty_att, mut val_budget, entry_json_cap, sip_key)?
         }
     }
@@ -179,16 +121,11 @@ priv fn stream_inspect_archive(
     for i in 0u64..sample_entries.len() {
         let ename = sample_entries.items.get(i)
         if !ascii_ends_with_ci(ename, ".json") { continue }
-        let .Some(ent) = zip_lookup_entry(idx, entry_index, ename) else { continue }
         let ord = next_ord
         next_ord += 1u64
-        let raw_sample = eval_import.read_zip_entry(
-            zip_bytes.view_of()
-            ent
-            MAX_ARCHIVE_ENTRY_BYTES
-            mut total_read
-            MAX_ARCHIVE_TOTAL_BYTES
-        ) catch { e => fail from_eval_err(e) }
+        let raw_sample = arc.read_entry(ename, MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+            e => fail from_eval_err(e)
+        }
         match try { eval_import.decode_json_eval_value_bounded(raw_sample.view_of(), entry_json_cap, sip_key)? } {
             .Err(e) => buf.push(eval_import.RawResultInput { ordinal: .Some(ord), row_error: .Some("${ename}: ${e.message()}") })
             .Ok(sv) => {
@@ -214,14 +151,10 @@ priv fn stream_inspect_archive(
         }
     }
 
-    if summaries_entry is .Some(se) {
-        let sum_bytes = eval_import.read_zip_entry(
-            zip_bytes.view_of()
-            se
-            MAX_ARCHIVE_ENTRY_BYTES
-            mut total_read
-            MAX_ARCHIVE_TOTAL_BYTES
-        ) catch { e => fail from_eval_err(e) }
+    if has_summaries {
+        let sum_bytes = arc.read_entry("summaries.json", MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+            e => fail from_eval_err(e)
+        }
         if !sum_bytes.is_empty() {
             append_inspect_summary_items(mut em, base_header, mut sent_header, mut buf, mut next_ord, mut seen_keys, empty_att, mut run_budget, sum_bytes.view_of(), "summaries.json", entry_json_cap)?
         }
@@ -229,14 +162,9 @@ priv fn stream_inspect_archive(
         for i in 0u64..summary_entries.len() {
             let jname = summary_entries.items.get(i)
             if !ascii_ends_with_ci(jname, ".json") { continue }
-            let .Some(je) = zip_lookup_entry(idx, entry_index, jname) else { continue }
-            let sum_bytes = eval_import.read_zip_entry(
-                zip_bytes.view_of()
-                je
-                MAX_ARCHIVE_ENTRY_BYTES
-                mut total_read
-                MAX_ARCHIVE_TOTAL_BYTES
-            ) catch { e => fail from_eval_err(e) }
+            let sum_bytes = arc.read_entry(jname, MAX_ARCHIVE_ENTRY_BYTES, mut total_read, MAX_ARCHIVE_TOTAL_BYTES) catch {
+                e => fail from_eval_err(e)
+            }
             append_inspect_summary_items(mut em, base_header, mut sent_header, mut buf, mut next_ord, mut seen_keys, empty_att, mut run_budget, sum_bytes.view_of(), jname, entry_json_cap)?
         }
     }

@@ -542,7 +542,7 @@ pub fn validate_parquet_footer_bytes(
     {
         fail ImportError.InvalidContainer { message: "invalid parquet file: missing trailing PAR1 magic" }
     }
-    let flen = zip_le32(footer_and_tail, footer_and_tail.len - 8u64).to_u64()
+    let flen = zzip_le32(footer_and_tail, footer_and_tail.len - 8u64).to_u64()
     if flen == 0u64 || flen + 8u64 > footer_and_tail.len {
         fail ImportError.InvalidContainer { message: "invalid parquet file: footer length out of bounds" }
     }

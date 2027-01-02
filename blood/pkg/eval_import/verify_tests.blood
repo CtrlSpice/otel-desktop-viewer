@@ -29,35 +29,16 @@ priv fn check_sanitize_archive_invariants(raw: str) -> bool {
 
 priv fn check_parsers_crash_free(raw: [u8], text: str, sip_key: std.crypto.SipKey) -> bool {
     let _j = try decode_json_eval_value_bounded(raw, 4096u64, sip_key)
-    let z_res = try parse_zip_index(raw, 64u64, 4096u64, 4096u64, sip_key)
-    if z_res is .Ok(zidx) {
+    let z_res = try InspectArchive.open(raw, 64u64, 4096u64, 4096u64, sip_key)
+    if z_res is .Ok(zarc) {
         let tot_read: u64 = 0u64
-        for i in 0u64..zidx.entries.len() {
-            let _ = try read_zip_entry(raw, zidx.entries.items.get(i), 4096u64, mut tot_read, 4096u64)
+        let paths = zarc.entry_paths()
+        for i in 0u64..paths.len {
+            let _ = try zarc.read_entry(paths[i], 4096u64, mut tot_read, 4096u64)
         }
     }
-    // Also fuzz read_zip_entry directly against arbitrary raw bytes with synthetic metadata.
-    let synth_tot: u64 = 0u64
-    let synth_method: u16 = if raw.len > 0u64 {
-        match raw[0] % 3u8 {
-            0u8 => 0u16
-            1u8 => 8u16
-            _ => 93u16
-        }
-    } else {
-        0u16
-    }
-    let synth_meta = ZipEntryMeta {
-        path: "fuzz.json"
-        raw_name: "fuzz.json"
-        method: synth_method
-        flags: 0u16
-        crc32: 0u32
-        compressed_size: raw.len
-        uncompressed_size: raw.len
-        local_header_offset: 0u64
-    }
-    let _zr = try read_zip_entry(raw, synth_meta, 4096u64, mut synth_tot, 4096u64)
+    // Also fuzz the Zstd fallback path directly against arbitrary raw bytes.
+    let _zf = try open_zstd_zip_fallback(raw, 64u64, 4096u64, 4096u64, sip_key)
 
     // Fuzz Parquet Thrift footer, Parquet VARIANT v1 decoder (bounded), and Arrow FlatBuffer schema parser.
     let _p = try validate_parquet_footer_bytes(raw, true, 512u64, 4096u64)

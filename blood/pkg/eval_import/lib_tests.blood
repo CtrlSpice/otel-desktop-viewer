@@ -305,12 +305,12 @@ test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
         },
     ])
     let k = test_sip_key()
-    let idx = parse_zip_index(good_zip.view_of(), 100u64, 1024u64 * 1024u64, 1024u64 * 1024u64, k)?
-    assert idx.entries.len() == 3u64
+    let arc = InspectArchive.open(good_zip.view_of(), 100u64, 1024u64 * 1024u64, 1024u64 * 1024u64, k)?
+    assert arc.entry_paths().len == 3u64
     let tot_read: u64 = 0u64
-    let d0 = read_zip_entry(good_zip.view_of(), idx.entries.items.get(0u64), 1024u64, mut tot_read, 4096u64)?
-    let d1 = read_zip_entry(good_zip.view_of(), idx.entries.items.get(1u64), 1024u64, mut tot_read, 4096u64)?
-    let d2 = read_zip_entry(good_zip.view_of(), idx.entries.items.get(2u64), 1024u64, mut tot_read, 4096u64)?
+    let d0 = arc.read_entry("header.json", 1024u64, mut tot_read, 4096u64)?
+    let d1 = arc.read_entry("samples/def.json", 1024u64, mut tot_read, 4096u64)?
+    let d2 = arc.read_entry("samples/zst.json", 1024u64, mut tot_read, 4096u64)?
     assert d0.view_of() == raw_vec.view_of()
     assert d1.view_of() == raw_vec.view_of()
     assert d2.view_of() == raw_vec.view_of()
@@ -325,7 +325,7 @@ test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
         ext_attr: 0o120777u32 << 16u32
         flags: 0u16
     }])
-    assert (try parse_zip_index(sym_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
+    assert (try InspectArchive.open(sym_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
 
     let sym_dir_zip = build_test_zip([ZipTestSpec {
         name: "samples/"
@@ -336,7 +336,7 @@ test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
         ext_attr: 0o120777u32 << 16u32
         flags: 0u16
     }])
-    assert (try parse_zip_index(sym_dir_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
+    assert (try InspectArchive.open(sym_dir_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
 
     // Traversal entry rejected
     let trav_zip = build_test_zip([ZipTestSpec {
@@ -348,7 +348,7 @@ test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
         ext_attr: 0o100644u32 << 16u32
         flags: 0u16
     }])
-    assert (try parse_zip_index(trav_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
+    assert (try InspectArchive.open(trav_zip.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
 
     // CRC mismatch rejected
     let bad_crc = build_test_zip([ZipTestSpec {
@@ -360,12 +360,17 @@ test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
         ext_attr: 0o100644u32 << 16u32
         flags: 0u16
     }])
-    let bad_idx = parse_zip_index(bad_crc.view_of(), 100u64, 1024u64, 1024u64, k)?
-    let bad_tot: u64 = 0u64
-    assert (try read_zip_entry(bad_crc.view_of(), bad_idx.entries.items.get(0u64), 1024u64, mut bad_tot, 4096u64)) is .Err(_)
+    let bad_crc_rejected = match try InspectArchive.open(bad_crc.view_of(), 100u64, 1024u64, 1024u64, k) {
+        .Err(_) => true
+        .Ok(bad_arc) => {
+            let bad_tot: u64 = 0u64
+            (try bad_arc.read_entry("header.json", 1024u64, mut bad_tot, 4096u64)) is .Err(_)
+        }
+    }
+    assert bad_crc_rejected
 
     // Total uncompressed cap (zip bomb) rejected
-    assert (try parse_zip_index(good_zip.view_of(), 100u64, 1024u64, 10u64, k)) is .Err(_)
+    assert (try InspectArchive.open(good_zip.view_of(), 100u64, 1024u64, 10u64, k)) is .Err(_)
 
     // Spoofed entry count > dir_size / 46 rejected before Vec allocation
     let spoof_eocd = std.bytes.Bytes.new()
@@ -377,7 +382,7 @@ test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
     push_le32(mut spoof_eocd, 0u32)
     push_le32(mut spoof_eocd, 0u32)
     push_le16(mut spoof_eocd, 0u16)
-    assert (try parse_zip_index(spoof_eocd.view_of(), 100_000u64, 1024u64, 1024u64, k)) is .Err(_)
+    assert (try InspectArchive.open(spoof_eocd.view_of(), 100_000u64, 1024u64, 1024u64, k)) is .Err(_)
 
     // Multi-disk ZIP64 EOCD rejected
     let z64 = std.bytes.Bytes.new()
@@ -405,7 +410,7 @@ test "zip_reader: stored, deflate, zstd entries and adversarial rejections" {
     push_le32(mut z64, 0xFFFF_FFFFu32)
     push_le32(mut z64, 0xFFFF_FFFFu32)
     push_le16(mut z64, 0u16)
-    assert (try parse_zip_index(z64.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
+    assert (try InspectArchive.open(z64.view_of(), 100u64, 1024u64, 1024u64, k)) is .Err(_)
 }
 
 priv fn build_variant_dag_payload(levels: u64) -> (Vec<u8>, Vec<u8>) {
