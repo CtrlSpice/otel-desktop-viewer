@@ -190,3 +190,96 @@ test "fuzz: hostguard parsers and matchers on arbitrary strings" (_seed: u64, mu
     let s3 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
     assert check_parsers_crash_free_and_safe(s1, s2, s3)
 }
+
+priv fn reference_path_clean_is_mcp(raw: str) -> bool {
+    let bs: [u8] = raw
+    if bs.len == 0u64 {
+        return false
+    }
+    let rooted = bs[0u64] == '/'
+    if !rooted {
+        return false
+    }
+    let stack: Vec<str> = []
+    let i: u64 = 0u64
+    while i < bs.len {
+        while i < bs.len && bs[i] == '/' {
+            i += 1u64
+        }
+        if i >= bs.len {
+            break
+        }
+        let start = i
+        while i < bs.len && bs[i] != '/' {
+            i += 1u64
+        }
+        let seg = raw[start..i].clone()
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0u64 {
+                let _ = try stack.pop()
+            }
+            continue
+        }
+        stack.push(move seg)
+    }
+    stack.len() == 1u64 && stack.get_view(0u64) == .Some("mcp")
+}
+
+test "property: is_mcp_clean_path matches reference stack cleaner and loopback helpers match HostMatcher" {
+    let loopback_matcher = HostMatcher.new("127.0.0.1:0", AllowedHosts.empty())
+    verify.property(.{ name: "hostguard_mcp_path_and_loopback_equiv", seed: 404u64, trials: 512u64 }) { mut t =>
+        let buf = std.bytes.Bytes.new()
+        if t.pick(8u64) != 0u64 {
+            buf.push_byte('/')
+        }
+        let segs = t.pick(6u64)
+        for _ in 0u64..segs {
+            match t.pick(8u64) {
+                0u64 => buf.push_str("mcp")
+                1u64 => buf.push_str(".")
+                2u64 => buf.push_str("..")
+                3u64 => buf.push_str("v1")
+                4u64 => buf.push_str("MCP")
+                5u64 => buf.push_str("mcp2")
+                6u64 => buf.push_str("foo")
+                _ => {}
+            }
+            if t.bool() {
+                buf.push_byte('/')
+            }
+            if t.pick(4u64) == 0u64 {
+                buf.push_byte('/')
+            }
+        }
+        let path = buf.into_str_lossy()
+        let path_ok = is_mcp_clean_path(path) == reference_path_clean_is_mcp(path)
+
+        let host_s = match t.pick(6u64) {
+            0u64 => "localhost:8000"
+            1u64 => "otel.localhost:8000"
+            2u64 => "127.0.0.1:8000"
+            3u64 => "[::1]:8000"
+            4u64 => "evil.example:8000"
+            _ => t.ascii(32u64)
+        }
+        let origin_s = match t.pick(5u64) {
+            0u64 => ""
+            1u64 => "http://localhost:8000"
+            2u64 => "https://evil.example"
+            3u64 => "null"
+            _ => t.ascii(32u64)
+        }
+        let sfs_s = match t.pick(4u64) {
+            0u64 => ""
+            1u64 => "same-origin"
+            2u64 => "cross-site"
+            _ => "Cross-Site"
+        }
+        let host_ok = is_loopback_host_header(host_s) == loopback_matcher.matches_host(host_s)
+        let orig_ok = allow_loopback_origin(origin_s, sfs_s, host_s) == loopback_matcher.allow_origin(origin_s, sfs_s, host_s)
+        path_ok && host_ok && orig_ok
+    }
+}

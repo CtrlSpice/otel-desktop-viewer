@@ -1,0 +1,412 @@
+namespace mcp_server
+
+// ============================================================================
+// Pure Zero-Alloc Scalar Validators & Pre-Capped JSON Field Readers
+// ============================================================================
+
+priv fn ascii_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_i32() }
+    -1i32
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn trim_ascii_slice(bs: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && is_ascii_ws(bs[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    bs[start..end]
+}
+
+/// Zero-allocation check whether `raw` is a valid hex trace/span ID (supporting dashed 36-char for 32-hex).
+pub fn is_valid_hex_id_bytes(raw: [u8], hex_len: u64) -> bool {
+    let bs = trim_ascii_slice(raw)
+    if hex_len == 32u64 && bs.len == 36u64 {
+        for i in 0u64..36u64 {
+            let is_dash_pos = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+            if is_dash_pos {
+                if bs[i] != '-' { return false }
+            } else if ascii_hex_nibble(bs[i]) < 0i32 {
+                return false
+            }
+        }
+        return true
+    }
+    if bs.len != hex_len {
+        return false
+    }
+    for i in 0u64..bs.len {
+        if ascii_hex_nibble(bs[i]) < 0i32 { return false }
+    }
+    true
+}
+
+priv fn normalize_hex_id(raw: str, hex_len: u64) -> Result<str, str> {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    if hex_len == 32u64 && bs.len == 36u64 {
+        if bs[8u64] != '-' || bs[13u64] != '-' || bs[18u64] != '-' || bs[23u64] != '-' {
+            return .Err("dashed 32-hex ID must use canonical 8-4-4-4-12 UUID format")
+        }
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        for i in 0u64..36u64 {
+            if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+                continue
+            }
+            if bs[i] == '-' {
+                return .Err("dashed 32-hex ID must use canonical 8-4-4-4-12 UUID format")
+            }
+            if ascii_hex_nibble(bs[i]) < 0i32 {
+                return .Err("must be valid hex: invalid byte")
+            }
+            out.push_byte(ascii_lower_byte(bs[i]))
+        }
+        return .Ok(out.into_str_lossy())
+    }
+    if bs.len != hex_len {
+        return .Err("expected ${hex_len} hex characters, got ${bs.len}")
+    }
+    let out = std.bytes.Bytes.with_capacity(hex_len)
+    for i in 0u64..bs.len {
+        if ascii_hex_nibble(bs[i]) < 0i32 {
+            return .Err("must be valid hex: invalid byte")
+        }
+        out.push_byte(ascii_lower_byte(bs[i]))
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn normalize_uuid_id(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    if bs.len != 32u64 && bs.len != 36u64 {
+        return .Err("expected 32-char hex or dashed UUID, got ${bs.len} chars")
+    }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    if bs.len == 36u64 {
+        for i in 0u64..36u64 {
+            let is_dash = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+            if is_dash {
+                if bs[i] != '-' {
+                    return .Err("must be a valid UUID: invalid UUID format")
+                }
+                out.push_byte('-')
+            } else {
+                if ascii_hex_nibble(bs[i]) < 0i32 {
+                    return .Err("must be a valid UUID: invalid hex character")
+                }
+                out.push_byte(ascii_lower_byte(bs[i]))
+            }
+        }
+        return .Ok(out.into_str_lossy())
+    }
+    for i in 0u64..32u64 {
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 {
+            out.push_byte('-')
+        }
+        if ascii_hex_nibble(bs[i]) < 0i32 {
+            return .Err("must be a valid UUID: invalid hex character")
+        }
+        out.push_byte(ascii_lower_byte(bs[i]))
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn parse_fixed_digits(bs: [u8], off: u64, count: u64) -> Option<i64> {
+    if off + count > bs.len {
+        return .None
+    }
+    let acc: i64 = 0i64
+    for i in 0u64..count {
+        let b = bs[off + i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10i64 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64
+        2i64 => if is_leap_year(y) { 29i64 } else { 28i64 }
+        _ => 0i64
+    }
+}
+
+/// Howard Hinnant's exact civil-date-to-Unix-day algorithm (1970-01-01 == 0).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+@derive(Copy, Eq, Show)
+priv enum TimestampParseErr {
+    InvalidUnixNs
+    InvalidFormat
+    YearOutOfRange
+    BeforeUnixEpoch
+}
+
+/// Zero-allocation pure timestamp bound parser supporting unsigned Unix nanoseconds
+/// and RFC3339Nano timestamps (years 1678..=2261, >= Unix epoch).
+priv fn parse_timestamp_bound_bytes(raw: [u8]) -> Result<Option<u64>, TimestampParseErr> {
+    let bs = trim_ascii_slice(raw)
+    if bs.len == 0u64 {
+        return .Ok(.None)
+    }
+    let all_digits = for i in 0u64..bs.len {
+        if bs[i] < '0' || bs[i] > '9' { break false }
+    } else {
+        true
+    }
+    if all_digits {
+        let acc: u64 = 0u64
+        for i in 0u64..bs.len {
+            let d = (bs[i] - '0').to_u64()
+            if acc > (std.u64.MAX - d) / 10u64 {
+                return .Err(.InvalidUnixNs)
+            }
+            acc = acc * 10u64 + d
+        }
+        return .Ok(.Some(acc))
+    }
+
+    if bs.len < 20u64
+        || bs[4u64] != '-' || bs[7u64] != '-' || bs[10u64] != 'T'
+        || bs[13u64] != ':' || bs[16u64] != ':'
+    {
+        return .Err(.InvalidFormat)
+    }
+    let .Some(year) = parse_fixed_digits(bs, 0u64, 4u64) else { return .Err(.InvalidFormat) }
+    let .Some(month) = parse_fixed_digits(bs, 5u64, 2u64) else { return .Err(.InvalidFormat) }
+    let .Some(day) = parse_fixed_digits(bs, 8u64, 2u64) else { return .Err(.InvalidFormat) }
+    let .Some(hour) = parse_fixed_digits(bs, 11u64, 2u64) else { return .Err(.InvalidFormat) }
+    let .Some(minute) = parse_fixed_digits(bs, 14u64, 2u64) else { return .Err(.InvalidFormat) }
+    let .Some(second) = parse_fixed_digits(bs, 17u64, 2u64) else { return .Err(.InvalidFormat) }
+
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > days_in_month(year, month) {
+        return .Err(.InvalidFormat)
+    }
+    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64 {
+        return .Err(.InvalidFormat)
+    }
+
+    let pos: u64 = 19u64
+    let nanos: i64 = 0i64
+    if pos < bs.len && bs[pos] == '.' {
+        pos += 1u64
+        let frac_start = pos
+        let scale: i64 = 100_000_000i64
+        while pos < bs.len && bs[pos] >= '0' && bs[pos] <= '9' {
+            if pos - frac_start >= 9u64 {
+                return .Err(.InvalidFormat)
+            }
+            nanos += (bs[pos] - '0').to_i64() * scale
+            scale = scale / 10i64
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return .Err(.InvalidFormat)
+        }
+    }
+
+    if pos >= bs.len {
+        return .Err(.InvalidFormat)
+    }
+    let tz_offset_secs: i64 = if bs[pos] == 'Z' {
+        if pos + 1u64 != bs.len { return .Err(.InvalidFormat) }
+        0i64
+    } else if bs[pos] == '+' || bs[pos] == '-' {
+        let sign: i64 = if bs[pos] == '+' { 1i64 } else { -1i64 }
+        if pos + 6u64 != bs.len || bs[pos + 3u64] != ':' {
+            return .Err(.InvalidFormat)
+        }
+        let .Some(tz_h) = parse_fixed_digits(bs, pos + 1u64, 2u64) else { return .Err(.InvalidFormat) }
+        let .Some(tz_m) = parse_fixed_digits(bs, pos + 4u64, 2u64) else { return .Err(.InvalidFormat) }
+        if tz_h > 23i64 || tz_m > 59i64 {
+            return .Err(.InvalidFormat)
+        }
+        sign * (tz_h * 3600i64 + tz_m * 60i64)
+    } else {
+        return .Err(.InvalidFormat)
+    }
+
+    if year < 1678i64 || year > 2261i64 {
+        return .Err(.YearOutOfRange)
+    }
+    let utc_secs = days_from_civil(year, month, day) * 86_400i64
+        + hour * 3_600i64 + minute * 60i64 + second - tz_offset_secs
+    if utc_secs < 0i64 {
+        return .Err(.BeforeUnixEpoch)
+    }
+    .Ok(.Some(utc_secs.to_u64() * 1_000_000_000u64 + nanos.to_u64()))
+}
+
+priv fn normalize_timestamp_bound(raw: str) -> Result<(str, Option<u64>), str> {
+    match parse_timestamp_bound_bytes(raw) {
+        .Ok(.None) => .Ok(("", .None))
+        .Ok(.Some(ns)) => .Ok(("${ns}", .Some(ns)))
+        .Err(.InvalidUnixNs) => .Err("invalid nanosecond timestamp \"${raw.trim()}\": value out of range")
+        .Err(.InvalidFormat) => .Err("must be unsigned Unix nanoseconds or RFC3339 timestamp")
+        .Err(.YearOutOfRange) => .Err("timestamp must be between years 1678 and 2261")
+        .Err(.BeforeUnixEpoch) => .Err("timestamp must not be before Unix epoch")
+    }
+}
+
+// ============================================================================
+// Strict JSON Decoding Helpers
+// ============================================================================
+
+priv fn vec_contains_str(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn check_allowed_object_keys(
+    obj: std.json.DocNode
+    allowed: [str]
+    field: str
+    hint: str
+) fails { IrValidationError } {
+    if !obj.is_object() {
+        fail ir_err(field, "expected a JSON object", hint)
+    }
+    let it = obj.fields()
+    while it.next(obj) is .Some(f) {
+        let key = f.key_str()
+        if !vec_contains_str(allowed, key) {
+            fail ir_err(field, "unknown field \"${key}\"", hint)
+        }
+    }
+}
+
+priv fn read_opt_str_field(obj: std.json.DocNode, key: str, field: str, hint: str) -> str fails { IrValidationError } {
+    let .Some(n) = obj.get(key) else { return "" }
+    if n.is_null() { return "" }
+    let .Some(s) = n.as_str() else {
+        fail ir_err(field, "expected string for field ${key}", hint)
+    }
+    s.clone()
+}
+
+priv fn read_opt_bool_field(obj: std.json.DocNode, key: str, field: str, hint: str) -> bool fails { IrValidationError } {
+    let .Some(n) = obj.get(key) else { return false }
+    if n.is_null() { return false }
+    let .Some(b) = n.as_bool() else {
+        fail ir_err(field, "expected boolean for field ${key}", hint)
+    }
+    b
+}
+
+priv fn read_opt_i64_field(obj: std.json.DocNode, key: str, field: str, hint: str) -> Option<i64> fails { IrValidationError } {
+    let .Some(n) = obj.get(key) else { return .None }
+    if n.is_null() { return .None }
+    let .Some(v) = n.as_i64() else {
+        fail ir_err(field, "expected integer for field ${key}", hint)
+    }
+    .Some(v)
+}
+
+/// Reads an optional JSON string array while enforcing `max_len` BEFORE cloning strings
+/// onto the heap so oversized inputs fail in bounded time and memory.
+priv fn read_opt_str_array_field(
+    obj: std.json.DocNode
+    key: str
+    field: str
+    max_len: u64
+    max_field: str
+    max_hint: str
+    hint: str
+) -> Vec<str> fails { IrValidationError } {
+    let out: Vec<str> = []
+    let .Some(n) = obj.get(key) else { return out }
+    if n.is_null() { return out }
+    if !n.is_array() {
+        fail ir_err(field, "expected array for field ${key}", hint)
+    }
+    let it = n.elems()
+    while it.next(n) is .Some(item) {
+        if out.len() >= max_len {
+            fail ir_err(max_field, "at most ${max_len} ${key} allowed", max_hint)
+        }
+        if item.is_null() {
+            out.push("")
+        } else if item.as_str() is .Some(s) {
+            out.push(s.clone())
+        } else {
+            fail ir_err(field, "expected string array element in field ${key}", hint)
+        }
+    }
+    out
+}
+
+priv fn parse_time_window(
+    ref_node: std.json.DocNode
+    prefix: str
+    hint: str
+) -> (str, str, Option<u64>, Option<u64>) fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    let raw_start = read_opt_str_field(ref_node, "startTime", ref_field, hint)?
+    let (start_str, start_ns) = match normalize_timestamp_bound(raw_start) {
+        .Ok(pair) => move pair
+        .Err(msg) => fail ir_err("${prefix}.ref.startTime", msg, hint)
+    }
+    let raw_end = read_opt_str_field(ref_node, "endTime", ref_field, hint)?
+    let (end_str, end_ns) = match normalize_timestamp_bound(raw_end) {
+        .Ok(pair) => move pair
+        .Err(msg) => fail ir_err("${prefix}.ref.endTime", msg, hint)
+    }
+    if start_ns is .Some(s) && end_ns is .Some(e) && s > e {
+        fail ir_err("${prefix}.ref.endTime", "endTime must be greater than or equal to startTime", hint)
+    }
+    (move start_str, move end_str, start_ns, end_ns)
+}
+
+priv fn normalize_uuid_list(
+    raw: [str]
+    field: str
+    max_len: u64
+    hint: str
+) -> Vec<str> fails { IrValidationError } {
+    if raw.len > max_len {
+        fail ir_err(field, "at most ${max_len} UUIDs allowed (got ${raw.len})", hint)
+    }
+    let cleaned: Vec<str> = []
+    for i in 0u64..raw.len {
+        let id = match normalize_uuid_id(raw[i]) {
+            .Ok(v) => move v
+            .Err(msg) => fail ir_err("${field}[${i}]", msg, hint)
+        }
+        if !vec_contains_str(cleaned.view_of(), id) {
+            cleaned.push(move id)
+        }
+    }
+    cleaned
+}

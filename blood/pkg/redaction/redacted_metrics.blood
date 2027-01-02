@@ -1,0 +1,272 @@
+namespace redaction
+
+// --- Sealed Metrics ---
+
+pub struct RedactedExemplar {
+    priv filtered_attributes: RedactedMap
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv trace_id: Option<ids.TraceId>
+    priv span_id: Option<ids.SpanId>
+}
+
+pub fn RedactedExemplar.filtered_attributes(e: RedactedExemplar) -> view RedactedMap { e.filtered_attributes }
+pub fn RedactedExemplar.time_unix_nano(e: RedactedExemplar) -> ids.TimestampNs { e.time_unix_nano }
+pub fn RedactedExemplar.value(e: RedactedExemplar) -> NumberValue { e.value }
+pub fn RedactedExemplar.trace_id(e: RedactedExemplar) -> Option<ids.TraceId> { e.trace_id }
+pub fn RedactedExemplar.span_id(e: RedactedExemplar) -> Option<ids.SpanId> { e.span_id }
+
+pub struct RedactedNumberPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv value: NumberValue
+    priv exemplars: Vec<RedactedExemplar>
+    priv flags: u32
+}
+
+pub fn RedactedNumberPoint.attributes(p: RedactedNumberPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedNumberPoint.start_time_unix_nano(p: RedactedNumberPoint) -> ids.TimestampNs { p.start_time_unix_nano }
+pub fn RedactedNumberPoint.time_unix_nano(p: RedactedNumberPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedNumberPoint.value(p: RedactedNumberPoint) -> NumberValue { p.value }
+pub fn RedactedNumberPoint.exemplars_len(p: RedactedNumberPoint) -> u64 { p.exemplars.len() }
+pub fn RedactedNumberPoint.exemplar_at(p: RedactedNumberPoint, i: u64) -> Option<view RedactedExemplar> {
+    p.exemplars.get_view(i)
+}
+pub fn RedactedNumberPoint.flags(p: RedactedNumberPoint) -> u32 { p.flags }
+
+pub struct RedactedHistogramPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv bucket_counts: Vec<u64>
+    priv explicit_bounds: Vec<f64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv exemplars: Vec<RedactedExemplar>
+    priv flags: u32
+}
+
+pub fn RedactedHistogramPoint.attributes(p: RedactedHistogramPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedHistogramPoint.start_time_unix_nano(p: RedactedHistogramPoint) -> ids.TimestampNs {
+    p.start_time_unix_nano
+}
+pub fn RedactedHistogramPoint.time_unix_nano(p: RedactedHistogramPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedHistogramPoint.count(p: RedactedHistogramPoint) -> u64 { p.count }
+pub fn RedactedHistogramPoint.sum(p: RedactedHistogramPoint) -> Option<f64> { p.sum }
+pub fn RedactedHistogramPoint.bucket_counts(p: RedactedHistogramPoint) -> [u64] { p.bucket_counts.view_of() }
+pub fn RedactedHistogramPoint.explicit_bounds(p: RedactedHistogramPoint) -> [f64] { p.explicit_bounds.view_of() }
+pub fn RedactedHistogramPoint.min(p: RedactedHistogramPoint) -> Option<f64> { p.min }
+pub fn RedactedHistogramPoint.max(p: RedactedHistogramPoint) -> Option<f64> { p.max }
+pub fn RedactedHistogramPoint.exemplars_len(p: RedactedHistogramPoint) -> u64 { p.exemplars.len() }
+pub fn RedactedHistogramPoint.exemplar_at(p: RedactedHistogramPoint, i: u64) -> Option<view RedactedExemplar> {
+    p.exemplars.get_view(i)
+}
+pub fn RedactedHistogramPoint.flags(p: RedactedHistogramPoint) -> u32 { p.flags }
+
+pub struct RedactedExpHistogramPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: Option<f64>
+    priv scale: i32
+    priv zero_count: u64
+    priv positive_offset: i32
+    priv positive_buckets: Vec<u64>
+    priv negative_offset: i32
+    priv negative_buckets: Vec<u64>
+    priv min: Option<f64>
+    priv max: Option<f64>
+    priv zero_threshold: f64
+    priv exemplars: Vec<RedactedExemplar>
+    priv flags: u32
+}
+
+pub fn RedactedExpHistogramPoint.attributes(p: RedactedExpHistogramPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedExpHistogramPoint.start_time_unix_nano(p: RedactedExpHistogramPoint) -> ids.TimestampNs {
+    p.start_time_unix_nano
+}
+pub fn RedactedExpHistogramPoint.time_unix_nano(p: RedactedExpHistogramPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedExpHistogramPoint.count(p: RedactedExpHistogramPoint) -> u64 { p.count }
+pub fn RedactedExpHistogramPoint.sum(p: RedactedExpHistogramPoint) -> Option<f64> { p.sum }
+pub fn RedactedExpHistogramPoint.scale(p: RedactedExpHistogramPoint) -> i32 { p.scale }
+pub fn RedactedExpHistogramPoint.zero_count(p: RedactedExpHistogramPoint) -> u64 { p.zero_count }
+pub fn RedactedExpHistogramPoint.positive_offset(p: RedactedExpHistogramPoint) -> i32 { p.positive_offset }
+pub fn RedactedExpHistogramPoint.positive_buckets(p: RedactedExpHistogramPoint) -> [u64] {
+    p.positive_buckets.view_of()
+}
+pub fn RedactedExpHistogramPoint.negative_offset(p: RedactedExpHistogramPoint) -> i32 { p.negative_offset }
+pub fn RedactedExpHistogramPoint.negative_buckets(p: RedactedExpHistogramPoint) -> [u64] {
+    p.negative_buckets.view_of()
+}
+pub fn RedactedExpHistogramPoint.min(p: RedactedExpHistogramPoint) -> Option<f64> { p.min }
+pub fn RedactedExpHistogramPoint.max(p: RedactedExpHistogramPoint) -> Option<f64> { p.max }
+pub fn RedactedExpHistogramPoint.zero_threshold(p: RedactedExpHistogramPoint) -> f64 { p.zero_threshold }
+pub fn RedactedExpHistogramPoint.exemplars_len(p: RedactedExpHistogramPoint) -> u64 { p.exemplars.len() }
+pub fn RedactedExpHistogramPoint.exemplar_at(p: RedactedExpHistogramPoint, i: u64) -> Option<view RedactedExemplar> {
+    p.exemplars.get_view(i)
+}
+pub fn RedactedExpHistogramPoint.flags(p: RedactedExpHistogramPoint) -> u32 { p.flags }
+
+pub struct RedactedSummaryPoint {
+    priv attributes: RedactedMap
+    priv start_time_unix_nano: ids.TimestampNs
+    priv time_unix_nano: ids.TimestampNs
+    priv count: u64
+    priv sum: f64
+    priv quantile_values: Vec<QuantileValue>
+    priv flags: u32
+}
+
+pub fn RedactedSummaryPoint.attributes(p: RedactedSummaryPoint) -> view RedactedMap { p.attributes }
+pub fn RedactedSummaryPoint.start_time_unix_nano(p: RedactedSummaryPoint) -> ids.TimestampNs { p.start_time_unix_nano }
+pub fn RedactedSummaryPoint.time_unix_nano(p: RedactedSummaryPoint) -> ids.TimestampNs { p.time_unix_nano }
+pub fn RedactedSummaryPoint.count(p: RedactedSummaryPoint) -> u64 { p.count }
+pub fn RedactedSummaryPoint.sum(p: RedactedSummaryPoint) -> f64 { p.sum }
+pub fn RedactedSummaryPoint.quantile_values(p: RedactedSummaryPoint) -> [QuantileValue] {
+    p.quantile_values.view_of()
+}
+pub fn RedactedSummaryPoint.flags(p: RedactedSummaryPoint) -> u32 { p.flags }
+
+priv enum MetricData {
+    Gauge { data_points: Vec<RedactedNumberPoint> }
+    Sum { data_points: Vec<RedactedNumberPoint>, aggregation_temporality: i32, is_monotonic: bool }
+    Histogram { data_points: Vec<RedactedHistogramPoint>, aggregation_temporality: i32 }
+    ExponentialHistogram { data_points: Vec<RedactedExpHistogramPoint>, aggregation_temporality: i32 }
+    Summary { data_points: Vec<RedactedSummaryPoint> }
+}
+
+pub struct RedactedMetric {
+    priv name: str
+    priv description: str
+    priv unit: str
+    priv metadata: RedactedMap
+    priv data: MetricData
+}
+
+pub fn RedactedMetric.name(m: RedactedMetric) -> view str { m.name }
+pub fn RedactedMetric.description(m: RedactedMetric) -> view str { m.description }
+pub fn RedactedMetric.unit(m: RedactedMetric) -> view str { m.unit }
+pub fn RedactedMetric.metadata(m: RedactedMetric) -> view RedactedMap { m.metadata }
+
+pub fn RedactedMetric.kind(m: RedactedMetric) -> RedactedMetricKind {
+    match m.data {
+        MetricData.Gauge { .. } => RedactedMetricKind.Gauge
+        MetricData.Sum { .. } => RedactedMetricKind.Sum
+        MetricData.Histogram { .. } => RedactedMetricKind.Histogram
+        MetricData.ExponentialHistogram { .. } => RedactedMetricKind.ExponentialHistogram
+        MetricData.Summary { .. } => RedactedMetricKind.Summary
+    }
+}
+
+pub fn RedactedMetric.aggregation_temporality(m: RedactedMetric) -> i32 {
+    match m.data {
+        MetricData.Sum { aggregation_temporality, .. } => aggregation_temporality
+        MetricData.Histogram { aggregation_temporality, .. } => aggregation_temporality
+        MetricData.ExponentialHistogram { aggregation_temporality, .. } => aggregation_temporality
+        _ => 0
+    }
+}
+
+pub fn RedactedMetric.is_monotonic(m: RedactedMetric) -> bool {
+    if m.data is MetricData.Sum { is_monotonic, .. } { is_monotonic } else { false }
+}
+
+pub fn RedactedMetric.number_points_len(m: RedactedMetric) -> u64 {
+    match m.data {
+        MetricData.Gauge { data_points } => data_points.len()
+        MetricData.Sum { data_points, .. } => data_points.len()
+        _ => 0
+    }
+}
+
+pub fn RedactedMetric.number_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedNumberPoint> {
+    match m.data {
+        MetricData.Gauge { data_points } => data_points.get_view(i)
+        MetricData.Sum { data_points, .. } => data_points.get_view(i)
+        _ => Option<view RedactedNumberPoint>.None
+    }
+}
+
+pub fn RedactedMetric.histogram_points_len(m: RedactedMetric) -> u64 {
+    if m.data is MetricData.Histogram { data_points, .. } { data_points.len() } else { 0 }
+}
+
+pub fn RedactedMetric.histogram_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedHistogramPoint> {
+    if m.data is MetricData.Histogram { data_points, .. } {
+        data_points.get_view(i)
+    } else {
+        Option<view RedactedHistogramPoint>.None
+    }
+}
+
+pub fn RedactedMetric.exp_histogram_points_len(m: RedactedMetric) -> u64 {
+    if m.data is MetricData.ExponentialHistogram { data_points, .. } { data_points.len() } else { 0 }
+}
+
+pub fn RedactedMetric.exp_histogram_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedExpHistogramPoint> {
+    if m.data is MetricData.ExponentialHistogram { data_points, .. } {
+        data_points.get_view(i)
+    } else {
+        Option<view RedactedExpHistogramPoint>.None
+    }
+}
+
+pub fn RedactedMetric.summary_points_len(m: RedactedMetric) -> u64 {
+    if m.data is MetricData.Summary { data_points } { data_points.len() } else { 0 }
+}
+
+pub fn RedactedMetric.summary_point_at(m: RedactedMetric, i: u64) -> Option<view RedactedSummaryPoint> {
+    if m.data is MetricData.Summary { data_points } {
+        data_points.get_view(i)
+    } else {
+        Option<view RedactedSummaryPoint>.None
+    }
+}
+
+pub struct RedactedScopeMetrics {
+    priv scope: RedactedScope
+    priv metrics: Vec<RedactedMetric>
+    priv schema_url: str
+}
+
+pub fn RedactedScopeMetrics.scope(sm: RedactedScopeMetrics) -> view RedactedScope { sm.scope }
+pub fn RedactedScopeMetrics.metrics_len(sm: RedactedScopeMetrics) -> u64 { sm.metrics.len() }
+pub fn RedactedScopeMetrics.metric_at(sm: RedactedScopeMetrics, i: u64) -> Option<view RedactedMetric> {
+    sm.metrics.get_view(i)
+}
+pub fn RedactedScopeMetrics.schema_url(sm: RedactedScopeMetrics) -> view str { sm.schema_url }
+
+pub struct RedactedResourceMetrics {
+    priv resource: RedactedResource
+    priv scope_metrics: Vec<RedactedScopeMetrics>
+    priv schema_url: str
+}
+
+pub fn RedactedResourceMetrics.resource(rm: RedactedResourceMetrics) -> view RedactedResource { rm.resource }
+pub fn RedactedResourceMetrics.scope_metrics_len(rm: RedactedResourceMetrics) -> u64 { rm.scope_metrics.len() }
+pub fn RedactedResourceMetrics.scope_metrics_at(
+    rm: RedactedResourceMetrics,
+    i: u64,
+) -> Option<view RedactedScopeMetrics> { rm.scope_metrics.get_view(i) }
+pub fn RedactedResourceMetrics.schema_url(rm: RedactedResourceMetrics) -> view str { rm.schema_url }
+
+pub struct RedactedMetrics {
+    priv resource_metrics: Vec<RedactedResourceMetrics>
+}
+
+pub fn RedactedMetrics.resource_metrics_len(m: RedactedMetrics) -> u64 { m.resource_metrics.len() }
+pub fn RedactedMetrics.resource_metrics_at(
+    m: RedactedMetrics,
+    i: u64,
+) -> Option<view RedactedResourceMetrics> { m.resource_metrics.get_view(i) }
+
+impl std.Show for RedactedMetrics {
+    fn show(_m: RedactedMetrics, mut s: str) {
+        s.push("[redacted-metrics]")
+    }
+}
+

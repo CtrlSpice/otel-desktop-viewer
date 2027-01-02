@@ -1,0 +1,485 @@
+namespace coalescer
+
+priv const MODEL_MAX_QUEUED_ITEMS: u64 = 4u64
+priv const MODEL_MAX_BATCH_ITEMS: u64 = 2u64
+priv const MODEL_MAX_QUEUED_BYTES: u64 = 16u64
+priv const MODEL_MAX_BATCH_BYTES: u64 = 8u64
+priv const MODEL_NUM_SLOTS: u8 = 3u8
+priv const MODEL_NO_SLOT: u8 = 3u8
+
+priv const COAL_MAX_QUEUED_ITEMS: u64 = 3u64
+priv const COAL_MAX_BATCH_ITEMS: u64 = 2u64
+priv const COAL_MAX_QUEUED_BYTES: u64 = 12u64
+priv const COAL_MAX_BATCH_BYTES: u64 = 7u64
+
+@derive(Eq, Hash, Copy)
+pub enum SlotPhase {
+    Idle
+    Waiting
+    Queued
+    InOverflow
+    InBatch
+    Committed
+    Failed
+    TimedOut
+    ShutDown
+}
+
+@derive(Eq, Copy)
+pub enum QueueMutant {
+    None
+    ForgetReleaseBytes
+    AdmitBehindOversize
+    MissedWaiterWake
+    DropOverflowOnClose
+    SkipWaiterWakeOnCommit
+}
+
+@derive(Eq, Hash, Copy)
+pub struct QueueState {
+    pub p0: SlotPhase
+    pub p1: SlotPhase
+    pub p2: SlotPhase
+    pub o0: u8
+    pub o1: u8
+    pub o2: u8
+    pub w0: u8
+    pub w1: u8
+    pub w2: u8
+    pub wlen: u8
+    pub q0: u8
+    pub q1: u8
+    pub q2: u8
+    pub qlen: u8
+    pub closed: bool
+    pub queued_items: u64
+    pub queued_bytes: u64
+}
+
+@derive(Eq, Hash, Copy)
+pub enum QueueAction {
+    Submit(u8)
+    TimeoutWaiter(u8)
+    GreedyDrainBatch
+    FinishCommit
+    FinishError
+    CloseDrain
+    WaitTick
+}
+
+@derive(Eq, Copy)
+pub enum QueuePred {
+    HasActiveOrWaiting
+    AllResolved
+    IsClosed
+    DrainedZero
+}
+
+@derive(Eq, Copy)
+pub enum QueueLaw {
+    Drain
+    Finish
+}
+
+pub struct QueueModel {
+    pub mutant: QueueMutant
+    pub max_queued_items: u64
+    pub max_batch_items: u64
+    pub max_queued_bytes: u64
+    pub max_batch_bytes: u64
+    pub s0_items: u64
+    pub s0_bytes: u64
+    pub s1_items: u64
+    pub s1_bytes: u64
+    pub s2_items: u64
+    pub s2_bytes: u64
+    pub check_stranded_waiter: bool
+}
+
+priv fn oversize_model(mutant: QueueMutant) -> QueueModel {
+    QueueModel {
+        mutant: mutant
+        max_queued_items: MODEL_MAX_QUEUED_ITEMS
+        max_batch_items: MODEL_MAX_BATCH_ITEMS
+        max_queued_bytes: MODEL_MAX_QUEUED_BYTES
+        max_batch_bytes: MODEL_MAX_BATCH_BYTES
+        s0_items: 1u64
+        s0_bytes: 4u64
+        s1_items: 2u64
+        s1_bytes: 6u64
+        s2_items: 1u64
+        s2_bytes: 20u64
+        check_stranded_waiter: true
+    }
+}
+
+priv fn coalescing_model(mutant: QueueMutant) -> QueueModel {
+    QueueModel {
+        mutant: mutant
+        max_queued_items: COAL_MAX_QUEUED_ITEMS
+        max_batch_items: COAL_MAX_BATCH_ITEMS
+        max_queued_bytes: COAL_MAX_QUEUED_BYTES
+        max_batch_bytes: COAL_MAX_BATCH_BYTES
+        s0_items: 1u64
+        s0_bytes: 3u64
+        s1_items: 1u64
+        s1_bytes: 4u64
+        s2_items: 1u64
+        s2_bytes: 5u64
+        check_stranded_waiter: true
+    }
+}
+
+priv fn initial_queue_state() -> QueueState {
+    QueueState {
+        p0: SlotPhase.Idle
+        p1: SlotPhase.Idle
+        p2: SlotPhase.Idle
+        o0: 0u8
+        o1: 0u8
+        o2: 0u8
+        w0: MODEL_NO_SLOT
+        w1: MODEL_NO_SLOT
+        w2: MODEL_NO_SLOT
+        wlen: 0u8
+        q0: MODEL_NO_SLOT
+        q1: MODEL_NO_SLOT
+        q2: MODEL_NO_SLOT
+        qlen: 0u8
+        closed: false
+        queued_items: 0u64
+        queued_bytes: 0u64
+    }
+}
+
+priv fn model_slot_items(m: QueueModel, slot: u8) -> u64 {
+    if slot == 0u8 {
+        m.s0_items
+    } else if slot == 1u8 {
+        m.s1_items
+    } else {
+        m.s2_items
+    }
+}
+
+priv fn model_slot_bytes(m: QueueModel, slot: u8) -> u64 {
+    if slot == 0u8 {
+        m.s0_bytes
+    } else if slot == 1u8 {
+        m.s1_bytes
+    } else {
+        m.s2_bytes
+    }
+}
+
+priv fn is_oversize_slot(m: QueueModel, slot: u8) -> bool {
+    model_slot_items(m, slot) > m.max_queued_items
+        || model_slot_bytes(m, slot) > m.max_queued_bytes
+}
+
+priv fn phase_of(s: QueueState, slot: u8) -> SlotPhase {
+    if slot == 0u8 {
+        s.p0
+    } else if slot == 1u8 {
+        s.p1
+    } else {
+        s.p2
+    }
+}
+
+priv fn set_phase(s: QueueState, slot: u8, ph: SlotPhase) -> QueueState {
+    if slot == 0u8 {
+        QueueState { p0: ph, ..s }
+    } else if slot == 1u8 {
+        QueueState { p1: ph, ..s }
+    } else {
+        QueueState { p2: ph, ..s }
+    }
+}
+
+priv fn outcomes_of(s: QueueState, slot: u8) -> u8 {
+    if slot == 0u8 {
+        s.o0
+    } else if slot == 1u8 {
+        s.o1
+    } else {
+        s.o2
+    }
+}
+
+priv fn set_outcomes(s: QueueState, slot: u8, count: u8) -> QueueState {
+    if slot == 0u8 {
+        QueueState { o0: count, ..s }
+    } else if slot == 1u8 {
+        QueueState { o1: count, ..s }
+    } else {
+        QueueState { o2: count, ..s }
+    }
+}
+
+priv fn is_terminal(ph: SlotPhase) -> bool {
+    match ph {
+        SlotPhase.Committed | SlotPhase.Failed | SlotPhase.TimedOut | SlotPhase.ShutDown => true
+        SlotPhase.Idle | SlotPhase.Waiting | SlotPhase.Queued | SlotPhase.InOverflow | SlotPhase.InBatch => false
+    }
+}
+
+priv fn is_admitted(ph: SlotPhase) -> bool {
+    match ph {
+        SlotPhase.Queued | SlotPhase.InOverflow | SlotPhase.InBatch => true
+        SlotPhase.Idle | SlotPhase.Waiting | SlotPhase.Committed | SlotPhase.Failed | SlotPhase.TimedOut | SlotPhase.ShutDown => false
+    }
+}
+
+priv fn is_active_or_waiting(ph: SlotPhase) -> bool {
+    match ph {
+        SlotPhase.Waiting | SlotPhase.Queued | SlotPhase.InOverflow | SlotPhase.InBatch => true
+        SlotPhase.Idle | SlotPhase.Committed | SlotPhase.Failed | SlotPhase.TimedOut | SlotPhase.ShutDown => false
+    }
+}
+
+priv fn waiter_get(s: QueueState, idx: u8) -> u8 {
+    if idx == 0u8 {
+        s.w0
+    } else if idx == 1u8 {
+        s.w1
+    } else {
+        s.w2
+    }
+}
+
+priv fn waiter_push(s: QueueState, slot: u8) -> QueueState {
+    if s.wlen == 0u8 {
+        QueueState { w0: slot, wlen: 1u8, ..s }
+    } else if s.wlen == 1u8 {
+        QueueState { w1: slot, wlen: 2u8, ..s }
+    } else if s.wlen == 2u8 {
+        QueueState { w2: slot, wlen: 3u8, ..s }
+    } else {
+        s
+    }
+}
+
+priv fn waiter_remove_at(s: QueueState, idx: u8) -> QueueState {
+    if s.wlen == 0u8 || idx >= s.wlen {
+        return s
+    }
+    let nw0 = if idx == 0u8 { s.w1 } else { s.w0 }
+    let nw1 = if idx <= 1u8 { s.w2 } else { s.w1 }
+    let nw2 = MODEL_NO_SLOT
+    let nwlen = s.wlen - 1u8
+    let fw0 = if nwlen > 0u8 { nw0 } else { MODEL_NO_SLOT }
+    let fw1 = if nwlen > 1u8 { nw1 } else { MODEL_NO_SLOT }
+    QueueState { w0: fw0, w1: fw1, w2: nw2, wlen: nwlen, ..s }
+}
+
+priv fn waiter_remove_slot(s: QueueState, slot: u8) -> QueueState {
+    for i in 0u8..s.wlen {
+        if waiter_get(s, i) == slot {
+            return waiter_remove_at(s, i)
+        }
+    }
+    s
+}
+
+priv fn queue_push(s: QueueState, slot: u8) -> QueueState {
+    if s.qlen == 0u8 {
+        QueueState { q0: slot, qlen: 1u8, ..s }
+    } else if s.qlen == 1u8 {
+        QueueState { q1: slot, qlen: 2u8, ..s }
+    } else if s.qlen == 2u8 {
+        QueueState { q2: slot, qlen: 3u8, ..s }
+    } else {
+        s
+    }
+}
+
+priv fn queue_pop_front(s: QueueState) -> (QueueState, u8) {
+    if s.qlen == 0u8 {
+        return (s, MODEL_NO_SLOT)
+    }
+    let head = s.q0
+    let nqlen = s.qlen - 1u8
+    let nq0 = if nqlen > 0u8 { s.q1 } else { MODEL_NO_SLOT }
+    let nq1 = if nqlen > 1u8 { s.q2 } else { MODEL_NO_SLOT }
+    (QueueState { q0: nq0, q1: nq1, q2: MODEL_NO_SLOT, qlen: nqlen, ..s }, head)
+}
+
+priv fn overflow_slot(s: QueueState) -> u8 {
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if phase_of(s, i) is SlotPhase.InOverflow {
+            return i
+        }
+    }
+    MODEL_NO_SLOT
+}
+
+priv fn batch_counts(m: QueueModel, s: QueueState) -> (u64, u64, u64) {
+    let count: u64 = 0u64
+    let items: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if phase_of(s, i) is SlotPhase.InBatch {
+            count += 1u64
+            items += model_slot_items(m, i)
+            bytes += model_slot_bytes(m, i)
+        }
+    }
+    (count, items, bytes)
+}
+
+priv fn admitted_counts(m: QueueModel, s: QueueState) -> (u64, u64, u64) {
+    let count: u64 = 0u64
+    let items: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if is_admitted(phase_of(s, i)) {
+            count += 1u64
+            items += model_slot_items(m, i)
+            bytes += model_slot_bytes(m, i)
+        }
+    }
+    (count, items, bytes)
+}
+
+priv fn waiting_count(s: QueueState) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if phase_of(s, i) is SlotPhase.Waiting {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn any_active_or_waiting(s: QueueState) -> bool {
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if is_active_or_waiting(phase_of(s, i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn model_can_admit(m: QueueModel, s: QueueState, items: u64, bytes: u64) -> bool {
+    if s.queued_items == 0u64 && s.queued_bytes == 0u64 {
+        return true
+    }
+    if m.mutant is QueueMutant.AdmitBehindOversize && s.queued_bytes > m.max_queued_bytes {
+        return true
+    }
+    let items_ok = s.queued_items <= m.max_queued_items
+        && items <= m.max_queued_items - s.queued_items
+    let bytes_ok = s.queued_bytes <= m.max_queued_bytes
+        && bytes <= m.max_queued_bytes - s.queued_bytes
+    items_ok && bytes_ok
+}
+
+priv fn wake_eligible_waiters(m: QueueModel, s: QueueState) -> QueueState {
+    let cur = s
+    if m.mutant is QueueMutant.MissedWaiterWake {
+        if cur.wlen > 0u8 {
+            let slot = waiter_get(cur, 0u8)
+            let wi = model_slot_items(m, slot)
+            let wb = model_slot_bytes(m, slot)
+            if model_can_admit(m, cur, wi, wb) {
+                cur = waiter_remove_at(cur, 0u8)
+                cur = set_phase(cur, slot, SlotPhase.Queued)
+                cur = queue_push(cur, slot)
+                cur = QueueState {
+                    queued_items: cur.queued_items + wi
+                    queued_bytes: cur.queued_bytes + wb
+                    ..cur
+                }
+            }
+        }
+        return cur
+    }
+
+    let idx: u8 = 0u8
+    while idx < cur.wlen {
+        let slot = waiter_get(cur, idx)
+        let wi = model_slot_items(m, slot)
+        let wb = model_slot_bytes(m, slot)
+        if model_can_admit(m, cur, wi, wb) {
+            cur = waiter_remove_at(cur, idx)
+            cur = set_phase(cur, slot, SlotPhase.Queued)
+            cur = queue_push(cur, slot)
+            cur = QueueState {
+                queued_items: cur.queued_items + wi
+                queued_bytes: cur.queued_bytes + wb
+                ..cur
+            }
+        } else {
+            idx += 1u8
+        }
+    }
+    cur
+}
+
+priv fn step_finish_batch(m: QueueModel, s: QueueState, outcome_phase: SlotPhase) -> Option<QueueState> {
+    let (bcount, _, _) = batch_counts(m, s)
+    if bcount == 0u64 {
+        return .None
+    }
+    let cur = s
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if phase_of(cur, i) is SlotPhase.InBatch {
+            let bi = model_slot_items(m, i)
+            let bb = model_slot_bytes(m, i)
+            let next_items = if cur.queued_items >= bi { cur.queued_items - bi } else { 0u64 }
+            let next_bytes = if m.mutant is QueueMutant.ForgetReleaseBytes && outcome_phase is SlotPhase.Committed {
+                cur.queued_bytes
+            } else if cur.queued_bytes >= bb {
+                cur.queued_bytes - bb
+            } else {
+                0u64
+            }
+            cur = set_phase(cur, i, outcome_phase)
+            cur = set_outcomes(cur, i, outcomes_of(cur, i) + 1u8)
+            cur = QueueState {
+                queued_items: next_items
+                queued_bytes: next_bytes
+                ..cur
+            }
+        }
+    }
+    if !cur.closed && !(m.mutant is QueueMutant.SkipWaiterWakeOnCommit && outcome_phase is SlotPhase.Committed) {
+        cur = wake_eligible_waiters(m, cur)
+    }
+    .Some(cur)
+}
+
+priv fn step_drain_batch(m: QueueModel, s: QueueState) -> Option<QueueState> {
+    let (bcount, _, _) = batch_counts(m, s)
+    let ov = overflow_slot(s)
+    if bcount > 0u64 || (ov == MODEL_NO_SLOT && s.qlen == 0u8) {
+        return .None
+    }
+    let cur = s
+    let first: u8 = if ov != MODEL_NO_SLOT {
+        ov
+    } else {
+        let (popped_s, head) = queue_pop_front(cur)
+        cur = popped_s
+        head
+    }
+    cur = set_phase(cur, first, SlotPhase.InBatch)
+    let b_items = model_slot_items(m, first)
+    let b_bytes = model_slot_bytes(m, first)
+
+    while cur.qlen > 0u8 {
+        let (popped_s, next_slot) = queue_pop_front(cur)
+        cur = popped_s
+        let ji = model_slot_items(m, next_slot)
+        let jb = model_slot_bytes(m, next_slot)
+        if exceeds_batch_cap(b_items, b_bytes, ji, jb, m.max_batch_items, m.max_batch_bytes) {
+            cur = set_phase(cur, next_slot, SlotPhase.InOverflow)
+            break
+        }
+        cur = set_phase(cur, next_slot, SlotPhase.InBatch)
+        b_items += ji
+        b_bytes += jb
+    }
+    .Some(cur)
+}

@@ -162,3 +162,171 @@ priv fn query_time_bound(
         max_ns: ids.TimestampNs.from_u64(rs.get_u64(1u64, 0u64))
     })
 }
+
+// ============================================================================
+// Parameterized SQL Builder (package-internal free helpers for sibling files)
+// ============================================================================
+
+priv enum SqlParam {
+    Null
+    I32(i32)
+    I64(i64)
+    U64(u64)
+    Str(str)
+}
+
+priv struct SqlBuilder {
+    buf: std.bytes.Bytes
+    params: Vec<SqlParam>
+}
+
+priv fn sb_new() -> SqlBuilder {
+    SqlBuilder {
+        buf: std.bytes.Bytes.new()
+        params: []
+    }
+}
+
+priv fn sb_push(mut b: SqlBuilder, s: str) {
+    b.buf.push_str(s)
+}
+
+priv fn sb_push_u64_lit(mut b: SqlBuilder, v: u64) {
+    b.buf.push_u64(v)
+}
+
+priv fn sb_bind_str(mut b: SqlBuilder, s: str) {
+    b.params.push(.Str(s.clone()))
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+priv fn sb_bind_u64(mut b: SqlBuilder, v: u64) {
+    b.params.push(.U64(v))
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+priv fn sb_bind_i32(mut b: SqlBuilder, v: i32) {
+    b.params.push(.I32(v))
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+priv fn sb_bind_opt_u64(mut b: SqlBuilder, v: Option<u64>) {
+    match v {
+        .Some(x) => b.params.push(.U64(x))
+        .None => b.params.push(.Null)
+    }
+    b.buf.push_byte('$')
+    b.buf.push_u64(b.params.len())
+}
+
+priv fn sb_query(
+    b: SqlBuilder
+    conn: session.LeasedReadHandle
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { Error } {
+    let sql = std.bytes.to_str(b.buf.view_of()) catch {
+        std.Malformed { .. } => fail Error.storage("internal SQL buffer was not valid UTF-8")
+    }
+    let stmt = conn.prepare(sql) catch { e => fail Error.storage(e.message) }
+    defer duckdb_sys.Statement.destroy(move stmt)
+    for i in 0u64..b.params.len() {
+        let idx = i + 1u64
+        match b.params.items[i] {
+            .Null => stmt.bind_null(idx) catch { e => fail Error.storage(e.message) }
+            .I32(v) => stmt.bind_i32(idx, v) catch { e => fail Error.storage(e.message) }
+            .I64(v) => stmt.bind_i64(idx, v) catch { e => fail Error.storage(e.message) }
+            .U64(v) => stmt.bind_u64(idx, v) catch { e => fail Error.storage(e.message) }
+            .Str(s) => stmt.bind_str(idx, s) catch { e => fail Error.storage(e.message) }
+        }
+    }
+    stmt.query() catch { e => fail Error.storage(e.message) }
+}
+
+priv fn append_where_variant_predicates(
+    mut qb: SqlBuilder
+    clauses: [WhereClause]
+    default_col: str
+    resource_col: str
+    scope_col: str
+) {
+    for i in 0u64..clauses.len {
+        let wc = clauses[i]
+        let col_expr = if wc.scope == "resource" {
+            resource_col
+        } else if wc.scope == "scope" {
+            scope_col
+        } else {
+            default_col
+        }
+        sb_push(mut qb, " and otel_value_text(attribute_native_field(variant_to_parquet_variant(variant_normalize(")
+        sb_push(mut qb, col_expr)
+        sb_push(mut qb, "))::struct(metadata blob, value blob), ")
+        sb_bind_str(mut qb, wc.key)
+        sb_push(mut qb, ")) = ")
+        sb_bind_str(mut qb, wc.value)
+    }
+}
+
+priv fn append_time_cond(mut qb: SqlBuilder, col: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, col)
+        sb_push(mut qb, " >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, col)
+        sb_push(mut qb, " <= ")
+        sb_bind_u64(mut qb, e)
+    }
+}
+
+priv fn append_log_time_cond(mut qb: SqlBuilder, alias: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns.is_none() && end_ns.is_none() {
+        return
+    }
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and greatest(")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp, ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp) >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    sb_push(mut qb, " and ((")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp > 0")
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp <= ")
+        sb_bind_u64(mut qb, e)
+    }
+    sb_push(mut qb, ") or ((")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp is null or ")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp = 0)")
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp <= ")
+        sb_bind_u64(mut qb, e)
+    }
+    sb_push(mut qb, "))")
+}

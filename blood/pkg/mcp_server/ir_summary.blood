@@ -1,0 +1,155 @@
+namespace mcp_server
+
+// ============================================================================
+// Pure IR Text Summary & Deterministic Fallback Formatters (Go fallback.go parity)
+// ============================================================================
+
+priv fn short_id(id: str) -> str {
+    let bs: [u8] = id
+    if bs.len <= 8u64 { id.clone() } else { id[0u64..8u64].clone() }
+}
+
+priv fn format_fixed_1(tenths: u64) -> str {
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+priv fn format_fixed_2(hundredths: u64) -> str {
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Formats a nanosecond duration identically to Go `internal/mcpserver/resolve.go:formatDurationNs`.
+pub fn format_duration_ns(ns: u64) -> str {
+    if ns < 1_000u64 { return "${ns} ns" }
+    if ns < 1_000_000u64 { return "${format_fixed_1((ns + 50u64) / 100u64)} us" }
+    if ns < 1_000_000_000u64 {
+        if ns >= 100_000_000u64 {
+            return "${(ns + 500_000u64) / 1_000_000u64} ms"
+        }
+        return "${format_fixed_1((ns + 50_000u64) / 100_000u64)} ms"
+    }
+    "${format_fixed_2((ns + 5_000_000u64) / 10_000_000u64)} s"
+}
+
+priv fn join_str_list(items: [str], sep: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..items.len {
+        if i > 0u64 { b.push_str(sep) }
+        b.push_str(items[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn ir_temporality_label(metric_type: str, code: i32) -> str {
+    if metric_type == "Gauge" || code == 0i32 { return "" }
+    match code {
+        1i32 => "Delta"
+        2i32 => "Cumulative"
+        _ => "Unspecified"
+    }
+}
+
+priv fn format_trace_summary(
+    trace_id: str
+    span_count: u64
+    log_count: u64
+    duration_ns: u64
+    overlay: Option<TraceWaterfallOverlay>
+) -> str {
+    let parts: Vec<str> = ["Trace ${short_id(trace_id)}"]
+    if span_count > 0u64 { parts.push("${span_count} spans") }
+    if duration_ns > 0u64 { parts.push(format_duration_ns(duration_ns)) }
+    if log_count > 0u64 { parts.push("${log_count} logs") }
+    if overlay is .Some(ov) && !ov.highlight_span_ids.is_empty() {
+        parts.push("${ov.highlight_span_ids.len()} highlighted")
+    }
+    join_str_list(parts.view_of(), ", ")
+}
+
+priv fn format_metric_summary(
+    data: ResolvedMetricChartData
+    overlay: Option<MetricChartOverlay>
+) -> str {
+    let quals: Vec<str> = [data.metric_type.clone()]
+    if !data.aggregation_temporality.is_empty() { quals.push(data.aggregation_temporality.clone()) }
+    if !data.unit.is_empty() { quals.push(data.unit.clone()) }
+    let parts: Vec<str> = ["${data.name} (${join_str_list(quals.view_of(), ", ")})"]
+    if !data.service_name.is_empty() { parts.push(data.service_name.clone()) }
+    if data.series_count > 0u64 { parts.push("${data.series_count} series") }
+    if data.datapoint_count > 0u64 { parts.push("${data.datapoint_count} datapoints") }
+    if overlay is .Some(ov) && ov.view != .Unspecified { parts.push("view: ${ov.view.as_str()}") }
+    join_str_list(parts.view_of(), ", ")
+}
+
+priv fn format_eval_pareto_summary(
+    data: ResolvedEvalParetoData
+    overlay: Option<EvalParetoOverlay>
+) -> str {
+    let run_word = if data.run_count == 1u64 { "run" } else { "runs" }
+    let parts: Vec<str> = ["Eval pareto: ${data.run_count} ${run_word}"]
+    if !data.datasets.is_empty() { parts.push("datasets: ${join_str_list(data.datasets.view_of(), ", ")}") }
+    if !data.run_ids.is_empty() { parts.push("${data.run_ids.len()} filtered") }
+    if overlay is .Some(ov) {
+        if ov.y_metric != .Unspecified || ov.x_metric != .Unspecified {
+            let y_lbl = if ov.y_metric == .Unspecified { "passPowK" } else { ov.y_metric.as_str() }
+            let x_lbl = if ov.x_metric == .Unspecified { "cost" } else { ov.x_metric.as_str() }
+            parts.push("${y_lbl} vs ${x_lbl}")
+        }
+        if ov.x_scale_mode != .Unspecified { parts.push("xScale: ${ov.x_scale_mode.as_str()}") }
+        if !ov.highlight_run_ids.is_empty() { parts.push("${ov.highlight_run_ids.len()} highlighted") }
+        if !ov.base_run_id.is_empty() { parts.push("base: ${short_id(ov.base_run_id)}") }
+    }
+    join_str_list(parts.view_of(), ", ")
+}
+
+priv fn format_eval_run_tree_summary(
+    data: ResolvedEvalRunTreeData
+    overlay: Option<EvalRunTreeOverlay>
+) -> str {
+    let parts: Vec<str> = ["Eval run ${short_id(data.base_run_id)}"]
+    if !data.compare_run_ids.is_empty() {
+        let word = if data.compare_run_ids.len() == 1u64 { "run" } else { "runs" }
+        parts.push("compared with ${data.compare_run_ids.len()} ${word}")
+    }
+    if overlay is .Some(ov) {
+        if ov.failed_only { parts.push("failed only") }
+        if !ov.outcomes.is_empty() {
+            let labels = [o.as_str().clone() for o in ov.outcomes]
+            parts.push("outcomes: ${join_str_list(labels.view_of(), ", ")}")
+        }
+        if !ov.focus_case_id.is_empty() { parts.push("focus: ${ov.focus_case_id}") }
+    }
+    join_str_list(parts.view_of(), ", ")
+}
+
+priv fn format_eval_step_chart_summary(
+    data: ResolvedEvalStepChartData
+    overlay: Option<EvalStepChartOverlay>
+) -> str {
+    let run_word = if data.run_ids.len() == 1u64 { "run" } else { "runs" }
+    let parts: Vec<str> = ["Eval case ${data.case_id}", "${data.run_ids.len()} ${run_word}"]
+    if overlay is .Some(ov) {
+        if ov.metric != .Unspecified { parts.push("metric: ${ov.metric.as_str()}") }
+        if ov.active_step_index is .Some(idx) { parts.push("step ${idx}") }
+    }
+    join_str_list(parts.view_of(), ", ")
+}
+
+/// Deterministic plain-text summary matching Go `internal/mcpserver/fallback.go` byte-for-byte.
+pub fn format_fallback_text(resolved: ResolvedIllustration) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${resolved.title} (${resolved.mode.as_str()}, ${resolved.blocks.len()} blocks)")
+    for i in 0u64..resolved.blocks.len() {
+        let blk = resolved.blocks[i]
+        let label = if blk.title.is_empty() { blk.kind.as_str() } else { blk.title }
+        b.push_str("\n- [${blk.id}] ${label}: ${blk.summary}")
+        if blk.status != .Ok && !blk.notice.is_empty() {
+            b.push_str(" (${blk.status.as_str()}: ${blk.notice})")
+        }
+        if !blk.note.is_empty() {
+            b.push_str("\n  Note: ${blk.note}")
+        }
+    }
+    b.into_str_lossy()
+}

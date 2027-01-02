@@ -1,0 +1,414 @@
+namespace store
+
+test "PreStagedMetricRef preserves exact source point indices for search indexing" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+
+        let attrs0 = redaction.RawMapBuilder.new()
+        attrs0.put_str("point.tag", "rejected-point-zero")
+        let dp0 = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1000), .Double(1.0))
+        dp0.with_attributes(attrs0.into_raw())
+
+        let attrs1 = redaction.RawMapBuilder.new()
+        attrs1.put_str("point.tag", "accepted-point-one")
+        let dp1 = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(2000), .Double(2.0))
+        dp1.with_attributes(attrs1.into_raw())
+
+        let gm = redaction.RawMetricBuilder.new("src.idx.gauge", "g", "1").build_gauge([dp0.build(), dp1.build()])
+        let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("idx.sc", "1.0"))
+        sm.push_metric(gm)
+        let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("idx-svc", "", ""))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let batches: Vec<SignalBatch> = [.Metrics(policy.redact_metrics(mb.build()))]
+
+        let ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+        let staged = prestage_mixed_batch(batches.view_of(), mut ring)?
+        assert staged.metric_refs.len() == 1
+        let mref = staged.metric_refs.items.get(0)
+        assert mref.accepted_points == 2
+        assert mref.point_ids.len() == 2
+        assert mref.point_src_indices.len() == 2
+        assert mref.point_src_indices.items.get(0) == 0u64
+        assert mref.point_src_indices.items.get(1) == 1u64
+
+        // Simulate point 0 having been rejected during pre-staging while point 1 kept dense point_ordinal = 0.
+        let kept_pt_id = mref.point_ids.items.get(1)
+        let kept_pt_row = staged.metric_points.items.get(1)
+        let patched_pt = StagedMetricPoint {
+            id_str: kept_pt_row.id_str.clone()
+            record_id_str: kept_pt_row.record_id_str.clone()
+            point_ordinal: 0u32
+            metric_id_str: kept_pt_row.metric_id_str.clone()
+            resource_id_str: kept_pt_row.resource_id_str.clone()
+            timestamp: kept_pt_row.timestamp
+            start_time: kept_pt_row.start_time
+            flags: kept_pt_row.flags
+            double_value: kept_pt_row.double_value
+            int_value: kept_pt_row.int_value
+            value_type: match kept_pt_row.value_type { .Some(s) => .Some(s.clone()), .None => .None }
+            count: kept_pt_row.count
+            sum: kept_pt_row.sum
+            min: kept_pt_row.min
+            max: kept_pt_row.max
+            bucket_counts: .None
+            explicit_bounds: .None
+            scale: kept_pt_row.scale
+            zero_count: kept_pt_row.zero_count
+            zero_threshold: kept_pt_row.zero_threshold
+            positive_bucket_offset: kept_pt_row.positive_bucket_offset
+            positive_bucket_counts: .None
+            negative_bucket_offset: kept_pt_row.negative_bucket_offset
+            negative_bucket_counts: .None
+            attrs_blob: kept_pt_row.attrs_blob.clone()
+            attribute_key: kept_pt_row.attribute_key.clone()
+            exemplar_count: 0u32
+        }
+        let patched_ref = PreStagedMetricRef {
+            caller_idx: mref.caller_idx
+            ri: mref.ri
+            si: mref.si
+            mi: mref.mi
+            res_local_id: mref.res_local_id
+            sc_local_id: mref.sc_local_id
+            res_id: mref.res_id
+            sc_id: mref.sc_id
+            accepted_points: 1u64
+            point_ids: [kept_pt_id]
+            point_src_indices: [1u64]
+        }
+        let patched_staged = PreparedMixedBatch {
+            only_logs: staged.only_logs
+            sip_key: staged.sip_key
+            candidate_keys: move staged.candidate_keys
+            res_rows: move staged.res_rows
+            res_refs: move staged.res_refs
+            sc_rows: move staged.sc_rows
+            sc_refs: move staged.sc_refs
+            spans: move staged.spans
+            events: move staged.events
+            links: move staged.links
+            logs: move staged.logs
+            metric_refs: [move patched_ref]
+            metric_records: move staged.metric_records
+            metric_points: [move patched_pt]
+            exemplars: []
+            outcomes: move staged.outcomes
+            variant_encode_ns: staged.variant_encode_ns
+            search_plan_ns: staged.search_plan_ns
+        }
+
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+        let sess = Store.open_writer(s)?
+        let tx0 = match WriterSession.begin_tx(move sess) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx1 = match write_prepared_tx(move tx0, batches.view_of(), move patched_staged, mut ring) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx2 = match SessionWrittenTx.write_search_index(move tx1) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let (sess_done, rep) = match SessionIndexedTx.commit_batch(move tx2) {
+            .Ok((sb, r)) => (move sb, move r)
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        WriterSession.close(move sess_done)
+        assert rep.accepted == 1
+
+        // Search index must contain point 1's attribute value and NOT point 0's rejected value.
+        assert store_query_u64(s, "select count(*) from search_values where value = 'accepted-point-one'")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from search_values where value = 'rejected-point-zero'")? == .Some(0u64)
+    }
+}
+
+priv fn total_session_temp_rows(sess: WriterSession) -> u64 needs { duckdb_sys.DuckDb } fails { Error } {
+    conn_query_u64(
+        sess.conn
+        "select count(*) from duckdb_tables() where temporary = true"
+    )? ?? 0u64
+}
+
+test "WriterSession clears touched TEMP tables after commit_batch and rollback and records typed rejections" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let tid = test_trace_id(0x55u64, 0x66u64)?
+        let sid1 = test_span_id(101)?
+        let sid2 = test_span_id(102)?
+        let traces = build_rich_traces(policy, tid, sid1, sid2)?
+
+        let lr = redaction.RawLogRecordBuilder.new()
+        lr.set_time(ids.TimestampNs.from_u64(1700000000000000100u64))
+        lr.set_body(redaction.RawValue.str_val("temp clear log"))
+        let sl = redaction.RawScopeLogsBuilder.new(sample_scope("temp.log", "1.0"))
+        sl.push_log_record(lr.build())
+        let rl = redaction.RawResourceLogsBuilder.new(sample_resource("temp-svc", "", ""))
+        rl.push_scope_logs(sl.build())
+        let lb = redaction.LogBatchBuilder.new()
+        lb.push_resource_logs(rl.build())
+        let logs = policy.redact_logs(lb.build())
+
+        let sum_dp = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(500), 1, 2.0)
+        let summ = redaction.RawMetricBuilder.new("legacy.sum", "s", "1").build_summary([sum_dp.build()])
+        let g_dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(500), .Double(3.0))
+        let gauge = redaction.RawMetricBuilder.new("ok.gauge", "g", "1").build_gauge([g_dp.build()])
+        let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("temp.met", "1.0"))
+        sm.push_metric(summ)
+        sm.push_metric(gauge)
+        let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("temp-svc", "", ""))
+        rm.push_scope_metrics(sm.build())
+        let mb = redaction.MetricBatchBuilder.new()
+        mb.push_resource_metrics(rm.build())
+        let metrics = policy.redact_metrics(mb.build())
+
+        let sess = Store.open_writer(s)?
+        let ring = ingest.RejectionRing.new(ingest.SessionEpoch.initial())
+        let batches: Vec<SignalBatch> = [
+            .Traces(traces.clone()),
+            .Logs(move logs),
+            .Metrics(move metrics),
+        ]
+        let (sess1, res1) = WriterSession.write_mixed_staged_with_ring(move sess, batches.view_of(), mut ring)
+        let rep1 = match res1 {
+            .Ok(r) => r
+            .Err(e) => {
+                WriterSession.close(move sess1)
+                fail e
+            }
+        }
+        assert rep1.accepted == 4u64
+        assert rep1.rejected == 1u64
+        let t1_rows = match try { total_session_temp_rows(sess1)? } {
+            .Ok(n) => n
+            .Err(e) => {
+                WriterSession.close(move sess1)
+                fail e
+            }
+        }
+        assert t1_rows == 0u64
+        assert ring.total_rejected() == 1u64
+        assert ring.counts().unsupported_summary == 1u64
+
+        // Re-submitting the same traces triggers DB duplicate detection into the in-memory ring with 0 temp rows left.
+        let dup_batches: Vec<SignalBatch> = [.Traces(traces.clone())]
+        let (sess2, res2) = WriterSession.write_mixed_staged_with_ring(move sess1, dup_batches.view_of(), mut ring)
+        let rep2 = match res2 {
+            .Ok(r) => r
+            .Err(e) => {
+                WriterSession.close(move sess2)
+                fail e
+            }
+        }
+        assert rep2.accepted == 0u64
+        assert rep2.rejected == 2u64
+        let t2_rows = match try { total_session_temp_rows(sess2)? } {
+            .Ok(n) => n
+            .Err(e) => {
+                WriterSession.close(move sess2)
+                fail e
+            }
+        }
+        assert t2_rows == 0u64
+        assert ring.total_rejected() == 3u64
+        assert ring.counts().duplicate_span == 2u64
+
+        // Explicit rollback on SessionWrittenTx and SessionIndexedTx also leaves 0 TEMP rows.
+        let fresh_traces = match try { build_rich_traces(policy, test_trace_id(0x77u64, 0x88u64)?, test_span_id(201)?, test_span_id(202)?)? } {
+            .Ok(tr) => tr
+            .Err(e) => {
+                WriterSession.close(move sess2)
+                fail e
+            }
+        }
+        let rb_batches: Vec<SignalBatch> = [.Traces(move fresh_traces)]
+        let tx0 = match WriterSession.begin_tx(move sess2) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx1 = match SessionOpenTx.write_mixed_batch(move tx0, rb_batches.view_of()) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let tx2 = match SessionWrittenTx.write_search_index(move tx1) {
+            .Ok(t) => t
+            .Err((sb, e)) => {
+                WriterSession.close(move sb)
+                fail e
+            }
+        }
+        let sess3 = SessionIndexedTx.rollback(move tx2)
+        let t3_rows = match try { total_session_temp_rows(sess3)? } {
+            .Ok(n) => n
+            .Err(e) => {
+                WriterSession.close(move sess3)
+                fail e
+            }
+        }
+        WriterSession.close(move sess3)
+        assert t3_rows == 0u64
+    }
+}
+
+test "pure columnar macros, 6 vectorized UDFs, and C sum_bucket_vectors execute on ingested telemetry" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let tid = test_trace_id(0x1122334455667788u64, 0x99aabbccddeeff01u64)?
+        let rsid = test_span_id(0x0000000000000101u64)?
+        let csid = test_span_id(0x0000000000000202u64)?
+        let traces = build_rich_traces(policy, tid, rsid, csid)?
+        let tx0 = s.begin_ingest()?
+        let tx1 = tx0.write_traces(traces)?
+        let tx2 = tx1.write_search_index()?
+        let _rep = tx2.commit()?
+
+        // Exercise every kept pure relational, time-bucket, Stage-A histogram, and VARIANT macro.
+        assert store_query_str(s, "select floor_div(-3, 2)::varchar")? == .Some("-2")
+        assert store_query_str(s, "select bucket_width_ns(60000000000::bigint, 60)::varchar")? == .Some("1000000000")
+        assert store_query_str(s, "select tz_offset_ns_at(1700000000000000000::bigint, 'UTC')::varchar")? == .Some("0")
+        assert store_query_str(s, "select bucket_start_utc(1700000000000000000::bigint, 'UTC', 0)::varchar")? == .Some("1700000000000000000")
+        assert store_query_str(s, "select exp_zero_cutoff(1.0, 0)::varchar")? == .Some("-1")
+        assert store_query_str(s, "select (downscale_exp_buckets([1::hugeint, 2::hugeint, 3::hugeint, 4::hugeint], 0, 1)).counts::varchar")? == .Some("[3, 7]")
+        assert store_query_str(s, "select (fold_below_cutoff([2::hugeint, 3::hugeint, 5::hugeint], 0, 0)).folded::varchar")? == .Some("2")
+        assert store_query_str(s, "select (zero_fold([2::hugeint, 3::hugeint], -1, 1.0, 0)).folded::varchar")? == .Some("2")
+        assert store_query_str(s, "select pad_left_to_offset([5::hugeint, 6::hugeint], 2, 0)::varchar")? == .Some("[0, 0, 5, 6]")
+        assert store_query_str(s, "select diff_bucket_vectors([10::hugeint, 20::hugeint], [3::hugeint, 5::hugeint])::varchar")? == .Some("[7, 15]")
+        assert store_query_str(s, "select epoch_ns('2026-10-19T18:00:00Z')::varchar")? == .Some("1792432800000000000")
+
+        let tid_uuid = tid.to_uuid()
+        let uuid_hits = store_query_u64(
+            s
+            "select count(*) from spans where trace_id in (select id from uuid_list(['${tid_uuid}']))"
+        )?
+        assert uuid_hits == .Some(2u64)
+
+        // Pure VARIANT macros + vectorized UDFs against ingested spans table
+        let method_text = store_query_str(
+            s
+            "select otel_value_text(attribute_native_field(variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob), 'http.method')) from spans where name = 'POST /checkout'"
+        )?
+        assert method_text == .Some("POST")
+
+        let status_kind = store_query_str(
+            s
+            "select otel_value_kind(attributes['http.status_code']) from spans where name = 'POST /checkout'"
+        )?
+        assert status_kind == .Some("int64")
+        assert store_query_str(s, "select otel_type_kind('VARCHAR')")? == .Some("string")
+        let method_parts = store_query_str(
+            s
+            "select otel_value_text_parts(variant_to_parquet_variant(variant_normalize(attributes['http.method']))::struct(metadata blob, value blob)) from spans where name = 'POST /checkout'"
+        )?
+        assert method_parts == .Some("POST")
+        let mp_cnt = store_query_u64(
+            s
+            "select count(*) from metric_points_for('00000000-0000-0000-0000-000000000000'::uuid, null, null)"
+        )?
+        assert mp_cnt == .Some(0u64)
+
+        let search_txt = store_query_str(
+            s
+            "select otel_search_text(attributes['db.system']) from spans where name = 'SELECT orders'"
+        )?
+        assert search_txt == .Some("duckdb")
+
+        let token_hits = store_query_u64(
+            s
+            "select count(*) from spans where (otel_token_mask('[[\"checkout\",\"post\"]]', name, variant_to_parquet_variant(variant_normalize(attributes))::struct(metadata blob, value blob)) & 1::ubigint) <> 0::ubigint"
+        )?
+        assert token_hits == .Some(1u64)
+
+        let home_big = store_query_str(
+            s
+            "with p as (select variant_to_parquet_variant(variant_normalize(attributes['big_int']))::struct(metadata blob, value blob) as v from spans where name = 'POST /checkout') select otel_home_value_text(v.metadata, v.value) from p"
+        )?
+        assert home_big == .Some("9007199254740993")
+
+        let sort_kind = store_query_str(
+            s
+            "with p as (select variant_to_parquet_variant(variant_normalize(attributes['big_int']))::struct(metadata blob, value blob) as v from spans where name = 'POST /checkout') select (otel_metric_sort_info(v.metadata, v.value)).kind from p"
+        )?
+        assert sort_kind == .Some("int64")
+
+        // Streaming C aggregate sum_bucket_vectors works in GROUP BY
+        let agg_buckets = store_query_str(
+            s
+            "select sum_bucket_vectors(v)::varchar from (values ([1::ubigint, 2::ubigint]), ([3::ubigint, 4::ubigint, 5::ubigint])) t(v)"
+        )?
+        assert agg_buckets == .Some("[4, 6, 5]")
+    }
+}
+
+test "reopening legacy v30 DB with Go wire macros purges JSON macros and activates C sum_bucket_vectors" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-macro-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("legacy.duckdb")?
+
+        // Create a valid v30 store first, then inject legacy Go JSON/wire macros + scalar sum_bucket_vectors.
+        {
+            let s1 = Store.open(db_path, ddl)?
+            defer Store.close(move s1)
+            s1.checkpoint()?
+        }
+
+        {
+            let raw_db = duckdb_sys.Database.open(db_path)?
+            defer duckdb_sys.Database.close(move raw_db)
+            let raw_conn = duckdb_sys.Connection.connect(raw_db)?
+            defer duckdb_sys.Connection.disconnect(move raw_conn)
+            raw_conn.exec("create or replace macro otel_value_json(v) as (to_json(v))")?
+            raw_conn.exec("create or replace macro trace_id_wire(id) as (replace(id::varchar, '-', ''))")?
+            raw_conn.exec("create or replace macro span_data_json(x) as (json_object('x', x))")?
+            raw_conn.exec("create or replace macro sum_bucket_vectors(vectors) as (vectors[1])")?
+            raw_conn.exec("create or replace macro span_link_summaries(owner_trace_id) as table (select json_object('t', owner_trace_id) as summary)")?
+            raw_conn.exec("CHECKPOINT")?
+        }
+
+        // Opening with Blood purges all legacy JSON/wire macros and activates C aggregate sum_bucket_vectors.
+        let s2 = Store.open(db_path, ddl)?
+        defer Store.close(move s2)
+        let macro_count = store_query_u64(s2, "select count(distinct function_name) from duckdb_functions() where database_name = current_database() and schema_name = 'main' and function_type in ('macro', 'table_macro') and internal = false")?
+        assert macro_count == .Some(19u64)
+        let json_macro_count = store_query_u64(s2, "select count(*) from duckdb_functions() where database_name = current_database() and schema_name = 'main' and function_type in ('macro', 'table_macro') and internal = false and (lower(macro_definition) like '%to_json%' or lower(macro_definition) like '%json_object%' or function_name in ('otel_value_json', 'trace_id_wire', 'span_data_json', 'span_link_summaries', 'sum_bucket_vectors'))")?
+        assert json_macro_count == .Some(0u64)
+        let agg = store_query_str(s2, "select sum_bucket_vectors(v)::varchar from (values ([2::ubigint, 3::ubigint]), ([5::ubigint, 7::ubigint])) t(v)")?
+        assert agg == .Some("[7, 10]")
+        // VerifiedV30Db locks configuration with external access disabled and variant shredding disabled globally.
+        assert store_query_str(s2, "select current_setting('enable_external_access')::varchar")? == .Some("false")
+        assert store_query_str(s2, "select current_setting('lock_configuration')::varchar")? == .Some("true")
+        assert store_query_str(s2, "select current_setting('variant_minimum_shredding_size')::varchar")? == .Some("0")
+    }
+}

@@ -1,0 +1,512 @@
+namespace redaction
+
+// --- Map key collision disambiguation (exact parity with Go RedactMapKeys) ---
+
+priv struct KeyRenameEntry {
+    orig_key: str
+    new_key: str
+    value: RedactedValue
+}
+
+@cold
+priv fn disambiguate_redacted_keys(
+    p: Policy
+    mut entries: Vec<RedactedEntry>
+    mut sc: RedactScratch
+) {
+    let n: u64 = entries.len()
+    provide { std.mem.Arena } {
+        let sorted_idx: [u64] = std.slice.new<u64>(n, 0u64)
+        let keys_view: Vec<str> = Vec.with_capacity<str>(n)
+        for idx in 0..n {
+            let e: view RedactedEntry = entries.items.get(idx)
+            keys_view.push(e.key.clone())
+            sorted_idx[idx] = idx
+        }
+        std.slice.sort_by(mut sorted_idx, |a: u64, b: u64| -> std.Ordering {
+            let ka: view str = keys_view.items.get(a)
+            let kb: view str = keys_view.items.get(b)
+            cmp_str_bytes(ka, kb)
+        })
+
+        let masked_keys: Vec<str> = Vec.with_capacity<str>(n)
+        let counts: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(p.sip_key)
+        let used: std.SecureMap<str, u8> = std.SecureMap.with_key<str, u8>(p.sip_key)
+        let has_change: bool = false
+        for s in 0..n {
+            let idx: u64 = sorted_idx[s]
+            let k: str = keys_view.items.get(idx).clone()
+            match redact_str_raw(p, k, mut sc) {
+                .Some(rk) => {
+                    if rk == k {
+                        used.insert(k.clone(), 1u8)
+                        masked_keys.push(move k)
+                    } else {
+                        let prev: u64 = counts.get_cloned_str(rk) ?? 0
+                        counts.insert(rk.clone(), prev + 1)
+                        masked_keys.push(move rk)
+                        has_change = true
+                    }
+                }
+                .None => {
+                    used.insert(k.clone(), 1u8)
+                    masked_keys.push(move k)
+                }
+            }
+        }
+        if !has_change {
+            return
+        }
+
+        let seq: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(p.sip_key)
+        let new_names: Vec<str> = Vec.filled<str>(n, "")
+        let is_renamed: [bool] = std.slice.new<bool>(n, false)
+        for s in 0..n {
+            let idx: u64 = sorted_idx[s]
+            let orig_k: str = keys_view.items.get(idx).clone()
+            let rk: str = masked_keys.items.get(s).clone()
+            if rk == orig_k {
+                new_names.items.set(idx, move orig_k)
+                continue
+            }
+            is_renamed[idx] = true
+            let c: u64 = counts.get_cloned_str(rk) ?? 0
+            if c == 1 && !used.contains_str(rk) {
+                used.insert(rk.clone(), 1u8)
+                new_names.items.set(idx, move rk)
+                continue
+            }
+            let num: u64 = (seq.get_cloned_str(rk) ?? 0) + 1
+            loop {
+                let cand: str = "$rk ($num)"
+                if !used.contains_str(cand) {
+                    seq.insert(rk.clone(), num)
+                    used.insert(cand.clone(), 1u8)
+                    new_names.items.set(idx, move cand)
+                    break
+                }
+                num += 1
+            }
+        }
+
+        let out: Vec<RedactedEntry> = Vec.with_capacity<RedactedEntry>(n)
+        let staged_renamed: Vec<KeyRenameEntry> = []
+        let idx: u64 = 0
+        entries.drain_with(|move entry: RedactedEntry| {
+            if is_renamed[idx] {
+                let RedactedEntry { key: orig_k, value: val } = move entry
+                staged_renamed.push(KeyRenameEntry {
+                    orig_key: move orig_k,
+                    new_key: new_names.items.get(idx).clone(),
+                    value: move val,
+                })
+            } else {
+                out.push(move entry)
+            }
+            idx += 1
+        })
+        staged_renamed.sort_by(|a: KeyRenameEntry, b: KeyRenameEntry| -> std.Ordering {
+            cmp_str_bytes(a.orig_key, b.orig_key)
+        })
+        staged_renamed.drain_with(|move item: KeyRenameEntry| {
+            let KeyRenameEntry { new_key, value, .. } = move item
+            out.push(RedactedEntry { key: move new_key, value: move value })
+        })
+        entries = move out
+    }
+}
+
+priv fn redact_entries_into(
+    p: Policy
+    move raw_entries: Vec<RawEntry>
+    mut sc: RedactScratch
+    depth: u64
+    mut out_entries: Vec<RedactedEntry>
+) {
+    out_entries.clear()
+    let n: u64 = raw_entries.len()
+    if n == 0 || depth > MAX_VALUE_DEPTH {
+        return
+    }
+    out_entries.reserve(n)
+    let any_key_matches: bool = false
+    raw_entries.drain_with(|move entry: RawEntry| {
+        let RawEntry { key, value } = move entry
+        if !any_key_matches && collect_and_merge_spans(p, key, mut sc) > 0 {
+            any_key_matches = true
+        }
+        let val: RedactedValue = if p.is_blocked_key(key) {
+            RedactedValue { inner: ValueRepr.Str(MASK) }
+        } else {
+            redact_raw_value(p, move value, mut sc, depth)
+        }
+        out_entries.push(RedactedEntry { key: move key, value: move val })
+    })
+    if any_key_matches {
+        disambiguate_redacted_keys(p, mut out_entries, mut sc)
+    }
+}
+
+priv fn redact_entries(p: Policy, move raw_entries: Vec<RawEntry>, mut sc: RedactScratch, depth: u64) -> RedactedMap {
+    let n: u64 = raw_entries.len()
+    if n == 0 || depth > MAX_VALUE_DEPTH {
+        return RedactedMap { entries: [] }
+    }
+    let entries: Vec<RedactedEntry> = Vec.with_capacity<RedactedEntry>(n)
+    redact_entries_into(p, move raw_entries, mut sc, depth, mut entries)
+    RedactedMap { entries: move entries }
+}
+
+priv fn redact_raw_value(p: Policy, move raw: RawValue, mut sc: RedactScratch, depth: u64) -> RedactedValue {
+    if depth > MAX_VALUE_DEPTH {
+        return RedactedValue { inner: ValueRepr.Str(MASK) }
+    }
+    let repr: ValueRepr = match raw.repr {
+        RawValueRepr.Empty => ValueRepr.Empty
+        RawValueRepr.Bool(b) => ValueRepr.Bool(b)
+        RawValueRepr.Int(i) => ValueRepr.Int(i)
+        RawValueRepr.Double(f) => ValueRepr.Double(f)
+        RawValueRepr.Str(s) => {
+            match redact_str_raw(p, s, mut sc) {
+                .Some(masked) => ValueRepr.Str(move masked)
+                .None => ValueRepr.Str(move s)
+            }
+        }
+        RawValueRepr.Bytes(b) => {
+            match redact_bytes_raw(p, b.view_of(), mut sc) {
+                .Some(masked) => ValueRepr.Bytes(move masked)
+                .None => ValueRepr.Bytes(move b)
+            }
+        }
+        RawValueRepr.Array(items) => {
+            if depth >= MAX_VALUE_DEPTH {
+                ValueRepr.Str(MASK)
+            } else {
+                let out: Vec<RedactedValue> = Vec.with_capacity<RedactedValue>(items.len())
+                items.drain_with(|move item: RawValue| {
+                    out.push(redact_raw_value(p, move item, mut sc, depth + 1u64))
+                })
+                ValueRepr.Array(move out)
+            }
+        }
+        RawValueRepr.Map(entries) => {
+            if depth >= MAX_VALUE_DEPTH {
+                ValueRepr.Str(MASK)
+            } else {
+                ValueRepr.Map(redact_entries(p, move entries, mut sc, depth + 1u64))
+            }
+        }
+    }
+    RedactedValue { inner: move repr }
+}
+
+priv fn redact_resource(p: Policy, move raw: RawResource, mut sc: RedactScratch) -> RedactedResource {
+    RedactedResource {
+        attributes: redact_entries(p, move raw.attributes, mut sc, 1u64),
+        dropped_attributes_count: raw.dropped_attributes_count,
+    }
+}
+
+priv fn redact_scope(p: Policy, move raw: RawScope, mut sc: RedactScratch) -> RedactedScope {
+    RedactedScope {
+        name: move raw.name,
+        version: move raw.version,
+        attributes: redact_entries(p, move raw.attributes, mut sc, 1u64),
+        dropped_attributes_count: raw.dropped_attributes_count,
+    }
+}
+
+priv fn redact_exemplars(
+    p: Policy,
+    move raw_list: Vec<RawExemplar>,
+    mut sc: RedactScratch,
+) -> Vec<RedactedExemplar> {
+    let out: Vec<RedactedExemplar> = Vec.with_capacity<RedactedExemplar>(raw_list.len())
+    raw_list.drain_with(|move ex: RawExemplar| {
+        let RawExemplar { filtered_attributes, time_unix_nano, value, trace_id, span_id } = move ex
+        out.push(RedactedExemplar {
+            filtered_attributes: redact_entries(p, move filtered_attributes, mut sc, 1u64),
+            time_unix_nano,
+            value,
+            trace_id,
+            span_id,
+        })
+    })
+    out
+}
+
+priv fn redact_number_points(
+    p: Policy,
+    move raw_list: Vec<RawNumberPoint>,
+    mut sc: RedactScratch,
+) -> Vec<RedactedNumberPoint> {
+    let out: Vec<RedactedNumberPoint> = Vec.with_capacity<RedactedNumberPoint>(raw_list.len())
+    raw_list.drain_with(|move dp: RawNumberPoint| {
+        let RawNumberPoint { attributes, start_time_unix_nano, time_unix_nano, value, exemplars, flags } = move dp
+        out.push(RedactedNumberPoint {
+            attributes: redact_entries(p, move attributes, mut sc, 1u64),
+            start_time_unix_nano,
+            time_unix_nano,
+            value,
+            exemplars: redact_exemplars(p, move exemplars, mut sc),
+            flags,
+        })
+    })
+    out
+}
+
+priv fn redact_raw_span(p: Policy, move span: RawSpan, mut sc: RedactScratch) -> RedactedSpan {
+    let RawSpan {
+        trace_id, span_id, parent_span_id, trace_state, name, kind,
+        start_time_unix_nano, end_time_unix_nano, attributes, dropped_attributes_count,
+        events, dropped_events_count, links, dropped_links_count,
+        status_code, status_message: raw_status_msg, flags,
+    } = move span
+    let attrs: RedactedMap = redact_entries(p, move attributes, mut sc, 1u64)
+    let status_message: str = if raw_status_msg.is_empty() {
+        move raw_status_msg
+    } else {
+        match redact_str_raw(p, raw_status_msg, mut sc) {
+            .Some(masked) => move masked
+            .None => move raw_status_msg
+        }
+    }
+    let out_events: Vec<RedactedEvent> = Vec.with_capacity<RedactedEvent>(events.len())
+    events.drain_with(|move ev: RawEvent| {
+        let RawEvent { name: ev_name, time_unix_nano: ev_ts, attributes: ev_attrs, dropped_attributes_count: ev_dropped } = move ev
+        out_events.push(RedactedEvent {
+            name: move ev_name, time_unix_nano: ev_ts,
+            attributes: redact_entries(p, move ev_attrs, mut sc, 1u64), dropped_attributes_count: ev_dropped,
+        })
+    })
+    let out_links: Vec<RedactedLink> = Vec.with_capacity<RedactedLink>(links.len())
+    links.drain_with(|move lk: RawLink| {
+        let RawLink { trace_id: lk_tid, span_id: lk_sid, trace_state: lk_ts, attributes: lk_attrs, dropped_attributes_count: lk_dropped, flags: lk_flags } = move lk
+        out_links.push(RedactedLink {
+            trace_id: lk_tid, span_id: lk_sid, trace_state: move lk_ts,
+            attributes: redact_entries(p, move lk_attrs, mut sc, 1u64), dropped_attributes_count: lk_dropped, flags: lk_flags,
+        })
+    })
+    RedactedSpan {
+        trace_id, span_id, parent_span_id, trace_state: move trace_state, name: move name, kind,
+        start_time_unix_nano, end_time_unix_nano, attributes: move attrs, dropped_attributes_count,
+        events: move out_events, dropped_events_count, links: move out_links, dropped_links_count,
+        status_code, status_message: move status_message, flags,
+    }
+}
+
+priv fn redact_raw_log_record(p: Policy, move lr: RawLogRecord, mut sc: RedactScratch) -> RedactedLogRecord {
+    let RawLogRecord {
+        time_unix_nano,
+        observed_time_unix_nano,
+        severity_number,
+        severity_text,
+        body: raw_body,
+        attributes,
+        dropped_attributes_count,
+        flags,
+        trace_id,
+        span_id,
+        event_name,
+    } = move lr
+    let attrs: RedactedMap = redact_entries(p, move attributes, mut sc, 1u64)
+    let body: RedactedValue = redact_raw_value(p, move raw_body, mut sc, 0u64)
+    RedactedLogRecord {
+        time_unix_nano,
+        observed_time_unix_nano,
+        severity_number,
+        severity_text: move severity_text,
+        body: move body,
+        attributes: move attrs,
+        dropped_attributes_count,
+        flags,
+        trace_id,
+        span_id,
+        event_name: move event_name,
+    }
+}
+
+priv fn redact_raw_metric(p: Policy, move metric: RawMetric, mut sc: RedactScratch) -> RedactedMetric {
+    let RawMetric { name, description, unit, metadata: raw_meta, data: raw_data } = move metric
+    let metadata: RedactedMap = redact_entries(p, move raw_meta, mut sc, 1u64)
+    let data: MetricData = match raw_data {
+        RawMetricData.Gauge { data_points } => {
+            MetricData.Gauge {
+                data_points: redact_number_points(p, move data_points, mut sc),
+            }
+        }
+        RawMetricData.Sum { data_points, aggregation_temporality, is_monotonic } => {
+            MetricData.Sum {
+                data_points: redact_number_points(p, move data_points, mut sc),
+                aggregation_temporality,
+                is_monotonic,
+            }
+        }
+        RawMetricData.Histogram { data_points, aggregation_temporality } => {
+            let out_pts: Vec<RedactedHistogramPoint> = Vec.with_capacity<RedactedHistogramPoint>(data_points.len())
+            data_points.drain_with(|move dp: RawHistogramPoint| {
+                let RawHistogramPoint {
+                    attributes, start_time_unix_nano, time_unix_nano, count, sum,
+                    bucket_counts, explicit_bounds, min, max, exemplars, flags,
+                } = move dp
+                out_pts.push(RedactedHistogramPoint {
+                    attributes: redact_entries(p, move attributes, mut sc, 1u64),
+                    start_time_unix_nano, time_unix_nano, count, sum,
+                    bucket_counts: move bucket_counts, explicit_bounds: move explicit_bounds,
+                    min, max, exemplars: redact_exemplars(p, move exemplars, mut sc), flags,
+                })
+            })
+            MetricData.Histogram { data_points: move out_pts, aggregation_temporality }
+        }
+        RawMetricData.ExponentialHistogram { data_points, aggregation_temporality } => {
+            let out_pts: Vec<RedactedExpHistogramPoint> = Vec.with_capacity<RedactedExpHistogramPoint>(data_points.len())
+            data_points.drain_with(|move dp: RawExpHistogramPoint| {
+                let RawExpHistogramPoint {
+                    attributes, start_time_unix_nano, time_unix_nano, count, sum, scale, zero_count,
+                    positive_offset, positive_buckets, negative_offset, negative_buckets,
+                    min, max, zero_threshold, exemplars, flags,
+                } = move dp
+                out_pts.push(RedactedExpHistogramPoint {
+                    attributes: redact_entries(p, move attributes, mut sc, 1u64),
+                    start_time_unix_nano, time_unix_nano, count, sum, scale, zero_count,
+                    positive_offset, positive_buckets: move positive_buckets,
+                    negative_offset, negative_buckets: move negative_buckets,
+                    min, max, zero_threshold, exemplars: redact_exemplars(p, move exemplars, mut sc), flags,
+                })
+            })
+            MetricData.ExponentialHistogram { data_points: move out_pts, aggregation_temporality }
+        }
+        RawMetricData.Summary { data_points } => {
+            let out_pts: Vec<RedactedSummaryPoint> = Vec.with_capacity<RedactedSummaryPoint>(data_points.len())
+            data_points.drain_with(|move dp: RawSummaryPoint| {
+                let RawSummaryPoint { attributes, start_time_unix_nano, time_unix_nano, count, sum, quantile_values, flags } = move dp
+                out_pts.push(RedactedSummaryPoint {
+                    attributes: redact_entries(p, move attributes, mut sc, 1u64),
+                    start_time_unix_nano, time_unix_nano, count, sum, quantile_values: move quantile_values, flags,
+                })
+            })
+            MetricData.Summary { data_points: move out_pts }
+        }
+    }
+    RedactedMetric {
+        name: move name,
+        description: move description,
+        unit: move unit,
+        metadata: move metadata,
+        data: move data,
+    }
+}
+
+// --- Public consuming redaction entrypoints (ONLY way to mint Redacted* values) ---
+
+pub fn Policy.redact_text(p: Policy, move raw: UnredactedText) -> RedactedText {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedText { raw: s } = move raw
+    let text: str = match redact_str_raw(p, s, mut sc) {
+        .Some(masked) => move masked
+        .None => move s
+    }
+    RedactedText { text: move text }
+}
+
+pub fn Policy.redact_value(p: Policy, move raw: UnredactedValue) -> RedactedValue {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedValue { raw: rv } = move raw
+    redact_raw_value(p, move rv, mut sc, 0u64)
+}
+
+pub fn Policy.redact_map(p: Policy, move raw: UnredactedMap) -> RedactedMap {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedMap { raw: entries } = move raw
+    redact_entries(p, move entries, mut sc, 1u64)
+}
+
+pub fn Policy.redact_traces(p: Policy, move raw: UnredactedTraces) -> RedactedTraces {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedTraces { resource_spans } = move raw
+    let out_rs: Vec<RedactedResourceSpans> = Vec.with_capacity<RedactedResourceSpans>(resource_spans.len())
+    resource_spans.drain_with(|move rs: RawResourceSpans| {
+        let RawResourceSpans { resource: raw_res, scope_spans, schema_url: rs_schema } = move rs
+        let resource: RedactedResource = redact_resource(p, move raw_res, mut sc)
+        let out_ss: Vec<RedactedScopeSpans> = Vec.with_capacity<RedactedScopeSpans>(scope_spans.len())
+        scope_spans.drain_with(|move ss: RawScopeSpans| {
+            let RawScopeSpans { scope: raw_scope, spans, schema_url: ss_schema } = move ss
+            let scope: RedactedScope = redact_scope(p, move raw_scope, mut sc)
+            let out_spans: Vec<RedactedSpan> = Vec.with_capacity<RedactedSpan>(spans.len())
+            spans.drain_with(|move span: RawSpan| {
+                out_spans.push(redact_raw_span(p, move span, mut sc))
+            })
+            out_ss.push(RedactedScopeSpans {
+                scope: move scope,
+                spans: move out_spans,
+                schema_url: move ss_schema,
+            })
+        })
+        out_rs.push(RedactedResourceSpans {
+            resource: move resource,
+            scope_spans: move out_ss,
+            schema_url: move rs_schema,
+        })
+    })
+    RedactedTraces { resource_spans: move out_rs }
+}
+
+pub fn Policy.redact_logs(p: Policy, move raw: UnredactedLogs) -> RedactedLogs {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedLogs { resource_logs } = move raw
+    let out_rl: Vec<RedactedResourceLogs> = Vec.with_capacity<RedactedResourceLogs>(resource_logs.len())
+    resource_logs.drain_with(|move rl: RawResourceLogs| {
+        let RawResourceLogs { resource: raw_res, scope_logs, schema_url: rl_schema } = move rl
+        let resource: RedactedResource = redact_resource(p, move raw_res, mut sc)
+        let out_sl: Vec<RedactedScopeLogs> = Vec.with_capacity<RedactedScopeLogs>(scope_logs.len())
+        scope_logs.drain_with(|move sl: RawScopeLogs| {
+            let RawScopeLogs { scope: raw_scope, log_records, schema_url: sl_schema } = move sl
+            let scope: RedactedScope = redact_scope(p, move raw_scope, mut sc)
+            let out_lrs: Vec<RedactedLogRecord> = Vec.with_capacity<RedactedLogRecord>(log_records.len())
+            log_records.drain_with(|move lr: RawLogRecord| {
+                out_lrs.push(redact_raw_log_record(p, move lr, mut sc))
+            })
+            out_sl.push(RedactedScopeLogs {
+                scope: move scope,
+                log_records: move out_lrs,
+                schema_url: move sl_schema,
+            })
+        })
+        out_rl.push(RedactedResourceLogs {
+            resource: move resource,
+            scope_logs: move out_sl,
+            schema_url: move rl_schema,
+        })
+    })
+    RedactedLogs { resource_logs: move out_rl }
+}
+
+pub fn Policy.redact_metrics(p: Policy, move raw: UnredactedMetrics) -> RedactedMetrics {
+    let sc: RedactScratch = new_redact_scratch()
+    let UnredactedMetrics { resource_metrics } = move raw
+    let out_rm: Vec<RedactedResourceMetrics> = Vec.with_capacity<RedactedResourceMetrics>(resource_metrics.len())
+    resource_metrics.drain_with(|move rm: RawResourceMetrics| {
+        let RawResourceMetrics { resource: raw_res, scope_metrics, schema_url: rm_schema } = move rm
+        let resource: RedactedResource = redact_resource(p, move raw_res, mut sc)
+        let out_sm: Vec<RedactedScopeMetrics> = Vec.with_capacity<RedactedScopeMetrics>(scope_metrics.len())
+        scope_metrics.drain_with(|move sm: RawScopeMetrics| {
+            let RawScopeMetrics { scope: raw_scope, metrics, schema_url: sm_schema } = move sm
+            let scope: RedactedScope = redact_scope(p, move raw_scope, mut sc)
+            let out_metrics: Vec<RedactedMetric> = Vec.with_capacity<RedactedMetric>(metrics.len())
+            metrics.drain_with(|move metric: RawMetric| {
+                out_metrics.push(redact_raw_metric(p, move metric, mut sc))
+            })
+            out_sm.push(RedactedScopeMetrics {
+                scope: move scope,
+                metrics: move out_metrics,
+                schema_url: move sm_schema,
+            })
+        })
+        out_rm.push(RedactedResourceMetrics {
+            resource: move resource,
+            scope_metrics: move out_sm,
+            schema_url: move rm_schema,
+        })
+    })
+    RedactedMetrics { resource_metrics: move out_rm }
+}

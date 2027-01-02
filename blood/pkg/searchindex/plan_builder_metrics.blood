@@ -1,0 +1,115 @@
+namespace searchindex
+
+pub fn PlanBuilder.add_metric_record(
+    mut b: PlanBuilder,
+    res_id: ids.EntityUuid,
+    sc_id: ids.EntityUuid,
+    m_id: ids.EntityUuid,
+    rec_id: ids.EntityUuid,
+    m: redaction.RedactedMetric,
+) {
+    b.metric_ctxs.insert(rec_id, MetricCtx { res_id, sc_id })
+    let root_key: str = m_id.to_uuid()
+    let rec_key: str = rec_id.to_uuid()
+    let res_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "resource:", res_id)
+    let sc_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "scope:", sc_id)
+
+    b.sc_entries.clear()
+    walk_root_map("metadata", m.metadata(), b.sip_key, mut b.path_arena, mut b.sc_entries)
+    push_string_entry("description", m.description().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("name", m.name().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+    push_string_entry("unit", m.unit().to_owned(), "string", mut b.path_arena, mut b.sc_entries)
+
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: "metric:record:$rec_key", signal: "metric", owner: "metric",
+        root_key: move root_key, record_key: move rec_key, parent_ref: "",
+        resource_ref: move res_ref, scope_ref: move sc_ref, root_uuid: m_id,
+    })
+}
+
+pub fn PlanBuilder.add_metric_point_with_contexts(
+    mut b: PlanBuilder,
+    res_id: ids.EntityUuid,
+    sc_id: ids.EntityUuid,
+    m_id: ids.EntityUuid,
+    rec_id: ids.EntityUuid,
+    point_id: ids.EntityUuid,
+    attrs: redaction.RedactedMap,
+) {
+    let root_key: str = m_id.to_uuid()
+    let rec_key: str = rec_id.to_uuid()
+    let point_key: str = point_id.to_uuid()
+    let res_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "resource:", res_id)
+    let sc_ref: str = format_prefixed_uuid(mut b.sc_pair_buf, "scope:", sc_id)
+
+    b.sc_entries.clear()
+    walk_root_map("attributes", attrs, b.sip_key, mut b.path_arena, mut b.sc_entries)
+
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: "metric:datapoint:$point_key", signal: "metric", owner: "datapoint",
+        root_key: move root_key, record_key: move point_key, parent_ref: "metric:record:$rec_key",
+        resource_ref: move res_ref, scope_ref: move sc_ref, root_uuid: m_id,
+    })
+}
+
+pub fn PlanBuilder.add_metric_point(
+    mut b: PlanBuilder,
+    m_id: ids.EntityUuid,
+    rec_id: ids.EntityUuid,
+    point_id: ids.EntityUuid,
+    attrs: redaction.RedactedMap,
+) {
+    let (res_ref, sc_ref): (str, str) = match b.metric_ctxs.get_cloned(rec_id) {
+        .Some(ctx) => (
+            format_prefixed_uuid(mut b.sc_pair_buf, "resource:", ctx.res_id),
+            format_prefixed_uuid(mut b.sc_pair_buf, "scope:", ctx.sc_id),
+        )
+        .None => ("", "")
+    }
+    let root_key: str = m_id.to_uuid()
+    let rec_key: str = rec_id.to_uuid()
+    let point_key: str = point_id.to_uuid()
+
+    b.sc_entries.clear()
+    walk_root_map("attributes", attrs, b.sip_key, mut b.path_arena, mut b.sc_entries)
+
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: "metric:datapoint:$point_key", signal: "metric", owner: "datapoint",
+        root_key: move root_key, record_key: move point_key, parent_ref: "metric:record:$rec_key",
+        resource_ref: move res_ref, scope_ref: move sc_ref, root_uuid: m_id,
+    })
+}
+
+pub fn PlanBuilder.add_exemplar(
+    mut b: PlanBuilder,
+    m_id: ids.EntityUuid,
+    point_id: ids.EntityUuid,
+    ex_id: ids.EntityUuid,
+    attrs: redaction.RedactedMap,
+) {
+    let root_key: str = m_id.to_uuid()
+    let point_key: str = point_id.to_uuid()
+    let ex_key: str = ex_id.to_uuid()
+
+    b.sc_entries.clear()
+    walk_root_map("attributes", attrs, b.sip_key, mut b.path_arena, mut b.sc_entries)
+
+    plan_builder_add_object(mut b, CatalogueObject {
+        ref_key: "metric:exemplar:$ex_key", signal: "metric", owner: "exemplar",
+        root_key: move root_key, record_key: move ex_key, parent_ref: "metric:datapoint:$point_key",
+        resource_ref: "", scope_ref: "", root_uuid: m_id,
+    })
+}
+
+pub fn PlanBuilder.finish(move b: PlanBuilder) -> BatchPlan {
+    BatchPlan {
+        owners: move b.owners,
+        paths: move b.paths,
+        values: move b.values,
+        postings: move b.postings,
+        tokens: move b.tokens,
+        root_tokens: move b.root_tokens,
+        services: move b.services,
+        append_only_logs: b.append_only_logs,
+    }
+}

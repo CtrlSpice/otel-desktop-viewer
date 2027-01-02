@@ -1,0 +1,66 @@
+namespace mcp_server
+
+// ============================================================================
+// JSON-RPC 2.0 Envelope Helpers & MCP Tool Result Formatter
+// ============================================================================
+
+priv fn jsonrpc_ok(id_raw: str, result_raw: str) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"jsonrpc\":\"2.0\",\"id\":")
+    jw_raw(mut w, id_raw)
+    jw_raw(mut w, ",\"result\":")
+    jw_raw(mut w, result_raw)
+    jw_byte(mut w, '}')
+    jw_finish(move w)
+}
+
+priv fn jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"jsonrpc\":\"2.0\",\"id\":")
+    jw_raw(mut w, id_raw)
+    jw_raw(mut w, ",\"error\":{\"code\":")
+    jw_i64(mut w, code)
+    jw_raw(mut w, ",\"message\":")
+    jw_str(mut w, message)
+    jw_raw(mut w, "}}")
+    jw_finish(move w)
+}
+
+priv fn mcp_tool_result_json(
+    text: str
+    structured_raw: Option<str>
+    is_error: bool
+    cached_handle: Option<str>
+    switch_notice: Option<str>
+) -> str {
+    let final_text = match switch_notice {
+        .Some(notice) => "${notice}\n${text}"
+        .None => text.clone()
+    }
+    let w = jw_new()
+    jw_raw(mut w, "{\"content\":[{\"type\":\"text\",\"text\":")
+    jw_str(mut w, final_text)
+    jw_raw(mut w, "}]")
+    if is_error {
+        jw_raw(mut w, ",\"isError\":true")
+    }
+    if structured_raw is .Some(sc) {
+        jw_raw(mut w, ",\"structuredContent\":")
+        jw_raw(mut w, sc)
+    }
+    if cached_handle is .Some(h) {
+        jw_raw(mut w, ",\"_meta\":{\"cachedFrameHandle\":")
+        jw_str(mut w, h)
+        if switch_notice is .Some(n) {
+            jw_raw(mut w, ",\"epochSwitchNotice\":")
+            jw_str(mut w, n)
+        }
+        jw_byte(mut w, '}')
+    } else if switch_notice is .Some(n) {
+        jw_raw(mut w, ",\"_meta\":{\"epochSwitchNotice\":")
+        jw_str(mut w, n)
+        jw_byte(mut w, '}')
+    }
+    jw_byte(mut w, '}')
+    jw_finish(move w)
+}

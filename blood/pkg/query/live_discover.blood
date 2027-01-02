@@ -1,0 +1,235 @@
+namespace query
+
+// Pure-columnar live DuckDB discovery and read-only SQL queries (zero `to_json` inside SQL).
+
+priv fn live_discover_telemetry(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    schema_version: i64
+    rejections: ingest.RejectionSnapshot
+    req: DiscoverRequest
+) -> DiscoverResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let lim = clamp_limit(req.limit, 50u64, MAX_SEARCH_LIMIT)
+
+    let counts = SignalCounts {
+        traces: query_single_u64(conn, "select count(distinct trace_id) from spans")?
+        spans: query_single_u64(conn, "select count(*) from spans")?
+        logs: query_single_u64(conn, "select count(*) from logs")?
+        metrics: query_single_u64(conn, "select count(*) from metrics")?
+        metric_series: query_single_u64(conn, "select count(distinct series_id) from metric_points")?
+        metric_points: query_single_u64(conn, "select count(*) from metric_points")?
+        eval_runs: query_single_u64(conn, "select count(*) from eval_experiments")?
+        eval_cases: query_single_u64(conn, "select count(*) from eval_cases")?
+        eval_steps: query_single_u64(conn, "select count(*) from eval_step_rows")?
+    }
+
+    let time_bounds = SignalTimeBounds {
+        traces: query_time_bound(conn, "select min(start_time), max(end_time) from spans")?
+        logs: query_time_bound(conn, "select min(timestamp), max(timestamp) from logs")?
+        metrics: query_time_bound(conn, "select min(timestamp), max(timestamp) from metric_points")?
+        evals: query_time_bound(conn, "select min(observed_timestamp), max(observed_timestamp) from eval_experiments")?
+    }
+
+    // Per-service counts across spans, logs, and metrics using pure columnar SQL.
+    let services: Vec<ServiceSummary> = []
+    if req.kind is .Overview | .Services {
+        let qb = sb_new()
+        sb_push(
+            mut qb
+            "with sp as (select service_name as name, count(*) as spans, count(*) filter (where status_code = 2) as err_spans from spans where service_name <> '' group by service_name), lg as (select service_name as name, count(*) as logs from logs where service_name <> '' group by service_name), mt as (select service_name as name, count(*) as metrics from metrics where service_name <> '' group by service_name), all_svc as (select name from sp union select name from lg union select name from mt union select name from search_services where name <> '') select a.name, coalesce(sp.spans, 0)::ubigint, coalesce(sp.err_spans, 0)::ubigint, coalesce(lg.logs, 0)::ubigint, coalesce(mt.metrics, 0)::ubigint from all_svc a left join sp on sp.name = a.name left join lg on lg.name = a.name left join mt on mt.name = a.name"
+        )
+        if req.service_name is .Some(svc) && !svc.is_empty() {
+            sb_push(mut qb, " where a.name = ")
+            sb_bind_str(mut qb, svc)
+        }
+        sb_push(mut qb, " order by (coalesce(sp.spans, 0) + coalesce(lg.logs, 0) + coalesce(mt.metrics, 0)) desc, a.name asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            services.push(ServiceSummary {
+                name: rs_str_or_empty(rs, 0u64, r)
+                span_count: rs.get_u64(1u64, r)
+                error_span_count: rs.get_u64(2u64, r)
+                log_count: rs.get_u64(3u64, r)
+                metric_count: rs.get_u64(4u64, r)
+            })
+        }
+    }
+
+    let connections: Vec<ServiceConnection> = []
+    if req.kind is .Connections | .Overview {
+        let qb = sb_new()
+        sb_push(
+            mut qb
+            "select p.service_name, c.service_name, count(*)::ubigint, count(*) filter (where c.status_code = 2)::ubigint from spans c join spans p on p.trace_id = c.trace_id and p.span_id = c.parent_span_id where p.service_name <> '' and c.service_name <> '' and p.service_name <> c.service_name"
+        )
+        if req.service_name is .Some(svc) && !svc.is_empty() {
+            sb_push(mut qb, " and (p.service_name = ")
+            sb_bind_str(mut qb, svc)
+            sb_push(mut qb, " or c.service_name = ")
+            sb_bind_str(mut qb, svc)
+            sb_push(mut qb, ")")
+        }
+        sb_push(mut qb, " group by p.service_name, c.service_name order by count(*) desc, p.service_name asc, c.service_name asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            connections.push(ServiceConnection {
+                source_service: rs_str_or_empty(rs, 0u64, r)
+                target_service: rs_str_or_empty(rs, 1u64, r)
+                span_count: rs.get_u64(2u64, r)
+                error_count: rs.get_u64(3u64, r)
+            })
+        }
+    }
+
+    let top_attribute_keys: Vec<AttributeKeySummary> = []
+    if req.kind is .Overview | .AttributeKeys {
+        let qb = sb_new()
+        sb_push(
+            mut qb
+            "select sp.key_text, sp.attribute_scope, count(distinct p.owner_id)::ubigint as owner_count from search_paths sp join search_postings p on p.path_id = sp.id where sp.is_attribute and sp.key_text <> '' group by sp.key_text, sp.attribute_scope order by owner_count desc, sp.key_text asc limit "
+        )
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            top_attribute_keys.push(AttributeKeySummary {
+                key: rs_str_or_empty(rs, 0u64, r)
+                scope: rs_str_or_empty(rs, 1u64, r)
+                owner_count: rs.get_u64(2u64, r)
+            })
+        }
+    }
+
+    let attribute_values: Vec<str> = []
+    if req.kind is .AttributeValues {
+        let .Some(attr_key) = req.attribute_key else {
+            fail Error.invalid("attributeKey is required when kind is attributeValues")
+        }
+        if attr_key.trim().is_empty() {
+            fail Error.invalid("attributeKey must be non-empty")
+        }
+        let qb = sb_new()
+        sb_push(
+            mut qb
+            "select distinct sv.value from search_paths sp join search_postings p on p.path_id = sp.id join search_values sv on sv.id = p.value_id where sp.is_attribute and sp.key_text = "
+        )
+        sb_bind_str(mut qb, attr_key.trim())
+        sb_push(mut qb, " and sv.value is not null order by sv.value asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            attribute_values.push(rs_str_or_empty(rs, 0u64, r))
+        }
+    }
+
+    let top_metric_names: Vec<MetricNameSummary> = []
+    if req.kind is .Overview {
+        let qb = sb_new()
+        sb_push(
+            mut qb
+            "select m.name, m.metric_type, m.unit, m.service_name, count(d.id)::ubigint as dp_count from metrics m left join metric_points d on d.metric_id = m.id"
+        )
+        if req.service_name is .Some(svc) && !svc.is_empty() {
+            sb_push(mut qb, " where m.service_name = ")
+            sb_bind_str(mut qb, svc)
+        }
+        sb_push(mut qb, " group by m.name, m.metric_type, m.unit, m.service_name order by dp_count desc, m.name asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            top_metric_names.push(MetricNameSummary {
+                name: rs_str_or_empty(rs, 0u64, r)
+                metric_type: rs_str_or_empty(rs, 1u64, r)
+                unit: rs_str_or_empty(rs, 2u64, r)
+                service_name: rs_str_or_empty(rs, 3u64, r)
+                datapoint_count: rs.get_u64(4u64, r)
+            })
+        }
+    }
+
+    DiscoverResult {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        schema_version: schema_version
+        counts: counts
+        time_bounds: time_bounds
+        services: move services
+        connections: move connections
+        top_attribute_keys: move top_attribute_keys
+        attribute_values: move attribute_values
+        top_metric_names: move top_metric_names
+        rejections: rejections.clone()
+    }
+}
+
+/// Safe read-only SQL execution capped at `MAX_QUERY_LIMIT`.
+priv fn live_query_telemetry(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    sql: str
+    limit: u64
+) -> SqlQueryResult needs { duckdb_sys.DuckDb } fails { Error } {
+    if limit == 0u64 || limit > MAX_QUERY_LIMIT {
+        fail Error.invalid("limit must be between 1 and ${MAX_QUERY_LIMIT}")
+    }
+    let (rs, truncated) = conn.query_readonly(sql, limit) catch {
+        e => {
+            if e.message.contains("query rejected:") || e.message.contains("read-only") || e.message.contains("File system operations are disabled") {
+                fail Error.read_only(e.message)
+            }
+            fail Error.storage(e.message)
+        }
+    }
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let col_count = rs.col_count()
+    let row_count = rs.row_count()
+    let columns: Vec<SqlColumn> = Vec.with_capacity<SqlColumn>(col_count)
+    for c in 0u64..col_count {
+        columns.push(SqlColumn {
+            name: rs.col_name(c)
+            type_name: rs.col_type_name(c)
+        })
+    }
+
+    let rows: Vec<Vec<Cell>> = Vec.with_capacity<Vec<Cell>>(row_count)
+    for r in 0u64..row_count {
+        let row: Vec<Cell> = Vec.with_capacity<Cell>(col_count)
+        for c in 0u64..col_count {
+            let raw_cell = rs.get_cell(c, r) catch { e => fail Error.storage(e.message) }
+            let qcell: Cell = match move raw_cell {
+                .Null => .Null
+                .Bool(v) => .Bool(v)
+                .Int64(v) => .Int64(v)
+                .UInt64(v) => .UInt64(v)
+                .Int128 { upper, lower } => .Int128 { hi: upper, lo: lower }
+                .UInt128 { upper, lower } => .UInt128 { hi: upper, lo: lower }
+                .Float64(v) => .Float64(v)
+                .Decimal(s) => .Decimal(move s)
+                .Text(s) => .Text(move s)
+                .Blob(b) => .Blob(move b)
+                .Uuid { hi, lo } => .Uuid(ids.EntityUuid.from_parts(hi, lo))
+                .Variant { metadata, value } => .Variant(VariantBlob { metadata: move metadata, value: move value })
+                .Formatted(s) => .Formatted(move s)
+            }
+            row.push(move qcell)
+        }
+        rows.push(move row)
+    }
+
+    SqlQueryResult {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        columns: move columns
+        rows: move rows
+        truncated: truncated
+    }
+}

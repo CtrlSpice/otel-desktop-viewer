@@ -1,0 +1,358 @@
+namespace hostguard
+
+test "uninitialized and default HostMatcher fail closed" {
+    let zero = HostMatcher.uninitialized()
+    assert !zero.is_initialized()
+    assert zero.bind_classification() == .Uninitialized
+    assert !zero.matches_host("localhost:8000")
+    assert !zero.matches_host("127.0.0.1:8000")
+    assert !zero.allow_cors_origin("http://localhost:5173")
+    assert !zero.allow_origin("", "", "127.0.0.1:8000")
+    assert !zero.allow_origin("http://127.0.0.1:8000", "", "127.0.0.1:8000")
+
+    let def_m: HostMatcher = std.Default.default<HostMatcher>()
+    assert !def_m.is_initialized()
+    assert !def_m.matches_host("localhost:8000")
+    assert !def_m.allow_cors_origin("http://localhost:5173")
+    assert !def_m.allow_origin("", "", "127.0.0.1:8000")
+}
+
+test "shorthand IPv4 rejected across bind, host, and origin while hex-letter hostnames pass" {
+    let shorthands: [str] = [
+        "0"
+        "0.0"
+        "0x0"
+        "0000.0.0.0"
+        "127.1"
+        "0177.0.0.1"
+        "0x"
+        "0x7f000001"
+        "0X7f000001"
+        "0X7F000001"
+        "0x7f.0.0.1"
+        "127.0.0.0x1"
+        "2130706433"
+    ]
+    for lit in shorthands {
+        assert parse_host_port(lit) is .None
+        assert parse_host_port("${lit}:8000") is .None
+        assert parse_origin("http://${lit}:8000") is .None
+
+        let m = HostMatcher.new("${lit}:8000", AllowedHosts.empty())
+        assert m.bind_classification() == .LoopbackFallback
+        assert !m.matches_host("${lit}:8000")
+        assert !m.matches_host("192.168.1.50:8000")
+        assert m.matches_host("localhost:8000")
+    }
+
+    let valid_hosts: [str] = [
+        "dead.beef.local"
+        "cafe"
+        "deadbeef"
+        "a1b2c3d4e5f6"
+        "0xweb"
+    ]
+    let ah = parse_allowed_hosts(valid_hosts)?
+    let m = HostMatcher.new("127.0.0.1:8000", ah.duplicate())
+
+    for h in valid_hosts {
+        let p = parse_host_port("${h}:8000").get()?
+        assert p.canonical_host() == h
+        assert p.port == .Some(8000u16)
+        assert p.port_str() == "8000"
+
+        let o = parse_origin("https://${h}:8443").get()?
+        assert o.scheme == .Https
+        assert o.canonical_host() == h
+        assert o.port == .Some(8443u16)
+
+        assert ah.matches_host(h)
+        assert m.matches_host("${h}:8000")
+    }
+
+    let bad_bind = HostMatcher.new("[dev-box.local:9999]:8000", AllowedHosts.empty())
+    assert bad_bind.bind_classification() == .LoopbackFallback
+    assert !bad_bind.matches_host("dev-box.local:8000")
+    assert bad_bind.matches_host("localhost:8000")
+
+    let localhost_bind = HostMatcher.new("localhost:8000", AllowedHosts.empty())
+    assert localhost_bind.bind_classification() == .ExplicitHostname
+    assert parse_explicit_bind_host("localhost:8000") == .Some("localhost")
+}
+
+test "parse_origin and is_same_origin canonical IPv6 and strict rejection" {
+    let bad_origins: [str] = [
+        ""
+        "null"
+        "http://localhost:5173#"
+        "http://localhost:5173#frag"
+        "https://otel.example.com#"
+        "http://localhost:5173?"
+        "http://localhost:5173?a=1"
+        "http://localhost:5173/"
+        "http://user@localhost:5173"
+        "http://localhost:5173 "
+        " http://localhost:5173"
+        "http://otel%2eexample.com"
+        "http://0x7f000001:5173"
+        "ws://localhost:5173"
+    ]
+    for bad in bad_origins {
+        assert parse_origin(bad) is .None
+    }
+
+    assert is_same_origin("http://[fd00:0:0:0:0:0:0:1]:8000", "[fd00::1]:8000")
+    assert is_same_origin("http://[fd00::1]:8000", "[FD00:0:0:0:0:0:0:1]:8000")
+    assert is_same_origin("http://[fd00::1]", "[fd00:0:0:0:0:0:0:1]")
+    assert is_same_origin("https://otel.example.com", "OTEL.EXAMPLE.COM")
+    assert is_same_origin("HTTP://LOCALHOST:8000", "localhost:8000")
+
+    assert !is_same_origin("http://[fd00::1]:8000", "[fd00::1]:9000")
+    assert !is_same_origin("http://[fd00::1]", "[fd00::1]:8000")
+    assert !is_same_origin("http://[fd00::1]", "[fd00::1]:80")
+    assert !is_same_origin("https://otel.example.com", "otel.example.com:443")
+    assert !is_same_origin("https://otel.example.com", "otel.example.com:80")
+    assert !is_same_origin("http://[fd00::1]:8000#", "[fd00::1]:8000")
+    assert !is_same_origin("http://0.0.0.0:8000", "0.0.0.0:8000")
+    assert !is_same_origin("http://[::]:8000", "[::]:8000")
+    assert !is_same_origin("http://0x7f000001:8000", "0x7f000001:8000")
+}
+
+test "RFC 6761 loopback subdomains" {
+    let m = HostMatcher.new("127.0.0.1:8000", AllowedHosts.empty())
+
+    let allowed: [str] = [
+        "localhost"
+        "localhost:8000"
+        "otel.localhost"
+        "otel.localhost:8000"
+        "dev.otel.localhost:8000"
+        "123.app-1.localhost:8000"
+        "OTEL.LOCALHOST:8000"
+    ]
+    for h in allowed {
+        assert m.matches_host(h)
+        assert is_loopback_origin("http://${h}")
+        assert m.allow_cors_origin("http://${h}")
+        assert !is_loopback_origin("https://${h}")
+        assert !m.allow_cors_origin("https://${h}")
+    }
+
+    let a63 = repeat_ascii('a', 63u64)
+    let b63 = repeat_ascii('b', 63u64)
+    let c63 = repeat_ascii('c', 63u64)
+    let d52 = repeat_ascii('d', 52u64)
+    let long_localhost = "${a63}.${b63}.${c63}.${d52}.localhost"
+    assert long_localhost.len() == 254u64
+
+    let denied: [str] = [
+        ".localhost:8000"
+        "..localhost:8000"
+        "a..localhost:8000"
+        "-a.localhost:8000"
+        "a-.localhost:8000"
+        "a_b.localhost:8000"
+        "otel.localhost.:8000"
+        "evillocalhost:8000"
+        "evil-localhost:8000"
+        "localhost.evil.example:8000"
+        "${repeat_ascii('a', 64u64)}.localhost:8000"
+        "${long_localhost}:8000"
+    ]
+    for h in denied {
+        assert !m.matches_host(h)
+        assert !is_loopback_origin("http://${h}")
+    }
+}
+
+test "wildcard bind and allowed hosts policy" {
+    let binds: [str] = ["0.0.0.0:8000", "[::]:8000", "[0:0:0:0:0:0:0:0]:8000", ":8000", "0.0.0.0:0"]
+    for bind in binds {
+        let m = HostMatcher.new(bind, AllowedHosts.empty())
+        assert m.bind_classification() == .WildcardAnyIp
+        assert parse_explicit_bind_host(bind) is .None
+
+        let allowed: [str] = [
+            "localhost:8000"
+            "otel.localhost:8000"
+            "127.0.0.1:8000"
+            "[::1]:8000"
+            "10.244.0.15:8000"
+            "192.168.1.50:8000"
+            "100.64.1.2:8000"
+            "[fd00::1]:8000"
+            "[2001:db8::1]:8000"
+        ]
+        for h in allowed {
+            assert m.matches_host(h)
+        }
+        let denied: [str] = [
+            "0.0.0.0"
+            "0.0.0.0:8000"
+            "[::]"
+            "[::]:8000"
+            "[0:0:0:0:0:0:0:0]:8000"
+            "[::ffff:0.0.0.0]:8000"
+            "[::ffff:192.168.1.50]:8000"
+            "evil.example:8000"
+            "otel.internal:8000"
+            "0x7f000001:8000"
+            "127.1:8000"
+        ]
+        for h in denied {
+            assert !m.matches_host(h)
+        }
+        assert !m.allow_cors_origin("http://192.168.1.50:8000")
+        assert !m.allow_cors_origin("https://192.168.1.50:8000")
+    }
+
+    let raw: [str] = ["otel.example.com", ".ts.net", "192.168.1.50", "[2001:db8::1]"]
+    let ah = parse_allowed_hosts(raw)?
+    let m = HostMatcher.new("127.0.0.1:8000", move ah)
+
+    let allowed: [str] = [
+        "otel.example.com"
+        "otel.example.com:8443"
+        "ts.net"
+        "viewer.tail123.ts.net:443"
+        "192.168.1.50:8000"
+        "[2001:db8::1]:8000"
+    ]
+    for h in allowed {
+        assert m.matches_host(h)
+        assert m.allow_cors_origin("https://${h}")
+        assert m.allow_cors_origin("http://${h}")
+    }
+
+    assert m.matches_host("127.0.0.1:8000")
+    assert m.allow_origin("https://otel.example.com", "", "127.0.0.1:8000")
+    assert !m.allow_origin("https://evil.example", "", "127.0.0.1:8000")
+    assert !m.allow_origin("", "cross-site", "127.0.0.1:8000")
+    assert !m.allow_origin("", "  CROSS-SITE \t", "127.0.0.1:8000")
+    assert !m.allow_origin("", "\u{00a0}Cross-Site\u{3000}", "127.0.0.1:8000")
+    assert !m.allow_origin("", "cro\u{017f}s-site", "127.0.0.1:8000")
+    assert !m.allow_origin("", "cro\u{017f}\u{017f}-site", "127.0.0.1:8000")
+    assert !m.allow_origin("", "CRO\u{017f}S-SITE", "127.0.0.1:8000")
+    assert !m.allow_origin("", "\u{2003}cro\u{017f}s-site\u{3000}", "127.0.0.1:8000")
+    assert !m.allow_origin("", "cro\u{017f}\u{017f}-\u{017f}ite", "127.0.0.1:8000")
+    assert m.allow_origin("", "cro\u{017f}-site", "127.0.0.1:8000")
+    assert m.allow_origin("", "same-origin", "127.0.0.1:8000")
+    assert m.allow_origin("", "", "127.0.0.1:8000")
+}
+
+// --- Zero-allocation @budget proofs across every hot-path method ---
+
+test "hot-path host, origin, CORS, and IP checks perform zero heap allocations" {
+    let raw: [str] = ["otel.example.com", ".ts.net", "192.168.1.50", "[2001:db8::1]"]
+    let ah = parse_allowed_hosts(raw)?
+    let m_explicit = HostMatcher.new("10.0.0.5:8000", ah.duplicate())
+    let m_host_bind = HostMatcher.new("dev-box.internal:8000", ah.duplicate())
+    let m_wild = HostMatcher.new("0.0.0.0:8000", ah.duplicate())
+    let m_zero = HostMatcher.uninitialized()
+
+    // IP parsers
+    assert zero_alloc_ipv4_parse("192.168.1.50") is .Some(_)
+    assert zero_alloc_ipv4_parse("0177.0.0.1") is .None
+    assert zero_alloc_ipv6_parse_canonical("2001:DB8:0:0::1") is .Some(_)
+    assert zero_alloc_ipv6_parse_canonical("::ffff:127.0.0.1") is .None
+
+    // Port & loopback predicates
+    assert zero_alloc_is_valid_port("8000")
+    assert !zero_alloc_is_valid_port("080")
+    assert zero_alloc_is_loopback_host("OTEL.LOCALHOST")
+    assert !zero_alloc_is_loopback_host("evil.example")
+    assert zero_alloc_is_loopback_origin("http://otel.localhost:8000")
+    assert !zero_alloc_is_loopback_origin("https://otel.localhost:8000")
+
+    // Same-origin (IPv6 canonicalization + case-insensitive hostname)
+    assert zero_alloc_is_same_origin("http://[FD00:0:0:0:0:0:0:1]:8000", "[fd00::1]:8000")
+    assert zero_alloc_is_same_origin("https://OTEL.EXAMPLE.COM:443", "otel.example.com:443")
+    assert !zero_alloc_is_same_origin("https://otel.example.com", "otel.example.com:443")
+
+    // AllowedHosts.matches_host
+    assert zero_alloc_allowed_matches_host(ah, "OTEL.EXAMPLE.COM")
+    assert zero_alloc_allowed_matches_host(ah, "viewer.tail123.TS.NET")
+    assert zero_alloc_allowed_matches_host(ah, "192.168.1.50")
+    assert zero_alloc_allowed_matches_host(ah, "2001:DB8:0::1")
+    assert !zero_alloc_allowed_matches_host(ah, "evil.example")
+
+    // HostMatcher.matches_host across bind modes
+    assert zero_alloc_matcher_matches_host(m_explicit, "10.0.0.5:8000")
+    assert zero_alloc_matcher_matches_host(m_explicit, "otel.localhost:8000")
+    assert zero_alloc_matcher_matches_host(m_explicit, "viewer.tail123.ts.net:443")
+    assert zero_alloc_matcher_matches_host(m_explicit, "[2001:DB8:0:0::1]:8000")
+    assert !zero_alloc_matcher_matches_host(m_explicit, "evil.example:8000")
+    assert zero_alloc_matcher_matches_host(m_host_bind, "DEV-BOX.INTERNAL:8000")
+    assert zero_alloc_matcher_matches_host(m_wild, "10.244.0.15:8000")
+    assert zero_alloc_matcher_matches_host(m_wild, "[fd00::1]:8000")
+    assert !zero_alloc_matcher_matches_host(m_wild, "0.0.0.0:8000")
+    assert !zero_alloc_matcher_matches_host(m_zero, "localhost:8000")
+
+    // HostMatcher.allow_cors_origin
+    assert zero_alloc_matcher_allow_cors_origin(m_explicit, "http://otel.localhost:5173")
+    assert zero_alloc_matcher_allow_cors_origin(m_explicit, "https://viewer.tail123.ts.net")
+    assert !zero_alloc_matcher_allow_cors_origin(m_wild, "http://10.244.0.15:8000")
+    assert !zero_alloc_matcher_allow_cors_origin(m_zero, "http://localhost:5173")
+
+    // HostMatcher.allow_origin
+    assert zero_alloc_matcher_allow_origin(m_explicit, "https://otel.example.com", "", "127.0.0.1:8000")
+    assert zero_alloc_matcher_allow_origin(m_explicit, "http://[FD00:0::1]:8000", "", "[fd00::1]:8000")
+    assert !zero_alloc_matcher_allow_origin(m_explicit, "https://evil.example", "", "127.0.0.1:8000")
+    assert !zero_alloc_matcher_allow_origin(m_explicit, "", " \u{00a0}Cross-Site\t ", "127.0.0.1:8000")
+    assert !zero_alloc_matcher_allow_origin(m_explicit, "", "\u{2003}cro\u{017f}s-site\u{3000}", "127.0.0.1:8000")
+    assert !zero_alloc_matcher_allow_origin(m_explicit, "", "cro\u{017f}\u{017f}-\u{017f}ite", "127.0.0.1:8000")
+    assert zero_alloc_matcher_allow_origin(m_explicit, "", "cro\u{017f}-site", "127.0.0.1:8000")
+    assert zero_alloc_matcher_allow_origin(m_explicit, "", "same-origin", "127.0.0.1:8000")
+    assert !zero_alloc_matcher_allow_origin(m_zero, "", "", "127.0.0.1:8000")
+
+    // Default loopback fast-path helpers, clean /mcp path check, and CORS method check
+    assert zero_alloc_is_loopback_host_header("localhost:8000")
+    assert zero_alloc_is_loopback_host_header("otel.localhost:4318")
+    assert zero_alloc_is_loopback_host_header("127.0.0.1:4318")
+    assert zero_alloc_is_loopback_host_header("[::1]:4318")
+    assert !zero_alloc_is_loopback_host_header("evil.example:4318")
+    assert !zero_alloc_is_loopback_host_header("0.0.0.0:4318")
+
+    assert zero_alloc_allow_loopback_origin("http://localhost:5173", "", "127.0.0.1:4318")
+    assert zero_alloc_allow_loopback_origin("", "same-origin", "127.0.0.1:4318")
+    assert !zero_alloc_allow_loopback_origin("https://evil.example", "", "127.0.0.1:4318")
+    assert !zero_alloc_allow_loopback_origin("", "cross-site", "127.0.0.1:4318")
+
+    assert zero_alloc_is_mcp_clean_path("/mcp")
+    assert zero_alloc_is_mcp_clean_path("/mcp/")
+    assert zero_alloc_is_mcp_clean_path("//mcp///")
+    assert zero_alloc_is_mcp_clean_path("/./mcp")
+    assert zero_alloc_is_mcp_clean_path("/a/../mcp")
+    assert zero_alloc_is_mcp_clean_path("/mcp/a/..")
+    assert zero_alloc_is_mcp_clean_path("/../mcp")
+    assert zero_alloc_is_mcp_clean_path("/%6dcp")
+    assert zero_alloc_is_mcp_clean_path("/%2e/mcp")
+    assert zero_alloc_is_mcp_clean_path("/a/%2e%2e/mcp")
+    assert zero_alloc_is_mcp_clean_path("/mcp?foo=1")
+    assert zero_alloc_is_mcp_clean_path("/mcp#x")
+    assert zero_alloc_is_mcp_clean_path("/mcp?a=1#x")
+    assert !zero_alloc_is_mcp_clean_path("/%256dcp")
+    assert !zero_alloc_is_mcp_clean_path("/%ZZ")
+    assert !zero_alloc_is_mcp_clean_path("/%6dcp%2")
+    assert !zero_alloc_is_mcp_clean_path("/mcp/sub")
+    assert !zero_alloc_is_mcp_clean_path("/mcp/..")
+    assert !zero_alloc_is_mcp_clean_path("/mcp/../other")
+    assert !zero_alloc_is_mcp_clean_path("/v1/traces")
+    assert !zero_alloc_is_mcp_clean_path("mcp")
+    assert !zero_alloc_is_mcp_clean_path("")
+
+    assert zero_alloc_is_cors_allowed_method("GET")
+    assert zero_alloc_is_cors_allowed_method("POST")
+    assert zero_alloc_is_cors_allowed_method("PUT")
+    assert zero_alloc_is_cors_allowed_method("DELETE")
+    assert zero_alloc_is_cors_allowed_method("OPTIONS")
+    assert !zero_alloc_is_cors_allowed_method("PATCH")
+    assert !zero_alloc_is_cors_allowed_method("TRACE")
+    assert !zero_alloc_is_cors_allowed_method("post")
+
+    // HostMatcher.duplicate preserves policy identically
+    let m_dup = m_explicit.duplicate()
+    assert m_dup.matches_host("10.0.0.5:8000")
+    assert m_dup.matches_host("viewer.tail123.ts.net:443")
+    assert !m_dup.matches_host("evil.example:8000")
+}

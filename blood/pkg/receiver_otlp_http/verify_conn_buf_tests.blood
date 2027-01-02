@@ -1,0 +1,470 @@
+namespace receiver_otlp_http
+
+// Part 1b: Real http.Conn Conformance Model & SUT
+// ============================================================================
+
+priv const CONF_MAX_BODY: u64 = 1_048_576u64
+priv const CONF_IDLE_MS: u64 = 5_000u64
+priv const CONF_NOW_MS: u64 = 1_000u64
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum BufPhase {
+    Reading
+    Writing
+    Closing
+    Closed
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum BufRx {
+    Empty
+    Partial
+    Complete
+    Pipelined
+    CloseReq
+    Oversize413
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ConnBufState {
+    priv phase: BufPhase
+    priv rx: BufRx
+    priv rx_big: bool
+    priv tx_pending: bool
+    priv tx_big: bool
+    priv keep_after_write: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ConnBufAct {
+    ReserveOversized
+    FeedPartial
+    FeedComplete
+    FeedPipelinedBig
+    FeedCloseReq
+    FeedOversize413
+    Service
+    Flush
+    ShedIdle
+    Expire
+    HangUp
+}
+
+@derive(Copy)
+priv struct ConnBufModel {}
+
+priv fn conf_http_cfg() -> http.Config {
+    http.Config {
+        max_body: CONF_MAX_BODY
+        idle_ms: CONF_IDLE_MS
+        linger_ms: DEFAULT_LINGER_MS
+        linger_max_bytes: DEFAULT_LINGER_MAX_BYTES
+    }
+}
+
+priv fn conf_server_cfg() -> ServerConfig {
+    ServerConfig {
+        max_body_bytes: CONF_MAX_BODY
+        max_decompressed_bytes: 2_097_152u64
+        worker_count: 1u64
+        idle_ms: CONF_IDLE_MS
+        profile: false
+    }
+}
+
+priv fn conf_make_now(ms: u64) -> http.Now {
+    let ts = std.time.Timestamp { ns: 1_577_836_799_000_000_000 }
+    let date = http.date_header(ts)
+    http.Now { ms: ms, date: date }
+}
+
+priv fn conf_make_big_req() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(100_512u64)
+    let prefix: str = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"conf-big\"}]}]}]"
+    let pad_target: u64 = 100_000u64
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ")
+    hdr.push_u64(pad_target)
+    hdr.push_str("\r\n\r\n")
+    out.push_bytes(hdr.view_of())
+    let body_start = out.len()
+    out.push_str(prefix)
+    let cur_body = out.len() - body_start
+    if cur_body < pad_target {
+        let rem = pad_target - cur_body
+        for _ in 0u64..rem {
+            out.push_byte(' ')
+        }
+    }
+    out
+}
+
+priv fn conf_make_oversize_req() -> str {
+    "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\n\r\n"
+}
+
+priv fn conf_health_keep() -> str {
+    "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+}
+
+priv fn conf_health_close() -> str {
+    "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+}
+
+priv fn conf_partial_req() -> str {
+    "GET /healthz HTTP/1.1\r\n"
+}
+
+priv layer NoopSink(policy: redaction.Policy): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_traces(move batch)
+        ingest.SubmitReport {
+            accepted: 1u64
+            rejected: 0u64
+            redact_ns: 0u64
+            variant_encode_ns: 0u64
+            signal_write_ns: 0u64
+            search_plan_ns: 0u64
+            search_write_ns: 0u64
+            commit_ns: 0u64
+            coalesced_requests: 1u64
+            commit_seq: 1u64
+        }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_logs(move batch)
+        ingest.SubmitReport {
+            accepted: 1u64
+            rejected: 0u64
+            redact_ns: 0u64
+            variant_encode_ns: 0u64
+            signal_write_ns: 0u64
+            search_plan_ns: 0u64
+            search_write_ns: 0u64
+            commit_ns: 0u64
+            coalesced_requests: 1u64
+            commit_seq: 1u64
+        }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_metrics(move batch)
+        ingest.SubmitReport {
+            accepted: 1u64
+            rejected: 0u64
+            redact_ns: 0u64
+            variant_encode_ns: 0u64
+            signal_write_ns: 0u64
+            search_plan_ns: 0u64
+            search_write_ns: 0u64
+            commit_ns: 0u64
+            coalesced_requests: 1u64
+            commit_seq: 1u64
+        }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_profiles(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _r = policy.redact_evals(move batch)
+        ingest.SubmitReport { accepted: 0u64, rejected: 0u64 }
+    }
+
+    fn record_rejection(_sample: ingest.RejectionSample) {}
+    fn record_rejections(_sample: ingest.RejectionSample, _count: u64) {}
+}
+
+priv layer NoopHealth: ingest.HealthProbe {
+    fn schema_version() -> i64 fails { ingest.SinkError } {
+        1i64
+    }
+
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        ingest.RejectionRing.new(ingest.SessionEpoch.initial()).snapshot()
+    }
+}
+
+@derive(Copy)
+priv struct ConfHttpHandler {}
+
+impl http.Handler for ConfHttpHandler {
+    fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut _h: Self, _req: http.WireRequest, _rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let body: [u8] = "{}"
+        http.write_bytes_response(mut tx, 200u16, "application/json", body, date, close)
+    }
+}
+
+priv fn conf_buf_init() -> ConnBufState {
+    ConnBufState {
+        phase: BufPhase.Reading
+        rx: BufRx.Empty
+        rx_big: false
+        tx_pending: false
+        tx_big: false
+        keep_after_write: true
+    }
+}
+
+priv fn conf_buf_step(s: ConnBufState, a: ConnBufAct) -> Option<ConnBufState> {
+    match a {
+        .ReserveOversized => {
+            if s.phase is .Reading && s.rx is .Empty && !s.tx_pending && (!s.rx_big || !s.tx_big) {
+                .Some(ConnBufState {
+                    phase: BufPhase.Reading
+                    rx: BufRx.Empty
+                    rx_big: true
+                    tx_pending: false
+                    tx_big: true
+                    keep_after_write: true
+                })
+            } else {
+                .None
+            }
+        }
+        .FeedPartial => {
+            if s.phase is .Reading && s.rx is .Empty && !s.tx_pending {
+                .Some(ConnBufState {
+                    phase: BufPhase.Reading
+                    rx: BufRx.Partial
+                    rx_big: s.rx_big
+                    tx_pending: false
+                    tx_big: s.tx_big
+                    keep_after_write: true
+                })
+            } else {
+                .None
+            }
+        }
+        .FeedComplete => {
+            if s.phase is .Reading && s.rx is .Empty && !s.tx_pending {
+                .Some(ConnBufState {
+                    phase: BufPhase.Reading
+                    rx: BufRx.Complete
+                    rx_big: s.rx_big
+                    tx_pending: false
+                    tx_big: s.tx_big
+                    keep_after_write: true
+                })
+            } else {
+                .None
+            }
+        }
+        .FeedPipelinedBig => {
+            if s.phase is .Reading && s.rx is .Empty && !s.tx_pending {
+                .Some(ConnBufState {
+                    phase: BufPhase.Reading
+                    rx: BufRx.Pipelined
+                    rx_big: true
+                    tx_pending: false
+                    tx_big: s.tx_big
+                    keep_after_write: true
+                })
+            } else {
+                .None
+            }
+        }
+        .FeedCloseReq => {
+            if s.phase is .Reading && s.rx is .Empty && !s.tx_pending {
+                .Some(ConnBufState {
+                    phase: BufPhase.Reading
+                    rx: BufRx.CloseReq
+                    rx_big: s.rx_big
+                    tx_pending: false
+                    tx_big: s.tx_big
+                    keep_after_write: true
+                })
+            } else {
+                .None
+            }
+        }
+        .FeedOversize413 => {
+            if s.phase is .Reading && s.rx is .Empty && !s.tx_pending {
+                .Some(ConnBufState {
+                    phase: BufPhase.Reading
+                    rx: BufRx.Oversize413
+                    rx_big: s.rx_big
+                    tx_pending: false
+                    tx_big: s.tx_big
+                    keep_after_write: true
+                })
+            } else {
+                .None
+            }
+        }
+        .Service => {
+            if s.phase is .Reading && !s.tx_pending && !(s.rx is .Empty) {
+                match s.rx {
+                    .Partial => .Some(s)
+                    .Complete | .Pipelined => {
+                        .Some(ConnBufState {
+                            phase: BufPhase.Writing
+                            rx: BufRx.Empty
+                            rx_big: s.rx_big
+                            tx_pending: true
+                            tx_big: s.tx_big
+                            keep_after_write: true
+                        })
+                    }
+                    .CloseReq | .Oversize413 => {
+                        .Some(ConnBufState {
+                            phase: BufPhase.Writing
+                            rx: BufRx.Empty
+                            rx_big: false
+                            tx_pending: true
+                            tx_big: s.tx_big
+                            keep_after_write: false
+                        })
+                    }
+                    .Empty => .None
+                }
+            } else {
+                .None
+            }
+        }
+        .Flush => {
+            if s.phase is .Writing && s.tx_pending {
+                if s.keep_after_write {
+                    .Some(ConnBufState {
+                        phase: BufPhase.Reading
+                        rx: BufRx.Empty
+                        rx_big: false
+                        tx_pending: false
+                        tx_big: false
+                        keep_after_write: true
+                    })
+                } else {
+                    .Some(ConnBufState {
+                        phase: BufPhase.Closing
+                        rx: BufRx.Empty
+                        rx_big: false
+                        tx_pending: false
+                        tx_big: false
+                        keep_after_write: false
+                    })
+                }
+            } else {
+                .None
+            }
+        }
+        .ShedIdle => {
+            if (s.phase is .Reading || s.phase is .Closing) && (s.rx_big || s.tx_big) {
+                if s.phase is .Reading && s.rx is .Empty && !s.tx_pending {
+                    .Some(ConnBufState {
+                        phase: BufPhase.Reading
+                        rx: BufRx.Empty
+                        rx_big: false
+                        tx_pending: false
+                        tx_big: false
+                        keep_after_write: true
+                    })
+                } else {
+                    .Some(s)
+                }
+            } else {
+                .None
+            }
+        }
+        .Expire => {
+            if s.phase is .Reading && s.rx is .Empty && !s.tx_pending {
+                .Some(ConnBufState {
+                    phase: BufPhase.Closed
+                    rx: BufRx.Empty
+                    rx_big: s.rx_big
+                    tx_pending: false
+                    tx_big: s.tx_big
+                    keep_after_write: false
+                })
+            } else if s.phase is .Reading && s.rx is .Partial {
+                .Some(ConnBufState {
+                    phase: BufPhase.Writing
+                    rx: BufRx.Empty
+                    rx_big: false
+                    tx_pending: true
+                    tx_big: s.tx_big
+                    keep_after_write: false
+                })
+            } else if s.phase is .Closing {
+                .Some(ConnBufState {
+                    phase: BufPhase.Closed
+                    rx: BufRx.Empty
+                    rx_big: s.rx_big
+                    tx_pending: false
+                    tx_big: s.tx_big
+                    keep_after_write: false
+                })
+            } else {
+                .None
+            }
+        }
+        .HangUp => {
+            if s.phase is .Closed {
+                .None
+            } else {
+                .Some(ConnBufState {
+                    phase: BufPhase.Closed
+                    rx: s.rx
+                    rx_big: s.rx_big
+                    tx_pending: s.tx_pending
+                    tx_big: s.tx_big
+                    keep_after_write: false
+                })
+            }
+        }
+    }
+}
+
+impl verify.Named<ConnBufAct> for ConnBufModel {
+    fn action_name(_m: Self, a: ConnBufAct) -> str {
+        match a {
+            .ReserveOversized => "reserve_oversized"
+            .FeedPartial => "feed_partial"
+            .FeedComplete => "feed_complete"
+            .FeedPipelinedBig => "feed_pipelined_big"
+            .FeedCloseReq => "feed_close_req"
+            .FeedOversize413 => "feed_oversize_413"
+            .Service => "service"
+            .Flush => "flush"
+            .ShedIdle => "shed_idle"
+            .Expire => "expire"
+            .HangUp => "hang_up"
+        }
+    }
+}
+
+impl verify.Model<ConnBufState, ConnBufAct> for ConnBufModel {
+    fn init(_m: Self, mut out: Vec<ConnBufState>) {
+        out.push(conf_buf_init())
+    }
+
+    fn actions(_m: Self, s: ConnBufState, mut out: Vec<ConnBufAct>) {
+        if s.phase is .Closed {
+            return
+        }
+        if conf_buf_step(s, .ReserveOversized) is .Some(_) { out.push(.ReserveOversized) }
+        if conf_buf_step(s, .FeedPartial) is .Some(_) { out.push(.FeedPartial) }
+        if conf_buf_step(s, .FeedComplete) is .Some(_) { out.push(.FeedComplete) }
+        if conf_buf_step(s, .FeedPipelinedBig) is .Some(_) { out.push(.FeedPipelinedBig) }
+        if conf_buf_step(s, .FeedCloseReq) is .Some(_) { out.push(.FeedCloseReq) }
+        if conf_buf_step(s, .FeedOversize413) is .Some(_) { out.push(.FeedOversize413) }
+        if conf_buf_step(s, .ShedIdle) is .Some(_) { out.push(.ShedIdle) }
+        if conf_buf_step(s, .Service) is .Some(_) { out.push(.Service) }
+        if conf_buf_step(s, .Flush) is .Some(_) { out.push(.Flush) }
+        if conf_buf_step(s, .Expire) is .Some(_) { out.push(.Expire) }
+        if conf_buf_step(s, .HangUp) is .Some(_) { out.push(.HangUp) }
+    }
+
+    fn step(_m: Self, s: ConnBufState, a: ConnBufAct) -> Option<ConnBufState> {
+        conf_buf_step(s, a)
+    }
+
+    fn check(_m: Self, _s: ConnBufState, mut _broken: Vec<verify.FailureId>) {}
+}
+

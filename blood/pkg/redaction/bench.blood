@@ -93,3 +93,25 @@ pub fn bench_redact_span_batch(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_stream_redact_span_batch(mut b: std.perf.Bencher) -> u64 {
+    let .Some(p) = bench_policy() else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let stream: RedactingTraceStream = p.stream_traces(make_span_batch(16))
+        while stream.next_resource() {
+            stream.redact_current_resource()
+            while stream.next_scope() {
+                stream.redact_current_scope()
+                while stream.redact_next_span() {
+                    acc = acc.wrapping_add(stream.current_span().attributes().len())
+                }
+            }
+        }
+        let proof: RedactProof = RedactingTraceStream.finish(move stream) catch {
+            StreamError.Incomplete { .. } => return 0
+        }
+        acc = acc.wrapping_add(RedactProof.consume(move proof))
+    }
+    acc
+}

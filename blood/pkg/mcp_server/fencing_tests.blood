@@ -1,0 +1,387 @@
+namespace mcp_server
+
+priv struct DriftState {
+    calls: u64
+    max_drifts: u64
+    seq: session.EpochSequence
+}
+
+priv layer DriftingEngine(
+    inner_fixture: std.sync.Shared<std.sync.Mutex<query.FixtureData>>
+    drift: std.sync.Shared<std.sync.Mutex<DriftState>>
+): query.Engine needs { query.Engine } {
+    fn epoch_state() -> query.SessionSnapshot fails { query.Error } {
+        std.sync.Shared.with_mutex(drift) { mut d =>
+            d.calls += 1u64
+            // Drift on the second epoch_state() check (the post-resolution check of attempt 0)
+            // and optionally again on attempt 1 if max_drifts >= 2.
+            if (d.calls == 2u64 && d.max_drifts >= 1u64) || (d.calls == 4u64 && d.max_drifts >= 2u64) {
+                let next_ep = d.seq.advance_db("switched_${d.calls}.duckdb")
+                let next_gen = d.seq.commit_gen()
+                std.sync.Shared.with_mutex(inner_fixture) { mut f =>
+                    f.snapshot.epoch = next_ep
+                    f.snapshot.commit_gen = next_gen
+                }
+            }
+        }
+        query.Engine.epoch_state()?
+    }
+    fn discover_telemetry(req: query.DiscoverRequest) -> query.DiscoverResult fails { query.Error } {
+        query.Engine.discover_telemetry(req)?
+    }
+    fn overview_bubble(req: query.OverviewBubbleQuery) -> query.OverviewBubbleResult fails { query.Error } {
+        query.Engine.overview_bubble(req)?
+    }
+    fn service_map(req: query.ServiceMapQuery) -> query.ServiceMapResult fails { query.Error } {
+        query.Engine.service_map(req)?
+    }
+    fn search_traces(req: query.TraceSearchRequest) -> query.TraceSearchResult fails { query.Error } {
+        query.Engine.search_traces(req)?
+    }
+    fn get_trace(req: query.GetTraceRequest) -> query.TraceDetail fails { query.Error } {
+        query.Engine.get_trace(req)?
+    }
+    fn search_logs(req: query.LogSearchRequest) -> query.LogSearchResult fails { query.Error } {
+        query.Engine.search_logs(req)?
+    }
+    fn get_log(log_id: ids.EntityUuid) -> query.LogDetail fails { query.Error } {
+        query.Engine.get_log(log_id)?
+    }
+    fn search_metrics(req: query.MetricSearchRequest) -> query.MetricSearchResult fails { query.Error } {
+        query.Engine.search_metrics(req)?
+    }
+    fn get_metric(req: query.GetMetricRequest) -> query.MetricDetail fails { query.Error } {
+        query.Engine.get_metric(req)?
+    }
+    fn search_evals(req: query.EvalSearchRequest) -> query.EvalSearchResult fails { query.Error } {
+        query.Engine.search_evals(req)?
+    }
+    fn get_eval(req: query.GetEvalRequest) -> query.EvalDetail fails { query.Error } {
+        query.Engine.get_eval(req)?
+    }
+    fn query_telemetry(sql: str, limit: u64) -> query.SqlQueryResult fails { query.Error } {
+        query.Engine.query_telemetry(sql, limit)?
+    }
+}
+
+test "IR pre-cap bounds, metric_chart selected series serviceName, eval_pareto window-before-limit, ResourceStore.CachedFs non-leakage, and epoch fencing" {
+    // 1. Pre-cap >8 blocks rejects immediately without Go encoding/json wording.
+    let too_many_blocks = "{\"version\":1,\"title\":\"Many\",\"blocks\":[1,2,3,4,5,6,7,8,9,10,11,12]}"
+    match try { decode_and_validate_spec(too_many_blocks)? } {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert e.field == "blocks"
+            assert !e.format().contains("Go struct")
+            assert !e.format().contains("Go value")
+        }
+    }
+
+    // 2. Non-object root error uses neutral Blood phrasing (no "Go value").
+    match try { decode_and_validate_spec("[1,2,3]")? } {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert !e.format().contains("Go value")
+            assert e.format().contains("expected a JSON object")
+        }
+    }
+
+    // 3. metric_chart selects serviceName from matching seriesRefs + eval_pareto filters time before limit!
+    let seq = session.EpochSequence.new("db_a.duckdb")
+    let (data, tid, _rsid, _log_id, _eval_run_id) = build_rich_fixture(seq)?
+    let mid = data.metrics[0u64].metric_id
+    let sid_b = ids.EntityUuid.from_parts(0x4444_0000_0000_4000u64, 0x8000_0000_0000_0002u64)
+    data.metric_details[0u64].series.push(query.MetricSeriesSummary {
+        series_id: sid_b
+        metric_id: mid
+        service_name: "billing-svc"
+        attribute_key: "route=/charge"
+        attributes: query.VariantBlob.empty()
+        datapoint_count: 5u64
+        latest_timestamp: .Some(ids.TimestampNs.from_u64(1_700_000_020_000_000_000u64))
+        latest_scalar: .None
+        scalar_view: .None
+        gauge_buckets: []
+        histogram_count: .None
+        histogram_sum: .None
+        histogram_extents: .None
+        quantiles: []
+        density_cells: []
+        reset_count: 0u64
+    })
+    // Add a newer eval run OUTSIDE the requested [1_699..., 1_700_000_000_000_000_500] window BEFORE the in-window run.
+    let newer_run_id = ids.EntityUuid.from_parts(0xdddd_0000_0000_4000u64, 0x8000_0000_0000_0099u64)
+    let newer_run = query.EvalRunSummary {
+        run_id: newer_run_id
+        evaluation: "swe-bench"
+        name: "run-future"
+        source: "pytest"
+        model: "gemini-3"
+        agent: "blood-agent"
+        prompt_variant: "v2"
+        observed_timestamp: ids.TimestampNs.from_u64(1_800_000_000_000_000_000u64)
+        duration_ns: .Some(2_000_000_000u64)
+        total_tokens: .Some(800u64)
+        cost: .Some(0.02)
+        cost_currency: "USD"
+        case_count: 1u64
+        passed_count: 1u64
+        failed_count: 0u64
+        avg_score: .Some(1.0)
+    }
+    let existing_run = data.eval_runs[0u64].clone()
+    data.eval_runs = [move newer_run, move existing_run]
+
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    let spec_sel = decode_and_validate_spec(
+        "{\"version\":1,\"title\":\"Targeted\",\"blocks\":[{\"kind\":\"metric_chart\",\"ref\":{\"metricRef\":\"${mid.to_uuid()}\",\"seriesRefs\":[\"${sid_b.to_uuid()}\"]}},{\"kind\":\"eval_pareto\",\"ref\":{\"datasets\":[\"swe-bench\"],\"startTime\":\"1699000000000000000\",\"endTime\":\"1700000000000000500\",\"limit\":1}}]}"
+    )?
+    provide { query.Engine.Fixture(f_ref) } {
+        let resolved = resolve_illustration(spec_sel)
+        assert resolved.blocks[0u64].status == .Ok
+        match resolved.blocks[0u64].data {
+            .MetricChart(mc) => {
+                assert mc.service_name == "billing-svc"
+                assert mc.datapoint_count == 5u64
+            }
+            _ => assert false
+        }
+        assert resolved.blocks[1u64].status == .Ok
+        match resolved.blocks[1u64].data {
+            .EvalPareto(ep) => assert ep.run_count == 1u64
+            _ => assert false
+        }
+    }
+
+    // 4. Epoch fencing: single mid-illustration drift retries cleanly -> status ok; double drift aborts cleanly -> status error!
+    let spec_fenced = decode_and_validate_spec(
+        "{\"version\":1,\"title\":\"Fenced\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"ref\":{\"traceId\":\"${tid.to_hex()}\"}}]}"
+    )?
+    let d1 = std.sync.Shared.new_mutex(DriftState { calls: 0u64, max_drifts: 1u64, seq: seq.clone() })
+    let d1_ref = std.sync.Shared.share(d1)
+    defer std.sync.Shared.release_mutex(move d1_ref)
+    defer std.sync.Shared.release_mutex(move d1)
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { DriftingEngine(f_ref, d1_ref) } {
+            let r1 = resolve_illustration(spec_fenced)
+            assert r1.blocks[0u64].status == .Ok
+        }
+    }
+    let d1_calls = std.sync.Shared.with_mutex(d1) { mut d => d.calls }
+    assert d1_calls == 4u64
+
+    let seq2 = session.EpochSequence.new("db_b.duckdb")
+    let ep_b0 = seq2.epoch()
+    let gen_b0 = seq2.commit_gen()
+    std.sync.Shared.with_mutex(f_shared) { mut f =>
+        f.snapshot.epoch = ep_b0
+        f.snapshot.commit_gen = gen_b0
+    }
+    let d2 = std.sync.Shared.new_mutex(DriftState { calls: 0u64, max_drifts: 2u64, seq: move seq2 })
+    let d2_ref = std.sync.Shared.share(d2)
+    defer std.sync.Shared.release_mutex(move d2_ref)
+    defer std.sync.Shared.release_mutex(move d2)
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { DriftingEngine(f_ref, d2_ref) } {
+            let r2 = resolve_illustration(spec_fenced)
+            assert r2.blocks[0u64].status == .Error
+            assert r2.blocks[0u64].notice.contains("active database switched")
+        }
+    }
+
+    // 5. ResourceStore.CachedFs never leaks host paths on missing files and serves cached pre-escaped JSON on valid files!
+    provide { std.sys.Host, std.os.Libc, safe_fs.SafeFs.Live } {
+        let missing_paths = ResourcePaths.new("/nonexistent/secret/host/path/mcp-app.html", "", "")
+        let bad_cache = ResourceCacheHandle.new(missing_paths)
+        let bad_ref = bad_cache.share()
+        defer ResourceCacheHandle.release(move bad_cache)
+        defer ResourceCacheHandle.release(move bad_ref)
+        provide { ResourceStore.CachedFs(bad_ref) } {
+            match try { ResourceStore.read_resource_result_json(APP_RESOURCE_URI)? } {
+                .Ok(_) => assert false
+                .Err(.Unavailable { reason, .. }) => {
+                    assert !reason.contains("/nonexistent")
+                    assert !reason.contains("secret")
+                }
+                .Err(_) => assert false
+            }
+            match try { ResourceStore.read_resource_result_json(GUIDE_RESOURCE_URI)? } {
+                .Ok(_) => assert false
+                .Err(.Unavailable { reason, .. }) => assert !reason.contains("/")
+                .Err(_) => assert false
+            }
+        }
+
+        let good_paths = resolve_resource_paths_anchored(.None, "../desktopexporter/internal/store/queries/ddl", .None)
+        let good_cache = ResourceCacheHandle.new(good_paths)
+        let good_ref = good_cache.share()
+        defer ResourceCacheHandle.release(move good_cache)
+        defer ResourceCacheHandle.release(move good_ref)
+        provide { ResourceStore.CachedFs(good_ref) } {
+            let j1 = ResourceStore.read_resource_result_json(GUIDE_RESOURCE_URI)?
+            let j2 = ResourceStore.read_resource_result_json(GUIDE_RESOURCE_URI)?
+            assert j1 == j2
+            assert j1.contains("\"mimeType\":\"text/markdown\"")
+        }
+    }
+}
+
+priv struct GenDriftState {
+    calls: u64
+    max_bumps: u64
+    seq: session.EpochSequence
+}
+
+priv layer GenDriftingEngine(
+    inner_fixture: std.sync.Shared<std.sync.Mutex<query.FixtureData>>
+    drift: std.sync.Shared<std.sync.Mutex<GenDriftState>>
+): query.Engine needs { query.Engine } {
+    fn epoch_state() -> query.SessionSnapshot fails { query.Error } {
+        std.sync.Shared.with_mutex(drift) { mut d =>
+            d.calls += 1u64
+            // Bump commit_gen (WITHOUT switching epoch!) on the post-resolution check of attempt 0,
+            // and optionally again on attempt 1 when max_bumps >= 2.
+            if (d.calls == 2u64 && d.max_bumps >= 1u64) || (d.calls == 4u64 && d.max_bumps >= 2u64) {
+                let next_gen = d.seq.advance_commit()
+                std.sync.Shared.with_mutex(inner_fixture) { mut f =>
+                    f.snapshot.commit_gen = next_gen
+                }
+            }
+        }
+        query.Engine.epoch_state()?
+    }
+    fn discover_telemetry(req: query.DiscoverRequest) -> query.DiscoverResult fails { query.Error } {
+        query.Engine.discover_telemetry(req)?
+    }
+    fn overview_bubble(req: query.OverviewBubbleQuery) -> query.OverviewBubbleResult fails { query.Error } {
+        query.Engine.overview_bubble(req)?
+    }
+    fn service_map(req: query.ServiceMapQuery) -> query.ServiceMapResult fails { query.Error } {
+        query.Engine.service_map(req)?
+    }
+    fn search_traces(req: query.TraceSearchRequest) -> query.TraceSearchResult fails { query.Error } {
+        query.Engine.search_traces(req)?
+    }
+    fn get_trace(req: query.GetTraceRequest) -> query.TraceDetail fails { query.Error } {
+        query.Engine.get_trace(req)?
+    }
+    fn search_logs(req: query.LogSearchRequest) -> query.LogSearchResult fails { query.Error } {
+        query.Engine.search_logs(req)?
+    }
+    fn get_log(log_id: ids.EntityUuid) -> query.LogDetail fails { query.Error } {
+        query.Engine.get_log(log_id)?
+    }
+    fn search_metrics(req: query.MetricSearchRequest) -> query.MetricSearchResult fails { query.Error } {
+        query.Engine.search_metrics(req)?
+    }
+    fn get_metric(req: query.GetMetricRequest) -> query.MetricDetail fails { query.Error } {
+        query.Engine.get_metric(req)?
+    }
+    fn search_evals(req: query.EvalSearchRequest) -> query.EvalSearchResult fails { query.Error } {
+        query.Engine.search_evals(req)?
+    }
+    fn get_eval(req: query.GetEvalRequest) -> query.EvalDetail fails { query.Error } {
+        query.Engine.get_eval(req)?
+    }
+    fn query_telemetry(sql: str, limit: u64) -> query.SqlQueryResult fails { query.Error } {
+        query.Engine.query_telemetry(sql, limit)?
+    }
+}
+
+test "Multi-block commit_gen fencing retries once cleanly and aborts on double drift" {
+    let seq = session.EpochSequence.new("gen_fence.duckdb")
+    let (data, tid, _rsid, _log_id, eval_run_id) = build_rich_fixture(seq)?
+
+    let f_shared = std.sync.Shared.new_mutex(move data)
+    let f_ref = std.sync.Shared.share(f_shared)
+    defer std.sync.Shared.release_mutex(move f_ref)
+    defer std.sync.Shared.release_mutex(move f_shared)
+
+    let spec_two = decode_and_validate_spec(
+        "{\"version\":1,\"title\":\"TwoBlocks\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"ref\":{\"traceId\":\"${tid.to_hex()}\"}},{\"kind\":\"eval_pareto\",\"ref\":{\"runIds\":[\"${eval_run_id.to_uuid()}\"]}}]}"
+    )?
+    let gd1 = std.sync.Shared.new_mutex(GenDriftState { calls: 0u64, max_bumps: 1u64, seq: seq.clone() })
+    let gd1_ref = std.sync.Shared.share(gd1)
+    defer std.sync.Shared.release_mutex(move gd1_ref)
+    defer std.sync.Shared.release_mutex(move gd1)
+
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { GenDriftingEngine(f_ref, gd1_ref) } {
+            let (r1, snap1_opt) = resolve_illustration_fenced(spec_two)
+            assert snap1_opt.is_some()
+            assert r1.blocks[0u64].status == .Ok
+            assert r1.blocks[1u64].status == .Ok
+            let json1 = format_resolved_illustration_json(r1)
+            assert (try { std.json.Doc.parse(json1)? }).is_ok()
+            assert json1.contains("\"encoding\":\"json\"")
+        }
+    }
+
+    let seq2 = session.EpochSequence.new("gen_fence_2.duckdb")
+    let ep2 = seq2.epoch()
+    let gen2 = seq2.commit_gen()
+    std.sync.Shared.with_mutex(f_shared) { mut f =>
+        f.snapshot.epoch = ep2
+        f.snapshot.commit_gen = gen2
+    }
+    let gd2 = std.sync.Shared.new_mutex(GenDriftState { calls: 0u64, max_bumps: 2u64, seq: move seq2 })
+    let gd2_ref = std.sync.Shared.share(gd2)
+    defer std.sync.Shared.release_mutex(move gd2_ref)
+    defer std.sync.Shared.release_mutex(move gd2)
+
+    provide { query.Engine.Fixture(f_ref) } {
+        provide { GenDriftingEngine(f_ref, gd2_ref) } {
+            let (r2, _) = resolve_illustration_fenced(spec_two)
+            assert r2.blocks[0u64].status == .Error
+            assert r2.blocks[0u64].notice.contains("telemetry updated")
+            assert r2.blocks[1u64].status == .Error
+        }
+    }
+}
+
+test "ResourceStore.CachedFs refuses symlinks and special files via safe_fs without host-path leakage and serves single-slot pre-escaped hits" {
+    let mem_fs = safe_fs.MemSafeFs.new()
+    mem_fs.plant_symlink("/assets/mcp-app.html", "/etc/shadow")?
+    mem_fs.plant_special("/assets/sql_guide.md", "fifo")?
+    let mem = std.sync.Shared.new_mutex(move mem_fs)
+    let mem_ref = std.sync.Shared.share(mem)
+    defer std.sync.Shared.release_mutex(move mem_ref)
+    defer std.sync.Shared.release_mutex(move mem)
+
+    provide { safe_fs.SafeFs.Memory(mem_ref) } {
+        safe_fs.write_atomic_private("/assets/ir_guide.md", std.bytes.of_str("# IR Guide\nhello").view_of())?
+        let paths = ResourcePaths.new("/assets/mcp-app.html", "/assets/sql_guide.md", "/assets/ir_guide.md")
+        let cache = ResourceCacheHandle.new(paths)
+        let cache_ref = cache.share()
+        defer ResourceCacheHandle.release(move cache)
+        defer ResourceCacheHandle.release(move cache_ref)
+
+        provide { ResourceStore.CachedFs(cache_ref) } {
+            // Symlink must be refused without leaking `/etc/shadow` or `/assets/mcp-app.html`.
+            match try { ResourceStore.read_resource_result_json(APP_RESOURCE_URI)? } {
+                .Ok(_) => assert false
+                .Err(.Unavailable { reason, .. }) => {
+                    assert !reason.contains("/etc/shadow")
+                    assert !reason.contains("/assets")
+                }
+                .Err(_) => assert false
+            }
+            // FIFO / special file must also be refused fail-closed.
+            match try { ResourceStore.read_resource_result_json(GUIDE_RESOURCE_URI)? } {
+                .Ok(_) => assert false
+                .Err(.Unavailable { reason, .. }) => {
+                    assert !reason.contains("/assets")
+                }
+                .Err(_) => assert false
+            }
+            // Regular file succeeds and stays cached identically on repeat reads.
+            let first = ResourceStore.read_resource_result_json(IR_GUIDE_RESOURCE_URI)?
+            let second = ResourceStore.read_resource_result_json(IR_GUIDE_RESOURCE_URI)?
+            assert first == second
+            assert first.contains("# IR Guide\\nhello")
+        }
+    }
+}

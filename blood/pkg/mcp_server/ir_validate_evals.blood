@@ -1,0 +1,236 @@
+namespace mcp_server
+
+// ============================================================================
+// Pure Pre-Capped Eval Block Validators (`eval_pareto`, `eval_run_tree`, `eval_step_chart`)
+// ============================================================================
+
+priv fn validate_eval_pareto_block(
+    prefix: str
+    ref_node: std.json.DocNode
+    overlay_opt: Option<std.json.DocNode>
+) -> ValidatedBlockPayload fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    check_allowed_object_keys(ref_node, ["datasets", "startTime", "endTime", "runIds", "limit"], ref_field, EVAL_PARETO_HINT)?
+    let raw_datasets = read_opt_str_array_field(
+        ref_node, "datasets", ref_field, MAX_EVAL_PARETO_DATASETS,
+        "${prefix}.ref.datasets", EVAL_PARETO_HINT, EVAL_PARETO_HINT
+    )?
+    let cleaned_datasets: Vec<str> = []
+    for j in 0u64..raw_datasets.len() {
+        let name = raw_datasets[j].trim().clone()
+        if name.is_empty() {
+            fail ir_err("${prefix}.ref.datasets[${j}]", "dataset name must be non-empty", EVAL_PARETO_HINT)
+        }
+        if !vec_contains_str(cleaned_datasets.view_of(), name) {
+            cleaned_datasets.push(move name)
+        }
+    }
+    let (start_str, end_str, start_ns, end_ns) = parse_time_window(ref_node, prefix, EVAL_PARETO_HINT)?
+    let raw_rids = read_opt_str_array_field(
+        ref_node, "runIds", ref_field, MAX_EVAL_PARETO_RUN_IDS,
+        "${prefix}.ref.runIds", EVAL_RUN_ID_HINT, EVAL_PARETO_HINT
+    )?
+    let cleaned_rids = if raw_rids.is_empty() {
+        []
+    } else {
+        normalize_uuid_list(raw_rids.view_of(), "${prefix}.ref.runIds", MAX_EVAL_PARETO_RUN_IDS, EVAL_RUN_ID_HINT)?
+    }
+    let limit_val: i64 = match read_opt_i64_field(ref_node, "limit", ref_field, EVAL_PARETO_HINT)? {
+        .None => DEFAULT_EVAL_PARETO_LIMIT
+        .Some(v) if v >= 1i64 && v <= MAX_EVAL_PARETO_LIMIT => v
+        .Some(v) => fail ir_err("${prefix}.ref.limit", "must be between 1 and ${MAX_EVAL_PARETO_LIMIT} (got ${v})", EVAL_PARETO_HINT)
+    }
+
+    let overlay_out: Option<EvalParetoOverlay> = match overlay_opt {
+        .None => .None
+        .Some(ov) if ov.is_null() => .None
+        .Some(ov) => {
+            let ov_field = "${prefix}.overlay"
+            check_allowed_object_keys(ov, ["yMetric", "xMetric", "xScaleMode", "highlightRunIds", "baseRunId"], ov_field, EVAL_PARETO_HINT)?
+            let raw_y = read_opt_str_field(ov, "yMetric", ov_field, EVAL_PARETO_HINT)?
+            let y_metric: EvalParetoYMetric = match raw_y {
+                "" => .Unspecified
+                "passPowK" => .PassPowK
+                "passAt1" => .PassAt1
+                "passAtK" => .PassAtK
+                _ => fail ir_err("${prefix}.overlay.yMetric", "unsupported yMetric \"${raw_y}\"", "allowed yMetric values: \"passPowK\", \"passAt1\", \"passAtK\"")
+            }
+            let raw_x = read_opt_str_field(ov, "xMetric", ov_field, EVAL_PARETO_HINT)?
+            let x_metric: EvalParetoXMetric = match raw_x {
+                "" => .Unspecified
+                "cost" => .Cost
+                "tokens" => .Tokens
+                "duration" => .Duration
+                _ => fail ir_err("${prefix}.overlay.xMetric", "unsupported xMetric \"${raw_x}\"", "allowed xMetric values: \"cost\", \"tokens\", \"duration\"")
+            }
+            let raw_scale = read_opt_str_field(ov, "xScaleMode", ov_field, EVAL_PARETO_HINT)?
+            let x_scale: EvalParetoXScaleMode = match raw_scale {
+                "" => .Unspecified
+                "linear" => .Linear
+                "log" => .Log
+                _ => fail ir_err("${prefix}.overlay.xScaleMode", "unsupported xScaleMode \"${raw_scale}\"", "allowed xScaleMode values: \"linear\", \"log\"")
+            }
+            let raw_hl = read_opt_str_array_field(
+                ov, "highlightRunIds", ov_field, MAX_EVAL_PARETO_RUN_IDS,
+                "${prefix}.overlay.highlightRunIds", EVAL_RUN_ID_HINT, EVAL_PARETO_HINT
+            )?
+            let cleaned_hl = if raw_hl.is_empty() {
+                []
+            } else {
+                normalize_uuid_list(raw_hl.view_of(), "${prefix}.overlay.highlightRunIds", MAX_EVAL_PARETO_RUN_IDS, EVAL_RUN_ID_HINT)?
+            }
+            let raw_base = read_opt_str_field(ov, "baseRunId", ov_field, EVAL_PARETO_HINT)?
+            let base_run_id = if !raw_base.trim().is_empty() {
+                match normalize_uuid_id(raw_base) {
+                    .Ok(v) => move v
+                    .Err(msg) => fail ir_err("${prefix}.overlay.baseRunId", msg, EVAL_RUN_ID_HINT)
+                }
+            } else {
+                ""
+            }
+            .Some(EvalParetoOverlay {
+                y_metric: y_metric
+                x_metric: x_metric
+                x_scale_mode: x_scale
+                highlight_run_ids: move cleaned_hl
+                base_run_id: move base_run_id
+            })
+        }
+    }
+
+    .EvalPareto {
+        ref_data: EvalParetoRef {
+            datasets: move cleaned_datasets
+            start_time: move start_str
+            end_time: move end_str
+            start_ns: start_ns
+            end_ns: end_ns
+            run_ids: move cleaned_rids
+            limit: limit_val
+        }
+        overlay: move overlay_out
+    }
+}
+
+priv fn validate_eval_run_tree_block(
+    prefix: str
+    ref_node: std.json.DocNode
+    overlay_opt: Option<std.json.DocNode>
+) -> ValidatedBlockPayload fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    check_allowed_object_keys(ref_node, ["baseRunId", "compareRunIds"], ref_field, EVAL_RUN_TREE_HINT)?
+    let raw_base = read_opt_str_field(ref_node, "baseRunId", ref_field, EVAL_RUN_TREE_HINT)?
+    let base_run_id = match normalize_uuid_id(raw_base) {
+        .Ok(v) => move v
+        .Err(msg) => fail ir_err("${prefix}.ref.baseRunId", msg, EVAL_RUN_ID_HINT)
+    }
+    let raw_cmp = read_opt_str_array_field(
+        ref_node, "compareRunIds", ref_field, MAX_EVAL_PARETO_RUN_IDS,
+        "${prefix}.ref.compareRunIds", EVAL_RUN_TREE_HINT, EVAL_RUN_TREE_HINT
+    )?
+    let cleaned_cmp: Vec<str> = []
+    for j in 0u64..raw_cmp.len() {
+        let id = match normalize_uuid_id(raw_cmp[j]) {
+            .Ok(v) => move v
+            .Err(msg) => fail ir_err("${prefix}.ref.compareRunIds[${j}]", msg, EVAL_RUN_ID_HINT)
+        }
+        if id != base_run_id && !vec_contains_str(cleaned_cmp.view_of(), id) {
+            cleaned_cmp.push(move id)
+        }
+    }
+    if cleaned_cmp.len() > MAX_EVAL_COMPARE_RUN_IDS {
+        fail ir_err("${prefix}.ref.compareRunIds", "at most ${MAX_EVAL_COMPARE_RUN_IDS} compareRunIds allowed (got ${cleaned_cmp.len()})", EVAL_RUN_TREE_HINT)
+    }
+
+    let overlay_out: Option<EvalRunTreeOverlay> = match overlay_opt {
+        .None => .None
+        .Some(ov) if ov.is_null() => .None
+        .Some(ov) => {
+            let ov_field = "${prefix}.overlay"
+            check_allowed_object_keys(ov, ["failedOnly", "outcomes", "focusCaseId"], ov_field, EVAL_RUN_TREE_HINT)?
+            let failed_only = read_opt_bool_field(ov, "failedOnly", ov_field, EVAL_RUN_TREE_HINT)?
+            let raw_outcomes = read_opt_str_array_field(
+                ov, "outcomes", ov_field, 16u64,
+                "${prefix}.overlay.outcomes", EVAL_RUN_TREE_HINT, EVAL_RUN_TREE_HINT
+            )?
+            let cleaned_outcomes: Vec<EvalRunOutcomeFilter> = []
+            for j in 0u64..raw_outcomes.len() {
+                let raw_o = raw_outcomes[j]
+                let parsed: EvalRunOutcomeFilter = match raw_o {
+                    "regressed" => .Regressed
+                    "improved" => .Improved
+                    "all_failed" => .AllFailed
+                    "all_passed" => .AllPassed
+                    _ => fail ir_err("${prefix}.overlay.outcomes[${j}]", "unsupported outcome \"${raw_o}\"", "allowed outcomes: \"regressed\", \"improved\", \"all_failed\", \"all_passed\"")
+                }
+                let dup = for k in 0u64..cleaned_outcomes.len() {
+                    if cleaned_outcomes[k] == parsed { break true }
+                } else {
+                    false
+                }
+                if !dup { cleaned_outcomes.push(parsed) }
+            }
+            let focus_case_id = read_opt_str_field(ov, "focusCaseId", ov_field, EVAL_RUN_TREE_HINT)?.trim().clone()
+            if focus_case_id.len() > MAX_EVAL_CASE_ID_LENGTH {
+                fail ir_err("${prefix}.overlay.focusCaseId", "exceeds ${MAX_EVAL_CASE_ID_LENGTH} characters", EVAL_RUN_TREE_HINT)
+            }
+            .Some(EvalRunTreeOverlay {
+                failed_only: failed_only
+                outcomes: move cleaned_outcomes
+                focus_case_id: move focus_case_id
+            })
+        }
+    }
+
+    .EvalRunTree {
+        ref_data: EvalRunTreeRef { base_run_id: move base_run_id, compare_run_ids: move cleaned_cmp }
+        overlay: move overlay_out
+    }
+}
+
+priv fn validate_eval_step_chart_block(
+    prefix: str
+    ref_node: std.json.DocNode
+    overlay_opt: Option<std.json.DocNode>
+) -> ValidatedBlockPayload fails { IrValidationError } {
+    let ref_field = "${prefix}.ref"
+    check_allowed_object_keys(ref_node, ["runIds", "caseId"], ref_field, EVAL_STEP_CHART_HINT)?
+    let raw_rids = read_opt_str_array_field(
+        ref_node, "runIds", ref_field, MAX_EVAL_STEP_CHART_RUN_IDS,
+        "${prefix}.ref.runIds", EVAL_RUN_ID_HINT, EVAL_STEP_CHART_HINT
+    )?
+    if raw_rids.is_empty() {
+        fail ir_err("${prefix}.ref.runIds", "at least 1 runId is required", EVAL_RUN_ID_HINT)
+    }
+    let cleaned_rids = normalize_uuid_list(raw_rids.view_of(), "${prefix}.ref.runIds", MAX_EVAL_STEP_CHART_RUN_IDS, EVAL_RUN_ID_HINT)?
+    let case_id = read_opt_str_field(ref_node, "caseId", ref_field, EVAL_STEP_CHART_HINT)?.trim().clone()
+    if case_id.is_empty() || case_id.len() > MAX_EVAL_CASE_ID_LENGTH {
+        fail ir_err("${prefix}.ref.caseId", "must be 1 to ${MAX_EVAL_CASE_ID_LENGTH} characters", EVAL_STEP_CHART_HINT)
+    }
+
+    let overlay_out: Option<EvalStepChartOverlay> = match overlay_opt {
+        .None => .None
+        .Some(ov) if ov.is_null() => .None
+        .Some(ov) => {
+            let ov_field = "${prefix}.overlay"
+            check_allowed_object_keys(ov, ["metric", "activeStepIndex"], ov_field, EVAL_STEP_CHART_HINT)?
+            let raw_m = read_opt_str_field(ov, "metric", ov_field, EVAL_STEP_CHART_HINT)?
+            let metric: EvalStepChartMetric = match raw_m {
+                "" => .Unspecified
+                "tokens" => .Tokens
+                "cost" => .Cost
+                _ => fail ir_err("${prefix}.overlay.metric", "unsupported metric \"${raw_m}\"", "allowed metrics: \"tokens\", \"cost\"")
+            }
+            let active_step = read_opt_i64_field(ov, "activeStepIndex", ov_field, EVAL_STEP_CHART_HINT)?
+            if active_step is .Some(idx) && idx < 0i64 {
+                fail ir_err("${prefix}.overlay.activeStepIndex", "must be greater than or equal to 0", EVAL_STEP_CHART_HINT)
+            }
+            .Some(EvalStepChartOverlay { metric: metric, active_step_index: active_step })
+        }
+    }
+
+    .EvalStepChart {
+        ref_data: EvalStepChartRef { run_ids: move cleaned_rids, case_id: move case_id }
+        overlay: overlay_out
+    }
+}

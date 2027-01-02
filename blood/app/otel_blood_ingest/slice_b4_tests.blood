@@ -92,6 +92,8 @@ priv fn mcp_post_call(
 test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pressure, enforces read-only SQL, and fences EpochCache across live DB switches" {
     provide {
         std.sys.Host
+        std.os.Libc
+        safe_fs.SafeFs.Live
         std.tasks.Tasks = std.tasks.PoolTasks
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
@@ -150,7 +152,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
             defer std.sync.Shared.release_mutex_with(move probe_coord) { move c => session.Coordinator.release(move c) }
             defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
 
-            let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {}))
+            let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {})?)
             let mcp_ref = std.sync.Shared.share(mcp_state)
             defer std.sync.Shared.release_mutex(move mcp_state)
             defer std.sync.Shared.release_mutex(move mcp_ref)
@@ -159,13 +161,16 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
             defer std.tasks.CancelSource.close(move stop_src)
             let stop_tok = stop_src.token()
 
+            let resource_paths = mcp_server.resolve_resource_paths(ddl)
             provide {
                 coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
-                receiver_otlp_http.InstrumentedTelemetrySink
+                self_telemetry.InstrumentedTelemetrySink
                 coalescer.HealthProbeCoord(probe_coord)
                 query.Engine.Live(query_coord)
                 self_telemetry.SelfTelemetry.Disabled
+                mcp_server.ResourceStore.Fs(resource_paths)
                 mcp_server.McpEndpointLive(mcp_ref)
+                receiver_otlp_http.HostGuard.Loopback
             } {
                 scope {
                     let srv_task = fork {
@@ -206,7 +211,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
                             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
                         )?
                         assert st_init == 200u16
-                        assert mcp_sid.starts_with("mcp_")
+                        assert mcp_sid.len() >= 16u64
                         assert init_body.contains(mcp_server.PROTOCOL_VERSION)
 
                         let (st_notif, _, _) = b4_http_post_raw(
@@ -320,6 +325,7 @@ test "E2E Slice B4: unified http.Reactor serves OTLP + /mcp under slowloris pres
 test "E2E Slice B4: CLI subcommands exercise QueryEngine and session.Catalog end-to-end" {
     provide {
         std.sys.Host
+        tls.Disabled
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
     } {

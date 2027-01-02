@@ -1,0 +1,85 @@
+namespace self_telemetry
+
+priv fn finish_ingest_submit(
+    tok: SpanToken
+    move res: Result<ingest.SubmitReport, ingest.SinkError>
+) -> ingest.SubmitReport needs { SelfTelemetry } fails { ingest.SinkError } {
+    match move res {
+        .Ok(rep) => {
+            SelfTelemetry.end_ingest(tok, .None)
+            rep
+        }
+        .Err(e) => {
+            if tok.is_active() {
+                let msg = "${e}"
+                SelfTelemetry.end_ingest(tok, .Some(msg))
+            }
+            fail e
+        }
+    }
+}
+
+/// Communal wrapping `ingest.TelemetrySink` middleware layer that instruments every
+/// 5-signal batch write (`Traces | Logs | Metrics | Profiles | Evals`) with canonical
+/// `desktopexporter.ingest` spans and `desktopexporter.ingest.duration` histograms.
+///
+/// Stack directly after the base sink inside `provide { base_sink, InstrumentedTelemetrySink }`.
+/// Under `SelfTelemetry.Disabled` and `SelfTelemetry.SelfExport`, `mode().instruments_ingest()`
+/// is false so this layer skips item counting and allocates zero heap bytes.
+pub layer InstrumentedTelemetrySink: ingest.TelemetrySink needs {
+    ingest.TelemetrySink
+    SelfTelemetry
+} {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if SelfTelemetry.mode().instruments_ingest() {
+            SelfTelemetry.begin_ingest(.Traces, batch.item_count().to_i64())
+        } else {
+            SpanToken.inactive()
+        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_traces(move batch)? })?
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if SelfTelemetry.mode().instruments_ingest() {
+            SelfTelemetry.begin_ingest(.Logs, batch.item_count().to_i64())
+        } else {
+            SpanToken.inactive()
+        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_logs(move batch)? })?
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if SelfTelemetry.mode().instruments_ingest() {
+            SelfTelemetry.begin_ingest(.Metrics, batch.item_count().to_i64())
+        } else {
+            SpanToken.inactive()
+        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_metrics(move batch)? })?
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if SelfTelemetry.mode().instruments_ingest() {
+            SelfTelemetry.begin_ingest(.Profiles, batch.item_count().to_i64())
+        } else {
+            SpanToken.inactive()
+        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_profiles(move batch)? })?
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let tok = if SelfTelemetry.mode().instruments_ingest() {
+            SelfTelemetry.begin_ingest(.Evals, batch.item_count().to_i64())
+        } else {
+            SpanToken.inactive()
+        }
+        finish_ingest_submit(tok, try { ingest.TelemetrySink.submit_evals(move batch)? })?
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        ingest.TelemetrySink.record_rejection(sample)
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        ingest.TelemetrySink.record_rejections(sample, count)
+    }
+}

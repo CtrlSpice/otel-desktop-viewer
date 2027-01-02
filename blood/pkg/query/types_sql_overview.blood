@@ -1,0 +1,179 @@
+namespace query
+
+// ============================================================================
+// Read-Only SQL Query Types
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SqlColumn {
+    pub name: str
+    pub type_name: str
+}
+
+/// Lossless typed SQL cell value returned by `QueryEngine.query_telemetry`.
+/// Preserves exact 64-bit / 128-bit integers, UUIDs, and native Parquet VARIANT blobs
+/// so outer MCP/CLI encoders format JSON/hex without depending on `duckdb_sys`.
+@derive(Eq, Show)
+pub enum Cell {
+    Null
+    Bool(bool)
+    Int64(i64)
+    UInt64(u64)
+    Int128 { hi: i64, lo: u64 }
+    UInt128 { hi: u64, lo: u64 }
+    Float64(f64)
+    Decimal(str)
+    Text(str)
+    Blob(Vec<u8>)
+    Uuid(ids.EntityUuid)
+    Variant(VariantBlob)
+    Formatted(str)
+}
+
+pub fn format_u128_dec(hi: u64, lo: u64) -> str {
+    duckdb_sys.format_u128_dec(hi, lo)
+}
+
+pub fn format_i128_dec(hi: i64, lo: u64) -> str {
+    duckdb_sys.format_i128_dec(hi, lo)
+}
+
+@derive(Eq, Show)
+pub struct SqlQueryResult {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub columns: Vec<SqlColumn>
+    pub rows: Vec<Vec<Cell>>
+    pub truncated: bool
+}
+
+// ============================================================================
+// Overview Bubble & Service Map Pure-Columnar Query Types
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OverviewSignalKind {
+    Home
+    Traces
+    Logs
+    Metrics
+}
+
+@derive(Eq, Show)
+pub struct OverviewBubbleQuery {
+    pub signal: OverviewSignalKind
+    pub service_name: Option<str> = .None
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
+    pub target_buckets: u64 = 48u64
+}
+
+@derive(Eq, Show)
+pub struct OverviewBubbleBucket {
+    pub bucket_start: u64
+    pub service_identity: str
+    pub service_name: str
+    pub service_namespace: str
+    pub trace_count: u64 = 0u64
+    pub metric_datapoint_count: u64 = 0u64
+    pub log_count: u64 = 0u64
+    pub total_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+    pub error_log_count: u64 = 0u64
+    pub error_count: u64 = 0u64
+    pub median_duration_ns: Option<u64> = .None
+    pub max_duration_ns: Option<u64> = .None
+    pub severity_category: str = ""
+    pub metric_count: u64 = 0u64
+    pub datapoint_count: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct OverviewBubbleResult {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub start_time: Option<u64>
+    pub end_time: Option<u64>
+    pub bucket_width_ns: Option<u64>
+    pub y_min_ns: Option<u64> = .None
+    pub y_max_ns: Option<u64> = .None
+    pub buckets: Vec<OverviewBubbleBucket>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServiceMapQuery {
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServiceMapSeverityCounts {
+    pub trace: u64 = 0u64
+    pub debug: u64 = 0u64
+    pub info: u64 = 0u64
+    pub warn: u64 = 0u64
+    pub error: u64 = 0u64
+    pub fatal: u64 = 0u64
+    pub other: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapNodeRecord {
+    pub service_identity: str
+    pub service_namespace: str
+    pub service_name: str
+    pub service_name_kind: str = "string"
+    pub service_namespace_kind: str = "empty"
+    pub trace_count: u64 = 0u64
+    pub span_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+    pub log_count: u64 = 0u64
+    pub error_log_count: u64 = 0u64
+    pub log_severity_counts: ServiceMapSeverityCounts = ServiceMapSeverityCounts {}
+    pub metric_count: u64 = 0u64
+    pub datapoint_count: u64 = 0u64
+    pub exemplar_count: u64 = 0u64
+    pub last_seen: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapEdgeRecord {
+    pub source_identity: str
+    pub target_identity: str
+    pub span_count: u64 = 0u64
+    pub trace_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapResult {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub services: Vec<ServiceMapNodeRecord>
+    pub edges: Vec<ServiceMapEdgeRecord>
+    pub total_services: u64
+}
+
+// ============================================================================
+// Algebraic Effect Seam: query.Engine
+// ============================================================================
+
+/// Pure-columnar observability read service.
+///
+/// Decouples MCP, CLI, and future HTTP/UI handlers from DuckDB and `store`, guaranteeing
+/// every read executes via epoch-fenced `session.Coordinator` leases or pure in-memory fixtures.
+pub shareable service Engine {
+    fn epoch_state() -> SessionSnapshot fails { Error }
+    fn discover_telemetry(req: DiscoverRequest) -> DiscoverResult fails { Error }
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error }
+    fn service_map(req: ServiceMapQuery) -> ServiceMapResult fails { Error }
+    fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error }
+    fn get_trace(req: GetTraceRequest) -> TraceDetail fails { Error }
+    fn search_logs(req: LogSearchRequest) -> LogSearchResult fails { Error }
+    fn get_log(log_id: ids.EntityUuid) -> LogDetail fails { Error }
+    fn search_metrics(req: MetricSearchRequest) -> MetricSearchResult fails { Error }
+    fn get_metric(req: GetMetricRequest) -> MetricDetail fails { Error }
+    fn search_evals(req: EvalSearchRequest) -> EvalSearchResult fails { Error }
+    fn get_eval(req: GetEvalRequest) -> EvalDetail fails { Error }
+    fn query_telemetry(sql: str, limit: u64) -> SqlQueryResult fails { Error }
+}

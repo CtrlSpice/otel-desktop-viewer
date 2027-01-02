@@ -1,0 +1,261 @@
+namespace redaction
+
+// --- Deterministic, overflow-safe approximate byte accounting ---
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn value_approx_bytes_at(v: RedactedValue, depth: u64) -> u64 {
+    let total: u64 = 16u64
+    if depth > MAX_VALUE_DEPTH {
+        return total
+    }
+    match v.inner {
+        ValueRepr.Empty => total
+        ValueRepr.Bool(_) => saturating_add_u64(total, 1u64)
+        ValueRepr.Int(_) => saturating_add_u64(total, 8u64)
+        ValueRepr.Double(_) => saturating_add_u64(total, 8u64)
+        ValueRepr.Str(s) => saturating_add_u64(total, s.len())
+        ValueRepr.Bytes(b) => saturating_add_u64(total, b.len())
+        ValueRepr.Array(items) => {
+            for i in 0..items.len() {
+                let item: view RedactedValue = items.items.get(i)
+                total = saturating_add_u64(total, value_approx_bytes_at(item, depth + 1u64))
+            }
+            total
+        }
+        ValueRepr.Map(m) => saturating_add_u64(total, map_approx_bytes_at(m, depth + 1u64))
+    }
+}
+
+priv fn map_approx_bytes_at(m: RedactedMap, depth: u64) -> u64 {
+    let total: u64 = 16u64
+    if depth > MAX_VALUE_DEPTH {
+        return total
+    }
+    for i in 0..m.entries.len() {
+        let e: view RedactedEntry = m.entries.items.get(i)
+        total = saturating_add_u64(total, 24u64)
+        total = saturating_add_u64(total, e.key.len())
+        total = saturating_add_u64(total, value_approx_bytes_at(e.value, depth))
+    }
+    total
+}
+
+pub fn RedactedValue.approx_bytes(v: RedactedValue) -> u64 {
+    value_approx_bytes_at(v, 0u64)
+}
+
+pub fn RedactedMap.approx_bytes(m: RedactedMap) -> u64 {
+    map_approx_bytes_at(m, 0u64)
+}
+
+pub fn RedactedResource.approx_bytes(r: RedactedResource) -> u64 {
+    saturating_add_u64(16u64, RedactedMap.approx_bytes(r.attributes))
+}
+
+pub fn RedactedScope.approx_bytes(s: RedactedScope) -> u64 {
+    let total: u64 = 32u64
+    total = saturating_add_u64(total, s.name.len())
+    total = saturating_add_u64(total, s.version.len())
+    saturating_add_u64(total, RedactedMap.approx_bytes(s.attributes))
+}
+
+priv fn event_approx_bytes(e: RedactedEvent) -> u64 {
+    let total: u64 = 32u64
+    total = saturating_add_u64(total, e.name.len())
+    saturating_add_u64(total, RedactedMap.approx_bytes(e.attributes))
+}
+
+priv fn link_approx_bytes(l: RedactedLink) -> u64 {
+    let total: u64 = 48u64
+    total = saturating_add_u64(total, l.trace_state.len())
+    saturating_add_u64(total, RedactedMap.approx_bytes(l.attributes))
+}
+
+priv fn span_approx_bytes(s: RedactedSpan) -> u64 {
+    let total: u64 = 128u64
+    total = saturating_add_u64(total, s.trace_state.len())
+    total = saturating_add_u64(total, s.name.len())
+    total = saturating_add_u64(total, s.status_message.len())
+    total = saturating_add_u64(total, RedactedMap.approx_bytes(s.attributes))
+    for i in 0..s.events.len() {
+        let ev: view RedactedEvent = s.events.items.get(i)
+        total = saturating_add_u64(total, event_approx_bytes(ev))
+    }
+    for i in 0..s.links.len() {
+        let lk: view RedactedLink = s.links.items.get(i)
+        total = saturating_add_u64(total, link_approx_bytes(lk))
+    }
+    total
+}
+
+pub fn RedactedTraces.approx_bytes(t: RedactedTraces) -> u64 {
+    let total: u64 = 64u64
+    for ri in 0..t.resource_spans.len() {
+        let rs: view RedactedResourceSpans = t.resource_spans.items.get(ri)
+        total = saturating_add_u64(total, 32u64)
+        total = saturating_add_u64(total, rs.schema_url.len())
+        total = saturating_add_u64(total, RedactedResource.approx_bytes(rs.resource))
+        for si in 0..rs.scope_spans.len() {
+            let ss: view RedactedScopeSpans = rs.scope_spans.items.get(si)
+            total = saturating_add_u64(total, 32u64)
+            total = saturating_add_u64(total, ss.schema_url.len())
+            total = saturating_add_u64(total, RedactedScope.approx_bytes(ss.scope))
+            for pi in 0..ss.spans.len() {
+                let sp: view RedactedSpan = ss.spans.items.get(pi)
+                total = saturating_add_u64(total, span_approx_bytes(sp))
+            }
+        }
+    }
+    total
+}
+
+priv fn log_record_approx_bytes(r: RedactedLogRecord) -> u64 {
+    let total: u64 = 96u64
+    total = saturating_add_u64(total, r.severity_text.len())
+    total = saturating_add_u64(total, r.event_name.len())
+    total = saturating_add_u64(total, RedactedValue.approx_bytes(r.body))
+    saturating_add_u64(total, RedactedMap.approx_bytes(r.attributes))
+}
+
+pub fn RedactedLogs.approx_bytes(l: RedactedLogs) -> u64 {
+    let total: u64 = 64u64
+    for ri in 0..l.resource_logs.len() {
+        let rl: view RedactedResourceLogs = l.resource_logs.items.get(ri)
+        total = saturating_add_u64(total, 32u64)
+        total = saturating_add_u64(total, rl.schema_url.len())
+        total = saturating_add_u64(total, RedactedResource.approx_bytes(rl.resource))
+        for si in 0..rl.scope_logs.len() {
+            let sl: view RedactedScopeLogs = rl.scope_logs.items.get(si)
+            total = saturating_add_u64(total, 32u64)
+            total = saturating_add_u64(total, sl.schema_url.len())
+            total = saturating_add_u64(total, RedactedScope.approx_bytes(sl.scope))
+            for li in 0..sl.log_records.len() {
+                let lr: view RedactedLogRecord = sl.log_records.items.get(li)
+                total = saturating_add_u64(total, log_record_approx_bytes(lr))
+            }
+        }
+    }
+    total
+}
+
+priv fn exemplar_approx_bytes(ex: RedactedExemplar) -> u64 {
+    saturating_add_u64(64u64, RedactedMap.approx_bytes(ex.filtered_attributes))
+}
+
+priv fn exemplars_approx_bytes(exemplars: Vec<RedactedExemplar>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..exemplars.len() {
+        let ex: view RedactedExemplar = exemplars.items.get(i)
+        total = saturating_add_u64(total, exemplar_approx_bytes(ex))
+    }
+    total
+}
+
+priv fn number_point_approx_bytes(dp: RedactedNumberPoint) -> u64 {
+    let total: u64 = 64u64
+    total = saturating_add_u64(total, RedactedMap.approx_bytes(dp.attributes))
+    saturating_add_u64(total, exemplars_approx_bytes(dp.exemplars))
+}
+
+priv fn histogram_point_approx_bytes(dp: RedactedHistogramPoint) -> u64 {
+    let total: u64 = 96u64
+    total = saturating_add_u64(total, RedactedMap.approx_bytes(dp.attributes))
+    total = saturating_add_u64(total, saturating_mul_u64(dp.bucket_counts.len(), 8u64))
+    total = saturating_add_u64(total, saturating_mul_u64(dp.explicit_bounds.len(), 8u64))
+    saturating_add_u64(total, exemplars_approx_bytes(dp.exemplars))
+}
+
+priv fn exp_histogram_point_approx_bytes(dp: RedactedExpHistogramPoint) -> u64 {
+    let total: u64 = 128u64
+    total = saturating_add_u64(total, RedactedMap.approx_bytes(dp.attributes))
+    total = saturating_add_u64(total, saturating_mul_u64(dp.positive_buckets.len(), 8u64))
+    total = saturating_add_u64(total, saturating_mul_u64(dp.negative_buckets.len(), 8u64))
+    saturating_add_u64(total, exemplars_approx_bytes(dp.exemplars))
+}
+
+priv fn summary_point_approx_bytes(dp: RedactedSummaryPoint) -> u64 {
+    let total: u64 = 64u64
+    total = saturating_add_u64(total, RedactedMap.approx_bytes(dp.attributes))
+    saturating_add_u64(total, saturating_mul_u64(dp.quantile_values.len(), 16u64))
+}
+
+priv fn metric_approx_bytes(m: RedactedMetric) -> u64 {
+    let total: u64 = 48u64
+    total = saturating_add_u64(total, m.name.len())
+    total = saturating_add_u64(total, m.description.len())
+    total = saturating_add_u64(total, m.unit.len())
+    total = saturating_add_u64(total, RedactedMap.approx_bytes(m.metadata))
+    match m.data {
+        MetricData.Gauge { data_points } => {
+            for i in 0..data_points.len() {
+                let dp: view RedactedNumberPoint = data_points.items.get(i)
+                total = saturating_add_u64(total, number_point_approx_bytes(dp))
+            }
+        }
+        MetricData.Sum { data_points, .. } => {
+            for i in 0..data_points.len() {
+                let dp: view RedactedNumberPoint = data_points.items.get(i)
+                total = saturating_add_u64(total, number_point_approx_bytes(dp))
+            }
+        }
+        MetricData.Histogram { data_points, .. } => {
+            for i in 0..data_points.len() {
+                let dp: view RedactedHistogramPoint = data_points.items.get(i)
+                total = saturating_add_u64(total, histogram_point_approx_bytes(dp))
+            }
+        }
+        MetricData.ExponentialHistogram { data_points, .. } => {
+            for i in 0..data_points.len() {
+                let dp: view RedactedExpHistogramPoint = data_points.items.get(i)
+                total = saturating_add_u64(total, exp_histogram_point_approx_bytes(dp))
+            }
+        }
+        MetricData.Summary { data_points } => {
+            for i in 0..data_points.len() {
+                let dp: view RedactedSummaryPoint = data_points.items.get(i)
+                total = saturating_add_u64(total, summary_point_approx_bytes(dp))
+            }
+        }
+    }
+    total
+}
+
+pub fn RedactedMetrics.approx_bytes(m: RedactedMetrics) -> u64 {
+    let total: u64 = 64u64
+    for ri in 0..m.resource_metrics.len() {
+        let rm: view RedactedResourceMetrics = m.resource_metrics.items.get(ri)
+        total = saturating_add_u64(total, 32u64)
+        total = saturating_add_u64(total, rm.schema_url.len())
+        total = saturating_add_u64(total, RedactedResource.approx_bytes(rm.resource))
+        for si in 0..rm.scope_metrics.len() {
+            let sm: view RedactedScopeMetrics = rm.scope_metrics.items.get(si)
+            total = saturating_add_u64(total, 32u64)
+            total = saturating_add_u64(total, sm.schema_url.len())
+            total = saturating_add_u64(total, RedactedScope.approx_bytes(sm.scope))
+            for mi in 0..sm.metrics.len() {
+                let met: view RedactedMetric = sm.metrics.items.get(mi)
+                total = saturating_add_u64(total, metric_approx_bytes(met))
+            }
+        }
+    }
+    total
+}
+

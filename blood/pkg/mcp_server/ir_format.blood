@@ -1,0 +1,465 @@
+namespace mcp_server
+
+// ============================================================================
+// Pure IR Overview, Service Map, Overlay, and ResolvedIllustration JSON Encoders
+// ============================================================================
+
+priv fn push_opt_ns_str(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(ns) => {
+            b.push_byte('"')
+            b.push_u64(ns)
+            b.push_byte('"')
+        }
+        .None => b.push_str("null")
+    }
+}
+
+priv fn write_str_array(mut b: std.bytes.Bytes, items: [str]) {
+    b.push_byte('[')
+    for i in 0u64..items.len {
+        if i > 0u64 { b.push_byte(',') }
+        std.json.push_str(mut b, items[i])
+    }
+    b.push_byte(']')
+}
+
+priv fn format_overview_bubble_json(sig: OverviewBubbleSignal, ob: query.OverviewBubbleResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"startTime\":")
+    push_opt_ns_str(mut b, ob.start_time)
+    b.push_str(",\"endTime\":")
+    push_opt_ns_str(mut b, ob.end_time)
+    b.push_str(",\"bucketWidthNs\":")
+    push_opt_ns_str(mut b, ob.bucket_width_ns)
+    if sig == .Traces {
+        b.push_str(",\"yMinNs\":")
+        push_opt_ns_str(mut b, ob.y_min_ns)
+        b.push_str(",\"yMaxNs\":")
+        push_opt_ns_str(mut b, ob.y_max_ns)
+    }
+    b.push_str(",\"buckets\":[")
+    for i in 0u64..ob.buckets.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let bk = ob.buckets[i]
+        b.push_str("{\"bucketStart\":\"")
+        b.push_u64(bk.bucket_start)
+        b.push_str("\",\"serviceIdentity\":")
+        std.json.push_str(mut b, bk.service_identity)
+        b.push_str(",\"serviceName\":")
+        std.json.push_str(mut b, bk.service_name)
+        b.push_str(",\"serviceNamespace\":")
+        std.json.push_str(mut b, bk.service_namespace)
+        match sig {
+            .Home => {
+                b.push_str(",\"traceCount\":")
+                b.push_u64(bk.trace_count)
+                b.push_str(",\"metricDatapointCount\":")
+                b.push_u64(bk.metric_datapoint_count)
+                b.push_str(",\"logCount\":")
+                b.push_u64(bk.log_count)
+                b.push_str(",\"totalCount\":")
+                b.push_u64(bk.total_count)
+                b.push_str(",\"errorSpanCount\":")
+                b.push_u64(bk.error_span_count)
+                b.push_str(",\"errorLogCount\":")
+                b.push_u64(bk.error_log_count)
+                b.push_str(",\"errorCount\":")
+                b.push_u64(bk.error_count)
+            }
+            .Traces => {
+                b.push_str(",\"traceCount\":")
+                b.push_u64(bk.trace_count)
+                b.push_str(",\"errorCount\":")
+                b.push_u64(bk.error_count)
+                b.push_str(",\"medianDurationNs\":")
+                push_opt_ns_str(mut b, bk.median_duration_ns)
+                b.push_str(",\"maxDurationNs\":")
+                push_opt_ns_str(mut b, bk.max_duration_ns)
+            }
+            .Logs => {
+                b.push_str(",\"severityCategory\":")
+                std.json.push_str(mut b, bk.severity_category)
+                b.push_str(",\"logCount\":")
+                b.push_u64(bk.log_count)
+                b.push_str(",\"errorCount\":")
+                b.push_u64(bk.error_count)
+            }
+            .Metrics => {
+                b.push_str(",\"metricCount\":")
+                b.push_u64(bk.metric_count)
+                b.push_str(",\"datapointCount\":")
+                b.push_u64(bk.datapoint_count)
+            }
+        }
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+priv fn write_service_map_node_json(mut b: std.bytes.Bytes, n: ResolvedServiceMapNode) {
+    b.push_str("{\"serviceIdentity\":")
+    std.json.push_str(mut b, n.service_identity)
+    b.push_str(",\"serviceNamespace\":")
+    std.json.push_str(mut b, n.service_namespace)
+    b.push_str(",\"serviceName\":")
+    std.json.push_str(mut b, n.service_name)
+    if !n.service_name_kind.is_empty() {
+        b.push_str(",\"serviceNameKind\":")
+        std.json.push_str(mut b, n.service_name_kind)
+    }
+    if !n.service_namespace_kind.is_empty() {
+        b.push_str(",\"serviceNamespaceKind\":")
+        std.json.push_str(mut b, n.service_namespace_kind)
+    }
+    b.push_str(",\"traceCount\":")
+    b.push_u64(n.trace_count)
+    b.push_str(",\"spanCount\":")
+    b.push_u64(n.span_count)
+    b.push_str(",\"errorSpanCount\":")
+    b.push_u64(n.error_span_count)
+    b.push_str(",\"logCount\":")
+    b.push_u64(n.log_count)
+    b.push_str(",\"errorLogCount\":")
+    b.push_u64(n.error_log_count)
+    b.push_str(",\"logSeverityCounts\":{\"trace\":")
+    b.push_u64(n.log_severity_counts.trace)
+    b.push_str(",\"debug\":")
+    b.push_u64(n.log_severity_counts.debug)
+    b.push_str(",\"info\":")
+    b.push_u64(n.log_severity_counts.info)
+    b.push_str(",\"warn\":")
+    b.push_u64(n.log_severity_counts.warn)
+    b.push_str(",\"error\":")
+    b.push_u64(n.log_severity_counts.error)
+    b.push_str(",\"fatal\":")
+    b.push_u64(n.log_severity_counts.fatal)
+    b.push_str(",\"other\":")
+    b.push_u64(n.log_severity_counts.other)
+    b.push_str("},\"metricCount\":")
+    b.push_u64(n.metric_count)
+    b.push_str(",\"dataPointCount\":")
+    b.push_u64(n.datapoint_count)
+    b.push_str(",\"exemplarCount\":")
+    b.push_u64(n.exemplar_count)
+    b.push_str(",\"lastSeen\":")
+    push_opt_ns_str(mut b, n.last_seen)
+    b.push_byte('}')
+}
+
+priv fn push_field_sep(mut b: std.bytes.Bytes, mut first: bool) {
+    if first { first = false } else { b.push_byte(',') }
+}
+
+priv fn write_block_overlay_json(mut b: std.bytes.Bytes, ov: ResolvedBlockOverlay) {
+    match ov {
+        .None => {}
+        .TraceWaterfall(t) => {
+            b.push_str(",\"overlay\":{")
+            let first = true
+            if !t.focus_span_id.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"focusSpanId\":")
+                std.json.push_str(mut b, t.focus_span_id)
+            }
+            if !t.highlight_span_ids.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"highlightSpanIds\":")
+                write_str_array(mut b, t.highlight_span_ids.view_of())
+            }
+            if !t.fields.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"fields\":")
+                write_str_array(mut b, t.fields.view_of())
+            }
+            b.push_byte('}')
+        }
+        .MetricChart(m) => {
+            b.push_str(",\"overlay\":{")
+            if m.view != .Unspecified {
+                b.push_str("\"view\":")
+                std.json.push_str(mut b, m.view.as_str())
+            }
+            b.push_byte('}')
+        }
+        .ServiceMap(s) => {
+            b.push_str(",\"overlay\":{")
+            let first = true
+            if !s.focus_service.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"focusService\":")
+                std.json.push_str(mut b, s.focus_service)
+            }
+            if s.orientation != .Unspecified {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"orientation\":")
+                std.json.push_str(mut b, s.orientation.as_str())
+            }
+            b.push_byte('}')
+        }
+        .EvalPareto(p) => {
+            b.push_str(",\"overlay\":{")
+            let first = true
+            if p.y_metric != .Unspecified {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"yMetric\":")
+                std.json.push_str(mut b, p.y_metric.as_str())
+            }
+            if p.x_metric != .Unspecified {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"xMetric\":")
+                std.json.push_str(mut b, p.x_metric.as_str())
+            }
+            if p.x_scale_mode != .Unspecified {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"xScaleMode\":")
+                std.json.push_str(mut b, p.x_scale_mode.as_str())
+            }
+            if !p.highlight_run_ids.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"highlightRunIds\":")
+                write_str_array(mut b, p.highlight_run_ids.view_of())
+            }
+            if !p.base_run_id.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"baseRunId\":")
+                std.json.push_str(mut b, p.base_run_id)
+            }
+            b.push_byte('}')
+        }
+        .EvalRunTree(rt) => {
+            b.push_str(",\"overlay\":{")
+            let first = true
+            if rt.failed_only {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"failedOnly\":true")
+            }
+            if !rt.outcomes.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"outcomes\":[")
+                for i in 0u64..rt.outcomes.len() {
+                    if i > 0u64 { b.push_byte(',') }
+                    std.json.push_str(mut b, rt.outcomes[i].as_str())
+                }
+                b.push_byte(']')
+            }
+            if !rt.focus_case_id.is_empty() {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"focusCaseId\":")
+                std.json.push_str(mut b, rt.focus_case_id)
+            }
+            b.push_byte('}')
+        }
+        .EvalStepChart(sc) => {
+            b.push_str(",\"overlay\":{")
+            let first = true
+            if sc.metric != .Unspecified {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"metric\":")
+                std.json.push_str(mut b, sc.metric.as_str())
+            }
+            if sc.active_step_index is .Some(idx) {
+                push_field_sep(mut b, mut first)
+                b.push_str("\"activeStepIndex\":")
+                b.push_i64(idx)
+            }
+            b.push_byte('}')
+        }
+    }
+}
+
+priv fn write_block_data_json(mut b: std.bytes.Bytes, data: ResolvedBlockData) {
+    match data {
+        .None => {}
+        .TraceWaterfall(d) => {
+            b.push_str(",\"traceWaterfall\":{\"traceId\":")
+            std.json.push_str(mut b, d.trace_id)
+            b.push_str(",\"spanCount\":")
+            b.push_u64(d.span_count)
+            b.push_str(",\"logCount\":")
+            b.push_u64(d.log_count)
+            if !d.duration_ns.is_empty() {
+                b.push_str(",\"durationNs\":")
+                std.json.push_str(mut b, d.duration_ns)
+            }
+            b.push_str(",\"encoding\":\"json\",\"trace\":")
+            b.push_str(d.trace_json)
+            if !d.logs_json.is_empty() {
+                b.push_str(",\"logs\":")
+                b.push_str(d.logs_json)
+            }
+            b.push_byte('}')
+        }
+        .MetricChart(d) => {
+            b.push_str(",\"metricChart\":{\"metricRef\":")
+            std.json.push_str(mut b, d.metric_ref)
+            b.push_str(",\"name\":")
+            std.json.push_str(mut b, d.name)
+            if !d.description.is_empty() {
+                b.push_str(",\"description\":")
+                std.json.push_str(mut b, d.description)
+            }
+            if !d.unit.is_empty() {
+                b.push_str(",\"unit\":")
+                std.json.push_str(mut b, d.unit)
+            }
+            b.push_str(",\"metricType\":")
+            std.json.push_str(mut b, d.metric_type)
+            if !d.aggregation_temporality.is_empty() {
+                b.push_str(",\"aggregationTemporality\":")
+                std.json.push_str(mut b, d.aggregation_temporality)
+            }
+            if d.is_monotonic is .Some(m) {
+                b.push_str(",\"isMonotonic\":")
+                b.push_str(if m { "true" } else { "false" })
+            }
+            if !d.service_name.is_empty() {
+                b.push_str(",\"serviceName\":")
+                std.json.push_str(mut b, d.service_name)
+            }
+            b.push_str(",\"seriesCount\":")
+            b.push_u64(d.series_count)
+            b.push_str(",\"visibleSeriesCount\":")
+            b.push_u64(d.visible_series_count)
+            b.push_str(",\"datapointCount\":")
+            b.push_u64(d.datapoint_count)
+            if d.truncated { b.push_str(",\"truncated\":true") }
+            b.push_str(",\"encoding\":\"json\",\"metric\":")
+            b.push_str(d.metric_json)
+            b.push_byte('}')
+        }
+        .OverviewBubble(d) => {
+            b.push_str(",\"overviewBubble\":{\"signal\":")
+            std.json.push_str(mut b, d.signal.as_str())
+            if !d.service_name.is_empty() {
+                b.push_str(",\"serviceName\":")
+                std.json.push_str(mut b, d.service_name)
+            }
+            b.push_str(",\"bucketCount\":")
+            b.push_u64(d.bucket_count)
+            b.push_str(",\"overview\":")
+            b.push_str(d.overview_json)
+            b.push_byte('}')
+        }
+        .ServiceMap(d) => {
+            b.push_str(",\"serviceMap\":{\"services\":[")
+            for si in 0u64..d.services.len() {
+                if si > 0u64 { b.push_byte(',') }
+                write_service_map_node_json(mut b, d.services[si])
+            }
+            b.push_str("],\"connections\":[")
+            for ci in 0u64..d.connections.len() {
+                if ci > 0u64 { b.push_byte(',') }
+                let e = d.connections[ci]
+                b.push_str("{\"source\":")
+                write_service_map_node_json(mut b, e.source)
+                b.push_str(",\"target\":")
+                write_service_map_node_json(mut b, e.target)
+                b.push_str(",\"spanCount\":")
+                b.push_u64(e.span_count)
+                b.push_str(",\"traceCount\":")
+                b.push_u64(e.trace_count)
+                b.push_str(",\"errorSpanCount\":")
+                b.push_u64(e.error_span_count)
+                b.push_byte('}')
+            }
+            b.push_str("],\"totalServices\":")
+            b.push_u64(d.total_services)
+            if d.truncated { b.push_str(",\"truncated\":true") }
+            if !d.scoped_service.is_empty() {
+                b.push_str(",\"scopedService\":")
+                std.json.push_str(mut b, d.scoped_service)
+            }
+            b.push_byte('}')
+        }
+        .EvalPareto(d) => {
+            b.push_str(",\"evalPareto\":{\"runCount\":")
+            b.push_u64(d.run_count)
+            if !d.datasets.is_empty() {
+                b.push_str(",\"datasets\":")
+                write_str_array(mut b, d.datasets.view_of())
+            }
+            if !d.run_ids.is_empty() {
+                b.push_str(",\"runIds\":")
+                write_str_array(mut b, d.run_ids.view_of())
+            }
+            b.push_str(",\"encoding\":\"json\",\"runs\":")
+            b.push_str(d.runs_json)
+            b.push_byte('}')
+        }
+        .EvalRunTree(d) => {
+            b.push_str(",\"evalRunTree\":{\"baseRunId\":")
+            std.json.push_str(mut b, d.base_run_id)
+            if !d.compare_run_ids.is_empty() {
+                b.push_str(",\"compareRunIds\":")
+                write_str_array(mut b, d.compare_run_ids.view_of())
+            }
+            b.push_str(",\"encoding\":\"json\",\"runs\":[")
+            for ri in 0u64..d.runs.len() {
+                if ri > 0u64 { b.push_byte(',') }
+                let entry = d.runs[ri]
+                b.push_str("{\"runId\":")
+                std.json.push_str(mut b, entry.run_id)
+                b.push_str(",\"detail\":")
+                b.push_str(entry.detail_json)
+                b.push_byte('}')
+            }
+            b.push_str("]}")
+        }
+        .EvalStepChart(d) => {
+            b.push_str(",\"evalStepChart\":{\"runIds\":")
+            write_str_array(mut b, d.run_ids.view_of())
+            b.push_str(",\"caseId\":")
+            std.json.push_str(mut b, d.case_id)
+            b.push_str(",\"encoding\":\"json\",\"caseDetail\":")
+            b.push_str(d.case_json)
+            b.push_byte('}')
+        }
+    }
+}
+
+/// Serializes a `ResolvedIllustration` to deterministic structured JSON.
+pub fn format_resolved_illustration_json(resolved: ResolvedIllustration) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":")
+    b.push_i64(resolved.version)
+    b.push_str(",\"title\":")
+    std.json.push_str(mut b, resolved.title)
+    b.push_str(",\"mode\":")
+    std.json.push_str(mut b, resolved.mode.as_str())
+    b.push_str(",\"blocks\":[")
+    for i in 0u64..resolved.blocks.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let blk = resolved.blocks[i]
+        b.push_str("{\"id\":")
+        std.json.push_str(mut b, blk.id)
+        b.push_str(",\"kind\":")
+        std.json.push_str(mut b, blk.kind.as_str())
+        if !blk.title.is_empty() {
+            b.push_str(",\"title\":")
+            std.json.push_str(mut b, blk.title)
+        }
+        if !blk.note.is_empty() {
+            b.push_str(",\"note\":")
+            std.json.push_str(mut b, blk.note)
+        }
+        if blk.tone != .Unspecified {
+            b.push_str(",\"tone\":")
+            std.json.push_str(mut b, blk.tone.as_str())
+        }
+        b.push_str(",\"status\":")
+        std.json.push_str(mut b, blk.status.as_str())
+        if !blk.notice.is_empty() {
+            b.push_str(",\"notice\":")
+            std.json.push_str(mut b, blk.notice)
+        }
+        b.push_str(",\"summary\":")
+        std.json.push_str(mut b, blk.summary)
+        write_block_overlay_json(mut b, blk.overlay)
+        write_block_data_json(mut b, blk.data)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}

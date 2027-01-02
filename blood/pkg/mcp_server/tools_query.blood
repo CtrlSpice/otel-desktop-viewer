@@ -1,0 +1,462 @@
+namespace mcp_server
+
+// ============================================================================
+// Argument Parsing, Payload Budgeting, and Standard 4-Signal Tool Execution
+// ============================================================================
+
+priv struct ToolCallOutcome {
+    result_json: str
+    error_msg: Option<str>
+}
+
+priv fn tool_ok(move result_json: str) -> ToolCallOutcome {
+    ToolCallOutcome { result_json: move result_json, error_msg: .None }
+}
+
+priv fn tool_error(msg: str, notice: Option<str>) -> ToolCallOutcome {
+    ToolCallOutcome {
+        result_json: mcp_tool_result_json(msg, .None, true, .None, notice)
+        error_msg: .Some(msg.clone())
+    }
+}
+
+priv fn merge_notice(late: Option<str>, prior: Option<str>) -> Option<str> {
+    match late {
+        .Some(n) => .Some(n.clone())
+        .None => prior.clone()
+    }
+}
+
+priv fn arg_opt_str(args: Option<std.json.DocNode>, key: str) -> Option<str> {
+    let .Some(obj) = args else { return .None }
+    let .Some(n) = obj.get(key) else { return .None }
+    match n.as_str() {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t.clone()) }
+        }
+        .None => .None
+    }
+}
+
+priv fn arg_opt_raw_str(args: Option<std.json.DocNode>, key: str) -> Option<str> {
+    let .Some(obj) = args else { return .None }
+    let .Some(n) = obj.get(key) else { return .None }
+    n.as_str()
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn arg_opt_u64(args: Option<std.json.DocNode>, key: str) -> Option<u64> {
+    let .Some(obj) = args else { return .None }
+    let .Some(n) = obj.get(key) else { return .None }
+    if n.as_u64() is .Some(v) { return .Some(v) }
+    if n.as_str() is .Some(s) { return parse_u64_str(s.trim()) }
+    .None
+}
+
+priv fn arg_bool(args: Option<std.json.DocNode>, key: str) -> bool {
+    let .Some(obj) = args else { return false }
+    let .Some(n) = obj.get(key) else { return false }
+    n.as_bool() ?? false
+}
+
+priv fn arg_str_list(args: Option<std.json.DocNode>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(obj) = args else { return out }
+    let .Some(arr) = obj.get(key) else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(item) {
+        if item.as_str() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+priv fn arg_f64_list(args: Option<std.json.DocNode>, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(obj) = args else { return out }
+    let .Some(arr) = obj.get(key) else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(item) {
+        if item.as_f64() is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn strip_prefix_str(s: str, n: u64) -> str {
+    let bs: [u8] = s
+    if n >= bs.len { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bs[n..bs.len])
+    out.into_str_lossy()
+}
+
+priv fn parse_where_clauses(args: Option<std.json.DocNode>) -> Result<Vec<query.WhereClause>, str> {
+    let raw = arg_str_list(args, "where")
+    let out: Vec<query.WhereClause> = []
+    for i in 0u64..raw.len() {
+        let item = raw[i]
+        let bytes: [u8] = item
+        let eq_pos: Option<u64> = for j in 0u64..bytes.len {
+            if bytes[j] == '=' { break .Some(j) }
+        } else {
+            .None
+        }
+        let .Some(pos) = eq_pos else {
+            return .Err("invalid where filter '${item}': expected [scope.]key=value")
+        }
+        let lhs_buf = std.bytes.Bytes.new()
+        lhs_buf.push_bytes(bytes[0u64..pos])
+        let rhs_buf = std.bytes.Bytes.new()
+        rhs_buf.push_bytes(bytes[(pos + 1u64)..bytes.len])
+        let lhs = lhs_buf.into_str_lossy().trim().clone()
+        let rhs = rhs_buf.into_str_lossy().trim().clone()
+        if lhs.is_empty() {
+            return .Err("invalid where filter '${item}': key cannot be empty")
+        }
+        if lhs.starts_with("resource.") {
+            out.push(query.WhereClause { scope: "resource", key: strip_prefix_str(lhs, 9u64), value: move rhs })
+        } else if lhs.starts_with("scope.") {
+            out.push(query.WhereClause { scope: "scope", key: strip_prefix_str(lhs, 6u64), value: move rhs })
+        } else {
+            out.push(query.WhereClause { scope: "default", key: move lhs, value: move rhs })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_severity_min(s: str) -> Option<signals.Severity> {
+    match ascii_upper(s) {
+        "TRACE" => .Some(.Trace { sub: 0u8 })
+        "DEBUG" => .Some(.Debug { sub: 0u8 })
+        "INFO" => .Some(.Info { sub: 0u8 })
+        "WARN" | "WARNING" => .Some(.Warn { sub: 0u8 })
+        "ERROR" => .Some(.Error { sub: 0u8 })
+        "FATAL" => .Some(.Fatal { sub: 0u8 })
+        _ => .None
+    }
+}
+
+priv fn truncate_utf8_prefix(s: str, max_bytes: u64) -> str {
+    let bs: [u8] = s
+    if bs.len <= max_bytes { return s.clone() }
+    let cut = max_bytes
+    while cut > 0u64 && (bs[cut] & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bs[0u64..cut])
+    out.into_str_lossy()
+}
+
+/// Applies the 64 KiB (or configured) response byte budget, spilling oversized payloads
+/// (or explicit `cacheFrame: true` requests) into the session's epoch-fenced `FrameCache`.
+priv fn finalize_tool_payload(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    json_payload: str
+    force_cache: bool
+    notice_opt: Option<str>
+) -> str {
+    let max_bytes = session_max_response_bytes(shared)
+    let payload_len = json_payload.len()
+    if payload_len > max_bytes {
+        match store_cached_frame(shared, session_id_opt, is_http, epoch, commit_gen, json_payload) {
+            .Ok(tok) => {
+                let wire = tok.wire_id()
+                let preview_cap = if max_bytes > 512u64 { max_bytes - 512u64 } else { 128u64 }
+                let preview = truncate_utf8_prefix(json_payload, preview_cap)
+                let msg = "Response (${payload_len} bytes) exceeded ${max_bytes}-byte limit and was spilled to cached frame handle '${wire}'. Call fetch_cached_frame(handle=\"${wire}\") to read the full payload.\nPreview:\n${preview}"
+                mcp_tool_result_json(msg, .None, false, .Some(wire), notice_opt)
+            }
+            .Err(err) => {
+                let preview_cap = if max_bytes > 256u64 { max_bytes - 256u64 } else { 128u64 }
+                let preview = truncate_utf8_prefix(json_payload, preview_cap)
+                let msg = "Response (${payload_len} bytes) exceeded ${max_bytes}-byte limit (cache spill failed: ${err}).\nPreview:\n${preview}"
+                mcp_tool_result_json(msg, .None, false, .None, notice_opt)
+            }
+        }
+    } else if force_cache {
+        let cached_wire: Option<str> = match store_cached_frame(shared, session_id_opt, is_http, epoch, commit_gen, json_payload) {
+            .Ok(tok) => .Some(tok.wire_id())
+            .Err(_) => .None
+        }
+        mcp_tool_result_json(json_payload, .Some(json_payload.clone()), false, cached_wire, notice_opt)
+    } else {
+        mcp_tool_result_json(json_payload, .Some(json_payload.clone()), false, .None, notice_opt)
+    }
+}
+
+priv fn finalize_result_for_session(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    body: str
+    args: Option<std.json.DocNode>
+    notice: Option<str>
+) -> ToolCallOutcome {
+    let eff_notice = merge_notice(check_and_record_epoch(shared, session_id_opt, is_http, epoch, commit_gen), notice)
+    tool_ok(finalize_tool_payload(shared, session_id_opt, is_http, epoch, commit_gen, body, arg_bool(args, "cacheFrame"), eff_notice))
+}
+
+priv fn parse_opt_trace_id(args: Option<std.json.DocNode>) -> Result<Option<ids.TraceId>, str> {
+    match arg_opt_str(args, "traceId") {
+        .Some(raw) => match try { ids.TraceId.from_hex(raw)? } {
+            .Ok(t) => .Ok(.Some(t))
+            .Err(e) => .Err("invalid traceId '${raw}': ${e}")
+        }
+        .None => .Ok(.None)
+    }
+}
+
+priv fn parse_opt_span_id(args: Option<std.json.DocNode>) -> Result<Option<ids.SpanId>, str> {
+    match arg_opt_str(args, "spanId") {
+        .Some(raw) => match try { ids.SpanId.from_hex(raw)? } {
+            .Ok(s) => .Ok(.Some(s))
+            .Err(e) => .Err("invalid spanId '${raw}': ${e}")
+        }
+        .None => .Ok(.None)
+    }
+}
+
+priv fn parse_uuid_vec(raw_ids: [str], label: str) -> Result<Vec<ids.EntityUuid>, str> {
+    let out: Vec<ids.EntityUuid> = Vec.with_capacity<ids.EntityUuid>(raw_ids.len)
+    for i in 0u64..raw_ids.len {
+        let u = ids.EntityUuid.from_uuid(raw_ids[i]) catch {
+            e => return .Err("invalid ${label} UUID '${raw_ids[i]}': ${e}")
+        }
+        out.push(u)
+    }
+    .Ok(move out)
+}
+
+priv fn handle_tool_fetch_cached_frame(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    snap: query.SessionSnapshot
+    args: Option<std.json.DocNode>
+    notice: Option<str>
+) -> ToolCallOutcome {
+    let .Some(handle) = arg_opt_str(args, "handle") else {
+        return tool_error("invalid arguments: 'handle' is required", notice)
+    }
+    match lookup_cached_frame(shared, session_id_opt, is_http, handle, snap.epoch, snap.commit_gen) {
+        .Hit { payload } => tool_ok(mcp_tool_result_json(payload, .None, false, .Some(handle), notice))
+        .StaleEpoch { token_epoch, current_epoch, current_db } => tool_error(
+            "stale session epoch: handle '${handle}' belongs to epoch ${token_epoch}, but active database is '${current_db}' (epoch ${current_epoch}). Re-run the query to obtain a fresh handle.",
+            notice
+        )
+        .StaleGeneration { token_gen, current_gen } => tool_error(
+            "stale session cache generation: handle '${handle}' belongs to commit generation ${token_gen}, but current generation is ${current_gen}. Re-run the query.",
+            notice
+        )
+        .NotFound => tool_error("cached frame handle '${handle}' not found or evicted", notice)
+        .Malformed => tool_error("malformed cached frame handle '${handle}'", notice)
+    }
+}
+
+priv fn execute_tool_call(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    is_http: bool
+    supports_ui: bool
+    tool_name: str
+    args: Option<std.json.DocNode>
+) -> ToolCallOutcome needs { query.Engine } {
+    if is_ui_only_tool(tool_name) && !supports_ui {
+        return tool_error(
+            "${tool_name} requires a client that advertises MCP Apps UI support (${MCP_APPS_EXTENSION_KEY})",
+            .None
+        )
+    }
+
+    let snap = query.Engine.epoch_state() catch {
+        e => return tool_error("Query error (${e.code}): ${e.message}", .None)
+    }
+    let notice = check_and_record_epoch(shared, session_id_opt, is_http, snap.epoch, snap.commit_gen)
+
+    match tool_name {
+        "draw_telemetry" => handle_tool_draw_telemetry(shared, session_id_opt, is_http, args, notice)
+        "inspect_span" => handle_tool_inspect_span(shared, session_id_opt, is_http, args, notice)
+        "inspect_eval_case" => handle_tool_inspect_eval_case(shared, session_id_opt, is_http, args, notice)
+        "inspect_eval_step" => handle_tool_inspect_eval_step(shared, session_id_opt, is_http, args, notice)
+        "fetch_cached_frame" => handle_tool_fetch_cached_frame(shared, session_id_opt, is_http, snap, args, notice)
+        "discover_telemetry" => {
+            let kind: query.DiscoverKind = match arg_opt_str(args, "kind") {
+                .None | .Some("overview") => .Overview
+                .Some("services") => .Services
+                .Some("connections") => .Connections
+                .Some("attributeKeys") => .AttributeKeys
+                .Some("attributeValues") => .AttributeValues
+                .Some(k) => return tool_error("invalid discover kind '${k}'", notice)
+            }
+            let svc = match arg_opt_str(args, "serviceName") { .Some(s) => Option.Some(s), .None => arg_opt_str(args, "service") }
+            let res = query.Engine.discover_telemetry(query.DiscoverRequest {
+                kind: kind, service_name: svc, attribute_key: arg_opt_str(args, "attributeKey"),
+                start_time_ns: arg_opt_u64(args, "startTimeNs"), end_time_ns: arg_opt_u64(args, "endTimeNs"),
+                limit: arg_opt_u64(args, "limit") ?? 50u64
+            }) catch { e => return tool_error("discover_telemetry failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_discover_json(res), args, notice)
+        }
+        "search_traces" => {
+            let status: Option<query.StatusFilter> = match arg_opt_str(args, "status") {
+                .None => .None
+                .Some(s) => match ascii_upper(s) {
+                    "UNSET" => .Some(.Unset)
+                    "OK" => .Some(.Ok)
+                    "ERROR" => .Some(.Error)
+                    _ => return tool_error("invalid status filter '${s}'", notice)
+                }
+            }
+            let where_clauses = match parse_where_clauses(args) { .Ok(ws) => move ws, .Err(m) => return tool_error(m, notice) }
+            let res = query.Engine.search_traces(query.TraceSearchRequest {
+                service_name: arg_opt_str(args, "serviceName"), span_name: arg_opt_str(args, "name"), status: status,
+                min_duration_ns: arg_opt_u64(args, "minDurationNs"), start_time_ns: arg_opt_u64(args, "startTimeNs"),
+                end_time_ns: arg_opt_u64(args, "endTimeNs"), where_clauses: move where_clauses,
+                limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
+            }) catch { e => return tool_error("search_traces failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_trace_search_json(res), args, notice)
+        }
+        "get_trace" => {
+            let tid_opt = match parse_opt_trace_id(args) { .Ok(v) => v, .Err(m) => return tool_error(m, notice) }
+            let sid_opt = match parse_opt_span_id(args) { .Ok(v) => v, .Err(m) => return tool_error(m, notice) }
+            let res = query.Engine.get_trace(query.GetTraceRequest {
+                trace_id: tid_opt, span_id: sid_opt, limit: arg_opt_u64(args, "limit") ?? 100u64
+            }) catch { e => return tool_error("get_trace failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_trace_detail_json(res), args, notice)
+        }
+        "search_logs" => {
+            let sev_min: Option<signals.Severity> = match arg_opt_str(args, "severityMin") {
+                .Some(s) => match parse_severity_min(s) { .Some(v) => .Some(v), .None => return tool_error("invalid severityMin '${s}'", notice) }
+                .None => .None
+            }
+            let tid_opt = match parse_opt_trace_id(args) { .Ok(v) => v, .Err(m) => return tool_error(m, notice) }
+            let sid_opt = match parse_opt_span_id(args) { .Ok(v) => v, .Err(m) => return tool_error(m, notice) }
+            let where_clauses = match parse_where_clauses(args) { .Ok(ws) => move ws, .Err(m) => return tool_error(m, notice) }
+            let res = query.Engine.search_logs(query.LogSearchRequest {
+                service_name: arg_opt_str(args, "serviceName"), severity_min: sev_min, severity_exact: arg_opt_str(args, "severity"),
+                body_contains: arg_opt_str(args, "bodyContains"), trace_id: tid_opt, span_id: sid_opt,
+                start_time_ns: arg_opt_u64(args, "startTimeNs"), end_time_ns: arg_opt_u64(args, "endTimeNs"),
+                where_clauses: move where_clauses, count_only: arg_bool(args, "countOnly"),
+                limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
+            }) catch { e => return tool_error("search_logs failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_log_search_json(res), args, notice)
+        }
+        "get_log" => {
+            let raw_opt = match arg_opt_str(args, "logRef") { .Some(s) => Option.Some(s), .None => arg_opt_str(args, "logId") }
+            let .Some(raw_id) = raw_opt else { return tool_error("get_log requires logRef or logId (UUID)", notice) }
+            let log_id = ids.EntityUuid.from_uuid(raw_id) catch { e => return tool_error("invalid log UUID '${raw_id}': ${e}", notice) }
+            let res = query.Engine.get_log(log_id) catch { e => return tool_error("get_log failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_log_detail_json(res), args, notice)
+        }
+        "search_metrics" => {
+            let res = query.Engine.search_metrics(query.MetricSearchRequest {
+                service_name: arg_opt_str(args, "serviceName"), name: arg_opt_str(args, "name"),
+                start_time_ns: arg_opt_u64(args, "startTimeNs"), end_time_ns: arg_opt_u64(args, "endTimeNs"),
+                limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
+            }) catch { e => return tool_error("search_metrics failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_metric_search_json(res), args, notice)
+        }
+        "get_metric" => {
+            let mid_raw = match arg_opt_str(args, "metricRef") { .Some(s) => Option.Some(s), .None => arg_opt_str(args, "metricId") }
+            let mid_opt: Option<ids.EntityUuid> = match mid_raw {
+                .Some(raw) => .Some(ids.EntityUuid.from_uuid(raw) catch { e => return tool_error("invalid metricId UUID '${raw}': ${e}", notice) })
+                .None => .None
+            }
+            let sid_raw = match arg_opt_str(args, "seriesRef") { .Some(s) => Option.Some(s), .None => arg_opt_str(args, "seriesId") }
+            let sid_opt: Option<ids.EntityUuid> = match sid_raw {
+                .Some(raw) => .Some(ids.EntityUuid.from_uuid(raw) catch { e => return tool_error("invalid seriesId UUID '${raw}': ${e}", notice) })
+                .None => .None
+            }
+            let mode: query.MetricReadMode = match arg_opt_str(args, "mode") {
+                .None | .Some("summary") => .Summary
+                .Some("metadata") => .Metadata
+                .Some("datapoints") => .Datapoints
+                .Some(m) => return tool_error("invalid metric mode '${m}'", notice)
+            }
+            let qs = arg_f64_list(args, "quantiles")
+            let res = query.Engine.get_metric(query.GetMetricRequest {
+                name: arg_opt_str(args, "name"), metric_id: mid_opt, series_id: sid_opt,
+                service_name: arg_opt_str(args, "serviceName"), mode: mode,
+                start_time_ns: arg_opt_u64(args, "startTimeNs"), end_time_ns: arg_opt_u64(args, "endTimeNs"),
+                buckets: arg_opt_u64(args, "buckets") ?? 12u64,
+                quantiles: if qs.is_empty() { [0.5, 0.9, 0.95, 0.99] } else { move qs },
+                limit: arg_opt_u64(args, "limit") ?? 50u64
+            }) catch { e => return tool_error("get_metric failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_metric_detail_json(res), args, notice)
+        }
+        "search_evals" => {
+            let kind: query.EvalSearchKind = match arg_opt_str(args, "kind") {
+                .None | .Some("runs") => .Runs
+                .Some("overview") => .Overview
+                .Some("errors") => .Errors
+                .Some("tags") => .Tags
+                .Some(k) => return tool_error("invalid evals kind '${k}'", notice)
+            }
+            let raw_rids = arg_str_list(args, "runIds")
+            let run_ids = match parse_uuid_vec(raw_rids.view_of(), "runId") { .Ok(v) => move v, .Err(m) => return tool_error(m, notice) }
+            let res = query.Engine.search_evals(query.EvalSearchRequest {
+                kind: kind, datasets: arg_str_list(args, "datasets"), query_text: arg_opt_str(args, "query"),
+                run_ids: move run_ids, limit: arg_opt_u64(args, "limit") ?? query.DEFAULT_SEARCH_LIMIT
+            }) catch { e => return tool_error("search_evals failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_eval_search_json(res), args, notice)
+        }
+        "get_eval" => {
+            let raw_rids = arg_str_list(args, "runIds")
+            if arg_opt_str(args, "runId") is .Some(single_rid) { raw_rids.push(single_rid) }
+            let run_ids = match parse_uuid_vec(raw_rids.view_of(), "runId") { .Ok(v) => move v, .Err(m) => return tool_error(m, notice) }
+            let case_opt: Option<ids.EntityUuid> = match arg_opt_str(args, "caseId") {
+                .Some(raw) => .Some(ids.EntityUuid.from_uuid(raw) catch { e => return tool_error("invalid caseId UUID '${raw}': ${e}", notice) })
+                .None => .None
+            }
+            let step_opt: Option<ids.EntityUuid> = match arg_opt_str(args, "stepId") {
+                .Some(raw) => .Some(ids.EntityUuid.from_uuid(raw) catch { e => return tool_error("invalid stepId UUID '${raw}': ${e}", notice) })
+                .None => .None
+            }
+            let res = query.Engine.get_eval(query.GetEvalRequest {
+                run_ids: move run_ids, case_id: case_opt, step_id: step_opt, limit: arg_opt_u64(args, "limit") ?? 50u64
+            }) catch { e => return tool_error("get_eval failed (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_eval_detail_json(res), args, notice)
+        }
+        "query_telemetry" => {
+            let .Some(sql) = arg_opt_raw_str(args, "sql") else { return tool_error("query_telemetry requires 'sql'", notice) }
+            let lim = arg_opt_u64(args, "limit") ?? query.DEFAULT_QUERY_LIMIT
+            let res = query.Engine.query_telemetry(sql, lim) catch { e => return tool_error("query_telemetry rejected (${e.code}): ${e.message}", notice) }
+            finalize_result_for_session(shared, session_id_opt, is_http, res.epoch, res.commit_gen, format_sql_query_json(res), args, notice)
+        }
+        _ => tool_error("unknown tool '${tool_name}'", notice)
+    }
+}

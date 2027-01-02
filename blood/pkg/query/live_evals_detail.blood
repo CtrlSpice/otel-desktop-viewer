@@ -1,0 +1,359 @@
+namespace query
+
+// Evals: `get_eval` (case results, grades, and step traces).
+
+priv const MAX_EVAL_STEPS_PER_QUERY: u64 = 2000u64
+
+priv fn read_eval_steps_rows(
+    rs: duckdb_sys.ResultSet
+    max_rows: u64
+) -> Vec<EvalStepRecord> needs { duckdb_sys.DuckDb } {
+    let take = if rs.row_count() > max_rows { max_rows } else { rs.row_count() }
+    let steps: Vec<EvalStepRecord> = Vec.with_capacity<EvalStepRecord>(take)
+    for r in 0u64..take {
+        let .Some(sid) = rs_entity_uuid(rs, 0u64, r) else { continue }
+        let .Some(eid) = rs_entity_uuid(rs, 1u64, r) else { continue }
+        let .Some(cid) = rs_entity_uuid(rs, 2u64, r) else { continue }
+        let obs_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 16u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 17u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 18u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let src_step: Option<str> = if rs.is_null(15u64, r) { .None } else { .Some(rs_str_or_empty(rs, 15u64, r)) }
+        steps.push(EvalStepRecord {
+            step_id: sid
+            run_id: eid
+            result_id: rs_entity_uuid(rs, 14u64, r)
+            case_id: cid
+            source_step_id: move src_step
+            ordinal: rs_opt_i64(rs, 26u64, r)
+            step_order: rs.get_u64(3u64, r).to_u32()
+            kind: rs_str_or_empty(rs, 4u64, r)
+            name: rs_str_or_empty(rs, 5u64, r)
+            status: rs_str_or_empty(rs, 6u64, r)
+            error_message: rs_str_or_empty(rs, 7u64, r)
+            observed_timestamp: obs_ts
+            start_time: st_ts
+            end_time: en_ts
+            duration_ns: rs_opt_u64(rs, 8u64, r)
+            input_tokens: rs_opt_u64(rs, 19u64, r)
+            output_tokens: rs_opt_u64(rs, 20u64, r)
+            cache_tokens: rs_opt_u64(rs, 21u64, r)
+            reasoning_tokens: rs_opt_u64(rs, 22u64, r)
+            total_tokens: rs_opt_u64(rs, 9u64, r)
+            cost: rs_opt_f64(rs, 10u64, r)
+            cost_currency: rs_str_or_empty(rs, 23u64, r)
+            trace_id: rs_trace_id(rs, 24u64, r)
+            span_id: rs_span_id(rs, 25u64, r)
+            input: rs_variant_blob(rs, 11u64, r)
+            output: rs_variant_blob(rs, 12u64, r)
+            extras: rs_variant_blob(rs, 13u64, r)
+        })
+    }
+    steps
+}
+
+priv fn live_get_eval(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: GetEvalRequest
+) -> EvalDetail needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.run_ids.is_empty() && req.case_id.is_none() && req.case_key.is_none() && req.step_id.is_none() && req.step_key.is_none() {
+        fail Error.invalid("runIds, caseId, or stepId is required")
+    }
+    let lim = clamp_limit(req.limit, 50u64, 500u64)
+
+    let (raw_runs, _rtrunc): (Vec<EvalRunSummary>, bool) = if !req.run_ids.is_empty() {
+        query_eval_runs(conn, [], .None, req.run_ids.view_of(), .None, .None, 64u64)?
+    } else {
+        (Vec.new<EvalRunSummary>(), false)
+    }
+    // Preserve caller-requested `run_ids` order when multiple runs are requested (matches Go `requested_runs`).
+    let runs: Vec<EvalRunSummary> = if req.run_ids.len() > 1u64 {
+        let ordered_runs: Vec<EvalRunSummary> = Vec.with_capacity<EvalRunSummary>(raw_runs.len())
+        for ri in 0u64..req.run_ids.len() {
+            for j in 0u64..raw_runs.len() {
+                if raw_runs[j].run_id == req.run_ids[ri] {
+                    ordered_runs.push(raw_runs[j].clone())
+                    break
+                }
+            }
+        }
+        move ordered_runs
+    } else {
+        move raw_runs
+    }
+
+    let items: Vec<EvalCaseResultRecord> = []
+    let steps: Vec<EvalStepRecord> = []
+    let truncated = false
+
+    let step_select = "select id, experiment_id, case_id, step_order, coalesce(kind, ''), coalesce(name, ''), coalesce(status, ''), coalesce(error_message, ''), duration, case when total_tokens is not null then total_tokens when input_tokens is not null or output_tokens is not null then (coalesce(input_tokens::hugeint, 0::hugeint) + coalesce(output_tokens::hugeint, 0::hugeint))::ubigint else null::ubigint end, cost, variant_to_parquet_variant(variant_normalize(input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(output))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob), result_id, source_step_id, observed_timestamp, start_time, end_time, input_tokens, output_tokens, cache_tokens, reasoning_tokens, coalesce(nullif(trim(cost_currency), ''), ''), trace_id, span_id, ordinal::bigint from eval_steps where 1 = 1"
+
+    if req.step_id.is_some() || req.step_key.is_some() {
+        let sqb = sb_new()
+        sb_push(mut sqb, step_select)
+        if req.step_id is .Some(st_id) {
+            let st_uuid_str = st_id.to_uuid()
+            sb_push(mut sqb, " and (id = ")
+            sb_bind_str(mut sqb, st_uuid_str)
+            sb_push(mut sqb, "::uuid or nullif(trim(source_step_id), '') = ")
+            sb_bind_str(mut sqb, st_uuid_str)
+            if req.step_key is .Some(sk) && sk.trim() != st_uuid_str && !sk.trim().is_empty() {
+                sb_push(mut sqb, " or nullif(trim(source_step_id), '') = ")
+                sb_bind_str(mut sqb, sk.trim())
+            }
+            sb_push(mut sqb, ")")
+        } else if req.step_key is .Some(sk) {
+            sb_push(mut sqb, " and (id::varchar = ")
+            sb_bind_str(mut sqb, sk)
+            sb_push(mut sqb, " or nullif(trim(source_step_id), '') = ")
+            sb_bind_str(mut sqb, sk)
+            sb_push(mut sqb, ")")
+        }
+        if !req.run_ids.is_empty() {
+            sb_push(mut sqb, " and experiment_id in (")
+            for i in 0u64..req.run_ids.len() {
+                if i > 0u64 { sb_push(mut sqb, ", ") }
+                sb_bind_str(mut sqb, req.run_ids[i].to_uuid())
+                sb_push(mut sqb, "::uuid")
+            }
+            sb_push(mut sqb, ")")
+        }
+        if req.step_id is .Some(st_id) {
+            sb_push(mut sqb, " order by case when id = ")
+            sb_bind_str(mut sqb, st_id.to_uuid())
+            sb_push(mut sqb, "::uuid then 0 else 1 end, step_order asc limit ")
+        } else {
+            sb_push(mut sqb, " order by step_order asc limit ")
+        }
+        sb_push_u64_lit(mut sqb, lim + 1u64)
+        let srs = sb_query(sqb, conn)?
+        defer duckdb_sys.ResultSet.destroy(move srs)
+        truncated = srs.row_count() > lim
+        steps = read_eval_steps_rows(srs, lim)
+        if steps.is_empty() {
+            fail Error.not_found("eval step not found")
+        }
+    } else {
+        let iqb = sb_new()
+        sb_push(
+            mut iqb
+            "select r.experiment_id, r.case_id, coalesce(c.name, ''), coalesce(r.status, ''), coalesce(r.error_message, ''), r.duration, case when r.total_tokens is not null then r.total_tokens when r.input_tokens is not null or r.output_tokens is not null then (coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint))::ubigint else null::ubigint end, r.cost, variant_to_parquet_variant(variant_normalize(c.input))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(c.target))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(r.output))::struct(metadata blob, value blob), r.id, c.source_case_id, c.ordinal::bigint, variant_to_parquet_variant(variant_normalize(c.metadata))::struct(metadata blob, value blob), r.observed_timestamp, r.start_time, r.end_time, r.input_tokens, r.output_tokens, coalesce(nullif(trim(r.cost_currency), ''), ''), r.source_result_id, r.repeat_index::bigint, r.ordinal::bigint, r.trace_id, r.span_id, variant_to_parquet_variant(variant_normalize(r.extras))::struct(metadata blob, value blob) from eval_results r left join eval_cases c on c.experiment_id = r.experiment_id and c.id = r.case_id where 1 = 1"
+        )
+        if !req.run_ids.is_empty() {
+            sb_push(mut iqb, " and r.experiment_id in (")
+            for i in 0u64..req.run_ids.len() {
+                if i > 0u64 { sb_push(mut iqb, ", ") }
+                sb_bind_str(mut iqb, req.run_ids[i].to_uuid())
+                sb_push(mut iqb, "::uuid")
+            }
+            sb_push(mut iqb, ")")
+        }
+        if req.case_id is .Some(cid) {
+            let cid_str = cid.to_uuid()
+            sb_push(mut iqb, " and (r.case_id = ")
+            sb_bind_str(mut iqb, cid_str)
+            sb_push(mut iqb, "::uuid or nullif(trim(c.source_case_id), '') = ")
+            sb_bind_str(mut iqb, cid_str)
+            if req.case_key is .Some(ck) && ck.trim() != cid_str && !ck.trim().is_empty() {
+                sb_push(mut iqb, " or nullif(trim(c.source_case_id), '') = ")
+                sb_bind_str(mut iqb, ck.trim())
+            }
+            sb_push(mut iqb, ")")
+        } else if req.case_key is .Some(ck) && !ck.is_empty() {
+            sb_push(mut iqb, " and (r.case_id::varchar = ")
+            sb_bind_str(mut iqb, ck)
+            sb_push(mut iqb, " or nullif(trim(c.source_case_id), '') = ")
+            sb_bind_str(mut iqb, ck)
+            sb_push(mut iqb, " or c.name = ")
+            sb_bind_str(mut iqb, ck)
+            sb_push(mut iqb, ")")
+        }
+        sb_push(mut iqb, " order by r.case_id::varchar asc, r.repeat_index asc nulls first, r.ordinal asc nulls last, r.id::varchar asc limit ")
+        sb_push_u64_lit(mut iqb, lim + 1u64)
+        let irs = sb_query(iqb, conn)?
+        defer duckdb_sys.ResultSet.destroy(move irs)
+        truncated = irs.row_count() > lim
+        let take = if truncated { lim } else { irs.row_count() }
+
+        let result_index: Map<ids.EntityUuid, u64> = Map.new<ids.EntityUuid, u64>()
+        let result_ids: Vec<ids.EntityUuid> = Vec.with_capacity<ids.EntityUuid>(take)
+
+        for r in 0u64..take {
+            let .Some(eid) = rs_entity_uuid(irs, 0u64, r) else { continue }
+            let .Some(cid) = rs_entity_uuid(irs, 1u64, r) else { continue }
+            let res_id_opt = rs_entity_uuid(irs, 11u64, r)
+
+            let src_cid: Option<str> = if irs.is_null(12u64, r) { .None } else { .Some(rs_str_or_empty(irs, 12u64, r)) }
+            let src_rid: Option<str> = if irs.is_null(21u64, r) { .None } else { .Some(rs_str_or_empty(irs, 21u64, r)) }
+            let obs_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 15u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+            let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 16u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+            let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(irs, 17u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+            let item_idx = items.len()
+            if res_id_opt is .Some(rid) {
+                if !result_index.contains(rid) {
+                    result_index.insert(rid, item_idx)
+                    result_ids.push(rid)
+                }
+            }
+            items.push(EvalCaseResultRecord {
+                run_id: eid
+                result_id: res_id_opt
+                source_result_id: move src_rid
+                repeat_index: rs_opt_i64(irs, 22u64, r)
+                result_ordinal: rs_opt_i64(irs, 23u64, r)
+                case_id: cid
+                source_case_id: move src_cid
+                ordinal: rs_opt_i64(irs, 13u64, r)
+                case_name: rs_str_or_empty(irs, 2u64, r)
+                status: rs_str_or_empty(irs, 3u64, r)
+                error_message: rs_str_or_empty(irs, 4u64, r)
+                observed_timestamp: obs_ts
+                start_time: st_ts
+                end_time: en_ts
+                duration_ns: rs_opt_u64(irs, 5u64, r)
+                input_tokens: rs_opt_u64(irs, 18u64, r)
+                output_tokens: rs_opt_u64(irs, 19u64, r)
+                total_tokens: rs_opt_u64(irs, 6u64, r)
+                cost: rs_opt_f64(irs, 7u64, r)
+                cost_currency: rs_str_or_empty(irs, 20u64, r)
+                trace_id: rs_trace_id(irs, 24u64, r)
+                span_id: rs_span_id(irs, 25u64, r)
+                input: rs_variant_blob(irs, 8u64, r)
+                target: rs_variant_blob(irs, 9u64, r)
+                metadata: rs_variant_blob(irs, 14u64, r)
+                output: rs_variant_blob(irs, 10u64, r)
+                extras: rs_variant_blob(irs, 26u64, r)
+                grades: []
+            })
+        }
+
+        // Single batched grade lookup across all fetched results (eliminates N+1 eval_grades view scans).
+        if !result_ids.is_empty() {
+            let gqb = sb_new()
+            sb_push(
+                mut gqb
+                "select experiment_id, result_id, coalesce(nullif(trim(name), ''), nullif(trim(grader), ''), 'score'), name, coalesce(grader, ''), passed, score, coalesce(explanation, ''), id, source_grade_id, trace_id, span_id, observed_timestamp, variant_to_parquet_variant(variant_normalize(extras))::struct(metadata blob, value blob) from eval_grades where target_kind = 'result' and result_id in ("
+            )
+            for ri in 0u64..result_ids.len() {
+                if ri > 0u64 { sb_push(mut gqb, ", ") }
+                sb_bind_str(mut gqb, result_ids[ri].to_uuid())
+                sb_push(mut gqb, "::uuid")
+            }
+            sb_push(mut gqb, ")")
+            if !req.run_ids.is_empty() {
+                sb_push(mut gqb, " and experiment_id in (")
+                for ri in 0u64..req.run_ids.len() {
+                    if ri > 0u64 { sb_push(mut gqb, ", ") }
+                    sb_bind_str(mut gqb, req.run_ids[ri].to_uuid())
+                    sb_push(mut gqb, "::uuid")
+                }
+                sb_push(mut gqb, ")")
+            }
+            sb_push(mut gqb, " order by id asc")
+            let grs = sb_query(gqb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move grs)
+            for gr in 0u64..grs.row_count() {
+                let .Some(geid) = rs_entity_uuid(grs, 0u64, gr) else { continue }
+                let .Some(grid) = rs_entity_uuid(grs, 1u64, gr) else { continue }
+                let .Some(idx) = result_index.lookup(grid) else { continue }
+                if items[idx].run_id != geid { continue }
+                let raw_gname: Option<str> = if grs.is_null(3u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 3u64, gr)) }
+                let sgid: Option<str> = if grs.is_null(9u64, gr) { .None } else { .Some(rs_str_or_empty(grs, 9u64, gr)) }
+                let gobs: Option<ids.TimestampNs> = match rs_opt_u64(grs, 12u64, gr) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+                items[idx].grades.push(EvalGradeRecord {
+                    grade_id: rs_entity_uuid(grs, 8u64, gr)
+                    source_grade_id: move sgid
+                    name: rs_str_or_empty(grs, 2u64, gr)
+                    raw_name: move raw_gname
+                    grader: rs_str_or_empty(grs, 4u64, gr)
+                    passed: rs_opt_bool(grs, 5u64, gr)
+                    score: rs_opt_f64(grs, 6u64, gr)
+                    explanation: rs_str_or_empty(grs, 7u64, gr)
+                    trace_id: rs_trace_id(grs, 10u64, gr)
+                    span_id: rs_span_id(grs, 11u64, gr)
+                    observed_timestamp: gobs
+                    extras: rs_variant_blob(grs, 13u64, gr)
+                })
+            }
+        }
+
+        if req.run_ids.len() > 1u64 && items.len() > 1u64 {
+            // Re-order items by caller-requested `run_ids` order, preserving `(repeat_index, result_ordinal, id)` order within each run.
+            let ordered_items: Vec<EvalCaseResultRecord> = Vec.with_capacity<EvalCaseResultRecord>(items.len())
+            for ri in 0u64..req.run_ids.len() {
+                for j in 0u64..items.len() {
+                    if items[j].run_id == req.run_ids[ri] {
+                        ordered_items.push(items[j].clone())
+                    }
+                }
+            }
+            items = move ordered_items
+        }
+
+        if req.include_steps && (!items.is_empty() || !runs.is_empty()) {
+            let sqb = sb_new()
+            sb_push(mut sqb, step_select)
+            if !req.run_ids.is_empty() {
+                sb_push(mut sqb, " and experiment_id in (")
+                for i in 0u64..req.run_ids.len() {
+                    if i > 0u64 { sb_push(mut sqb, ", ") }
+                    sb_bind_str(mut sqb, req.run_ids[i].to_uuid())
+                    sb_push(mut sqb, "::uuid")
+                }
+                sb_push(mut sqb, ")")
+            }
+            if !items.is_empty() && (req.case_id.is_some() || req.case_key.is_some()) {
+                let seen_cases: Set<ids.EntityUuid> = Set.new<ids.EntityUuid>()
+                let first_case = true
+                sb_push(mut sqb, " and case_id in (")
+                for i in 0u64..items.len() {
+                    let cid = items[i].case_id
+                    if seen_cases.insert(cid) {
+                        if !first_case { sb_push(mut sqb, ", ") }
+                        first_case = false
+                        sb_bind_str(mut sqb, cid.to_uuid())
+                        sb_push(mut sqb, "::uuid")
+                    }
+                }
+                sb_push(mut sqb, ")")
+            } else if req.case_id is .Some(cid) {
+                sb_push(mut sqb, " and case_id = ")
+                sb_bind_str(mut sqb, cid.to_uuid())
+                sb_push(mut sqb, "::uuid")
+            }
+            sb_push(mut sqb, " order by experiment_id asc, result_id::varchar asc, step_order asc, ordinal asc nulls last, id::varchar asc limit ")
+            sb_push_u64_lit(mut sqb, MAX_EVAL_STEPS_PER_QUERY + 1u64)
+            let srs = sb_query(sqb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move srs)
+            if srs.row_count() > MAX_EVAL_STEPS_PER_QUERY {
+                truncated = true
+            }
+            steps = read_eval_steps_rows(srs, MAX_EVAL_STEPS_PER_QUERY)
+            if req.run_ids.len() > 1u64 && steps.len() > 1u64 {
+                let ordered_steps: Vec<EvalStepRecord> = Vec.with_capacity<EvalStepRecord>(steps.len())
+                for ri in 0u64..req.run_ids.len() {
+                    for j in 0u64..steps.len() {
+                        if steps[j].run_id == req.run_ids[ri] {
+                            ordered_steps.push(steps[j].clone())
+                        }
+                    }
+                }
+                steps = move ordered_steps
+            }
+        }
+
+        if runs.is_empty() && items.is_empty() {
+            fail Error.not_found("evaluation run or case not found")
+        }
+    }
+
+    EvalDetail {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        runs: move runs
+        items: move items
+        steps: move steps
+        truncated: truncated
+    }
+}

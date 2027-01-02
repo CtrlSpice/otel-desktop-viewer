@@ -1,0 +1,533 @@
+namespace receiver_otlp_http
+
+// ============================================================================
+
+priv fn consume_traces_ok(policy: redaction.Policy, move decoded: DecodedTraces) -> bool {
+    let DecodedTraces { batch, rejected: _ } = move decoded
+    let _redacted = policy.redact_traces(move batch)
+    true
+}
+
+priv fn consume_logs_ok(policy: redaction.Policy, move decoded: DecodedLogs) -> bool {
+    let DecodedLogs { batch, rejected: _ } = move decoded
+    let _redacted = policy.redact_logs(move batch)
+    true
+}
+
+priv fn consume_metrics_ok(policy: redaction.Policy, move decoded: DecodedMetrics) -> bool {
+    let DecodedMetrics { batch, rejected: _ } = move decoded
+    let _redacted = policy.redact_metrics(move batch)
+    true
+}
+
+priv fn fuzz_decode_traces_json(policy: redaction.Policy, data: [u8]) -> bool {
+    match try { decode_traces_json(data)? } {
+        .Ok(decoded) => consume_traces_ok(policy, move decoded)
+        .Err(_) => true
+    }
+}
+
+priv fn fuzz_decode_logs_json(policy: redaction.Policy, data: [u8]) -> bool {
+    match try { decode_logs_json(data)? } {
+        .Ok(decoded) => consume_logs_ok(policy, move decoded)
+        .Err(_) => true
+    }
+}
+
+priv fn fuzz_decode_metrics_json(policy: redaction.Policy, data: [u8]) -> bool {
+    match try { decode_metrics_json(data)? } {
+        .Ok(decoded) => consume_metrics_ok(policy, move decoded)
+        .Err(_) => true
+    }
+}
+
+priv fn fuzz_decode_traces_proto(policy: redaction.Policy, data: [u8]) -> bool {
+    match try { decode_traces_proto(data)? } {
+        .Ok(decoded) => consume_traces_ok(policy, move decoded)
+        .Err(_) => true
+    }
+}
+
+priv fn fuzz_decode_logs_proto(policy: redaction.Policy, data: [u8]) -> bool {
+    match try { decode_logs_proto(data)? } {
+        .Ok(decoded) => consume_logs_ok(policy, move decoded)
+        .Err(_) => true
+    }
+}
+
+priv fn fuzz_decode_metrics_proto(policy: redaction.Policy, data: [u8]) -> bool {
+    match try { decode_metrics_proto(data)? } {
+        .Ok(decoded) => consume_metrics_ok(policy, move decoded)
+        .Err(_) => true
+    }
+}
+
+priv fn make_jsonish_payload(mut t: std.Tape) -> Vec<u8> {
+    let mode = t.pick(6u64)
+    let inner = t.ascii(96u64)
+    let num = t.uint_span(0u64, 9_999u64)
+    let out = std.bytes.Bytes.new()
+    match mode {
+        0u64 => {
+            out.push_str("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"spanId\":\"1112131415161718\",\"name\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"startTimeUnixNano\":\"")
+            out.push_u64(num)
+            out.push_str("\"}]}]}]}")
+        }
+        1u64 => {
+            out.push_str("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"")
+            out.push_u64(num)
+            out.push_str("\",\"severityText\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"body\":{\"stringValue\":\"")
+            out.push_str(inner)
+            out.push_str("\"}}]}]}]}")
+        }
+        2u64 => {
+            out.push_str("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"gauge\":{\"dataPoints\":[{\"asDouble\":")
+            out.push_u64(num)
+            out.push_str(",\"timeUnixNano\":\"")
+            out.push_u64(num)
+            out.push_str("\"}]}}]}]}]}")
+        }
+        3u64 => {
+            out.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"k\",\"value\":{\"bytesValue\":\"")
+            out.push_str(inner)
+            out.push_str("\"}}]}}]}")
+        }
+        4u64 => {
+            out.push_str("{")
+            out.push_str(inner)
+            out.push_str("}")
+        }
+        _ => {
+            let raw = t.bytes(128u64)
+            out.push_bytes(raw)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn make_protoish_payload(mut t: std.Tape) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let mode = t.pick(4u64)
+    let inner = t.bytes(64u64)
+    match mode {
+        0u64 => {
+            let p1 = w.begin_message(1)
+            let p2 = w.begin_message(2)
+            let p3 = w.begin_message(2)
+            w.bytes(1, inner)
+            w.bytes(2, inner)
+            w.end_message(2, p3)
+            w.end_message(2, p2)
+            w.end_message(1, p1)
+            w.finish()
+        }
+        1u64 => {
+            let p1 = w.begin_message(1)
+            w.bytes(3, inner)
+            w.end_message(1, p1)
+            w.finish()
+        }
+        2u64 => {
+            let raw = w.finish()
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(raw)
+            out.push_bytes(inner)
+            out.into_vec()
+        }
+        _ => inner
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "OTLP JSON decoders never trap on arbitrary bytes or structured noise" {
+    let policy = redaction.Policy.default()?
+    verify.property(.{ name: "otlp_json_raw_bytes", seed: 7001u64, trials: 120u64 }) { mut t: std.Tape =>
+        let raw = t.bytes(256u64)
+        fuzz_decode_traces_json(policy, raw)
+            && fuzz_decode_logs_json(policy, raw)
+            && fuzz_decode_metrics_json(policy, raw)
+    }
+    verify.property(.{ name: "otlp_json_structured", seed: 7002u64, trials: 120u64 }) { mut t: std.Tape =>
+        let raw = make_jsonish_payload(mut t)
+        fuzz_decode_traces_json(policy, raw)
+            && fuzz_decode_logs_json(policy, raw)
+            && fuzz_decode_metrics_json(policy, raw)
+    }
+}
+
+test "OTLP Protobuf decoders never trap on arbitrary bytes or structured noise" {
+    let policy = redaction.Policy.default()?
+    verify.property(.{ name: "otlp_proto_raw_bytes", seed: 7003u64, trials: 120u64 }) { mut t: std.Tape =>
+        let raw = t.bytes(256u64)
+        fuzz_decode_traces_proto(policy, raw)
+            && fuzz_decode_logs_proto(policy, raw)
+            && fuzz_decode_metrics_proto(policy, raw)
+    }
+    verify.property(.{ name: "otlp_proto_structured", seed: 7004u64, trials: 120u64 }) { mut t: std.Tape =>
+        let raw = make_protoish_payload(mut t)
+        fuzz_decode_traces_proto(policy, raw)
+            && fuzz_decode_logs_proto(policy, raw)
+            && fuzz_decode_metrics_proto(policy, raw)
+    }
+}
+
+priv fn vm_fuzz_json_items(raw: [u8]) -> bool {
+    let trimmed = strip_utf8_bom(raw)
+    let budget = redaction.IngestBudget.default()
+    let _span_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let c = std.json.Cursor.new(trimmed)
+        let _ = decode_span_json(c, trimmed, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    let _log_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let c = std.json.Cursor.new(trimmed)
+        let _ = decode_log_record_json(c, trimmed, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    let _metric_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let c = std.json.Cursor.new(trimmed)
+        let _ = decode_metric_json(c, trimmed, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    let _val_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let c = std.json.Cursor.new(trimmed)
+        let _ = decode_any_value_json(c, trimmed, 0u64, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    _span_ok && _log_ok && _metric_ok && _val_ok
+}
+
+priv fn vm_fuzz_proto_items(raw: [u8]) -> bool {
+    let budget = redaction.IngestBudget.default()
+    let opts = proto_options_for(raw.len, budget)
+    let _span_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "Span") }
+        let _ = decode_span_proto(mut r, raw, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    let _log_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "LogRecord") }
+        let _ = decode_log_record_proto(mut r, raw, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    let _metric_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "Metric") }
+        let _ = decode_metric_proto(mut r, raw, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    let _val_ok = match try {
+        let tr = redaction.BudgetTracker.new(budget)
+        let r = proto.Reader.new(raw, opts) catch { e => fail proto_err(e, "AnyValue") }
+        let _ = decode_any_value_proto(mut r, raw, 0u64, mut tr)?
+    } {
+        .Ok(()) => true
+        .Err(_) => true
+    }
+    _span_ok && _log_ok && _metric_ok && _val_ok
+}
+
+priv fn make_jsonish_item_payload(mut t: std.Tape) -> Vec<u8> {
+    let mode = t.pick(8u64)
+    let inner = t.ascii(64u64)
+    let num = t.uint_span(0u64, 9_999u64)
+    let out = std.bytes.Bytes.new()
+    match mode {
+        0u64 => {
+            out.push_str("{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"startTimeUnixNano\":\"")
+            out.push_u64(num)
+            out.push_str("\",\"endTimeUnixNano\":\"")
+            out.push_u64(num + 1u64)
+            out.push_str("\",\"attributes\":[{\"key\":\"k\",\"value\":{\"stringValue\":\"")
+            out.push_str(inner)
+            out.push_str("\"}}]}")
+        }
+        1u64 => {
+            out.push_str("{\"timeUnixNano\":\"")
+            out.push_u64(num)
+            out.push_str("\",\"severityText\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"body\":{\"stringValue\":\"")
+            out.push_str(inner)
+            out.push_str("\"},\"attributes\":[{\"key\":\"n\",\"value\":{\"intValue\":\"")
+            out.push_u64(num)
+            out.push_str("\"}}]}")
+        }
+        2u64 => {
+            out.push_str("{\"name\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"gauge\":{\"dataPoints\":[{\"asDouble\":")
+            out.push_u64(num)
+            out.push_str(",\"timeUnixNano\":\"")
+            out.push_u64(num)
+            out.push_str("\"}]}}")
+        }
+        3u64 => {
+            out.push_str("{\"name\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"sum\":{\"isMonotonic\":true,\"aggregationTemporality\":2,\"dataPoints\":[{\"asInt\":\"")
+            out.push_u64(num)
+            out.push_str("\",\"timeUnixNano\":\"")
+            out.push_u64(num)
+            out.push_str("\"}]}}")
+        }
+        4u64 => {
+            out.push_str("{\"name\":\"")
+            out.push_str(inner)
+            out.push_str("\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[{\"count\":\"")
+            out.push_u64(num)
+            out.push_str("\",\"sum\":")
+            out.push_u64(num)
+            out.push_str(",\"bucketCounts\":[\"1\",\"2\"],\"explicitBounds\":[1.5]}]}}")
+        }
+        5u64 => {
+            out.push_str("{\"kvlistValue\":{\"values\":[{\"key\":\"a\",\"value\":{\"stringValue\":\"")
+            out.push_str(inner)
+            out.push_str("\"}},{\"key\":\"b\",\"value\":{\"intValue\":\"")
+            out.push_u64(num)
+            out.push_str("\"}}]}}")
+        }
+        6u64 => {
+            out.push_str("{\"arrayValue\":{\"values\":[{\"stringValue\":\"")
+            out.push_str(inner)
+            out.push_str("\"},{\"intValue\":\"")
+            out.push_u64(num)
+            out.push_str("\"}]}}")
+        }
+        _ => {
+            out.push_str("{\"stringValue\":\"")
+            out.push_str(inner)
+            out.push_str("\"}")
+            let noise = t.bytes(32u64)
+            out.push_bytes(noise)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn make_protoish_item_payload(mut t: std.Tape) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let mode = t.pick(5u64)
+    let inner = t.bytes(48u64)
+    let num = t.uint_span(0u64, 9_999u64)
+    match mode {
+        0u64 => {
+            w.bytes(1, inner)
+            w.bytes(2, inner)
+            w.bytes(3, inner)
+            w.bytes(4, inner)
+            w.bytes(5, inner)
+            w.enum_i32(6, (num % 6u64).to_i32())
+            w.fixed64(7, num)
+            w.fixed64(8, num + 1u64)
+            let p9 = w.begin_message(9)
+            w.bytes(1, inner)
+            let pv = w.begin_message(2)
+            w.bytes(1, inner)
+            w.end_message(2, pv)
+            w.end_message(9, p9)
+            w.uint32(10, (num % 16u64).to_u32())
+            let p11 = w.begin_message(11)
+            w.fixed64(1, num)
+            w.bytes(2, inner)
+            w.end_message(11, p11)
+            w.uint32(12, (num % 8u64).to_u32())
+            w.finish()
+        }
+        1u64 => {
+            w.fixed64(1, num)
+            w.enum_i32(2, (num % 25u64).to_i32())
+            w.bytes(3, inner)
+            let p5 = w.begin_message(5)
+            w.bytes(1, inner)
+            w.end_message(5, p5)
+            let p6 = w.begin_message(6)
+            w.bytes(1, inner)
+            let pv = w.begin_message(2)
+            w.int64(3, num.to_i64())
+            w.end_message(2, pv)
+            w.end_message(6, p6)
+            w.uint32(7, (num % 16u64).to_u32())
+            w.bytes(9, inner)
+            w.bytes(10, inner)
+            w.fixed64(11, num)
+            w.finish()
+        }
+        2u64 => {
+            w.bytes(1, inner)
+            w.bytes(2, inner)
+            w.bytes(3, inner)
+            let sub_field: u32 = match t.pick(3u64) {
+                0u64 => 5u32
+                1u64 => 7u32
+                _ => 9u32
+            }
+            let pm = w.begin_message(sub_field)
+            let dp = w.begin_message(1)
+            w.fixed64(3, num)
+            w.fixed64(4, num)
+            w.int64(6, num.to_i64())
+            w.end_message(1, dp)
+            w.enum_i32(2, 2)
+            w.end_message(sub_field, pm)
+            w.finish()
+        }
+        3u64 => {
+            match t.pick(7u64) {
+                0u64 => w.bytes(1, inner)
+                1u64 => w.bool(2, (num % 2u64) == 0u64)
+                2u64 => w.int64(3, num.to_i64())
+                3u64 => w.present_double(4, num.to_f64())
+                4u64 => {
+                    let pa = w.begin_message(5)
+                    let pv = w.begin_message(1)
+                    w.bytes(1, inner)
+                    w.end_message(1, pv)
+                    w.end_message(5, pa)
+                }
+                5u64 => {
+                    let pk = w.begin_message(6)
+                    let pe = w.begin_message(1)
+                    w.bytes(1, inner)
+                    let pv = w.begin_message(2)
+                    w.int64(3, num.to_i64())
+                    w.end_message(2, pv)
+                    w.end_message(1, pe)
+                    w.end_message(6, pk)
+                }
+                _ => w.bytes(7, inner)
+            }
+            w.finish()
+        }
+        _ => {
+            let p1 = w.begin_message(1)
+            w.bytes(2, inner)
+            w.uint64(3, num)
+            w.end_message(1, p1)
+            let raw = w.finish()
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(raw)
+            out.push_bytes(inner)
+            out.into_vec()
+        }
+    }
+}
+
+// Note: full envelope + Policy.default() redaction runs natively in the verify.property tests above
+// (compiling 23 regexes exceeds the VM 64 MiB byte cap). VM tape fuzz tests below exercise the
+// JSON item decoders, Protobuf item decoders, and bounded gzip decompressor directly in the VM.
+test "fuzz OTLP JSON and Protobuf item decoders from VM tape" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256u64)
+    assert vm_fuzz_json_items(raw)
+    assert vm_fuzz_proto_items(raw)
+    let js = make_jsonish_payload(mut t)
+    assert vm_fuzz_json_items(js)
+    let js_item = make_jsonish_item_payload(mut t)
+    assert vm_fuzz_json_items(js_item)
+    let pb = make_protoish_payload(mut t)
+    assert vm_fuzz_proto_items(pb)
+    let pb_item = make_protoish_item_payload(mut t)
+    assert vm_fuzz_proto_items(pb_item)
+}
+
+test "fuzz gzip bounded decompression from VM tape" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256u64)
+    let _raw_ok = match try { decompress.decompress_gzip_bounded(raw, 512u64)? } {
+        .Ok(out) => out.len() <= 512u64
+        .Err(_) => true
+    }
+    assert _raw_ok
+    let payload = t.bytes(128u64)
+    let gz = std.compress.gzip.compress(payload)
+    let rt_ok = match try { decompress.decompress_gzip_bounded(gz, 512u64)? } {
+        .Ok(out) => bytes_eq(out, payload)
+        .Err(_) => false
+    }
+    assert rt_ok
+}
+
+test "gzip bounded decompression round-trips valid payloads and rejects malformed streams" {
+    verify.property(.{ name: "gzip_roundtrip_and_bounds", seed: 7005u64, trials: 100u64 }) { mut t: std.Tape =>
+        let payload = t.bytes(256u64)
+        let gz = std.compress.gzip.compress(payload)
+        let max_out = 512u64
+        let roundtrip_ok = match try { decompress.decompress_gzip_bounded(gz, max_out)? } {
+            .Ok(out) => bytes_eq(out, payload)
+            .Err(_) => false
+        }
+        if !roundtrip_ok {
+            return false
+        }
+        if payload.len() > 4u64 {
+            let cap = payload.len() - 1u64
+            let too_big_rejected = match try { decompress.decompress_gzip_bounded(gz, cap)? } {
+                .Ok(_) => false
+                .Err(_) => true
+            }
+            if !too_big_rejected {
+                return false
+            }
+        }
+        // Truncated valid gzip must fail cleanly without trapping.
+        if gz.len() > 2u64 {
+            let cut = t.uint_span(1u64, gz.len() - 1u64)
+            let trunc_ok = match try { decompress.decompress_gzip_bounded(gz[0u64..cut], max_out)? } {
+                .Ok(_) => false
+                .Err(_) => true
+            }
+            if !trunc_ok {
+                return false
+            }
+        }
+        true
+    }
+
+    verify.property(.{ name: "gzip_arbitrary_bytes", seed: 7006u64, trials: 100u64 }) { mut t: std.Tape =>
+        let raw = t.bytes(256u64)
+        match try { decompress.decompress_gzip_bounded(raw, 1024u64)? } {
+            .Ok(out) => out.len() <= 1024u64
+            .Err(_) => true
+        }
+    }
+}

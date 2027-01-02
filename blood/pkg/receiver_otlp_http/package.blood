@@ -2,11 +2,14 @@ Package {
     name: "receiver_otlp_http"
     deps: [
         Dep { name: "ids" }
+        Dep { name: "decompress" }
+        Dep { name: "hostguard" }
         Dep { name: "redaction" }
         Dep { name: "ingest" }
         Dep { name: "self_telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "proto", source: .Blood }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -1,0 +1,202 @@
+namespace mcp_server
+
+// ============================================================================
+// First-Party `mcp.Catalog`, `mcp.Tool`, `mcp.Session.Config`, and
+// `mcp.http.Server` Builders (per-session UI visibility via `Tool.Visibility`)
+// ============================================================================
+
+priv const DRAW_TELEMETRY_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"version\",\"title\",\"blocks\"],\"properties\":{\"version\":{\"type\":\"integer\",\"const\":1},\"title\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"mode\":{\"type\":\"string\",\"enum\":[\"stack\",\"tabs\"]},\"blocks\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"required\":[\"kind\",\"ref\"],\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"trace_waterfall\",\"metric_chart\",\"overview_bubble\",\"service_map\",\"eval_pareto\",\"eval_run_tree\",\"eval_step_chart\"]},\"title\":{\"type\":\"string\",\"maxLength\":160},\"note\":{\"type\":\"string\",\"maxLength\":240},\"tone\":{\"type\":\"string\",\"enum\":[\"neutral\",\"positive\",\"warning\",\"danger\",\"accent\"]},\"ref\":{\"type\":\"object\"},\"overlay\":{\"type\":\"object\",\"description\":\"Optional view overlay. For trace_waterfall, focusSpanId crops the waterfall to a subtree. Use highlightSpanIds alone to keep the full trace.\"}}}}}}"
+priv const INSPECT_SPAN_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"traceId\",\"spanId\"],\"properties\":{\"traceId\":{\"type\":\"string\",\"minLength\":1},\"spanId\":{\"type\":\"string\",\"minLength\":1}}}"
+priv const INSPECT_EVAL_CASE_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"runIds\",\"caseId\"],\"properties\":{\"runIds\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":22,\"items\":{\"type\":\"string\",\"minLength\":1}},\"caseId\":{\"type\":\"string\",\"minLength\":1}}}"
+priv const INSPECT_EVAL_STEP_INPUT_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"stepId\"],\"properties\":{\"stepId\":{\"type\":\"string\",\"minLength\":1},\"runId\":{\"type\":\"string\",\"minLength\":1}}}"
+
+priv const INSTRUCTIONS_UI: str = "Read-only OpenTelemetry 4-signal observability server (traces, logs, metrics, evals). Start with discover_telemetry, drill down with search_*/get_*, use query_telemetry for read-only DuckDB SQL (see otel://guide), and call draw_telemetry to render stored telemetry visuals (see otel://ir-guide). Cached frame handles are fenced by session epoch."
+priv const INSTRUCTIONS_HEADLESS: str = "Read-only OpenTelemetry 4-signal observability server (traces, logs, metrics, evals). Start with discover_telemetry, drill down with search_*/get_*, and use query_telemetry for read-only DuckDB SQL (see otel://guide). Cached frame handles are fenced by session epoch."
+
+priv fn read_only_tool_annotations() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(true)
+        destructive_hint: .Some(false)
+        idempotent_hint: .Some(true)
+        open_world_hint: .Some(false)
+    }
+}
+
+priv struct ToolSpec {
+    name: str
+    title: str
+    description: str
+    schema_raw: str
+    visibility: mcp.Tool.Visibility = .Listed
+    meta_raw: Option<str> = .None
+}
+
+priv fn make_mcp_tool(spec: ToolSpec) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(spec.schema_raw)?
+    let tool = mcp.Tool.new(spec.name.clone(), spec.description.clone(), move schema)
+        .with_title(spec.title.clone())
+        .with_annotations(read_only_tool_annotations())
+        .with_visibility(spec.visibility)
+    match spec.meta_raw {
+        .Some(raw) => tool.with_meta(mcp.JsonObject.parse(raw)?)
+        .None => tool
+    }
+}
+
+/// Builds the canonical `mcp.Catalog` for either UI-capable (`supports_ui = true`) or
+/// headless (`supports_ui = false`) MCP sessions.
+///
+/// Headless catalogs mark the 4 MCP Apps UI tools `Tool.Visibility.Unlisted` so `tools/list`
+/// omits them while `tools/call` still routes to our handler to return the explicit
+/// `io.modelcontextprotocol/ui` requirement message matching Go parity.
+pub fn build_mcp_catalog(supports_ui: bool) -> mcp.Catalog fails { mcp.Error } {
+    let ui_vis: mcp.Tool.Visibility = if supports_ui { .Listed } else { .Unlisted }
+    let tools: Vec<mcp.Tool> = [
+        make_mcp_tool(ToolSpec {
+            name: "discover_telemetry"
+            title: "Discover Telemetry"
+            description: "Orient on stored telemetry across traces, logs, metrics, and evals. Kinds: overview (default), services, connections, attributeKeys, attributeValues (needs attributeKey)."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"overview\",\"services\",\"connections\",\"attributeKeys\",\"attributeValues\"]},\"serviceName\":{\"type\":\"string\"},\"attributeKey\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "search_traces"
+            title: "Search Traces"
+            description: "Search trace summaries by serviceName, name, status (UNSET, OK, ERROR), minDurationNs, time bounds, and attribute where filters."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"serviceName\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"UNSET\",\"OK\",\"ERROR\"]},\"minDurationNs\":{\"type\":\"integer\",\"minimum\":0},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"where\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "get_trace"
+            title: "Get Trace"
+            description: "Get a trace reduced into a deterministic span tree (Root, Attached, MissingParent, CycleCut) with selfDurationNs and linked logs by traceId or spanId."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"traceId\":{\"type\":\"string\"},\"spanId\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500},\"cacheFrame\":{\"type\":\"boolean\"}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "search_logs"
+            title: "Search Logs"
+            description: "Search logs with 7-band severity histogram across serviceName, severityMin, severity, bodyContains, traceId, spanId, time bounds, where filters, and countOnly."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"serviceName\":{\"type\":\"string\"},\"severityMin\":{\"type\":\"string\"},\"severity\":{\"type\":\"string\"},\"bodyContains\":{\"type\":\"string\"},\"traceId\":{\"type\":\"string\"},\"spanId\":{\"type\":\"string\"},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"where\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"countOnly\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "get_log"
+            title: "Get Log"
+            description: "Get one complete log record with full body, attributes, resource, and scope by logRef or logId (UUID)."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"logRef\":{\"type\":\"string\"},\"logId\":{\"type\":\"string\"}},\"anyOf\":[{\"required\":[\"logRef\"]},{\"required\":[\"logId\"]}]}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "search_metrics"
+            title: "Search Metrics"
+            description: "Find stored metrics and metadata by serviceName, name, and time bounds."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"serviceName\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "get_metric"
+            title: "Get Metric"
+            description: "Reduce a metric across series using reset-safe counters, gauge stats, explicit histograms, and scale-aligned exponential histograms. Requires name, metricRef/metricId, or seriesRef/seriesId."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"metricRef\":{\"type\":\"string\"},\"metricId\":{\"type\":\"string\"},\"seriesRef\":{\"type\":\"string\"},\"seriesId\":{\"type\":\"string\"},\"serviceName\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"summary\",\"metadata\",\"datapoints\"]},\"startTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"endTimeNs\":{\"type\":\"integer\",\"minimum\":0},\"buckets\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000},\"quantiles\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500},\"cacheFrame\":{\"type\":\"boolean\"}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "search_evals"
+            title: "Search Evals"
+            description: "Search evaluation runs, dataset overviews, step error facets, or tags. Kinds: runs (default), overview, errors, tags."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"runs\",\"overview\",\"errors\",\"tags\"]},\"datasets\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"runIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "get_eval"
+            title: "Get Eval"
+            description: "Inspect one or more evaluation runs, a case (caseId), or a step (stepId)."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"runIds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"runId\":{\"type\":\"string\"},\"caseId\":{\"type\":\"string\"},\"stepId\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100}}}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "query_telemetry"
+            title: "Query Telemetry"
+            description: "Execute a bounded read-only DuckDB SQL query (SELECT, WITH, DESCRIBE, SHOW, SUMMARIZE, EXPLAIN; limit 1..500; external file access disabled)."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500},\"cacheFrame\":{\"type\":\"boolean\"}},\"required\":[\"sql\"]}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: "fetch_cached_frame"
+            title: "Fetch Cached Frame"
+            description: "Fetch an epoch-fenced cached response frame by handle. Rejects stale handles after database switches or telemetry writes."
+            schema_raw: "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"}},\"required\":[\"handle\"]}"
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: TOOL_DRAW
+            title: "Draw Telemetry"
+            description: "Render DuckDB-backed visuals from stored IDs and filters, never inline datapoints. Kinds and required ref: overview_bubble(signal: home|traces|logs|metrics), service_map(ref: {}), trace_waterfall(traceId), metric_chart(metricRef), eval_pareto(ref: {}), eval_run_tree(baseRunId), eval_step_chart(runIds, caseId). See otel://ir-guide for optional filters, overlays, and examples."
+            schema_raw: DRAW_TELEMETRY_INPUT_SCHEMA
+            visibility: ui_vis
+            meta_raw: .Some("{\"ui\":{\"resourceUri\":\"${APP_RESOURCE_URI}\"}}")
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: TOOL_INSPECT_SPAN
+            title: "Inspect Span"
+            description: "App-only helper to load full span details on click inside the waterfall."
+            schema_raw: INSPECT_SPAN_INPUT_SCHEMA
+            visibility: ui_vis
+            meta_raw: .Some("{\"ui\":{\"visibility\":[\"app\"]}}")
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: TOOL_INSPECT_EVAL_CASE
+            title: "Inspect Eval Case"
+            description: "App-only helper to load full evaluation case details and steps on click inside the eval run tree."
+            schema_raw: INSPECT_EVAL_CASE_INPUT_SCHEMA
+            visibility: ui_vis
+            meta_raw: .Some("{\"ui\":{\"visibility\":[\"app\"]}}")
+        })?,
+        make_mcp_tool(ToolSpec {
+            name: TOOL_INSPECT_EVAL_STEP
+            title: "Inspect Eval Step"
+            description: "App-only helper to load full evaluation step input, output, and extras payloads on click."
+            schema_raw: INSPECT_EVAL_STEP_INPUT_SCHEMA
+            visibility: ui_vis
+            meta_raw: .Some("{\"ui\":{\"visibility\":[\"app\"]}}")
+        })?,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools
+        resources: .Dynamic
+    })?
+}
+
+priv fn build_session_config(supports_ui: bool, max_message_bytes: u64) -> mcp.Session.Config {
+    let max_bytes = if max_message_bytes == 0u64 { 4_194_304u64 } else { max_message_bytes }
+    mcp.Session.Config {
+        server: mcp.Implementation {
+            name: SERVER_NAME
+            version: SERVER_VERSION
+        }
+        instructions: .Some(if supports_ui { INSTRUCTIONS_UI } else { INSTRUCTIONS_HEADLESS })
+        max_message_bytes: max_bytes
+    }
+}
+
+priv fn build_mcp_session(supports_ui: bool, max_message_bytes: u64) -> mcp.Session fails { mcp.Error } {
+    let cfg = build_session_config(supports_ui, max_message_bytes)
+    let catalog = build_mcp_catalog(supports_ui)?
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+/// Constructs a first-party `mcp.http.Server` configured to sit behind `pkg/hostguard`.
+///
+/// `origin: .AllowAny` is intentional because `receiver_otlp_http.HostGuard` enforces strict
+/// RFC 6761 `*.localhost`, `--allowed-host`, `Sec-Fetch-Site`, and percent-decoded path checks
+/// before requests reach `McpEndpoint`.
+priv fn build_mcp_http_server(config: ServerConfig, supports_ui: bool) -> mcp.http.Server fails { mcp.http.Error } {
+    let cap = if config.max_sessions == 0u64 { 1u64 } else { config.max_sessions }
+    // Size inner server to `cap + 1` so valid `initialize` can succeed before `evict_if_full`
+    // evicts the oldest live session, preventing rejected `initialize` requests from evicting any.
+    let inner_max_sessions = if cap == std.u64.MAX { std.u64.MAX } else { cap + 1u64 }
+    let max_msg = effective_max_mcp_body_bytes(config)
+    let sess_cfg = build_session_config(supports_ui, max_msg)
+    let catalog = build_mcp_catalog(supports_ui) catch {
+        e => fail mcp.http.Error { kind: .InvalidConfig, message: e.message }
+    }
+    let http_cfg = mcp.http.Server.Config {
+        session: move sess_cfg
+        origin: .AllowAny
+        require_standard_headers: .IfPresent
+        era: .Dual
+        max_message_bytes: max_msg
+        max_sessions: inner_max_sessions
+    }
+    mcp.http.Server.new(move http_cfg, move catalog)?
+}

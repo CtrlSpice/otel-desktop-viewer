@@ -1,534 +1,25 @@
 namespace otel_blood_ingest
 
-priv const DEFAULT_LISTEN: str = "127.0.0.1:4318"
-priv const DEFAULT_DDL_DIR: str = "../desktopexporter/internal/store/queries/ddl"
-priv const FALLBACK_DDL_DIR: str = "desktopexporter/internal/store/queries/ddl"
-priv const DEFAULT_MAX_BODY_BYTES: u64 = 33_554_432u64
-priv const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
-priv const DEFAULT_WORKERS: u64 = 16u64
-priv const SIGNAL_POLL_NS: u64 = 50_000_000u64
-priv const SELF_TELEMETRY_FLUSH_INTERVAL_NS: i64 = 150_000_000i64
-priv const RETENTION_COOLDOWN_NS: u64 = 1_000_000_000u64
-
-@derive(Eq, Show)
-priv struct CliError {
-    message: str
-}
-
-priv struct CliOptions {
-    db_path: str
-    sessions_dir: str
-    policy_path: Option<str>
-    listen: str
-    grpc_listen: Option<str>
-    ddl_dir: Option<str>
-    max_body_bytes: u64
-    max_queued_items: u64
-    max_batch_items: u64
-    max_queued_bytes: u64
-    max_batch_bytes: u64
-    admit_timeout_ms: u64
-    workers: u64
-    profile: bool
-    db_max_size: u64
-    self_telemetry_endpoint: Option<self_telemetry.ValidatedEndpoint>
-    help: bool
-}
-
-priv fn cli_err(msg: str) -> CliError {
-    CliError { message: msg.clone() }
-}
-
-priv fn usage_text() -> str {
-    "Usage:\n  otel-blood-ingest [serve] (--db <path> | --sessions-dir <dir>) [--policy <path>] [--listen <host:port>] [--grpc-listen <host:port>] [--ddl-dir <path>] [--self-telemetry-endpoint <url>] [--db-max-size <bytes>] [--max-body-bytes <n>] [--max-queued-items <n>] [--max-batch-items <n>] [--max-queued-bytes <n>] [--max-batch-bytes <n>] [--admit-timeout-ms <n>] [--workers <n>] [--profile]\n  otel-blood-ingest mcp (--db <path> | --sessions-dir <dir>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]\n  otel-blood-ingest <status|query|traces|logs|metrics|evals|clear|db|retention> (--db <path> | --sessions-dir <dir>) [--self-telemetry-endpoint <url>] [options]"
-}
-
-priv fn parse_u64_strict(s: str, flag: str) -> u64 fails { CliError } {
-    let bytes: [u8] = s
-    if bytes.len == 0 {
-        fail cli_err("invalid integer for ${flag}")
-    }
-    for i in 0..bytes.len {
-        let c = bytes[i]
-        if c < '0' || c > '9' {
-            fail cli_err("invalid integer for ${flag}: ${s}")
-        }
-    }
-    let at: u64 = 0
-    let val = std.bytes.parse_u64(bytes, 10u8, mut at) catch {
-        _ => fail cli_err("invalid integer for ${flag}: ${s}")
-    }
-    if at != bytes.len {
-        fail cli_err("invalid integer for ${flag}: ${s}")
-    }
-    val
-}
-
-priv fn parse_listen_addr_for(raw: str, flag: str) -> (str, std.sys.SocketAddr) fails { CliError } {
-    let bytes: [u8] = raw
-    let colon: Option<u64> = .None
-    for i in 0..bytes.len {
-        if bytes[i] == ':' {
-            colon = .Some(i)
-        }
-    }
-    let .Some(idx) = colon else {
-        fail cli_err("invalid ${flag} address (expected host:port): ${raw}")
-    }
-    let host_bytes: [u8] = bytes[0..idx]
-    let port_bytes: [u8] = bytes[(idx + 1)..bytes.len]
-    let port_str = std.bytes.to_str(port_bytes) catch {
-        _ => fail cli_err("invalid port in ${flag}: ${raw}")
-    }
-    let port_u64 = parse_u64_strict(port_str, flag)?
-    if port_u64 > 65_535u64 {
-        fail cli_err("port out of range in ${flag}: ${raw}")
-    }
-    let port = port_u64.to_u16()
-
-    if host_bytes.len == 0 {
-        let ip = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
-        return ("0.0.0.0", std.sys.SocketAddr.v4(ip, port))
-    }
-    if std.bytes.eq_ignore_ascii_case(host_bytes, 0, host_bytes.len, "localhost") {
-        let ip = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
-        return ("127.0.0.1", std.sys.SocketAddr.v4(ip, port))
-    }
-    let host_str = std.bytes.to_str(host_bytes) catch {
-        _ => fail cli_err("invalid host in ${flag}: ${raw}")
-    }
-    let ip = std.sys.Ipv4Addr.parse(host_str) catch {
-        _ => fail cli_err("invalid IPv4 host in ${flag}: ${raw}")
-    }
-    (ip.text(), std.sys.SocketAddr.v4(ip, port))
-}
-
-priv fn parse_listen_addr(raw: str) -> (str, std.sys.SocketAddr) fails { CliError } {
-    parse_listen_addr_for(raw, "--listen")?
-}
-
-priv fn next_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
-    if i + 1 >= args.len {
-        fail cli_err("missing value for ${flag}")
-    }
-    i += 1
-    args[i].clone()
-}
-
-priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
-    let db_path: str = ""
-    let sessions_dir: str = ""
-    let policy_path: Option<str> = .None
-    let listen: str = DEFAULT_LISTEN
-    let grpc_listen: Option<str> = .None
-    let ddl_dir: Option<str> = .None
-    let max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
-    let max_queued_items: u64 = coalescer.DEFAULT_MAX_QUEUED_ITEMS
-    let max_batch_items: u64 = coalescer.DEFAULT_MAX_BATCH_ITEMS
-    let max_queued_bytes: u64 = coalescer.DEFAULT_MAX_QUEUED_BYTES
-    let max_batch_bytes: u64 = coalescer.DEFAULT_MAX_BATCH_BYTES
-    let admit_timeout_ms: u64 = coalescer.DEFAULT_ADMIT_TIMEOUT_MS
-    let workers: u64 = DEFAULT_WORKERS
-    let profile: bool = false
-    let db_max_size: u64 = 0u64
-    let self_telemetry_endpoint: Option<self_telemetry.ValidatedEndpoint> = .None
-    let help: bool = false
-
-    let i: u64 = 0
-    while i < args.len {
-        let arg = args[i]
-        if arg == "--help" || arg == "-h" {
-            help = true
-        } else if arg == "--db" {
-            db_path = next_flag_value(args, mut i, "--db")?
-        } else if arg == "--sessions-dir" {
-            sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
-        } else if arg == "--policy" {
-            policy_path = .Some(next_flag_value(args, mut i, "--policy")?)
-        } else if arg == "--listen" {
-            listen = next_flag_value(args, mut i, "--listen")?
-        } else if arg == "--grpc-listen" {
-            grpc_listen = .Some(next_flag_value(args, mut i, "--grpc-listen")?)
-        } else if arg == "--ddl-dir" {
-            ddl_dir = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
-        } else if arg == "--self-telemetry-endpoint" {
-            let v = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
-            self_telemetry_endpoint = self_telemetry.parse_optional_endpoint(v) catch {
-                e => fail cli_err("invalid --self-telemetry-endpoint '${v}': ${e}")
-            }
-        } else if arg == "--db-max-size" {
-            let v = next_flag_value(args, mut i, "--db-max-size")?
-            db_max_size = parse_u64_strict(v, "--db-max-size")?
-        } else if arg == "--max-body-bytes" {
-            let v = next_flag_value(args, mut i, "--max-body-bytes")?
-            max_body_bytes = parse_u64_strict(v, "--max-body-bytes")?
-            if max_body_bytes == 0 {
-                fail cli_err("--max-body-bytes must be greater than zero")
-            }
-        } else if arg == "--max-queued-items" {
-            let v = next_flag_value(args, mut i, "--max-queued-items")?
-            max_queued_items = parse_u64_strict(v, "--max-queued-items")?
-        } else if arg == "--max-batch-items" {
-            let v = next_flag_value(args, mut i, "--max-batch-items")?
-            max_batch_items = parse_u64_strict(v, "--max-batch-items")?
-        } else if arg == "--max-queued-bytes" {
-            let v = next_flag_value(args, mut i, "--max-queued-bytes")?
-            max_queued_bytes = parse_u64_strict(v, "--max-queued-bytes")?
-        } else if arg == "--max-batch-bytes" {
-            let v = next_flag_value(args, mut i, "--max-batch-bytes")?
-            max_batch_bytes = parse_u64_strict(v, "--max-batch-bytes")?
-        } else if arg == "--admit-timeout-ms" {
-            let v = next_flag_value(args, mut i, "--admit-timeout-ms")?
-            admit_timeout_ms = parse_u64_strict(v, "--admit-timeout-ms")?
-        } else if arg == "--workers" {
-            let v = next_flag_value(args, mut i, "--workers")?
-            workers = parse_u64_strict(v, "--workers")?
-            if workers == 0 {
-                fail cli_err("--workers must be greater than zero")
-            }
-        } else if arg == "--profile" {
-            profile = true
-        } else {
-            fail cli_err("unknown argument: ${arg}")
-        }
-        i += 1
-    }
-
-    if !help {
-        let _ = resolve_db_target(db_path, sessions_dir)?
-    }
-
-    CliOptions {
-        db_path: move db_path
-        sessions_dir: move sessions_dir
-        policy_path: move policy_path
-        listen: move listen
-        grpc_listen: move grpc_listen
-        ddl_dir: move ddl_dir
-        max_body_bytes: max_body_bytes
-        max_queued_items: max_queued_items
-        max_batch_items: max_batch_items
-        max_queued_bytes: max_queued_bytes
-        max_batch_bytes: max_batch_bytes
-        admit_timeout_ms: admit_timeout_ms
-        workers: workers
-        profile: profile
-        db_max_size: db_max_size
-        self_telemetry_endpoint: move self_telemetry_endpoint
-        help: help
-    }
-}
-
-priv fn validate_queue_config(opts: CliOptions) -> coalescer.QueueConfig fails { CliError } {
-    coalescer.QueueConfig.new(
-        opts.max_queued_items
-        opts.max_batch_items
-        opts.max_queued_bytes
-        opts.max_batch_bytes
-        opts.admit_timeout_ms
-    ) catch {
-        coalescer.ConfigError.ZeroMaxQueued => fail cli_err("--max-queued-items must be greater than zero")
-        coalescer.ConfigError.ZeroMaxBatch => fail cli_err("--max-batch-items must be greater than zero")
-        coalescer.ConfigError.MaxBatchExceedsQueue => fail cli_err("--max-batch-items cannot exceed --max-queued-items")
-        coalescer.ConfigError.ZeroMaxQueuedBytes => fail cli_err("--max-queued-bytes must be greater than zero")
-        coalescer.ConfigError.ZeroMaxBatchBytes => fail cli_err("--max-batch-bytes must be greater than zero")
-        coalescer.ConfigError.MaxBatchBytesExceedsQueue => fail cli_err("--max-batch-bytes cannot exceed --max-queued-bytes")
-    }
-}
-
-priv fn resolve_ddl_dir(explicit: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
-    if explicit is .Some(p) {
-        if p.is_empty() {
-            fail cli_err("--ddl-dir cannot be empty")
-        }
-        return p.clone()
-    }
-    let has_default = std.sys.Fs.exists("${DEFAULT_DDL_DIR}/tables/_order") catch {
-        std.sys.IoError { .. } => false
-    }
-    if has_default {
-        return DEFAULT_DDL_DIR
-    }
-    let has_fallback = std.sys.Fs.exists("${FALLBACK_DDL_DIR}/tables/_order") catch {
-        std.sys.IoError { .. } => false
-    }
-    if has_fallback {
-        return FALLBACK_DDL_DIR
-    }
-    DEFAULT_DDL_DIR
-}
-
-priv fn load_policy(policy_path: Option<str>) -> redaction.Policy needs { std.sys.Fs } fails { CliError } {
-    match policy_path {
-        .None => redaction.Policy.default() catch {
-            e => fail cli_err("failed to load built-in redaction policy: ${e}")
-        }
-        .Some(path) => {
-            let yaml = std.sys.Fs.read_text(path) catch {
-                std.sys.IoError { kind, path: err_path } => fail cli_err("failed to read policy file ${err_path}: ${kind}")
-                std.Malformed { at } => fail cli_err("invalid UTF-8 in policy file ${path} at byte ${at}")
-            }
-            redaction.Policy.with_yaml_overlay(yaml) catch {
-                e => fail cli_err("invalid policy overlay ${path}: ${e}")
-            }
-        }
-    }
-}
-
-/// Runs one retention enforcement pass wrapped in canonical `desktopexporter.retention`
-/// self-telemetry spans and histograms. Never masks store errors.
-priv fn run_instrumented_retention(
-    coord: session.Coordinator
-    max_bytes: u64
-) -> Result<store.RetentionReport, session.Error> needs {
-    duckdb_sys.DuckDb
-    std.sys.Fs
-    self_telemetry.SelfTelemetry
-} {
-    let tok = self_telemetry.SelfTelemetry.begin_retention()
-    let res = try { coord.enforce_retention(max_bytes)? }
-    match res {
-        .Ok(rep) => {
-            self_telemetry.SelfTelemetry.end_retention(
-                tok
-                rep.size_before_bytes.to_i64()
-                rep.size_after_bytes.to_i64()
-                .None
-            )
-            .Ok(rep)
-        }
-        .Err(e) => {
-            if tok.is_active() {
-                let msg = "${e}"
-                self_telemetry.SelfTelemetry.end_retention(tok, 0i64, 0i64, .Some(msg))
-            }
-            .Err(e)
-        }
-    }
-}
-
-priv fn coord_current_size_bytes(
-    coord: session.Coordinator
-) -> Option<u64> needs { duckdb_sys.DuckDb, std.sys.Fs } {
-    let .Ok(lease) = try { coord.acquire_read_lease()? } else { return .None }
-    let sz_res = try { lease.size_bytes()? }
-    session.ReadLease.release(move lease)
-    match sz_res {
-        .Ok(v) => .Some(v)
-        .Err(_) => .None
-    }
-}
-
-/// Runs the unified non-blocking `http.Reactor` serving OTLP `/v1/traces`, `/v1/logs`,
-/// `/v1/metrics`, `/healthz`, AND Streamable HTTP `/mcp` over one shared `session.Coordinator`,
-/// optionally alongside an OTLP/gRPC listener sharing the exact same `TelemetrySink` and shutdown.
-priv fn supervise_unified_receiver(
-    listener: std.os.Fd,
-    grpc_raw_fd: Option<i32>,
-    signals: std.sys.SignalWatcher,
-    policy: redaction.Policy,
-    client: coalescer.Client,
-    coord: session.Coordinator,
-    server_cfg: receiver_otlp_http.ServerConfig,
-    grpc_cfg: receiver_otlp_grpc.ServerConfig,
-    db_max_size: u64,
-    st_mode: self_telemetry.TelemetryMode,
-) -> Option<str> needs {
-    duckdb_sys.DuckDb
-    metrics_math.TimeZone
-    self_telemetry.SelfTelemetry
-    std.sys.Fs
-    std.sys.Net
-    std.sys.Poll
-    std.sys.Clock
-    std.sys.Signals
-    std.sys.Stdio
-    std.sys.Random
-    std.tasks.Tasks
-} {
-    let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
-    let sink_client = std.sync.Shared.share(shared_client)
-    defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
-    defer std.sync.Shared.release_mutex_with(move sink_client) { move c => coalescer.Client.release(move c) }
-
-    let shared_coord = std.sync.Shared.new_mutex<session.Coordinator>(session.Coordinator.share(coord))
-    let sink_coord = std.sync.Shared.share(shared_coord)
-    let probe_coord = std.sync.Shared.share(shared_coord)
-    let query_coord = std.sync.Shared.share(shared_coord)
-    let bg_coord = std.sync.Shared.share(shared_coord)
-    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
-    defer std.sync.Shared.release_mutex_with(move sink_coord) { move c => session.Coordinator.release(move c) }
-    defer std.sync.Shared.release_mutex_with(move probe_coord) { move c => session.Coordinator.release(move c) }
-    defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
-    defer std.sync.Shared.release_mutex_with(move bg_coord) { move c => session.Coordinator.release(move c) }
-
-    let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(mcp_server.McpState.new(mcp_server.ServerConfig {}))
-    let mcp_ref = std.sync.Shared.share(mcp_state)
-    defer std.sync.Shared.release_mutex(move mcp_state)
-    defer std.sync.Shared.release_mutex(move mcp_ref)
-
-    let cancel_src = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move cancel_src)
-    let stop_tok = cancel_src.token()
-
-    let http_done = std.sync.Shared.new_atomic<bool>(false)
-    defer std.sync.Shared.release_atomic(move http_done)
-    let grpc_done = std.sync.Shared.new_atomic<bool>(grpc_raw_fd is .None)
-    defer std.sync.Shared.release_atomic(move grpc_done)
-
-    let bg_stop = std.sync.Shared.new_atomic<bool>(false)
-    defer std.sync.Shared.release_atomic(move bg_stop)
-
-    let err_ch = std.sync.Channel.new<str>(2u64)
-    defer std.sync.Channel.release(move err_ch)
-
-    provide {
-        coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
-        receiver_otlp_http.InstrumentedTelemetrySink
-        coalescer.HealthProbeCoord(probe_coord)
-        query.Engine.Live(query_coord)
-        mcp_server.McpEndpointLive(mcp_ref)
-    } {
-        scope {
-            let srv_task = fork {
-                receiver_otlp_http.serve_with_mcp(listener, stop_tok, server_cfg) catch {
-                    std.sys.IoError { kind, path } => {
-                        let _ = err_ch.try_send("${kind}: ${path}")
-                    }
-                    http.RouteConflict.Duplicate { path, .. } => {
-                        let _ = err_ch.try_send("duplicate route: ${path}")
-                    }
-                    http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => {
-                        let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}")
-                    }
-                    http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => {
-                        let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}")
-                    }
-                    http.RouteConflict.DuplicateRouteId { id } => {
-                        let _ = err_ch.try_send("duplicate route id: ${id}")
-                    }
-                    http.RouteConflict.InvalidPattern { path, reason, .. } => {
-                        let _ = err_ch.try_send("invalid route ${path}: ${reason}")
-                    }
-                    http.RouteConflict.BacktrackLimitExceeded { worst_visits, limit } => {
-                        let _ = err_ch.try_send("route backtrack limit exceeded (${worst_visits} > ${limit})")
-                    }
-                }
-                std.sync.Shared.with(http_done) { a => a.store(true, .Release) }
-            }
-
-            let grpc_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            if grpc_raw_fd is .Some(raw_gfd) {
-                let gt: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let gfd: std.os.Fd = std.os.from_raw(raw_gfd)
-                    defer { let _ = std.os.into_raw(move gfd) }
-                    receiver_otlp_grpc.serve(gfd, stop_tok, grpc_cfg) catch {
-                        std.sys.IoError { kind, path } => {
-                            let _ = err_ch.try_send("grpc ${kind}: ${path}")
-                        }
-                    }
-                    std.sync.Shared.with(grpc_done) { a => a.store(true, .Release) }
-                }
-                grpc_tasks.push_linear(move gt)
-            }
-
-            let bg_task = fork {
-                if st_mode.is_active() || db_max_size > 0u64 {
-                    let last_ret_ns: u64 = 0u64
-                    loop {
-                        let stop_now = std.sync.Shared.with(bg_stop) { a => a.load(.Acquire) }
-                        if stop_now {
-                            break
-                        }
-                        if db_max_size > 0u64 {
-                            let now_mono = std.sys.Clock.now()
-                            let cooldown_ok = last_ret_ns == 0u64
-                                || (now_mono >= last_ret_ns && now_mono - last_ret_ns >= RETENTION_COOLDOWN_NS)
-                            if cooldown_ok {
-                                let c_handle = std.sync.Shared.with_mutex(bg_coord) { mut cur =>
-                                    session.Coordinator.share(cur)
-                                }
-                                let cur_sz = coord_current_size_bytes(c_handle)
-                                if cur_sz is .Some(sz) && sz > db_max_size {
-                                    let _ret_res = run_instrumented_retention(c_handle, db_max_size)
-                                    last_ret_ns = std.sys.Clock.now()
-                                }
-                                session.Coordinator.release(move c_handle)
-                            }
-                        }
-                        if st_mode.is_active() {
-                            self_telemetry.SelfTelemetry.flush()
-                        }
-                        std.sys.Clock.sleep(std.time.Duration { ns: SELF_TELEMETRY_FLUSH_INTERVAL_NS })
-                    }
-                }
-            }
-
-            loop {
-                let h_done = std.sync.Shared.with(http_done) { a => a.load(.Acquire) }
-                let g_done = std.sync.Shared.with(grpc_done) { a => a.load(.Acquire) }
-                if h_done || (grpc_raw_fd is .Some { .. } && g_done) {
-                    break
-                }
-                let sig_res = try { std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS))? }
-                match sig_res {
-                    .Ok(.Some(_sig)) => {
-                        break
-                    }
-                    .Ok(.None) => continue
-                    .Err(e) => {
-                        if e.is_interrupted() {
-                            continue
-                        }
-                        let _ = err_ch.try_send("signal wait failed: ${e}")
-                        break
-                    }
-                }
-            }
-
-            // Stop periodic background loop first.
-            std.sync.Shared.with(bg_stop) { a => a.store(true, .Release) }
-            std.tasks.Task.join_ok(move bg_task)
-
-            // In SelfExport mode, flush pending RPC/retention telemetry while our own
-            // OTLP listener is still accepting requests so final spans commit to DuckDB.
-            let srv_already_done = std.sync.Shared.with(http_done) { a => a.load(.Acquire) }
-            if st_mode == .SelfExport && !srv_already_done {
-                self_telemetry.SelfTelemetry.flush()
-            }
-
-            cancel_src.cancel()
-            std.tasks.Task.join_ok(move srv_task)
-            for gt in move grpc_tasks {
-                std.tasks.Task.join_ok<()>(move gt)
-            }
-
-            // In Enabled mode (external collector), flush anything recorded during HTTP/gRPC drain.
-            if st_mode == .Enabled {
-                self_telemetry.SelfTelemetry.flush()
-            }
-        }
-    }
-
-    match err_ch.try_recv() {
-        .Ok(msg) => .Some(msg)
-        .Err(_) => .None
-    }
-}
+// ============================================================================
+// Server Lifecycle & Process Entrypoint
+// ============================================================================
 
 priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    safe_fs.SafeFs
     std.sys.Dns
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
+    std.sys.Process
     std.sys.Clock
     std.sys.Signals
     std.sys.Stdio
     std.sys.Random
     std.sys.TlsRoots
     std.tasks.Tasks
+    tls.Tls
 } {
     let opts = parse_args(args) catch {
         e => {
@@ -543,46 +34,28 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     }
 
     let queue_cfg = validate_queue_config(opts) catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
     }
     let (host_str, listen_addr) = parse_listen_addr_for(opts.listen, "--listen") catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
     }
     let grpc_listen_target: Option<(str, std.sys.SocketAddr)> = match opts.grpc_listen {
         .None => .None
         .Some(raw_grpc) => {
             let parsed = parse_listen_addr_for(raw_grpc, "--grpc-listen") catch {
-                e => {
-                    std.sys.Stdio.eprintln("error: ${e.message}")
-                    return 1u8
-                }
+                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
             }
             .Some(parsed)
         }
     }
     let ddl_dir = resolve_ddl_dir(opts.ddl_dir) catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
     }
     let policy_raw = load_policy(opts.policy_path) catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
     }
     let policy_key = std.crypto.SipKey.random() catch {
-        e => {
-            std.sys.Stdio.eprintln("error: failed to initialize SipHash key: ${e}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("error: failed to initialize SipHash key: ${e}"); return 1u8 }
     }
     let policy = policy_raw.with_sip_key(policy_key)
 
@@ -605,16 +78,10 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
     }
 
     let target = resolve_db_target(opts.db_path, opts.sessions_dir) catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
     }
     let coord = open_target_coordinator(target, ddl_dir) catch {
-        e => {
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
     }
     let active_db = coord.active_path()
 
@@ -625,8 +92,7 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
             return 1u8
         }
     }
-    let nb = try { std.sys.Net.set_nonblocking(listener, true)? }
-    if nb is .Err(e) {
+    if (try { std.sys.Net.set_nonblocking(listener, true)? }) is .Err(e) {
         std.sys.Net.close_quiet(move listener)
         session.Coordinator.close(move coord)
         std.sys.Stdio.eprintln("error: failed to set listener non-blocking: ${e}")
@@ -641,38 +107,39 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
         }
     }
 
-    let grpc_raw_fd: Option<i32> = .None
     let grpc_bound: Option<(str, u16)> = .None
     let grpc_announce: Option<str> = .None
-    if grpc_listen_target is .Some((grpc_host, grpc_addr)) {
-        let gfd = std.sys.Net.listen(grpc_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
-            e => {
-                std.sys.Net.close_quiet(move listener)
-                session.Coordinator.close(move coord)
-                std.sys.Stdio.eprintln("error: failed to listen on --grpc-listen: ${e}")
-                return 1u8
+    let grpc_listener: Option<std.os.Fd> = match grpc_listen_target {
+        .None => .None
+        .Some((grpc_host, grpc_addr)) => {
+            let gfd = std.sys.Net.listen(grpc_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+                e => {
+                    std.sys.Net.close_quiet(move listener)
+                    session.Coordinator.close(move coord)
+                    std.sys.Stdio.eprintln("error: failed to listen on --grpc-listen: ${e}")
+                    return 1u8
+                }
             }
-        }
-        let gnb = try { std.sys.Net.set_nonblocking(gfd, true)? }
-        if gnb is .Err(e) {
-            std.sys.Net.close_quiet(move gfd)
-            std.sys.Net.close_quiet(move listener)
-            session.Coordinator.close(move coord)
-            std.sys.Stdio.eprintln("error: failed to set gRPC listener non-blocking: ${e}")
-            return 1u8
-        }
-        let gport = std.sys.Net.local_port(gfd) catch {
-            e => {
+            if (try { std.sys.Net.set_nonblocking(gfd, true)? }) is .Err(e) {
                 std.sys.Net.close_quiet(move gfd)
                 std.sys.Net.close_quiet(move listener)
                 session.Coordinator.close(move coord)
-                std.sys.Stdio.eprintln("error: failed to read bound gRPC port: ${e}")
+                std.sys.Stdio.eprintln("error: failed to set gRPC listener non-blocking: ${e}")
                 return 1u8
             }
+            let gport = std.sys.Net.local_port(gfd) catch {
+                e => {
+                    std.sys.Net.close_quiet(move gfd)
+                    std.sys.Net.close_quiet(move listener)
+                    session.Coordinator.close(move coord)
+                    std.sys.Stdio.eprintln("error: failed to read bound gRPC port: ${e}")
+                    return 1u8
+                }
+            }
+            grpc_bound = .Some((grpc_host.clone(), gport))
+            grpc_announce = .Some("otel-blood-ingest listening on grpc://${grpc_host}:${gport} (db=${active_db})")
+            .Some(move gfd)
         }
-        grpc_raw_fd = .Some(std.os.into_raw(move gfd))
-        grpc_bound = .Some((grpc_host.clone(), gport))
-        grpc_announce = .Some("otel-blood-ingest listening on grpc://${grpc_host}:${gport} (db=${active_db})")
     }
 
     let st_mode: self_telemetry.TelemetryMode = match self_telemetry.classify_mode(opts.self_telemetry_endpoint, host_str, [bound_port]) {
@@ -683,9 +150,7 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
         }
     }
     if st_mode.is_active() {
-        std.sys.Stdio.eprintln(
-            "otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${active_db}, self_telemetry=${st_mode.label()})"
-        )
+        std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${active_db}, self_telemetry=${st_mode.label()})")
     } else {
         std.sys.Stdio.eprintln("otel-blood-ingest listening on http://${host_str}:${bound_port} (db=${active_db})")
     }
@@ -693,27 +158,27 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
         std.sys.Stdio.eprintln(line)
     }
 
+    let bind_addr = "${host_str}:${bound_port}"
+    let host_matcher = hostguard.HostMatcher.new(bind_addr, move opts.allowed_hosts)
+    let exe_path: Option<str> = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+    let resource_paths = mcp_server.resolve_resource_paths_anchored(opts.assets_dir, ddl_dir, exe_path)
+
     let serve_err: Option<str> = provide {
         self_telemetry.SelfTelemetry.Configured(opts.self_telemetry_endpoint, st_mode)
     } {
         coalescer.with_coordinator(coord, queue_cfg) { client =>
             supervise_unified_receiver(
-                listener,
-                grpc_raw_fd,
-                signals,
-                policy,
-                client,
-                coord,
-                server_cfg,
-                grpc_cfg,
-                opts.db_max_size,
-                st_mode,
+                listener, grpc_listener, signals, policy, client, coord,
+                move host_matcher, resource_paths, server_cfg, grpc_cfg, opts.db_max_size, st_mode
             )
         }
     }
 
-    if grpc_raw_fd is .Some(raw_gfd) {
-        std.sys.Net.close_quiet(std.os.from_raw(raw_gfd))
+    if move grpc_listener is .Some(gfd) {
+        std.sys.Net.close_quiet(move gfd)
     }
     std.sys.Net.close_quiet(move listener)
     session.Coordinator.close(move coord)
@@ -728,50 +193,38 @@ priv fn run_serve(args: [str], signals: std.sys.SignalWatcher) -> u8 needs {
 }
 
 priv fn is_read_or_session_subcommand(s: str) -> bool {
-    s == "status"
-        || s == "query"
-        || s == "traces"
-        || s == "logs"
-        || s == "metrics"
-        || s == "evals"
-        || s == "clear"
-        || s == "db"
-        || s == "retention"
+    match s {
+        "status" | "query" | "traces" | "logs" | "metrics" | "evals" | "clear" | "db" | "retention" => true
+        _ => false
+    }
 }
 
 priv fn run_cli_subcommand(args: [str]) -> u8 needs {
     duckdb_sys.DuckDb
     metrics_math.TimeZone
+    safe_fs.SafeFs
     std.sys.Dns
     std.sys.Fs
     std.sys.Net
     std.sys.Poll
+    std.sys.Process
     std.sys.Clock
     std.sys.Stdio
     std.sys.Random
     std.sys.TlsRoots
+    tls.Tls
 } {
     let first = args[0u64]
-    let rest: Vec<str> = []
-    for i in 1u64..args.len { rest.push(args[i].clone()) }
-    if first == "mcp" {
-        return run_mcp_stdio_subcommand(rest.view_of())
-    }
-    if first == "hostguard-eval" {
-        return run_hostguard_eval_subcommand()
-    }
+    let rest = [args[i].clone() for i in 1u64..args.len]
+    if first == "mcp" { return run_mcp_stdio_subcommand(rest.view_of()) }
+    if first == "hostguard-eval" { return run_hostguard_eval_subcommand() }
     let (code, out, err) = run_subcommand_capture(first, rest.view_of())
     if !out.is_empty() {
         std.sys.Stdio.write_out("${out}\n") catch {
-            e => {
-                std.sys.Stdio.eprintln("error: stdout write failed: ${e}")
-                return 1u8
-            }
+            e => { std.sys.Stdio.eprintln("error: stdout write failed: ${e}"); return 1u8 }
         }
     }
-    if !err.is_empty() {
-        std.sys.Stdio.eprintln(err)
-    }
+    if !err.is_empty() { std.sys.Stdio.eprintln(err) }
     code
 }
 
@@ -779,6 +232,10 @@ priv fn run_cli_subcommand(args: [str]) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         std.sys.Host
+        std.os.Libc
+        safe_fs.SafeFs.Live
+        tls.awslc.Sys
+        tls.awslc.Live
         duckdb_sys.DuckDbLive
         metrics_math.TimeZone.Utc
     } {
@@ -792,15 +249,10 @@ pub fn main() -> u8 {
             // Open the signal watcher on the sole main thread BEFORE PoolTasks or DuckDB
             // spawns worker threads so Linux signalfd inherits SIGINT/SIGTERM masked everywhere.
             let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
-                e => {
-                    std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}")
-                    return 1u8
-                }
+                e => { std.sys.Stdio.eprintln("error: failed to open signal watcher: ${e}"); return 1u8 }
             }
             let serve_args: Vec<str> = if !args.is_empty() && args[0u64] == "serve" {
-                let rest: Vec<str> = []
-                for i in 1u64..args.len() { rest.push(args[i].clone()) }
-                move rest
+                [args[i].clone() for i in 1u64..args.len()]
             } else {
                 move args
             }
