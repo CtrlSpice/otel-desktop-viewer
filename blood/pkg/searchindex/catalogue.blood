@@ -1,0 +1,255 @@
+namespace searchindex
+
+priv struct CatalogueEntry {
+    path_id: PathId
+    kind: str
+    text: str
+    identity: str
+    is_container: bool
+    is_attribute: bool
+}
+
+priv struct CatalogueObject {
+    ref_key: str
+    signal: str
+    owner: str
+    root_key: str
+    record_key: str
+    parent_ref: str
+    resource_ref: str
+    scope_ref: str
+    root_uuid: ids.EntityUuid
+}
+
+priv fn is_root_document(seg: str) -> bool {
+    seg == "body" || seg == "input" || seg == "target" || seg == "output"
+}
+
+priv fn value_kind_str(v: redaction.RedactedValue) -> str {
+    match v.kind() {
+        redaction.ValueKind.Empty => "empty"
+        redaction.ValueKind.Str => "string"
+        redaction.ValueKind.Bool => "bool"
+        redaction.ValueKind.Int => "int64"
+        redaction.ValueKind.Double => "double"
+        redaction.ValueKind.Bytes => "bytes"
+        redaction.ValueKind.Array => "array"
+        redaction.ValueKind.Map => "map"
+    }
+}
+
+priv fn walk_value(
+    v: redaction.RedactedValue,
+    path_id: PathId,
+    include_root: bool,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+    mut arena: PathArena,
+    mut entries: Vec<CatalogueEntry>,
+) -> str from {} {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        return ids.hash_le64_len_hex64_1("empty")
+    }
+    let kind: str = value_kind_str(v)
+    let text: str = ""
+    let identity: str = ""
+    let is_container: bool = false
+    match v.kind() {
+        redaction.ValueKind.Empty => {
+            text = "null"
+            identity = ids.hash_le64_len_hex64_1("empty")
+        }
+        redaction.ValueKind.Str => {
+            let s: str = match v.as_str() {
+                .Some(sv) => sv.to_owned()
+                .None => ""
+            }
+            identity = ids.hash_le64_len_hex64_2("string", s)
+            text = move s
+        }
+        redaction.ValueKind.Bool => {
+            let flag: bool = match v.as_bool() {
+                .Some(b) => b
+                .None => false
+            }
+            text = if flag { "true" } else { "false" }
+            identity = ids.hash_le64_len_hex64_2("bool", text)
+        }
+        redaction.ValueKind.Int => {
+            let n: i64 = match v.as_int() {
+                .Some(x) => x
+                .None => 0
+            }
+            std.text.push_i64(mut text, n)
+            identity = ids.hash_le64_len_hex64_2("int64", text)
+        }
+        redaction.ValueKind.Double => {
+            let d: f64 = match v.as_double() {
+                .Some(x) => x
+                .None => 0.0
+            }
+            push_go_float_g(mut text, d)
+            let c: f64 = canonical_double(d)
+            let bits_hex: str = ""
+            push_u64_hex_min(mut bits_hex, std.f64.to_bits(c))
+            identity = ids.hash_le64_len_hex64_2("double", bits_hex)
+        }
+        redaction.ValueKind.Bytes => {
+            if v.as_bytes() is .Some(bs) {
+                std.enc.push_base64(mut text, bs, bs.len, std.enc.Base64.Standard)
+            }
+            identity = ids.hash_le64_len_hex64_2("bytes", text)
+        }
+        redaction.ValueKind.Array => {
+            is_container = true
+            let parts: Vec<str> = ["array"]
+            if depth < redaction.MAX_VALUE_DEPTH {
+                let count: u64 = v.array_len()
+                for i in 0..count {
+                    if v.array_at(i) is .Some(child) {
+                        let child_pid: PathId = arena.child_idx(path_id, i)
+                        let child_id: str = walk_value(
+                            child,
+                            child_pid,
+                            false,
+                            depth + 1u64,
+                            sip_key,
+                            mut arena,
+                            mut entries,
+                        )
+                        parts.push(move child_id)
+                    }
+                }
+            }
+            identity = ids.hash_le64_len_hex64(parts)
+        }
+        redaction.ValueKind.Map => {
+            is_container = true
+            let parts: Vec<str> = ["map"]
+            if depth < redaction.MAX_VALUE_DEPTH {
+                if v.as_map() is .Some(m) {
+                    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+                    for i in 0..indices.len() {
+                        let idx: u64 = indices.items.get(i)
+                        let k: view str = m.key_at(idx)
+                        let k_owned: str = k.to_owned()
+                        let child_pid: PathId = arena.child_str(path_id, k_owned)
+                        let child_id: str = walk_value(
+                            m.value_at(idx),
+                            child_pid,
+                            false,
+                            depth + 1u64,
+                            sip_key,
+                            mut arena,
+                            mut entries,
+                        )
+                        parts.push(move k_owned)
+                        parts.push(move child_id)
+                    }
+                }
+            }
+            identity = ids.hash_le64_len_hex64(parts)
+        }
+    }
+    let node: view PathNode = arena.nodes.items.get(path_id.idx.to_u64())
+    let p_depth: u32 = node.depth
+    let root_doc: bool = node.root_doc
+    if p_depth > 1u32 || include_root || root_doc {
+        let is_attr: bool = p_depth > 1u32
+        entries.push(CatalogueEntry {
+            path_id: path_id,
+            kind: move kind,
+            text: move text,
+            identity: identity.clone(),
+            is_container,
+            is_attribute: is_attr,
+        })
+    }
+    identity
+}
+
+// Walks a top-level attribute or metadata RedactedMap without emitting the root map itself.
+priv fn walk_root_map(
+    root: str,
+    m: redaction.RedactedMap,
+    sip_key: std.crypto.SipKey,
+    mut arena: PathArena,
+    mut entries: Vec<CatalogueEntry>,
+) {
+    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+    if indices.is_empty() {
+        return
+    }
+    let root_pid: PathId = arena.root_str(root)
+    for i in 0..indices.len() {
+        let idx: u64 = indices.items.get(i)
+        let k: str = m.key_at(idx).to_owned()
+        let child_pid: PathId = arena.child_str(root_pid, k)
+        let _id: str = walk_value(
+            m.value_at(idx),
+            child_pid,
+            false,
+            1u64,
+            sip_key,
+            mut arena,
+            mut entries,
+        )
+    }
+}
+
+priv fn push_string_entry(
+    key: str,
+    val: str,
+    kind: str,
+    mut arena: PathArena,
+    mut entries: Vec<CatalogueEntry>,
+) {
+    let pid: PathId = arena.root_str(key)
+    let ident: str = ids.hash_le64_len_hex64_2(kind, val)
+    entries.push(CatalogueEntry {
+        path_id: pid,
+        kind: kind.clone(),
+        text: val.clone(),
+        identity: move ident,
+        is_container: false,
+        is_attribute: false,
+    })
+}
+
+priv fn posting_signal_code(signal: str, owner: str) -> u8 {
+    if signal.is_empty() {
+        if owner == "scope" { SIGNAL_SCOPE } else { SIGNAL_RESOURCE }
+    } else if signal == "span" {
+        SIGNAL_SPAN
+    } else if signal == "log" {
+        SIGNAL_LOG
+    } else if signal == "metric" {
+        SIGNAL_METRIC
+    } else {
+        SIGNAL_EXPERIMENT
+    }
+}
+
+priv fn span_kind_str(kind: i32) -> str {
+    match kind {
+        0 => "Unspecified"
+        1 => "Internal"
+        2 => "Server"
+        3 => "Client"
+        4 => "Producer"
+        5 => "Consumer"
+        _ => "Unknown ($kind)"
+    }
+}
+
+priv fn status_code_str(code: i32) -> str {
+    match code {
+        0 => "Unset"
+        1 => "Ok"
+        2 => "Error"
+        _ => "Unknown ($code)"
+    }
+}
+
+// --- Service preview formatting (matches searchindex/services.go + variant_preview.go) ---
+

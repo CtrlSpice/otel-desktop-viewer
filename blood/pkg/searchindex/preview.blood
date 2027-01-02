@@ -1,0 +1,340 @@
+namespace searchindex
+
+priv fn preview_text(text: str, limit: u64, ellipsis_within_limit: bool) -> str from {} {
+    let b: [u8] = text
+    let count: u64 = 0
+    let prev: u64 = 0
+    let offset: u64 = 0
+    while offset < b.len {
+        if count == limit {
+            let cut: u64 = if ellipsis_within_limit { prev } else { offset }
+            let out: str = ""
+            out.push(text[0..cut])
+            out.push("…")
+            return out
+        }
+        prev = offset
+        let dec: std.text.Decoded = std.text.decode_char_bounded(text, offset, b.len)
+        offset += dec.len
+        count += 1
+    }
+    let out: str = ""
+    out.push(text)
+    out
+}
+
+priv fn collapse_preview_whitespace(text: str) -> str {
+    let b: [u8] = text
+    let out: str = ""
+    let start: u64 = 0
+    let in_ws: bool = false
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == 12 || c == '\r' {
+            if !in_ws {
+                if i > start {
+                    out.push(text[start..i])
+                }
+                out.push(" ")
+                in_ws = true
+            }
+            start = i + 1
+        } else {
+            in_ws = false
+        }
+    }
+    if start < b.len {
+        out.push(text[start..b.len])
+    }
+    out
+}
+
+priv fn preview_bytes_quoted(bs: [u8]) -> str {
+    let limit: u64 = if bs.len < BYTES_PREVIEW_RAW_LIMIT { bs.len } else { BYTES_PREVIEW_RAW_LIMIT }
+    let encoded: str = ""
+    std.enc.push_base64(mut encoded, bs, limit, std.enc.Base64.Standard)
+    if bs.len > BYTES_PREVIEW_RAW_LIMIT {
+        encoded.push("…")
+    }
+    let out: str = ""
+    push_preview_quoted_str(mut out, encoded)
+    out
+}
+
+priv fn preview_column_value_at(
+    v: redaction.RedactedValue,
+    top: bool,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+) -> str {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        return "null"
+    }
+    match v.kind() {
+        redaction.ValueKind.Empty => "null"
+        redaction.ValueKind.Str => {
+            let s: view str = match v.as_str() {
+                .Some(sv) => sv
+                .None => ""
+            }
+            if top {
+                if s.is_empty() {
+                    return "\"\""
+                }
+                return preview_text(s, PREVIEW_LIMIT, true)
+            }
+            let collapsed: str = collapse_preview_whitespace(s)
+            let clipped: str = preview_text(collapsed, NESTED_PREVIEW_LIMIT, false)
+            let out: str = ""
+            push_preview_quoted_str(mut out, clipped)
+            out
+        }
+        redaction.ValueKind.Bytes => {
+            if v.as_bytes() is .Some(bs) {
+                preview_bytes_quoted(bs)
+            } else {
+                "\"\""
+            }
+        }
+        redaction.ValueKind.Bool => {
+            if v.as_bool() is .Some(flag) && flag { "true" } else { "false" }
+        }
+        redaction.ValueKind.Int => {
+            let out: str = ""
+            let n: i64 = match v.as_int() {
+                .Some(x) => x
+                .None => 0
+            }
+            std.text.push_i64(mut out, n)
+            out
+        }
+        redaction.ValueKind.Double => {
+            let d: f64 = match v.as_double() {
+                .Some(x) => canonical_double(x)
+                .None => 0.0
+            }
+            let bits: u64 = std.f64.to_bits(d)
+            if is_nan_bits(bits) {
+                return "\"NaN\""
+            }
+            if bits == POS_INF_BITS {
+                return "\"Infinity\""
+            }
+            if bits == NEG_INF_BITS {
+                return "\"-Infinity\""
+            }
+            if bits == NEG_ZERO_BITS {
+                return "-0"
+            }
+            let out: str = ""
+            push_go_json_finite_float(mut out, d)
+            out
+        }
+        redaction.ValueKind.Array => {
+            let count: u64 = v.array_len()
+            if !top || depth >= redaction.MAX_VALUE_DEPTH {
+                return "array ($count items)"
+            }
+            let limit: u64 = if count < 3 { count } else { 3 }
+            let out: str = "["
+            for i in 0..limit {
+                if i > 0 {
+                    out.push(", ")
+                }
+                if v.array_at(i) is .Some(child) {
+                    out.push(preview_column_value_at(child, false, depth + 1u64, sip_key))
+                } else {
+                    out.push("null")
+                }
+            }
+            if count > 3 {
+                let extra: u64 = count - 3
+                out.push(", … (+$extra items)")
+            }
+            out.push("]")
+            out
+        }
+        redaction.ValueKind.Map => {
+            if v.as_map() is .Some(m) {
+                let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+                let count: u64 = indices.len()
+                if !top || depth >= redaction.MAX_VALUE_DEPTH {
+                    return "object ($count fields)"
+                }
+                let limit: u64 = if count < 3 { count } else { 3 }
+                let out: str = "{"
+                for i in 0..limit {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    let idx: u64 = indices.items.get(i)
+                    out.push(preview_text(m.key_at(idx), KEY_PREVIEW_LIMIT, false))
+                    out.push(": ")
+                    out.push(preview_column_value_at(m.value_at(idx), false, depth + 1u64, sip_key))
+                }
+                if count > 3 {
+                    let extra: u64 = count - 3
+                    out.push(", … (+$extra fields)")
+                }
+                out.push("}")
+                out
+            } else if !top {
+                "object (0 fields)"
+            } else {
+                "{}"
+            }
+        }
+    }
+}
+
+priv fn value_identity_only_at(
+    v: redaction.RedactedValue,
+    depth: u64,
+    sip_key: std.crypto.SipKey,
+) -> str {
+    if depth > redaction.MAX_VALUE_DEPTH {
+        return ids.hash_le64_len_hex64(["empty"])
+    }
+    match v.kind() {
+        redaction.ValueKind.Empty => ids.hash_le64_len_hex64(["empty"])
+        redaction.ValueKind.Str => {
+            let s: str = match v.as_str() {
+                .Some(sv) => sv.to_owned()
+                .None => ""
+            }
+            ids.hash_le64_len_hex64(["string", move s])
+        }
+        redaction.ValueKind.Bool => {
+            let t: str = if v.as_bool() is .Some(flag) && flag { "true" } else { "false" }
+            ids.hash_le64_len_hex64(["bool", move t])
+        }
+        redaction.ValueKind.Int => {
+            let t: str = ""
+            let n: i64 = match v.as_int() {
+                .Some(x) => x
+                .None => 0
+            }
+            std.text.push_i64(mut t, n)
+            ids.hash_le64_len_hex64(["int64", move t])
+        }
+        redaction.ValueKind.Double => {
+            let d: f64 = match v.as_double() {
+                .Some(x) => canonical_double(x)
+                .None => 0.0
+            }
+            let hex: str = ""
+            push_u64_hex_min(mut hex, std.f64.to_bits(d))
+            ids.hash_le64_len_hex64(["double", move hex])
+        }
+        redaction.ValueKind.Bytes => {
+            let t: str = ""
+            if v.as_bytes() is .Some(bs) {
+                std.enc.push_base64(mut t, bs, bs.len, std.enc.Base64.Standard)
+            }
+            ids.hash_le64_len_hex64(["bytes", move t])
+        }
+        redaction.ValueKind.Array => {
+            let parts: Vec<str> = ["array"]
+            if depth < redaction.MAX_VALUE_DEPTH {
+                let count: u64 = v.array_len()
+                for i in 0..count {
+                    if v.array_at(i) is .Some(child) {
+                        parts.push(value_identity_only_at(child, depth + 1u64, sip_key))
+                    }
+                }
+            }
+            ids.hash_le64_len_hex64(parts)
+        }
+        redaction.ValueKind.Map => {
+            let parts: Vec<str> = ["map"]
+            if depth < redaction.MAX_VALUE_DEPTH {
+                if v.as_map() is .Some(m) {
+                    let indices: Vec<u64> = sorted_unique_map_indices(m, sip_key)
+                    for i in 0..indices.len() {
+                        let idx: u64 = indices.items.get(i)
+                        parts.push(m.key_at(idx).to_owned())
+                        parts.push(value_identity_only_at(m.value_at(idx), depth + 1u64, sip_key))
+                    }
+                }
+            }
+            ids.hash_le64_len_hex64(parts)
+        }
+    }
+}
+
+priv fn build_service_row(
+    res_id: ids.EntityUuid,
+    attrs: redaction.RedactedMap,
+    sip_key: std.crypto.SipKey,
+) -> ServiceRow {
+    let name_idx: Option<u64> = .None
+    let ns_idx: Option<u64> = .None
+    let i: u64 = attrs.len()
+    while i > 0 {
+        i -= 1
+        let k: view str = attrs.key_at(i)
+        if name_idx is .None && k == "service.name" {
+            name_idx = .Some(i)
+        }
+        if ns_idx is .None && k == "service.namespace" {
+            ns_idx = .Some(i)
+        }
+        if name_idx is .Some(_) && ns_idx is .Some(_) {
+            break
+        }
+    }
+    let name_ident: str = ""
+    let name_str: str = ""
+    let name_kind: str = "missing"
+    let name_preview: str = ""
+    match name_idx {
+        .Some(idx) => {
+            let v: view redaction.RedactedValue = attrs.value_at(idx)
+            name_ident = value_identity_only_at(v, 0u64, sip_key)
+            push_value_as_string_at(mut name_str, v, 0u64, sip_key)
+            name_kind = value_kind_str(v)
+            if name_kind == "string" {
+                name_preview = preview_text(name_str, PREVIEW_LIMIT, true)
+            } else {
+                name_preview = preview_column_value_at(v, true, 0u64, sip_key)
+            }
+        }
+        .None => {
+            name_ident = ids.hash_le64_len_hex64(["missing"])
+        }
+    }
+    let ns_ident: str = ""
+    let ns_str: str = ""
+    let ns_kind: str = "string"
+    let ns_preview: str = ""
+    match ns_idx {
+        .Some(idx) => {
+            let v: view redaction.RedactedValue = attrs.value_at(idx)
+            ns_ident = value_identity_only_at(v, 0u64, sip_key)
+            push_value_as_string_at(mut ns_str, v, 0u64, sip_key)
+            ns_kind = value_kind_str(v)
+            if ns_kind == "string" {
+                ns_preview = preview_text(ns_str, PREVIEW_LIMIT, true)
+            } else {
+                ns_preview = preview_column_value_at(v, true, 0u64, sip_key)
+            }
+        }
+        .None => {
+            ns_ident = ids.hash_le64_len_hex64(["string", ""])
+        }
+    }
+    let service_ref: str = ids.hash_le64_len_hex64([move name_ident, move ns_ident])
+    ServiceRow {
+        resource_id: res_id,
+        service_ref: move service_ref,
+        name: move name_str,
+        r#namespace: move ns_str,
+        name_kind: move name_kind,
+        namespace_kind: move ns_kind,
+        name_preview: move name_preview,
+        namespace_preview: move ns_preview,
+    }
+}
+
+// --- PlanBuilder ---
+

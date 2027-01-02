@@ -1,0 +1,365 @@
+namespace duckdb_sys
+
+priv fn tms_match_variant_at_raw(
+    word_bytes: [u8]
+    word_ends: [u64]
+    all_word_mask: u64
+    wide: bool
+    mut io: TokenMatchIO
+    mut wide_hits: [u8]
+    mut tok_buf: [u8; 256]
+    meta: [u8]
+    vm: VariantMeta
+    val: [u8]
+    pos: u64
+    include_root: bool
+    depth: u64
+) -> Result<(), str> {
+    if io.rem == 0u64 {
+        return .Ok(())
+    }
+    if depth > VAR_MAX_DEPTH {
+        return .Err("variant: maximum nesting depth exceeded")
+    }
+    if pos >= val.len {
+        return .Err("variant: empty value")
+    }
+    let header: u8 = val[pos]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    if basic == VAR_BASIC_SHORT_STR {
+        let slen: u64 = vh.to_u64()
+        if 1u64 + slen > val.len - pos {
+            return .Err("variant: truncated short string")
+        }
+        tms_match_text_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, val[(pos + 1u64)..(pos + 1u64 + slen)])
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_ARRAY {
+        let arr: ArrayLayout = match parse_array_layout(val, pos) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        for i in 0..arr.num_elements {
+            if io.rem == 0u64 {
+                break
+            }
+            let off: u64 = match read_le_uint(val, arr.offset_start + i * arr.offset_size, arr.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match tms_match_variant_at_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, meta, vm, val, arr.data_start + off, true, depth + 1u64) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_OBJECT {
+        let obj: ObjectLayout = match parse_object_layout(val, pos) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        for i in 0..obj.num_elements {
+            if io.rem == 0u64 {
+                break
+            }
+            let id: u64 = match read_le_uint(val, obj.id_start + i * obj.id_size, obj.id_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let key: [u8] = match meta_key_slice(meta, vm, id) {
+                .Ok(k) => k
+                .Err(e) => return .Err(e)
+            }
+            if key.len > 0u64 {
+                tms_match_text_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, key)
+                if io.rem == 0u64 {
+                    break
+                }
+            }
+            let off: u64 = match read_le_uint(val, obj.offset_start + i * obj.offset_size, obj.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match tms_match_variant_at_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, meta, vm, val, obj.data_start + off, true, depth + 1u64) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_NULL {
+        if include_root {
+            let null_bytes: [u8] = "null"
+            tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, null_bytes)
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_TRUE {
+        let t_bytes: [u8] = "true"
+        tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, t_bytes)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_FALSE {
+        let f_bytes: [u8] = "false"
+        tms_match_token_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, f_bytes)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT8 || vh == VAR_PRIM_INT16 || vh == VAR_PRIM_INT32 || vh == VAR_PRIM_INT64 {
+        let n: i64 = if vh == VAR_PRIM_INT8 {
+            match read_le_i8(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT16 {
+            match read_le_i16(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT32 {
+            match read_le_i32(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            match read_le_i64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        let num_str: str = ""
+        std.text.push_i64(mut num_str, n)
+        let nb: [u8] = num_str
+        tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, nb)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_DOUBLE {
+        let d: f64 = match read_le_f64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let fs: str = format_go_float_g(d)
+        let fb: [u8] = fs
+        tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, fb)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_BINARY {
+        let blen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + blen > val.len - pos {
+            return .Err("variant: truncated binary")
+        }
+        if blen > 0u64 {
+            let b64: str = ""
+            let bs: [u8] = val[(pos + 5u64)..(pos + 5u64 + blen)]
+            std.enc.push_base64(mut b64, bs, bs.len, std.enc.Base64.Standard)
+            let bb: [u8] = b64
+            tms_match_ascii_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, bb)
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_STRING {
+        let slen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + slen > val.len - pos {
+            return .Err("variant: truncated string")
+        }
+        tms_match_text_bytes_raw(word_bytes, word_ends, all_word_mask, wide, mut io, mut wide_hits, mut tok_buf, val[(pos + 5u64)..(pos + 5u64 + slen)])
+        return .Ok(())
+    }
+    .Err("unsupported catalogue native type")
+}
+
+pub fn eval_token_mask(spec: [u8], fields: [u8], meta: [u8], val: [u8]) -> Result<u64, str> {
+    if spec.len == 0u64 {
+        return .Ok(0u64)
+    }
+    let ct: CompiledTerms = match compile_token_spec(spec) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if ct.empty {
+        return .Ok(0u64)
+    }
+    let st: TermMatchState = term_match_state_new()
+    tms_reset(mut st, ct)
+    let tok_buf: [u8; 256] = [0u8; 256]
+    let wide_len: u64 = st.wide_hits.len()
+    if fields.len > 0u64 {
+        tms_match_text_bytes_raw(
+            ct.word_bytes.view_of()
+            ct.word_ends.view_of()
+            ct.all_word_mask
+            ct.wide
+            mut st.io
+            mut st.wide_hits.items.slice_mut(0u64, wide_len)
+            mut tok_buf
+            fields
+        )
+    }
+    if st.io.rem > 0u64 && (meta.len > 0u64 || val.len > 0u64) {
+        let vm: VariantMeta = match parse_variant_meta(meta) {
+            .Ok(m) => m
+            .Err(e) => return .Err(e)
+        }
+        match tms_match_variant_at_raw(
+            ct.word_bytes.view_of()
+            ct.word_ends.view_of()
+            ct.all_word_mask
+            ct.wide
+            mut st.io
+            mut st.wide_hits.items.slice_mut(0u64, wide_len)
+            mut tok_buf
+            meta
+            vm
+            val
+            0u64
+            false
+            0u64
+        ) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(tms_mask(st, ct))
+}
+
+priv fn collect_variant_texts_at(
+    meta: [u8]
+    vm: VariantMeta
+    val: [u8]
+    pos: u64
+    include_root: bool
+    depth: u64
+    mut out: Vec<str>
+) -> Result<(), str> {
+    if depth > VAR_MAX_DEPTH {
+        return .Err("variant: maximum nesting depth exceeded")
+    }
+    if pos >= val.len {
+        return .Err("variant: empty value")
+    }
+    let header: u8 = val[pos]
+    let basic: u8 = header & 0x03u8
+    let vh: u8 = header >> 2u8
+    if basic == VAR_BASIC_SHORT_STR {
+        let slen: u64 = vh.to_u64()
+        if 1u64 + slen > val.len - pos {
+            return .Err("variant: truncated short string")
+        }
+        if slen > 0u64 {
+            let s = std.text.from_utf8_slice(val[(pos + 1u64)..(pos + 1u64 + slen)]) catch {
+                std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+            }
+            out.push(move s)
+        }
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_ARRAY {
+        let arr: ArrayLayout = match parse_array_layout(val, pos) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        for i in 0..arr.num_elements {
+            let off: u64 = match read_le_uint(val, arr.offset_start + i * arr.offset_size, arr.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match collect_variant_texts_at(meta, vm, val, arr.data_start + off, true, depth + 1u64, mut out) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    if basic == VAR_BASIC_OBJECT {
+        let obj: ObjectLayout = match parse_object_layout(val, pos) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        for i in 0..obj.num_elements {
+            let id: u64 = match read_le_uint(val, obj.id_start + i * obj.id_size, obj.id_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let key: str = match meta_key_str(meta, vm, id) {
+                .Ok(k) => k
+                .Err(e) => return .Err(e)
+            }
+            if !key.is_empty() {
+                out.push(move key)
+            }
+            let off: u64 = match read_le_uint(val, obj.offset_start + i * obj.offset_size, obj.offset_size) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match collect_variant_texts_at(meta, vm, val, obj.data_start + off, true, depth + 1u64, mut out) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_NULL {
+        if include_root {
+            out.push("null")
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_TRUE {
+        out.push("true")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_FALSE {
+        out.push("false")
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_INT8 || vh == VAR_PRIM_INT16 || vh == VAR_PRIM_INT32 || vh == VAR_PRIM_INT64 {
+        let n: i64 = if vh == VAR_PRIM_INT8 {
+            match read_le_i8(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT16 {
+            match read_le_i16(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if vh == VAR_PRIM_INT32 {
+            match read_le_i32(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            match read_le_i64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        let num_str: str = ""
+        std.text.push_i64(mut num_str, n)
+        out.push(move num_str)
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_DOUBLE {
+        let d: f64 = match read_le_f64(val, pos + 1u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        out.push(format_go_float_g(d))
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_BINARY {
+        let blen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + blen > val.len - pos {
+            return .Err("variant: truncated binary")
+        }
+        if blen > 0u64 {
+            let b64: str = ""
+            let bs: [u8] = val[(pos + 5u64)..(pos + 5u64 + blen)]
+            std.enc.push_base64(mut b64, bs, bs.len, std.enc.Base64.Standard)
+            out.push(move b64)
+        }
+        return .Ok(())
+    }
+    if vh == VAR_PRIM_STRING {
+        let slen: u64 = match read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if 5u64 + slen > val.len - pos {
+            return .Err("variant: truncated string")
+        }
+        if slen > 0u64 {
+            let s = std.text.from_utf8_slice(val[(pos + 5u64)..(pos + 5u64 + slen)]) catch {
+                std.Malformed { .. } => return .Err("variant: invalid UTF-8 string")
+            }
+            out.push(move s)
+        }
+        return .Ok(())
+    }
+    .Err("unsupported catalogue native type")
+}
+
+/// Recursively extracts indexable object keys and primitive scalar texts from a Parquet VARIANT payload.
+pub fn variant_collect_texts(
+    meta: [u8]
+    val: [u8]
+    include_root: bool
+    mut out: Vec<str>
+) -> Result<(), str> {
+    if meta.len == 0u64 && val.len == 0u64 {
+        return .Ok(())
+    }
+    let vm: VariantMeta = match parse_variant_meta(meta) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    collect_variant_texts_at(meta, vm, val, 0u64, include_root, 0u64, mut out)
+}

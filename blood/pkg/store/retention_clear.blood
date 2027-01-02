@@ -1,0 +1,286 @@
+namespace store
+
+/// Runs one measure-prune-checkpoint retention round.
+/// Reports `fits: true` when the store is already within `max_bytes` or contains no OTLP rows to prune.
+pub fn Store.enforce_retention_round(
+    s: Store
+    max_bytes: u64
+) -> RetentionRoundReport needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    if max_bytes == 0u64 {
+        return RetentionRoundReport {
+            fits: true
+            pruned_spans: false
+            pruned_logs: false
+            pruned_datapoints: false
+            did_mutate: false
+            size_before_bytes: 0u64
+        }
+    }
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        let cur_size = measure_size_bytes(conn, s.path)?
+        if cur_size <= max_bytes {
+            RetentionRoundReport {
+                fits: true
+                pruned_spans: false
+                pruned_logs: false
+                pruned_datapoints: false
+                did_mutate: false
+                size_before_bytes: cur_size
+            }
+        } else {
+            let p_spans = prune_oldest_spans_conn(conn)?
+            let p_logs = prune_oldest_logs_conn(conn)?
+            let p_pts = prune_oldest_datapoints_conn(conn)?
+            if !p_spans && !p_logs && !p_pts {
+                RetentionRoundReport {
+                    fits: true
+                    pruned_spans: false
+                    pruned_logs: false
+                    pruned_datapoints: false
+                    did_mutate: false
+                    size_before_bytes: cur_size
+                }
+            } else {
+                conn_exec(conn, "checkpoint")?
+                RetentionRoundReport {
+                    fits: false
+                    pruned_spans: p_spans
+                    pruned_logs: p_logs
+                    pruned_datapoints: p_pts
+                    did_mutate: true
+                    size_before_bytes: cur_size
+                }
+            }
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Enforces `max_bytes` store retention using up to 3 bounded `quantile_disc` prune-checkpoint rounds.
+/// `max_bytes == 0` disables retention enforcement.
+pub fn Store.enforce_retention(
+    s: Store
+    max_bytes: u64
+) -> RetentionReport needs { duckdb_sys.DuckDb, std.sys.Fs } fails { Error } {
+    let size_before = s.size_bytes()?
+    if max_bytes == 0u64 {
+        return RetentionReport {
+            rounds_run: 0u64
+            pruned_spans: false
+            pruned_logs: false
+            pruned_datapoints: false
+            did_mutate: false
+            size_before_bytes: size_before
+            size_after_bytes: size_before
+        }
+    }
+    let rounds_run: u64 = 0u64
+    let pruned_spans = false
+    let pruned_logs = false
+    let pruned_datapoints = false
+    let did_mutate = false
+
+    for _ in 0u64..MAX_PRUNE_ROUNDS {
+        let rep = s.enforce_retention_round(max_bytes)?
+        if rep.did_mutate {
+            rounds_run += 1u64
+            did_mutate = true
+            pruned_spans = pruned_spans || rep.pruned_spans
+            pruned_logs = pruned_logs || rep.pruned_logs
+            pruned_datapoints = pruned_datapoints || rep.pruned_datapoints
+        }
+        if rep.fits {
+            break
+        }
+    }
+    let size_after = s.size_bytes()?
+    RetentionReport {
+        rounds_run: rounds_run
+        pruned_spans: pruned_spans
+        pruned_logs: pruned_logs
+        pruned_datapoints: pruned_datapoints
+        did_mutate: did_mutate
+        size_before_bytes: size_before
+        size_after_bytes: size_after
+    }
+}
+
+// ============================================================================
+// Explicit Signal Clear Operations (transactional + full orphan search cleanup)
+// ============================================================================
+
+/// Clears all spans (including owned events and links) and sweeps orphaned search catalogue/token rows.
+pub fn Store.clear_traces(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "spans")?
+            conn_exec(conn, "delete from spans")?
+            conn_exec(conn, "delete from search_owners where signal = 'span'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_SPAN)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Clears all logs and sweeps orphaned search catalogue/token rows.
+pub fn Store.clear_logs(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "logs")?
+            conn_exec(conn, "truncate table logs")?
+            conn_exec(conn, "delete from search_owners where signal = 'log'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_LOG)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Clears all metric records, datapoints, exemplars, and sweeps orphaned search catalogue/token rows.
+pub fn Store.clear_metrics(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "metric_records")? + count_table(conn, "metric_points")?
+            conn_exec(conn, "delete from exemplars")?
+            conn_exec(conn, "delete from metric_points")?
+            conn_exec(conn, "delete from metric_records")?
+            conn_exec(conn, "delete from search_owners where signal = 'metric'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_METRIC)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Clears all stored evaluation experiments, flat steps, annotations, and search catalogue/token rows.
+pub fn Store.clear_evals(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "eval_records")?
+            conn_exec(conn, "truncate table eval_records")?
+            conn_exec(conn, "truncate table eval_step_payloads")?
+            conn_exec(conn, "truncate table eval_step_rows")?
+            conn_exec(conn, "truncate table eval_tags")?
+            conn_exec(conn, "truncate table eval_notes")?
+            conn_exec(conn, "delete from ingest_rejections where signal = 'evals'")?
+            conn_exec(conn, "delete from search_owners where signal = 'experiment'")?
+            delete_signal_token_postings(conn, searchindex.SIGNAL_EXPERIMENT)?
+            collect_attribute_and_context_garbage(conn)?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
+
+/// Atomically clears all traces, logs, metrics, evals, and derived search/token catalogue tables.
+pub fn Store.clear_all(s: Store) -> ClearReport needs { duckdb_sys.DuckDb } fails { Error } {
+    let conn = duckdb_sys.Connection.connect(s.db) catch { e => fail map_db_err(e) }
+    let res = try {
+        conn_exec(conn, "begin transaction")?
+        let inner = try {
+            let deleted = count_table(conn, "spans")?
+                + count_table(conn, "logs")?
+                + count_table(conn, "metric_records")?
+                + count_table(conn, "metric_points")?
+                + count_table(conn, "eval_records")?
+            conn_exec(conn, "delete from spans")?
+            conn_exec(conn, "truncate table logs")?
+            conn_exec(conn, "delete from exemplars")?
+            conn_exec(conn, "delete from metric_points")?
+            conn_exec(conn, "delete from metric_records")?
+            conn_exec(conn, "truncate table eval_records")?
+            conn_exec(conn, "truncate table eval_step_payloads")?
+            conn_exec(conn, "truncate table eval_step_rows")?
+            conn_exec(conn, "truncate table eval_tags")?
+            conn_exec(conn, "truncate table eval_notes")?
+            conn_exec(conn, "delete from ingest_rejections")?
+            conn_exec(conn, "delete from search_owners")?
+            conn_exec(conn, "delete from search_postings")?
+            conn_exec(conn, "delete from search_paths")?
+            conn_exec(conn, "delete from search_values")?
+            conn_exec(conn, "delete from search_token_postings")?
+            conn_exec(conn, "delete from search_tokens")?
+            conn_exec(conn, "delete from search_service_resources")?
+            conn_exec(conn, "delete from search_services")?
+            conn_exec(conn, "commit")?
+            ClearReport { deleted_rows: deleted, did_mutate: deleted > 0u64 }
+        }
+        match inner {
+            .Err(e) => {
+                let _ = cleanup_exec(conn, "rollback")
+                fail e
+            }
+            .Ok(r) => r
+        }
+    }
+    duckdb_sys.Connection.disconnect(move conn)
+    match res {
+        .Err(e) => fail e
+        .Ok(r) => r
+    }
+}
