@@ -92,27 +92,26 @@ priv fn maybe_decompress_import(
     .Some(move decoded)
 }
 
+@derive(Copy)
 priv struct ImportCounters {
     accepted_requests: u64
     traces_accepted: u64
     logs_accepted: u64
     metrics_accepted: u64
     rejected_records: u64
-    issues: Vec<str>
 }
 
-priv fn ImportCounters.with_issues(move issues: Vec<str>) -> ImportCounters {
+priv fn ImportCounters.empty() -> ImportCounters {
     ImportCounters {
         accepted_requests: 0u64
         traces_accepted: 0u64
         logs_accepted: 0u64
         metrics_accepted: 0u64
         rejected_records: 0u64
-        issues: move issues
     }
 }
 
-priv fn ImportCounters.into_report(move acc: ImportCounters, path: str) -> ImportFileReport {
+priv fn ImportCounters.into_report(move acc: ImportCounters, path: str, move issues: Vec<str>) -> ImportFileReport {
     ImportFileReport {
         path: path.clone()
         accepted_requests: acc.accepted_requests
@@ -120,12 +119,13 @@ priv fn ImportCounters.into_report(move acc: ImportCounters, path: str) -> Impor
         logs_accepted: acc.logs_accepted
         metrics_accepted: acc.metrics_accepted
         rejected_records: acc.rejected_records
-        issues: move acc.issues
+        issues: move issues
     }
 }
 
 priv fn ImportCounters.record_batch_result(
     mut acc: ImportCounters
+    mut issues: Vec<str>
     sig: ingest.SignalKind
     accepted: u64
     dec_rej: u64
@@ -140,7 +140,7 @@ priv fn ImportCounters.record_batch_result(
     }
     acc.rejected_records += batch_rej
     if batch_rej > 0u64 {
-        acc.issues.push("${signal_label(sig)}: The receiver rejected ${batch_rej} records")
+        issues.push("${signal_label(sig)}: The receiver rejected ${batch_rej} records")
     } else {
         acc.accepted_requests += 1u64
     }
@@ -154,13 +154,14 @@ priv fn submit_framed_batch(
     payload: [u8]
     budget: redaction.IngestBudget
     mut acc: ImportCounters
+    mut issues: Vec<str>
 ) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     let (rep, dec_rej): (ingest.SubmitReport, u64) = match sig {
         .Traces => {
             let decoded = receiver_otlp_http.decode_traces_json_with_budget(payload, budget) catch {
                 e => {
                     ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Traces, e.kind))
-                    acc.issues.push("traces: ${e.message}")
+                    issues.push("traces: ${e.message}")
                     return
                 }
             }
@@ -170,7 +171,7 @@ priv fn submit_framed_batch(
             }
             let submitted = ingest.TelemetrySink.submit_traces(move batch) catch {
                 e => {
-                    acc.issues.push("traces: ${format_sink_error(e)}")
+                    issues.push("traces: ${format_sink_error(e)}")
                     fail e
                 }
             }
@@ -180,7 +181,7 @@ priv fn submit_framed_batch(
             let decoded = receiver_otlp_http.decode_logs_json_with_budget(payload, budget) catch {
                 e => {
                     ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Logs, e.kind))
-                    acc.issues.push("logs: ${e.message}")
+                    issues.push("logs: ${e.message}")
                     return
                 }
             }
@@ -190,7 +191,7 @@ priv fn submit_framed_batch(
             }
             let submitted = ingest.TelemetrySink.submit_logs(move batch) catch {
                 e => {
-                    acc.issues.push("logs: ${format_sink_error(e)}")
+                    issues.push("logs: ${format_sink_error(e)}")
                     fail e
                 }
             }
@@ -200,7 +201,7 @@ priv fn submit_framed_batch(
             let decoded = receiver_otlp_http.decode_metrics_json_with_budget(payload, budget) catch {
                 e => {
                     ingest.TelemetrySink.record_rejection(decode_err_to_rejection(.Metrics, e.kind))
-                    acc.issues.push("metrics: ${e.message}")
+                    issues.push("metrics: ${e.message}")
                     return
                 }
             }
@@ -210,7 +211,7 @@ priv fn submit_framed_batch(
             }
             let submitted = ingest.TelemetrySink.submit_metrics(move batch) catch {
                 e => {
-                    acc.issues.push("metrics: ${format_sink_error(e)}")
+                    issues.push("metrics: ${format_sink_error(e)}")
                     fail e
                 }
             }
@@ -218,18 +219,19 @@ priv fn submit_framed_batch(
         }
         .Profiles | .Evals => return
     }
-    acc.record_batch_result(sig, rep.accepted, dec_rej, rep.rejected)
+    acc.record_batch_result(mut issues, sig, rep.accepted, dec_rej, rep.rejected)
 }
 
 priv fn flush_packer_to_sink(
     mut packer: SignalBatchPacker
     budget: redaction.IngestBudget
     mut acc: ImportCounters
+    mut issues: Vec<str>
 ) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
     if !packer_finish_batch_in_place(mut packer) {
         return
     }
-    submit_framed_batch(packer.signal, packer.buf.view_of(), budget, mut acc)?
+    submit_framed_batch(packer.signal, packer.buf.view_of(), budget, mut acc, mut issues)?
     packer_reset(mut packer)
 }
 
@@ -239,39 +241,12 @@ priv fn submit_signal_spans_from_slice(
     spans: Vec<ByteSpan>
     config: ImportConfig
     mut acc: ImportCounters
+    mut issues: Vec<str>
 ) needs { ingest.TelemetrySink } fails { ingest.SinkError } {
-    if spans.is_empty() {
-        return
-    }
-    let .Some(packer) = packer_new(sig, config.max_request_bytes(), spans, mut acc.issues) else {
-        return
-    }
     let budget = config.budget()
-    let pieces: Vec<SpanPiece> = []
-    for i in 0u64..spans.len() {
-        let sp = spans[i]
-        let span_len = sp.end - sp.start
-        if span_len <= packer.budget {
-            // Fast path: emit directly into reusable packer buffer without SpanPiece allocations.
-            if packer_needs_flush_for(packer, span_len) {
-                flush_packer_to_sink(mut packer, budget, mut acc)?
-            }
-            packer_begin_item(mut packer)
-            packer.buf.push_bytes(raw[sp.start..sp.end])
-        } else {
-            pieces.clear()
-            split_otlp_span_into(raw, sp, sig, 0u8, packer.budget, mut pieces, mut acc.issues)
-            for j in 0u64..pieces.len() {
-                let piece = pieces[j]
-                if packer_needs_flush_for(packer, piece.byte_len) {
-                    flush_packer_to_sink(mut packer, budget, mut acc)?
-                }
-                packer_begin_item(mut packer)
-                materialize_span_piece(raw, piece, mut packer.buf)
-            }
-        }
-    }
-    flush_packer_to_sink(mut packer, budget, mut acc)?
+    pack_signal_spans_with(raw, sig, spans, config.max_request_bytes(), mut issues) { mut packer, mut iss, _is_final =>
+        flush_packer_to_sink(mut packer, budget, mut acc, mut iss)?
+    }?
 }
 
 priv fn import_uncompressed_bytes(
@@ -280,13 +255,14 @@ priv fn import_uncompressed_bytes(
     config: ImportConfig
 ) -> ImportFileReport needs { ingest.TelemetrySink } fails { ImportError } {
     let scanned = scan_otlp_spans(raw)?
-    let acc = ImportCounters.with_issues(move scanned.issues)
+    let issues = move scanned.issues
+    let acc = ImportCounters.empty()
     let submit_res: Result<(), ingest.SinkError> = try {
-        submit_signal_spans_from_slice(raw, .Traces, scanned.traces, config, mut acc)?
-        submit_signal_spans_from_slice(raw, .Logs, scanned.logs, config, mut acc)?
-        submit_signal_spans_from_slice(raw, .Metrics, scanned.metrics, config, mut acc)?
+        submit_signal_spans_from_slice(raw, .Traces, scanned.traces, config, mut acc, mut issues)?
+        submit_signal_spans_from_slice(raw, .Logs, scanned.logs, config, mut acc, mut issues)?
+        submit_signal_spans_from_slice(raw, .Metrics, scanned.metrics, config, mut acc, mut issues)?
     }
-    let report = acc.into_report(label)
+    let report = acc.into_report(label, move issues)
     match submit_res {
         .Ok(_) => move report
         .Err(error) => fail ImportError.Sink { error, partial: move report }

@@ -277,16 +277,49 @@ test "SafeFs.Live rejects trailing-slash symlinks, FIFOs, enforces 0700 on exist
     }
 }
 
-test "SafeFs stat_dir, stat_entry, copy_file_atomic, and root/cwd ensure_dir safety" {
-    // 1. In-memory stat_dir, stat_entry, and copy_file_atomic.
+test "SafeFs stat_dir, stat_entry, copy_file_atomic, create_private_dir_or_open, and root/cwd safety" {
+    // 1. In-memory stat_dir, stat_entry, copy_file_atomic, UID preservation, and root/cwd safety.
     let mem = std.sync.Shared.new_mutex(MemSafeFs.new())
     defer std.sync.Shared.release_mutex(move mem)
     provide { std.os.Libc, SafeFs.Memory(mem) } {
         std.sync.Shared.with_mutex(mem) { mut fs =>
+            let _ = try fs.plant_dir(".", 0o755u32)
+            let _ = try fs.plant_dir("/", 0o755u32)
             let _ = try fs.plant_dir_owned("/src", 0o700u32, .Some(501u32))
+            let _ = try fs.plant_dir_owned("/foreign", 0o755u32, .Some(999u32))
             let _ = try fs.plant_dir("/dst", 0o755u32)
             let _ = try fs.plant_symlink("/src/link.db", "/etc/passwd")
         }
+
+        // ensure_dir leaves "." / "./." / "/" / "/." untouched.
+        for p in [".", "./.", "/", "/."] {
+            let md = SafeFs.ensure_dir(p)?
+            SafeFs.close_dir(move md)
+        }
+        assert std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode(".") } == .Some(0o755u32)
+        assert std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/") } == .Some(0o755u32)
+
+        // create_private_dir_or_open preserves existing 0755 & UID untouched; creates missing dirs at 0700.
+        {
+            let fd_keep = SafeFs.create_private_dir_or_open("/foreign")?
+            defer SafeFs.close_dir(move fd_keep)
+            let keep_meta = SafeFs.stat_dir(fd_keep)?
+            assert keep_meta.mode == 0o755u32 && keep_meta.uid == .Some(999u32)
+        }
+        {
+            let fd_new = SafeFs.create_private_dir_or_open("/fresh/nested")?
+            defer SafeFs.close_dir(move fd_new)
+            let new_meta = SafeFs.stat_dir(fd_new)?
+            assert new_meta.mode == DIR_MODE_PRIVATE
+        }
+        // ensure_dir tightens mode to 0700 while preserving planted foreign UID.
+        {
+            let fd_tight = SafeFs.ensure_dir("/foreign")?
+            defer SafeFs.close_dir(move fd_tight)
+            let tight_meta = SafeFs.stat_dir(fd_tight)?
+            assert tight_meta.mode == DIR_MODE_PRIVATE && tight_meta.uid == .Some(999u32)
+        }
+
         let sd = SafeFs.open_dir("/src")?
         defer SafeFs.close_dir(move sd)
         let dd = SafeFs.open_dir("/dst")?
@@ -314,20 +347,41 @@ test "SafeFs stat_dir, stat_entry, copy_file_atomic, and root/cwd ensure_dir saf
         assert SafeFs.read_file_bounded(dd, "out.duckdb", 64u64)? == std.bytes.of_str("payload-bytes")
     }
 
-    // 2. Live stat_dir, stat_entry, copy_file_atomic, and ensure_dir(".") / ensure_dir("/").
+    // 2. Live stat_dir, stat_entry, copy_file_atomic, create_private_dir_or_open, and normalized root/cwd safety.
     provide { std.sys.Host, std.os.Libc, SafeFs.Live } {
-        let dot_mode_before = std.sys.Fs.lstat(".")?.mode & 0o777u16
-        let dot = SafeFs.ensure_dir(".")?
-        SafeFs.close_dir(move dot)
-        assert (std.sys.Fs.lstat(".")?.mode & 0o777u16) == dot_mode_before
+        let dot_mode_before = std.sys.Fs.lstat(".")?.mode & 0x0fffu16
+        for p in [".", "./", "./.", "./sub/.."] {
+            let d = SafeFs.ensure_dir(p)?
+            SafeFs.close_dir(move d)
+        }
+        assert (std.sys.Fs.lstat(".")?.mode & 0x0fffu16) == dot_mode_before
 
-        let root = SafeFs.ensure_dir("/")?
-        SafeFs.close_dir(move root)
+        for p in ["/", "/.", "/.."] {
+            let r = SafeFs.ensure_dir(p)?
+            SafeFs.close_dir(move r)
+        }
 
         let tmp = std.r#test.TempDir.with_prefix("blood-safe-fs-copy")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let out_dir_path = tmp.join("export_0755")?
         std.sys.Fs.create_dir_mode(out_dir_path, 0o755u32)?
+
+        // create_private_dir_or_open leaves existing 0755 dir untouched and creates missing nested dirs at 0700.
+        {
+            let keep_dir = SafeFs.create_private_dir_or_open(out_dir_path)?
+            defer SafeFs.close_dir(move keep_dir)
+            assert (SafeFs.stat_dir(keep_dir)?).mode == 0o755u32
+        }
+        assert (std.sys.Fs.lstat(out_dir_path)?.mode & 0o777u16) == 0o755u16
+
+        let fresh_nested = tmp.join("priv_a/priv_b")?
+        {
+            let created_dir = SafeFs.create_private_dir_or_open(fresh_nested)?
+            defer SafeFs.close_dir(move created_dir)
+            assert (SafeFs.stat_dir(created_dir)?).mode == DIR_MODE_PRIVATE
+        }
+        assert (std.sys.Fs.lstat(tmp.join("priv_a")?)?.mode & 0o777u16) == 0o700u16
+        assert (std.sys.Fs.lstat(fresh_nested)?.mode & 0o777u16) == 0o700u16
 
         let src_dir = SafeFs.open_dir(tmp.path())?
         defer SafeFs.close_dir(move src_dir)

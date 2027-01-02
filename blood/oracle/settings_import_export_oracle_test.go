@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/CtrlSpice/otel-desktop-viewer/internal/settings"
+	"github.com/klauspost/compress/zstd"
 )
 
 type settingsEvalInput struct {
@@ -785,6 +786,30 @@ func TestOTLPFileImportDifferentialParity(t *testing.T) {
 	}
 	if gzRep.TracesAccepted != 1 || gzRep.LogsAccepted != 1 || gzRep.MetricsAccepted != 1 {
 		t.Fatalf("unexpected gzip import counts: %+v", gzRep)
+	}
+
+	// 6. Zstd-compressed OTLP JSONL file imports cleanly via pkg/decompress + pkg/safe_fs!
+	zstPath := filepath.Join(tmpDir, "mixed.jsonl.zst")
+	zstEnc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd new writer: %v", err)
+	}
+	zstData := zstEnc.EncodeAll([]byte(jsonlBody), nil)
+	_ = zstEnc.Close()
+	if err := os.WriteFile(zstPath, zstData, 0o600); err != nil {
+		t.Fatalf("write mixed.jsonl.zst: %v", err)
+	}
+	zstDB := filepath.Join(tmpDir, "import_zst_blood.duckdb")
+	zstOut, zstErr, err := runBloodCLI(ctx, bloodBin, nil, "import", "--db", zstDB, "--ddl-dir", ddlDir, zstPath)
+	if err != nil {
+		t.Fatalf("blood zstd import failed: %v\nstdout: %s\nstderr: %s", err, zstOut, zstErr)
+	}
+	var zstRep bloodImportReport
+	if err := json.Unmarshal([]byte(zstOut), &zstRep); err != nil {
+		t.Fatalf("unmarshal zstd import report: %v\nstdout: %s", err, zstOut)
+	}
+	if zstRep.TracesAccepted != 1 || zstRep.LogsAccepted != 1 || zstRep.MetricsAccepted != 1 {
+		t.Fatalf("unexpected zstd import counts: %+v", zstRep)
 	}
 }
 

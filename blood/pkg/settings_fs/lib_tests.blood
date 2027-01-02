@@ -38,10 +38,13 @@ test "zero-disk SafeFs.Memory enforces private dir modes, foreign UID, symlink r
         }
         assert (try settings.load_file("/virtual/open/settings.json")) is .Err(.SettingsFile { .. })
         assert (try settings.save_file("/virtual/open/settings.json", settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+        assert (try settings.ensure_private_dir("/virtual/open")) is .Err(.SettingsFile { .. })
         assert (try settings.check_private_dir("/virtual/open")) is .Err(.SettingsFile { .. })
+        assert std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/virtual/open") } == .Some(0o755u32)
 
         // Foreign owner UID is rejected.
         assert (try settings.check_private_dir("/virtual/foreign")) is .Err(.SettingsFile { .. })
+        assert (try settings.ensure_private_dir("/virtual/foreign")) is .Err(.SettingsFile { .. })
         assert (try settings.load_file("/virtual/foreign/settings.json")) is .Err(.SettingsFile { .. })
 
         // Symlinked directory and symlinked settings.json are rejected.
@@ -120,6 +123,7 @@ test "live SafeFs save_file, load_file, 0700 ancestors, owner UID check, symlink
             let open_file = std.path.join(open_dir, settings.SETTINGS_FILE_NAME)
             assert (try settings.load_file(open_file)) is .Err(.SettingsFile { .. })
             assert (try settings.save_file(open_file, settings.FileValues.empty())) is .Err(.SettingsFile { .. })
+            assert (try settings.ensure_private_dir(open_dir)) is .Err(.SettingsFile { .. })
             assert (std.sys.Fs.lstat(open_dir)?.mode & 0o777u16) == 0o755u16
 
             // Symlinked settings directory must be rejected including trailing slashes.

@@ -61,10 +61,13 @@ pub struct EntryMeta {
 /// Hardened filesystem capability with `O_NOFOLLOW`, `0700` private directories, `0600` atomic
 /// writes, and bounded regular-file reads rejecting symlinks, FIFOs, and devices.
 /// `open_dir`/`open_subdir` open existing directories without changing permissions;
-/// `ensure_dir`/`ensure_subdir` create missing directories and enforce `0700` on the target.
+/// `ensure_dir`/`ensure_subdir` create missing directories and enforce `0700` on the target;
+/// `create_private_dir_or_open` creates missing directories at `0700` via `mkdir` and opens any
+/// existing or racing directory untouched (no `fchmod`) so callers can validate mode/owner.
 pub shareable service SafeFs {
     fn open_dir(path: str) -> SafeDir fails { Error }
     fn ensure_dir(path: str) -> SafeDir fails { Error }
+    fn create_private_dir_or_open(path: str) -> SafeDir fails { Error }
     fn open_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error }
     fn ensure_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error }
     fn stat_dir(dir: SafeDir) -> DirMeta fails { Error }

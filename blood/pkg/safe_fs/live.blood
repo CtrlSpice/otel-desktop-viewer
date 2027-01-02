@@ -24,6 +24,77 @@ priv fn cstat_to_entry_meta(st: std.sys.CStat) -> EntryMeta {
     }
 }
 
+priv fn open_private_tmp(
+    dst_base: std.os.DirFd
+    dst_name: str
+) -> (std.os.Fd, str) needs { std.os.Libc, std.sys.Random } fails { Error } {
+    let tmp = random_temp_name(dst_name)?
+    let tmp_bytes = std.bytes.of_str(tmp)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.DirFd.open_at_bytes(dst_base, tmp_bytes.view_of(), flags, FILE_MODE_PRIVATE) catch {
+        e => fail map_errno(e, tmp)
+    }
+    if (try std.os.fchmod(fd.borrow().raw_fd(), FILE_MODE_PRIVATE)) is .Err(e) {
+        std.os.close_quiet(move fd)
+        let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
+        fail map_errno(e, tmp)
+    }
+    (move fd, move tmp)
+}
+
+priv fn finalize_and_publish_tmp(
+    dst_base: std.os.DirFd
+    move dst_fd: std.os.Fd
+    tmp: str
+    dst_name: str
+    overwrite: bool
+    move write_res: Result<(), Error>
+) needs { std.os.Libc } fails { Error } {
+    let tmp_bytes = std.bytes.of_str(tmp)
+    let dst_bytes = std.bytes.of_str(dst_name)
+    let sync_res: Result<(), Error> = match move write_res {
+        .Err(e) => .Err(e)
+        .Ok(_) => try {
+            std.os.sync(dst_fd) catch { e => fail map_errno(e, tmp) }
+        }
+    }
+    match sync_res {
+        .Err(e) => {
+            std.os.close_quiet(move dst_fd)
+            let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
+            fail e
+        }
+        .Ok(_) => {
+            std.os.close(move dst_fd) catch {
+                e => {
+                    let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
+                    fail map_errno(e, tmp)
+                }
+            }
+        }
+    }
+
+    if !overwrite {
+        let link_res = try {
+            std.os.DirFd.link_at_bytes(dst_base, tmp_bytes.view_of(), dst_base, dst_bytes.view_of(), 0i32) catch {
+                e => fail map_errno(e, dst_name)
+            }
+        }
+        let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
+        if link_res is .Err(e) {
+            fail e
+        }
+    } else {
+        std.os.DirFd.rename_at_bytes(dst_base, tmp_bytes.view_of(), dst_base, dst_bytes.view_of()) catch {
+            e => {
+                let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
+                fail map_errno(e, dst_name)
+            }
+        }
+    }
+    std.os.DirFd.sync(dst_base) catch { e => fail map_errno(e, dst_name) }
+}
+
 priv fn copy_fd_to_tmp_atomic(
     src_base: std.os.DirFd
     src_name: str
@@ -47,17 +118,9 @@ priv fn copy_fd_to_tmp_atomic(
         fail Error.NotRegularFile { path: src_name.clone() }
     }
 
-    let tmp = random_temp_name(dst_name)?
-    let tmp_bytes = std.bytes.of_str(tmp)
-    let dst_bytes = std.bytes.of_str(dst_name)
-    let dst_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
-    let dst_fd = std.os.DirFd.open_at_bytes(dst_base, tmp_bytes.view_of(), dst_flags, FILE_MODE_PRIVATE) catch {
-        e => fail map_errno(e, tmp)
-    }
-
+    let (dst_fd, tmp) = open_private_tmp(dst_base, dst_name)?
     let copied: u64 = 0u64
-    let write_res = try {
-        std.os.fchmod(dst_fd.borrow().raw_fd(), FILE_MODE_PRIVATE) catch { e => fail map_errno(e, tmp) }
+    let write_res: Result<(), Error> = try {
         let buf: Vec<u8> = Vec.filled<u8>(COPY_CHUNK_SIZE, 0u8)
         loop {
             let n = src_fd.read(mut buf.view_of_mut()) catch { e => fail map_errno(e, src_name) }
@@ -67,44 +130,8 @@ priv fn copy_fd_to_tmp_atomic(
             std.os.write_all(dst_fd, buf.view_range(0u64, n)) catch { e => fail map_errno(e, tmp) }
             copied += n
         }
-        std.os.sync(dst_fd) catch { e => fail map_errno(e, tmp) }
     }
-    match write_res {
-        .Err(e) => {
-            std.os.close_quiet(move dst_fd)
-            let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
-            fail e
-        }
-        .Ok(_) => {
-            std.os.close(move dst_fd) catch {
-                e => {
-                    let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
-                    fail map_errno(e, tmp)
-                }
-            }
-        }
-    }
-
-    if !overwrite {
-        let link_res = try {
-            std.os.DirFd.link_at_bytes(dst_base, tmp_bytes.view_of(), dst_base, dst_bytes.view_of(), 0i32) catch {
-                e => fail map_errno(e, dst_name)
-            }
-        }
-        let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
-        match link_res {
-            .Ok(_) => {}
-            .Err(e) => fail e
-        }
-    } else {
-        std.os.DirFd.rename_at_bytes(dst_base, tmp_bytes.view_of(), dst_base, dst_bytes.view_of()) catch {
-            e => {
-                let _ = unlink_best_effort(dst_base, tmp_bytes.view_of())
-                fail map_errno(e, dst_name)
-            }
-        }
-    }
-    std.os.DirFd.sync(dst_base) catch { e => fail map_errno(e, dst_name) }
+    finalize_and_publish_tmp(dst_base, move dst_fd, tmp, dst_name, overwrite, move write_res)?
     copied
 }
 
@@ -182,6 +209,7 @@ priv fn fchmod_dir_private(
 priv fn ensure_child_dir_live(
     base: std.os.DirFd
     seg: str
+    tighten_existing: bool
 ) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
     let seg_bytes = std.bytes.of_str(seg)
     match try std.os.DirFd.mkdir_at_bytes(base, seg_bytes.view_of(), DIR_MODE_PRIVATE) {
@@ -195,7 +223,11 @@ priv fn ensure_child_dir_live(
     let sub = std.os.DirFd.open_dir_at_nofollow_bytes(base, seg_bytes.view_of()) catch {
         e => fail map_dir_at_errno(base, seg, e)
     }
-    fchmod_dir_private(move sub, seg)?
+    if tighten_existing {
+        fchmod_dir_private(move sub, seg)?
+    } else {
+        move sub
+    }
 }
 
 priv fn open_existing_ancestor(
@@ -222,12 +254,15 @@ priv fn open_existing_ancestor(
     }
 }
 
-priv fn ensure_dir_live(path: str) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
+priv fn ensure_dir_live_with(
+    path: str
+    tighten_existing: bool
+) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
     validate_path(path)?
-    let clean = strip_trailing_slashes(path)
+    let clean = std.path.normalize(path)
     match try std.os.DirFd.open_dir_nofollow(clean) {
         .Ok(d) => {
-            if clean == "/" || clean == "." {
+            if !tighten_existing || clean == "/" || clean == "." {
                 return move d
             }
             return fchmod_dir_private(move d, clean)?
@@ -245,7 +280,7 @@ priv fn ensure_dir_live(path: str) -> std.os.DirFd needs { std.os.Libc } fails {
     while idx > 0u64 {
         idx -= 1u64
         let seg = pending[idx].clone()
-        let next = match try ensure_child_dir_live(dir, seg) {
+        let next = match try ensure_child_dir_live(dir, seg, tighten_existing) {
             .Ok(n) => move n
             .Err(e) => {
                 std.os.DirFd.close_quiet(move dir)
@@ -315,7 +350,12 @@ pub layer SafeFs.Live: SafeFs needs { std.os.Libc, std.sys.Random } {
     }
 
     fn ensure_dir(path: str) -> SafeDir fails { Error } {
-        let d = ensure_dir_live(path)?
+        let d = ensure_dir_live_with(path, true)?
+        SafeDir { repr: .Os(move d) }
+    }
+
+    fn create_private_dir_or_open(path: str) -> SafeDir fails { Error } {
+        let d = ensure_dir_live_with(path, false)?
         SafeDir { repr: .Os(move d) }
     }
 
@@ -333,7 +373,7 @@ pub layer SafeFs.Live: SafeFs needs { std.os.Libc, std.sys.Random } {
         let .Os(base) = dir.repr else {
             fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
         }
-        let sub = ensure_child_dir_live(base, name)?
+        let sub = ensure_child_dir_live(base, name, true)?
         SafeDir { repr: .Os(move sub) }
     }
 
@@ -390,40 +430,11 @@ pub layer SafeFs.Live: SafeFs needs { std.os.Libc, std.sys.Random } {
         let .Os(base) = dir.repr else {
             fail Error.Io { path: name.clone(), message: "SafeFs.Live received non-OS directory handle" }
         }
-        let tmp = random_temp_name(name)?
-        let tmp_bytes = std.bytes.of_str(tmp)
-        let name_bytes = std.bytes.of_str(name)
-        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
-        let fd = std.os.DirFd.open_at_bytes(base, tmp_bytes.view_of(), flags, FILE_MODE_PRIVATE) catch {
-            e => fail map_errno(e, tmp)
-        }
-        let write_res = try {
-            std.os.fchmod(fd.borrow().raw_fd(), FILE_MODE_PRIVATE) catch { e => fail map_errno(e, tmp) }
+        let (fd, tmp) = open_private_tmp(base, name)?
+        let write_res: Result<(), Error> = try {
             std.os.write_all(fd, data) catch { e => fail map_errno(e, tmp) }
-            std.os.sync(fd) catch { e => fail map_errno(e, tmp) }
         }
-        match write_res {
-            .Err(e) => {
-                std.os.close_quiet(move fd)
-                let _ = unlink_best_effort(base, tmp_bytes.view_of())
-                fail e
-            }
-            .Ok(_) => {
-                std.os.close(move fd) catch {
-                    e => {
-                        let _ = unlink_best_effort(base, tmp_bytes.view_of())
-                        fail map_errno(e, tmp)
-                    }
-                }
-            }
-        }
-        std.os.DirFd.rename_at_bytes(base, tmp_bytes.view_of(), base, name_bytes.view_of()) catch {
-            e => {
-                let _ = unlink_best_effort(base, tmp_bytes.view_of())
-                fail map_errno(e, name)
-            }
-        }
-        std.os.DirFd.sync(base) catch { e => fail map_errno(e, name) }
+        finalize_and_publish_tmp(base, move fd, tmp, name, true, move write_res)?
     }
 
     fn copy_file_atomic(

@@ -213,46 +213,222 @@ priv fn skip_ws_track_nl(src: [u8], start: u64, init_nl: bool) -> (u64, bool) {
     (pos, saw_nl)
 }
 
-/// Scans `src[start_pos..]` for the matching closing `}` of a top-level JSON object,
-/// accumulating bitwise-OR across all scanned bytes so pure-ASCII documents can skip
-/// redundant UTF-8 validation.
+/// String/escape lexing state for brace/bracket/string scanning without parallel booleans.
+@derive(Copy, Eq)
+priv enum LexStringMode {
+    Code
+    InString
+    InStringEscape
+}
+
+/// Kind and progress state of a non-object top-level JSON token in `StreamingDocScanner`.
+@derive(Copy, Eq)
+priv enum NonObjectKind {
+    Array { depth: u64, mode: LexStringMode }
+    String { mode: LexStringMode }
+    Scalar
+}
+
+/// Explicit state machine for `StreamingDocScanner` replacing parallel boolean flags.
+@derive(Copy, Eq)
+priv enum ScannerState {
+    BetweenDocs { saw_newline: bool }
+    InObject {
+        doc_start: u64
+        depth: u64
+        mode: LexStringMode
+        or_bytes: u8
+        missing_newline: bool
+    }
+    InNonObject {
+        doc_start: u64
+        kind: NonObjectKind
+        or_bytes: u8
+        missing_newline: bool
+    }
+}
+
+priv fn is_scalar_start(b: u8) -> bool {
+    b == 't' || b == 'f' || b == 'n' || b == '-' || (b >= '0' && b <= '9')
+}
+
+priv fn is_scalar_delimiter(b: u8) -> bool {
+    is_ascii_ws(b)
+        || b == '{'
+        || b == '}'
+        || b == '['
+        || b == ']'
+        || b == ','
+        || b == ':'
+        || b == '"'
+}
+
+/// Scans `src[start_pos..]` for the matching `close_byte` of a delimited JSON container
+/// (`{`/`}` or `[`/`]`), accumulating bitwise-OR across all scanned bytes so pure-ASCII
+/// documents can skip redundant UTF-8 validation.
 @overflow(wrap)
-priv fn scan_object_end(
+priv fn scan_delimited_end(
     src: [u8]
     start_pos: u64
+    open_byte: u8
+    close_byte: u8
     start_depth: u64
-    start_in_string: bool
-    start_escaped: bool
+    start_mode: LexStringMode
     start_or_bytes: u8
-) -> (u64, u64, bool, bool, u8, bool) {
+) -> (u64, u64, LexStringMode, u8, bool) {
     let pos = start_pos
     let n = src.len
     let depth = start_depth
-    let in_string = start_in_string
-    let escaped = start_escaped
+    let mode = start_mode
     let or_bytes = start_or_bytes
     while pos < n {
         let b = src[pos]
         pos += 1u64
         or_bytes = or_bytes | b
-        if in_string {
-            if escaped {
-                escaped = false
-            } else if b == '\\' {
-                escaped = true
-            } else if b == '"' {
-                in_string = false
+        match mode {
+            .InStringEscape => {
+                mode = .InString
             }
-        } else if b == '"' {
-            in_string = true
-        } else if b == '{' {
-            depth += 1u64
-        } else if b == '}' {
-            depth -= 1u64
-            if depth == 0u64 {
-                return (pos, 0u64, false, false, or_bytes, true)
+            .InString => {
+                if b == '\\' {
+                    mode = .InStringEscape
+                } else if b == '"' {
+                    mode = .Code
+                }
+            }
+            .Code => {
+                if b == '"' {
+                    mode = .InString
+                } else if b == open_byte {
+                    depth += 1u64
+                } else if b == close_byte {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        return (pos, 0u64, .Code, or_bytes, true)
+                    }
+                }
             }
         }
     }
-    (pos, depth, in_string, escaped, or_bytes, false)
+    (pos, depth, mode, or_bytes, false)
+}
+
+/// Scans `src[start_pos..]` for the closing `"` of a top-level JSON string literal,
+/// accumulating bitwise-OR across all scanned bytes.
+@overflow(wrap)
+priv fn scan_string_end(
+    src: [u8]
+    start_pos: u64
+    start_mode: LexStringMode
+    start_or_bytes: u8
+) -> (u64, LexStringMode, u8, bool) {
+    let pos = start_pos
+    let n = src.len
+    let mode = start_mode
+    let or_bytes = start_or_bytes
+    while pos < n {
+        let b = src[pos]
+        pos += 1u64
+        or_bytes = or_bytes | b
+        match mode {
+            .InStringEscape => {
+                mode = .InString
+            }
+            .InString => {
+                if b == '\\' {
+                    mode = .InStringEscape
+                } else if b == '"' {
+                    return (pos, .Code, or_bytes, true)
+                }
+            }
+            .Code => {
+                return (pos, .Code, or_bytes, true)
+            }
+        }
+    }
+    (pos, mode, or_bytes, false)
+}
+
+/// Scans `src[start_pos..]` until a JSON token delimiter ends a top-level scalar token,
+/// accumulating bitwise-OR across the token's bytes.
+@overflow(wrap)
+priv fn scan_scalar_end(
+    src: [u8]
+    start_pos: u64
+    start_or_bytes: u8
+) -> (u64, u8, bool) {
+    let pos = start_pos
+    let n = src.len
+    let or_bytes = start_or_bytes
+    while pos < n {
+        let b = src[pos]
+        if is_scalar_delimiter(b) {
+            return (pos, or_bytes, true)
+        }
+        or_bytes = or_bytes | b
+        pos += 1u64
+    }
+    (pos, or_bytes, false)
+}
+
+priv fn validate_utf8_at(slice: [u8], base_offset: u64) fails { ImportError } {
+    std.bytes.validate_utf8(slice) catch {
+        e => fail ImportError.InvalidJson {
+            byte_offset: base_offset + e.at + 1u64
+            message: "input must be valid UTF-8"
+        }
+    }
+}
+
+priv fn fail_unexpected_start_byte(tail: [u8], abs_pos: u64) fails { ImportError } {
+    let first = tail[0u64]
+    let sample_len: u64 = if first < 0x80u8 {
+        1u64
+    } else {
+        std.bytes.utf8_step(tail, 0u64) catch {
+            e => fail ImportError.InvalidJson {
+                byte_offset: abs_pos + e.at + 1u64
+                message: "input must be valid UTF-8"
+            }
+        }
+    }
+    let sample = tail[0u64..sample_len]
+    let cur = std.json.Cursor.new(sample)
+    let _ = cur.next_doc() catch {
+        e => fail ImportError.InvalidJson {
+            byte_offset: abs_pos + e.offset() + 1u64
+            message: e.format_in(sample)
+        }
+    }
+    fail ImportError.InvalidJson {
+        byte_offset: abs_pos + 1u64
+        message: "OTLP input must contain JSON objects"
+    }
+}
+
+/// Validates UTF-8 before running `std.json.Cursor` on a complete (or EOF-terminated)
+/// non-object JSON token and reports exact syntax, newline-separator, or object-required errors.
+priv fn finish_non_object_doc(
+    tail: [u8]
+    abs_pos: u64
+    has_non_ascii: bool
+    missing_newline: bool
+) fails { ImportError } {
+    if has_non_ascii {
+        validate_utf8_at(tail, abs_pos)?
+    }
+    let cur = std.json.Cursor.new(tail)
+    let _ = cur.next_doc() catch {
+        e => fail ImportError.InvalidJson {
+            byte_offset: abs_pos + e.offset() + 1u64
+            message: e.format_in(tail)
+        }
+    }
+    if missing_newline {
+        fail ImportError.MissingNewlineSeparator { byte_offset: abs_pos + 1u64 }
+    }
+    fail ImportError.InvalidJson {
+        byte_offset: abs_pos + 1u64
+        message: "OTLP input must contain JSON objects"
+    }
 }

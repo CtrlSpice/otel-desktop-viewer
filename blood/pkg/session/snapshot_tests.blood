@@ -136,3 +136,55 @@ test "WriteLease.commit_unredacted_* streams traces, logs, and metrics in 1 pass
         assert counts.spans == 1u64 && counts.logs == 1u64 && counts.metric_points == 1u64
     }
 }
+
+test "switch_managed_locked rejects same-DB open and create with SwitchingEpoch while SnapshotLease holds Switching" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-switch-lease-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sessions_dir = tmp.join("sessions")?
+
+        let coord = Coordinator.open_managed(sessions_dir, ddl)?
+        let peer = Coordinator.share(coord)
+        defer Coordinator.release(move peer)
+
+        {
+            defer Coordinator.close(move coord)
+            let sel_path = std.path.join(std.path.join(sessions_dir, "settings"), "active-database")
+            assert std.sys.Fs.exists(sel_path)?
+            std.sys.Fs.remove(sel_path)?
+            assert !(std.sys.Fs.exists(sel_path)?)
+
+            let lease = coord.acquire_snapshot_lease()?
+            let want_epoch = lease.epoch_id()
+            let phase_ok = coord.phase() is .Switching
+            let open_res = try coord.managed_open_database(sessions_dir, "current.duckdb")
+            let sel_after_open = try std.sys.Fs.exists(sel_path)
+            let create_res = try coord.managed_create_database(sessions_dir, "second")
+            SnapshotLease.finish(move lease)?
+
+            assert phase_ok
+            // Same-DB fast path must NOT write active-database while SnapshotLease holds Switching.
+            assert match open_res {
+                .Err(.SwitchingEpoch { epoch_id }) => epoch_id == want_epoch
+                _ => false
+            }
+            assert sel_after_open is .Ok(false)
+            // Managed create is also fenced with SwitchingEpoch.
+            assert match create_res {
+                .Err(.SwitchingEpoch { epoch_id }) => epoch_id == want_epoch
+                _ => false
+            }
+            assert coord.phase() is .Running
+
+            // After lease finishes, same-DB open succeeds and persists active-database.
+            let list = coord.managed_open_database(sessions_dir, "current.duckdb")?
+            assert list.active == "current.duckdb"
+            assert std.sys.Fs.exists(sel_path)?
+        }
+
+        // After coordinator closes, managed open/create fail with Closed.
+        assert (try peer.managed_open_database(sessions_dir, "current.duckdb")) is .Err(.Closed)
+        assert (try peer.managed_create_database(sessions_dir, "third")) is .Err(.Closed)
+    }
+}

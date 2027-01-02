@@ -15,19 +15,46 @@ priv fn check_streaming_scanner_matches_direct(raw: [u8], chunk_step: u64) -> bo
     }
     match (direct, stream_res) {
         (.Ok(a), .Ok(b)) => a.traces == b.traces && a.logs == b.logs && a.metrics == b.metrics && a.issues == b.issues
-        (.Err(.InvalidJson { byte_offset: a, .. }), .Err(.InvalidJson { byte_offset: b, .. })) => a == b
+        (.Err(.InvalidJson { byte_offset: a, message: ma }), .Err(.InvalidJson { byte_offset: b, message: mb })) => a == b && ma == mb
         (.Err(.MissingNewlineSeparator { byte_offset: a }), .Err(.MissingNewlineSeparator { byte_offset: b })) => a == b
         _ => false
     }
 }
 
-priv fn check_framer_crash_free(raw: str, max_req: u64) -> bool {
+priv fn draw_arbitrary_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let len = std.Draw.draw<u64>(mut t) % (max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    for _ in 0u64..len {
+        let pick = std.Draw.draw<u8>(mut t)
+        let b: u8 = match pick % 16u8 {
+            0u8 => '{'
+            1u8 => '}'
+            2u8 => '['
+            3u8 => ']'
+            4u8 => '"'
+            5u8 => '\\'
+            6u8 => '\n'
+            7u8 => ' '
+            8u8 => '1'
+            9u8 => ','
+            10u8 => 0xefu8
+            11u8 => 0xbbu8
+            12u8 => 0xbfu8
+            13u8 => 0xe2u8
+            14u8 => 0xffu8
+            _ => pick
+        }
+        out.push(b)
+    }
+    out
+}
+
+priv fn check_framer_bytes_crash_free(raw: [u8], max_req: u64) -> bool {
     let budget = 64u64 + (max_req % 4096u64)
-    let b: [u8] = raw
-    if !check_streaming_scanner_matches_direct(b, max_req) {
+    if !check_streaming_scanner_matches_direct(raw, max_req) {
         return false
     }
-    match try plan_otlp_json_import(b, budget) {
+    match try plan_otlp_json_import(raw, budget) {
         .Err(_) => true
         .Ok(plan) => {
             for i in 0u64..plan.batches.len() {
@@ -46,6 +73,11 @@ priv fn check_framer_crash_free(raw: str, max_req: u64) -> bool {
             true
         }
     }
+}
+
+priv fn check_framer_crash_free(raw: str, max_req: u64) -> bool {
+    let b: [u8] = raw
+    check_framer_bytes_crash_free(b, max_req)
 }
 
 priv fn check_jsonl_roundtrip(n_lines: u64, budget_extra: u64) -> bool {
@@ -96,6 +128,14 @@ test "property: OTLP JSONL framer never crashes and respects request size budget
     }
 }
 
+test "property: arbitrary raw bytes (including invalid UTF-8) match between direct and streaming scanners" {
+    verify.property(.{ name: "otlp_framer_raw_bytes", seed: 703u64, trials: 256u64 }) { mut t =>
+        let raw = draw_arbitrary_bytes(mut t, 96u64)
+        let b = std.Draw.draw<u64>(mut t)
+        check_framer_bytes_crash_free(raw.view_of(), b)
+    }
+}
+
 test "property: multi-line OTLP JSONL streams always frame into valid bounded batches" {
     verify.property(.{ name: "otlp_jsonl_roundtrip", seed: 702u64, trials: 256u64 }) { mut t =>
         let n = std.Draw.draw<u64>(mut t)
@@ -109,6 +149,8 @@ test "fuzz: OTLP JSON/JSONL framer and export path validator" (_seed: u64, mut t
     let b = std.Draw.draw<u64>(mut t)
     assert check_framer_crash_free(s, b)
     assert check_export_path_safety(s)
+    let raw = draw_arbitrary_bytes(mut t, 96u64)
+    assert check_framer_bytes_crash_free(raw.view_of(), b)
     let n = std.Draw.draw<u64>(mut t)
     assert check_jsonl_roundtrip(n, b)
 }

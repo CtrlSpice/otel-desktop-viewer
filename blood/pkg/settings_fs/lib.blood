@@ -50,22 +50,15 @@ priv fn open_verified_private_dir(
     .Some(move d)
 }
 
-/// Opens an existing private directory (rejecting non-private `0755` or foreign-owned dirs
-/// without mutating them) or creates missing ancestors and leaf at `0700` via `SafeFs.ensure_dir`.
+/// Opens an existing private directory or atomically creates missing directories at `0700`
+/// without `fchmod`-clobbering any pre-existing or racing directory, then verifies owner-only
+/// mode and expected UID on the pinned handle.
 priv fn open_or_create_private_dir(
     dir_path: str
     expected_uid: Option<u32>
 ) -> safe_fs.SafeDir needs { safe_fs.SafeFs } fails { settings.Error } {
-    let existing: Option<safe_fs.SafeDir> = match try safe_fs.SafeFs.open_dir(dir_path) {
-        .Ok(h) => Option.Some(move h)
-        .Err(safe_fs.Error.NotFound { .. }) => Option.None
-        .Err(e) => fail map_safe_fs_err("expected a private app data directory at", dir_path, e)
-    }
-    let dir = match move existing {
-        .Some(h) => move h
-        .None => safe_fs.SafeFs.ensure_dir(dir_path) catch {
-            e => fail map_safe_fs_err("create private directory", dir_path, e)
-        }
+    let dir = safe_fs.SafeFs.create_private_dir_or_open(dir_path) catch {
+        e => fail map_safe_fs_err("create private directory", dir_path, e)
     }
     errdefer safe_fs.SafeFs.close_dir(move dir)
     verify_private_dir_meta(dir, dir_path, expected_uid)?

@@ -132,10 +132,22 @@ priv fn mem_open_dir(fs: MemSafeFs, path: str) -> str fails { Error } {
     }
 }
 
-priv fn mem_ensure_dir(mut fs: MemSafeFs, path: str) -> str fails { Error } {
+priv fn mem_ensure_dir_with(mut fs: MemSafeFs, path: str, tighten_existing: bool) -> str fails { Error } {
     let norm = norm_mem_path(path)?
     if norm == "/" || norm == "." {
         return norm
+    }
+    check_no_symlink_ancestors(fs, norm)?
+    match fs.entries.get_view(norm) {
+        .Some(.Dir { uid, .. }) => {
+            if tighten_existing {
+                fs.entries.insert(norm.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE, uid })
+            }
+            return norm
+        }
+        .Some(.Symlink { .. }) => fail Error.SymlinkRefused { path: norm }
+        .Some(_) => fail Error.NotDirectory { path: norm }
+        .None => {}
     }
     let abs = norm.starts_with("/")
     let cur: str = ""
@@ -159,8 +171,13 @@ priv fn mem_ensure_dir(mut fs: MemSafeFs, path: str) -> str fails { Error } {
             .None => fs.entries.insert(cur.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE })
         }
     }
-    // Match `SafeFs.Live.ensure_dir` / `ensure_subdir`: enforce `0700` on the target directory.
-    fs.entries.insert(norm.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE })
+    if tighten_existing {
+        let existing_uid: Option<u32> = match fs.entries.get_view(norm) {
+            .Some(.Dir { uid, .. }) => uid
+            _ => .None
+        }
+        fs.entries.insert(norm.clone(), MemEntry.Dir { mode: DIR_MODE_PRIVATE, uid: existing_uid })
+    }
     norm
 }
 
@@ -172,7 +189,12 @@ pub layer SafeFs.Memory(state: std.sync.Shared<std.sync.Mutex<MemSafeFs>>): Safe
     }
 
     fn ensure_dir(path: str) -> SafeDir fails { Error } {
-        let p = std.sync.Shared.with_mutex(state) { mut fs => try mem_ensure_dir(mut fs, path) }?
+        let p = std.sync.Shared.with_mutex(state) { mut fs => try mem_ensure_dir_with(mut fs, path, true) }?
+        SafeDir { repr: .Mem(move p) }
+    }
+
+    fn create_private_dir_or_open(path: str) -> SafeDir fails { Error } {
+        let p = std.sync.Shared.with_mutex(state) { mut fs => try mem_ensure_dir_with(mut fs, path, false) }?
         SafeDir { repr: .Mem(move p) }
     }
 
@@ -188,7 +210,7 @@ pub layer SafeFs.Memory(state: std.sync.Shared<std.sync.Mutex<MemSafeFs>>): Safe
         validate_leaf_name(name)?
         let base = expect_mem_dir(dir)?
         let child = join_mem_child(base.to_owned(), name)
-        let p = std.sync.Shared.with_mutex(state) { mut fs => try mem_ensure_dir(mut fs, child) }?
+        let p = std.sync.Shared.with_mutex(state) { mut fs => try mem_ensure_dir_with(mut fs, child, true) }?
         SafeDir { repr: .Mem(move p) }
     }
 

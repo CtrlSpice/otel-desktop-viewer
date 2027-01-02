@@ -171,13 +171,21 @@ priv fn switch_managed_locked(
     target_name: str
     create: bool
 ) -> DatabaseList needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { Error } {
-    if c.mode() is .Pinned {
-        fail Error.PinnedMode {
-            operation: if create { "create_database" } else { "open_database" }
+    let guard_res: Result<(), Error> = std.sync.Shared.with_mutex(c.state) { mut st =>
+        if st.mode is .Pinned {
+            Result.Err(Error.PinnedMode {
+                operation: if create { "create_database" } else { "open_database" }
+            })
+        } else if st.phase is .Closed {
+            Result.Err(Error.Closed)
+        } else if !(st.phase is .Running) {
+            Result.Err(Error.SwitchingEpoch { epoch_id: st.epoch.id() })
+        } else {
+            Result.Ok(())
         }
     }
-    if c.phase() is .Closed {
-        fail Error.Closed
+    if guard_res is .Err(e) {
+        fail e
     }
     let _ = ensure_managed_dirs(sessions_dir)?
 

@@ -359,3 +359,46 @@ priv fn packer_take_framed_batch(mut p: SignalBatchPacker, is_final: bool) -> Op
         payload: std.bytes.Bytes.into_vec(move finished)
     })
 }
+
+/// Packs every `ByteSpan` for `signal` into bounded OTLP JSON envelope buffers and invokes
+/// `on_flush(mut packer, mut issues, is_final)` whenever a batch is ready to emit or submit.
+priv fn pack_signal_spans_with(
+    raw: [u8]
+    signal: ingest.SignalKind
+    spans: Vec<ByteSpan>
+    max_request_bytes: u64
+    mut issues: Vec<str>
+    on_flush: (mut SignalBatchPacker, mut Vec<str>, bool) -> () fails E
+) fails E {
+    if spans.is_empty() {
+        return
+    }
+    let .Some(packer) = packer_new(signal, max_request_bytes, spans, mut issues) else {
+        return
+    }
+    let pieces: Vec<SpanPiece> = []
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        let span_len = sp.end - sp.start
+        if span_len <= packer.budget {
+            // Fast path: emit resource span directly into reusable packer buffer with zero SpanPiece allocs.
+            if packer_needs_flush_for(packer, span_len) {
+                on_flush(mut packer, mut issues, false)?
+            }
+            packer_begin_item(mut packer)
+            packer.buf.push_bytes(raw[sp.start..sp.end])
+        } else {
+            pieces.clear()
+            split_otlp_span_into(raw, sp, signal, 0u8, packer.budget, mut pieces, mut issues)
+            for j in 0u64..pieces.len() {
+                let piece = pieces[j]
+                if packer_needs_flush_for(packer, piece.byte_len) {
+                    on_flush(mut packer, mut issues, false)?
+                }
+                packer_begin_item(mut packer)
+                materialize_span_piece(raw, piece, mut packer.buf)
+            }
+        }
+    }
+    on_flush(mut packer, mut issues, true)?
+}
