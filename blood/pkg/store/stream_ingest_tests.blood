@@ -121,3 +121,127 @@ test "1-pass ingest_unredacted_{logs,traces,metrics} matches classic 2-pass reda
         assert leaked == .Some(0u64)
     }
 }
+
+priv layer BudgetedRandom(draws_left: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let count: u64 = std.sync.Shared.with_mutex(draws_left) { mut rem =>
+            let take = rem
+            rem = 0u64
+            take
+        }
+        if count == 0u64 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        let want = count * 16u64
+        let out_len = if want < n { want } else { n }
+        let out: Vec<u8> = Vec.with_capacity_u8(out_len)
+        for i in 0u64..out_len {
+            out.push(((i * 37u64 + 13u64) & 0xffu64).to_u8())
+        }
+        out
+    }
+}
+
+priv fn make_two_logs_batch() -> redaction.UnredactedLogs {
+    let sl = redaction.RawScopeLogsBuilder.new(sample_scope("sc-rb", "1.0"), "https://sc")
+    for i in 0u64..2u64 {
+        let lr = redaction.RawLogRecordBuilder.new()
+        lr.set_time(ids.TimestampNs.from_u64(1700000000000000000u64 + i))
+        lr.set_severity(9i32, "INFO")
+        lr.set_body(redaction.RawValue.str_val("rollback log ${i} Bearer tok_${i}"))
+        sl.push_log_record(lr.build())
+    }
+    let rl = redaction.RawResourceLogsBuilder.new(sample_resource("svc-rb", "api_key", "s1"), "https://res")
+    rl.push_scope_logs(sl.build())
+    let lb = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl.build())
+    lb.build()
+}
+
+priv fn make_two_event_spans_batch() -> redaction.UnredactedTraces fails { Error } {
+    let tid = test_trace_id(77u64, 88u64)?
+    let ss = redaction.RawScopeSpansBuilder.new(sample_scope("sc-rb", "1.0"), "https://sc")
+    for i in 0u64..2u64 {
+        let sid = test_span_id(100u64 + i)?
+        let sp = redaction.RawSpanBuilder.new("span-rb-${i}")
+        sp.set_trace_id(.Some(tid))
+        sp.set_span_id(.Some(sid))
+        sp.set_times(
+            ids.TimestampNs.from_u64(1700000000000000000u64 + i * 10u64)
+            ids.TimestampNs.from_u64(1700000000000000100u64 + i * 10u64)
+        )
+        let ev = redaction.RawEventBuilder.new("ev-${i}", ids.TimestampNs.from_u64(1700000000000000050u64 + i))
+        sp.push_event(ev.build())
+        ss.push_span(sp.build())
+    }
+    let rs = redaction.RawResourceSpansBuilder.new(sample_resource("svc-rb", "api_key", "s2"), "https://res")
+    rs.push_scope_spans(ss.build())
+    let tb = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs.build())
+    tb.build()
+}
+
+priv fn make_two_metrics_batch() -> redaction.UnredactedMetrics {
+    let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("sc-rb", "1.0"), "https://sc")
+    for i in 0u64..2u64 {
+        let pt = redaction.RawNumberPointBuilder.new(
+            ids.TimestampNs.from_u64(1700000000000000000u64 + i)
+            .Double(1.0 + i.to_f64())
+        ).build()
+        let m = redaction.RawMetricBuilder.new("metric.rb.${i}", "desc", "1").build_gauge([move pt])
+        sm.push_metric(move m)
+    }
+    let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("svc-rb", "token", "s3"), "https://res")
+    rm.push_scope_metrics(sm.build())
+    let mb = redaction.MetricBatchBuilder.new()
+    mb.push_resource_metrics(rm.build())
+    mb.build()
+}
+
+test "ingest_unredacted_{logs,traces,metrics} rolls back completely on pre-stream and mid-batch failures" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir() catch { e => fail Error { message: "ddl: ${e}" } }
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        let baseline = s.table_counts()?
+        let draws = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move draws)
+
+        // 1. Pre-stream failure (0 random draws -> next_sip_key fails -> abort_unredacted_*).
+        provide { std.sys.Random = BudgetedRandom(draws) } {
+            assert (try s.ingest_unredacted_logs(policy, make_two_logs_batch())) is .Err(_)
+            assert (try s.ingest_unredacted_traces(policy, make_two_event_spans_batch()?)) is .Err(_)
+            assert (try s.ingest_unredacted_metrics(policy, make_two_metrics_batch())) is .Err(_)
+        }
+        assert s.table_counts()? == baseline
+
+        // 2. Mid-batch logs failure: draw 1 = sip_key, draw 2 = log #1 uuid; log #2 fails and rolls back log #1.
+        std.sync.Shared.with_mutex(draws) { mut rem => rem = 2u64 }
+        provide { std.sys.Random = BudgetedRandom(draws) } {
+            assert (try s.ingest_unredacted_logs(policy, make_two_logs_batch())) is .Err(_)
+        }
+        assert s.table_counts()? == baseline
+
+        // 3. Mid-batch traces failure: draw 1 = sip_key, draw 2 = span #1 event uuid; span #2 fails and rolls back span #1.
+        std.sync.Shared.with_mutex(draws) { mut rem => rem = 2u64 }
+        provide { std.sys.Random = BudgetedRandom(draws) } {
+            assert (try s.ingest_unredacted_traces(policy, make_two_event_spans_batch()?)) is .Err(_)
+        }
+        assert s.table_counts()? == baseline
+
+        // 4. Mid-batch metrics failure: draw 1 = sip_key, draw 2 = metric #1 uuid; metric #2 fails and rolls back metric #1.
+        std.sync.Shared.with_mutex(draws) { mut rem => rem = 2u64 }
+        provide { std.sys.Random = BudgetedRandom(draws) } {
+            assert (try s.ingest_unredacted_metrics(policy, make_two_metrics_batch())) is .Err(_)
+        }
+        assert s.table_counts()? == baseline
+
+        // 5. Store remains healthy after rollbacks and commits subsequent batches cleanly.
+        let r_l = s.ingest_unredacted_logs(policy, make_two_logs_batch())?
+        let r_t = s.ingest_unredacted_traces(policy, make_two_event_spans_batch()?)?
+        let r_m = s.ingest_unredacted_metrics(policy, make_two_metrics_batch())?
+        assert r_l.accepted == 2 && r_t.accepted == 2 && r_m.accepted == 2
+    }
+}

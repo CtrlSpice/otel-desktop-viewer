@@ -176,6 +176,14 @@ test "MCP UI negotiation gates draw_telemetry and resources/list + resources/rea
             assert u_tools.at(13u64).get()?.get("name").get()?.as_str() == .Some(TOOL_INSPECT_EVAL_CASE)
             assert u_tools.at(14u64).get()?.get("name").get()?.as_str() == .Some(TOOL_INSPECT_EVAL_STEP)
 
+            // Headless session retains its isolated 11 tools and 1 resource after UI session init.
+            let h_tools_after = std.json.Doc.parse(dispatch_jsonrpc_traced(state_ref, .Some(h_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"tools/list\"}", .None).response_json ?? "")?
+            assert h_tools_after.root().get("result").get()?.get("tools").get()?.len() == 11u64
+            let h_res_after = std.json.Doc.parse(dispatch_jsonrpc_traced(state_ref, .Some(h_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":109,\"method\":\"resources/list\"}", .None).response_json ?? "")?
+            let h_res_after_arr = h_res_after.root().get("result").get()?.get("resources").get()?
+            assert h_res_after_arr.len() == 1u64
+            assert h_res_after_arr.at(0u64).get()?.get("uri").get()?.as_str() == .Some(GUIDE_RESOURCE_URI)
+
             // Headless session also rejects companion UI-only tools.
             let h_inspect = dispatch_jsonrpc_traced(state_ref, .Some(h_sid.clone()), true, "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_span\",\"arguments\":{\"traceId\":\"${tid.to_hex()}\",\"spanId\":\"1111111111111111\"}}}", .None)
             assert (h_inspect.response_json ?? "").contains("\"isError\":true")

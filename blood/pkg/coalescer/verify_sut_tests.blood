@@ -1,0 +1,383 @@
+namespace coalescer
+
+// Zero-shadow persistent-PermitPool conformance is also checked below via PoolDriver.
+pub struct CoalescerSut {
+    priv cfg: QueueConfig
+    priv model: QueueModel
+    priv p0: SlotPhase
+    priv p1: SlotPhase
+    priv p2: SlotPhase
+    priv o0: u8
+    priv o1: u8
+    priv o2: u8
+    priv w_slots: Vec<u8>
+    priv w_ids: Vec<u64>
+    priv q_slots: Vec<u8>
+    priv closed: bool
+    priv queued_items: u64
+    priv queued_bytes: u64
+    priv next_waiter_id: u64
+}
+
+priv fn new_coalescer_sut(m: QueueModel) -> CoalescerSut fails { ConfigError } {
+    let cfg = QueueConfig.new(
+        m.max_queued_items
+        m.max_batch_items
+        m.max_queued_bytes
+        m.max_batch_bytes
+        DEFAULT_ADMIT_TIMEOUT_MS
+    )?
+    CoalescerSut {
+        cfg: cfg
+        model: m.clone()
+        p0: SlotPhase.Idle
+        p1: SlotPhase.Idle
+        p2: SlotPhase.Idle
+        o0: 0u8
+        o1: 0u8
+        o2: 0u8
+        w_slots: []
+        w_ids: []
+        q_slots: []
+        closed: false
+        queued_items: 0u64
+        queued_bytes: 0u64
+        next_waiter_id: 1u64
+    }
+}
+
+priv fn sut_build_permit_state(sut: CoalescerSut) -> PermitState {
+    let st = new_permit_state(sut.cfg.max_queued_items(), sut.cfg.max_queued_bytes())
+    st.queued_items = sut.queued_items
+    st.queued_bytes = sut.queued_bytes
+    st.next_waiter_id = sut.next_waiter_id
+    st.closed = sut.closed
+    for i in 0..sut.w_ids.len() {
+        sut_push_real_waiter(mut st, sut.w_ids[i])
+    }
+    move st
+}
+
+priv fn sut_sync_waiters_from_state(mut sut: CoalescerSut, move st: PermitState) {
+    let PermitState {
+        queued_items: _,
+        max_queued_items: _,
+        queued_bytes: _,
+        max_queued_bytes: _,
+        next_waiter_id: _,
+        waiters,
+        closed: _,
+    } = st
+    let rev_ids: Vec<u64> = []
+    while waiters.len() > 0 {
+        match try { waiters.pop_linear()? } {
+            .Ok(w) => {
+                let Waiter { id, sink } = w
+                rev_ids.push(id)
+                std.sync.Sink.release(move sink)
+            }
+            .Err(_) => break
+        }
+    }
+    std.Vec.drain_with(move waiters) { move w => release_waiter(move w) }
+    rev_ids.reverse()
+    let kept_slots: Vec<u8> = []
+    let kept_ids: Vec<u64> = []
+    for k in 0..rev_ids.len() {
+        let wid = rev_ids[k]
+        for j in 0..sut.w_ids.len() {
+            if sut.w_ids[j] == wid {
+                kept_slots.push(sut.w_slots[j])
+                kept_ids.push(wid)
+                break
+            }
+        }
+    }
+    sut.w_slots = kept_slots
+    sut.w_ids = kept_ids
+}
+
+priv fn sut_phase(sut: CoalescerSut, slot: u8) -> SlotPhase {
+    if slot == 0u8 {
+        sut.p0
+    } else if slot == 1u8 {
+        sut.p1
+    } else {
+        sut.p2
+    }
+}
+
+priv fn sut_set_phase(mut sut: CoalescerSut, slot: u8, ph: SlotPhase) {
+    if slot == 0u8 {
+        sut.p0 = ph
+    } else if slot == 1u8 {
+        sut.p1 = ph
+    } else {
+        sut.p2 = ph
+    }
+}
+
+priv fn sut_inc_outcome(mut sut: CoalescerSut, slot: u8) {
+    if slot == 0u8 {
+        sut.o0 += 1u8
+    } else if slot == 1u8 {
+        sut.o1 += 1u8
+    } else {
+        sut.o2 += 1u8
+    }
+}
+
+priv fn sut_batch_count(sut: CoalescerSut) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if sut_phase(sut, i) is SlotPhase.InBatch {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn sut_overflow_slot(sut: CoalescerSut) -> u8 {
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if sut_phase(sut, i) is SlotPhase.InOverflow {
+            return i
+        }
+    }
+    MODEL_NO_SLOT
+}
+
+priv fn sut_push_real_waiter(mut st: PermitState, wid: u64) {
+    let ch = std.sync.Channel.new<u8>(1)
+    let sink = ch.sink()
+    st.waiters.push_linear(Waiter { id: wid, sink: move sink })
+    std.sync.Channel.release(move ch)
+}
+
+priv fn sut_release_and_wake(mut sut: CoalescerSut, outcome_phase: SlotPhase) fails { verify.Refused } {
+    if sut_batch_count(sut) == 0u64 {
+        fail verify.Refused {}
+    }
+    let st = sut_build_permit_state(sut)
+    let total_items: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for i in 0u8..MODEL_NUM_SLOTS {
+        if sut_phase(sut, i) is SlotPhase.InBatch {
+            total_items = saturating_add_u64(total_items, model_slot_items(sut.model, i))
+            total_bytes = saturating_add_u64(total_bytes, model_slot_bytes(sut.model, i))
+            sut_set_phase(mut sut, i, outcome_phase)
+            sut_inc_outcome(mut sut, i)
+        }
+    }
+
+    let woken = release_permit_state_counts(mut st, total_items, total_bytes)
+    // Wake waiters via production helper while preserving FIFO retry order.
+    let woken_ids_fifo: Vec<u64> = []
+    while woken.len() > 0 {
+        match try { woken.pop_linear()? } {
+            .Ok(w) => {
+                let wid = w.id
+                wake_and_release_waiter(move w)
+                woken_ids_fifo.push(wid)
+            }
+            .Err(_) => break
+        }
+    }
+    std.Vec.drain_with(move woken) { move w => wake_and_release_waiter(move w) }
+
+    let remaining_slots: Vec<u8> = []
+    let remaining_ids: Vec<u64> = []
+    if !st.closed {
+        for k in 0..woken_ids_fifo.len() {
+            let wid = woken_ids_fifo[k]
+            let found_slot: u8 = MODEL_NO_SLOT
+            for j in 0..sut.w_ids.len() {
+                if sut.w_ids[j] == wid {
+                    found_slot = sut.w_slots[j]
+                    break
+                }
+            }
+            if found_slot == MODEL_NO_SLOT {
+                continue
+            }
+            let wi = model_slot_items(sut.model, found_slot)
+            let wb = model_slot_bytes(sut.model, found_slot)
+            if can_admit(st, wi, wb) {
+                st.queued_items = saturating_add_u64(st.queued_items, wi)
+                st.queued_bytes = saturating_add_u64(st.queued_bytes, wb)
+                sut_set_phase(mut sut, found_slot, SlotPhase.Queued)
+                sut.q_slots.push(found_slot)
+            } else {
+                remaining_slots.push(found_slot)
+                remaining_ids.push(wid)
+            }
+        }
+    }
+
+    sut.queued_items = st.queued_items
+    sut.queued_bytes = st.queued_bytes
+    sut.w_slots = remaining_slots
+    sut.w_ids = remaining_ids
+    release_permit_state(move st)
+}
+
+impl verify.Sut<QueueState, QueueAction> for CoalescerSut {
+    fn reset(mut sut: Self) {
+        sut.p0 = SlotPhase.Idle
+        sut.p1 = SlotPhase.Idle
+        sut.p2 = SlotPhase.Idle
+        sut.o0 = 0u8
+        sut.o1 = 0u8
+        sut.o2 = 0u8
+        sut.w_slots = []
+        sut.w_ids = []
+        sut.q_slots = []
+        sut.closed = false
+        sut.queued_items = 0u64
+        sut.queued_bytes = 0u64
+        sut.next_waiter_id = 1u64
+    }
+
+    fn apply(mut sut: Self, a: QueueAction) fails { verify.Refused } {
+        match a {
+            QueueAction.Submit(slot) => {
+                if slot >= MODEL_NUM_SLOTS || !(sut_phase(sut, slot) is SlotPhase.Idle) {
+                    fail verify.Refused {}
+                }
+                let st = sut_build_permit_state(sut)
+                if st.closed {
+                    sut_set_phase(mut sut, slot, SlotPhase.ShutDown)
+                    sut_inc_outcome(mut sut, slot)
+                    release_permit_state(move st)
+                    return
+                }
+                let items = model_slot_items(sut.model, slot)
+                let bytes = model_slot_bytes(sut.model, slot)
+                if can_admit(st, items, bytes) {
+                    st.queued_items = saturating_add_u64(st.queued_items, items)
+                    st.queued_bytes = saturating_add_u64(st.queued_bytes, bytes)
+                    sut.queued_items = st.queued_items
+                    sut.queued_bytes = st.queued_bytes
+                    sut_set_phase(mut sut, slot, SlotPhase.Queued)
+                    sut.q_slots.push(slot)
+                } else {
+                    let wid = st.next_waiter_id
+                    st.next_waiter_id += 1u64
+                    sut.next_waiter_id = st.next_waiter_id
+                    sut_set_phase(mut sut, slot, SlotPhase.Waiting)
+                    sut.w_slots.push(slot)
+                    sut.w_ids.push(wid)
+                }
+                release_permit_state(move st)
+            }
+            QueueAction.TimeoutWaiter(slot) => {
+                if slot >= MODEL_NUM_SLOTS || !(sut_phase(sut, slot) is SlotPhase.Waiting) {
+                    fail verify.Refused {}
+                }
+                let target_id: u64 = 0u64
+                for i in 0..sut.w_slots.len() {
+                    if sut.w_slots[i] == slot {
+                        target_id = sut.w_ids[i]
+                        break
+                    }
+                }
+                if target_id == 0u64 {
+                    fail verify.Refused {}
+                }
+                let st = sut_build_permit_state(sut)
+                remove_waiter_by_id(mut st.waiters, target_id)
+                sut_sync_waiters_from_state(mut sut, move st)
+                sut_set_phase(mut sut, slot, SlotPhase.TimedOut)
+                sut_inc_outcome(mut sut, slot)
+            }
+            QueueAction.GreedyDrainBatch => {
+                let ov = sut_overflow_slot(sut)
+                if sut_batch_count(sut) > 0u64 || (ov == MODEL_NO_SLOT && sut.q_slots.len() == 0u64) {
+                    fail verify.Refused {}
+                }
+                let max_bi = sut.cfg.max_batch_items()
+                let max_bb = sut.cfg.max_batch_bytes()
+                let first: u8 = if ov != MODEL_NO_SLOT {
+                    ov
+                } else {
+                    try { sut.q_slots.remove(0u64)? } catch {
+                        std.NotFound {} => fail verify.Refused {}
+                    }
+                }
+                sut_set_phase(mut sut, first, SlotPhase.InBatch)
+                let pending_items = model_slot_items(sut.model, first)
+                let pending_bytes = model_slot_bytes(sut.model, first)
+                while sut.q_slots.len() > 0u64 {
+                    let next_slot = try { sut.q_slots.remove(0u64)? } catch {
+                        std.NotFound {} => break
+                    }
+                    let ji = model_slot_items(sut.model, next_slot)
+                    let jb = model_slot_bytes(sut.model, next_slot)
+                    if exceeds_batch_cap(pending_items, pending_bytes, ji, jb, max_bi, max_bb) {
+                        sut_set_phase(mut sut, next_slot, SlotPhase.InOverflow)
+                        break
+                    }
+                    sut_set_phase(mut sut, next_slot, SlotPhase.InBatch)
+                    pending_items = saturating_add_u64(pending_items, ji)
+                    pending_bytes = saturating_add_u64(pending_bytes, jb)
+                }
+            }
+            QueueAction.FinishCommit => sut_release_and_wake(mut sut, SlotPhase.Committed)?
+            QueueAction.FinishError => sut_release_and_wake(mut sut, SlotPhase.Failed)?
+            QueueAction.CloseDrain => {
+                if sut.closed {
+                    fail verify.Refused {}
+                }
+                let st = sut_build_permit_state(sut)
+                st.closed = true
+                let woken = take_all_waiters(mut st)
+                std.Vec.drain_with(move woken) { move w => wake_and_release_waiter(move w) }
+                for i in 0..sut.w_slots.len() {
+                    let ws = sut.w_slots[i]
+                    sut_set_phase(mut sut, ws, SlotPhase.ShutDown)
+                    sut_inc_outcome(mut sut, ws)
+                }
+                sut.w_slots = []
+                sut.w_ids = []
+                sut.closed = st.closed
+                release_permit_state(move st)
+            }
+            QueueAction.WaitTick => {
+                if !any_active_or_waiting(verify.Sut.observe(sut)) {
+                    fail verify.Refused {}
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> QueueState {
+        let wlen = sut.w_slots.len().to_u8()
+        let w0 = if sut.w_slots.len() > 0u64 { sut.w_slots[0] } else { MODEL_NO_SLOT }
+        let w1 = if sut.w_slots.len() > 1u64 { sut.w_slots[1] } else { MODEL_NO_SLOT }
+        let w2 = if sut.w_slots.len() > 2u64 { sut.w_slots[2] } else { MODEL_NO_SLOT }
+        let qlen = sut.q_slots.len().to_u8()
+        let q0 = if sut.q_slots.len() > 0u64 { sut.q_slots[0] } else { MODEL_NO_SLOT }
+        let q1 = if sut.q_slots.len() > 1u64 { sut.q_slots[1] } else { MODEL_NO_SLOT }
+        let q2 = if sut.q_slots.len() > 2u64 { sut.q_slots[2] } else { MODEL_NO_SLOT }
+        QueueState {
+            p0: sut.p0
+            p1: sut.p1
+            p2: sut.p2
+            o0: sut.o0
+            o1: sut.o1
+            o2: sut.o2
+            w0: w0
+            w1: w1
+            w2: w2
+            wlen: wlen
+            q0: q0
+            q1: q1
+            q2: q2
+            qlen: qlen
+            closed: sut.closed
+            queued_items: sut.queued_items
+            queued_bytes: sut.queued_bytes
+        }
+    }
+}
+
+// Persistent linear PermitPool driver with zero shadow queued_items/queued_bytes/closed scalars.

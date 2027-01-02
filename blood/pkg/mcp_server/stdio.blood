@@ -7,7 +7,6 @@ namespace mcp_server
 
 pub const STDIO_FLUSH_REQUEST_INTERVAL: u64 = 64u64
 pub const STDIO_FLUSH_INTERVAL_NS: u64 = 2_000_000_000u64
-priv const STDIO_MAX_LINE_BYTES: u64 = 4_194_304u64
 
 priv fn end_rpc_opt(
     rpc_tok: self_telemetry.SpanToken
@@ -52,13 +51,14 @@ priv fn feed_stdio_session_line(
     let feed_bytes = std.bytes.of_str(feed_str)
 
     let (ev_opt, supports_ui): (Option<mcp.Event>, bool) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let max_msg = effective_max_mcp_body_bytes(st.config)
         let cur_sess = std.mem.replace<Option<mcp.Session>>(mut st.stdio_session, .None)
         let sess_opt: Option<mcp.Session> = match move cur_sess {
             .Some(existing) => {
                 if is_init && (existing.phase() is .Uninitialized) && init_supports_ui && !st.stdio_ctx.supports_ui {
                     st.stdio_ctx.supports_ui = true
                     st.stdio_ctx.last_seen_epoch = init_epoch_opt.clone()
-                    match try build_mcp_session(true, STDIO_MAX_LINE_BYTES) {
+                    match try build_mcp_session(true, max_msg) {
                         .Ok(upgraded) => .Some(move upgraded)
                         .Err(_) => .Some(move existing)
                     }
@@ -71,7 +71,7 @@ priv fn feed_stdio_session_line(
                     st.stdio_ctx.supports_ui = init_supports_ui
                     st.stdio_ctx.last_seen_epoch = init_epoch_opt.clone()
                 }
-                match try build_mcp_session(st.stdio_ctx.supports_ui, STDIO_MAX_LINE_BYTES) {
+                match try build_mcp_session(st.stdio_ctx.supports_ui, max_msg) {
                     .Ok(created) => .Some(move created)
                     .Err(_) => .None
                 }
@@ -137,21 +137,64 @@ priv fn extract_stdio_outbound_error(
     .None
 }
 
+priv layer CountingStdout(
+    written: std.sync.Shared<std.sync.Atomic<u64>>
+): std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, max_bytes)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(written) { a =>
+            let _ = a.fetch_add(bytes.len, std.sync.Ordering.AcqRel)
+        }
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        let payload_len = if bytes.len > 0u64 && bytes[bytes.len - 1u64] == '\n' {
+            bytes.len - 1u64
+        } else {
+            bytes.len
+        }
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(written) { a =>
+            let _ = a.fetch_add(payload_len, std.sync.Ordering.AcqRel)
+        }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
+    }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}
+
 priv fn flush_stdio_session_runner(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     mut runner: mcp.stdio.Runner
+    written: std.sync.Shared<std.sync.Atomic<u64>>
 ) -> i64 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let sess_opt = std.sync.Shared.with_mutex(shared) { mut st =>
         std.mem.replace<Option<mcp.Session>>(mut st.stdio_session, .None)
     }
     let .Some(sess) = move sess_opt else { return 0i64 }
     let s = move sess
-    let flushed_bytes: i64 = 0i64
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(written) { a =>
+        a.store(0u64, std.sync.Ordering.Release)
+    }
     let flush_res: Result<(), mcp.stdio.Error> = if s.has_outbound() {
-        flushed_bytes = 1i64
-        try { let _ = runner.flush(mut s)?; () }
+        provide { CountingStdout(written) } {
+            try { let _ = runner.flush(mut s)?; () }
+        }
     } else {
         .Ok(())
+    }
+    let flushed_bytes = std.sync.Shared.with<std.sync.Atomic<u64>, i64>(written) { a =>
+        a.load(std.sync.Ordering.Acquire).to_i64()
     }
     std.sync.Shared.with_mutex(shared) { mut st =>
         st.stdio_session = .Some(move s)
@@ -168,6 +211,7 @@ priv fn flush_stdio_session_runner(
 priv fn process_stdio_line(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     mut runner: mcp.stdio.Runner
+    written: std.sync.Shared<std.sync.Atomic<u64>>
     raw_line: [u8]
 ) -> bool needs { query.Engine, std.sys.Stdio, self_telemetry.SelfTelemetry, ResourceStore } fails { std.sys.IoError } {
     let line_str = std.bytes.to_str(raw_line) catch {
@@ -189,7 +233,7 @@ priv fn process_stdio_line(
         .None => extract_stdio_outbound_error(shared, rpc_tok)
     }
 
-    let flush_res: Result<i64, std.sys.IoError> = try { flush_stdio_session_runner(shared, mut runner)? }
+    let flush_res: Result<i64, std.sys.IoError> = try { flush_stdio_session_runner(shared, mut runner, written)? }
     match flush_res {
         .Ok(resp_bytes) => {
             end_rpc_opt(rpc_tok, method_name, resp_bytes, err_opt)
@@ -212,13 +256,17 @@ pub fn serve_stdio(
 ) needs { query.Engine, std.sys.Clock, std.sys.Stdio, self_telemetry.SelfTelemetry, ResourceStore } fails { std.sys.IoError } {
     defer self_telemetry.SelfTelemetry.flush()
 
+    let max_line = effective_max_mcp_body_bytes(config)
     let init_state = McpState.new(config) catch {
         _ => fail std.sys.io(std.sys.IoKind.Invalid, "mcp_server_init")
     }
     let state = std.sync.Shared.new_mutex(move init_state)
     defer std.sync.Shared.release_mutex(move state)
 
-    let framer = mcp.LineFramer.new(STDIO_MAX_LINE_BYTES) catch {
+    let written = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move written)
+
+    let framer = mcp.LineFramer.new(max_line) catch {
         _ => fail std.sys.io(std.sys.IoKind.Invalid, "mcp_line_framer")
     }
     let runner = mcp.stdio.Runner.new()
@@ -236,11 +284,11 @@ pub fn serve_stdio(
         if n == 0u64 {
             match framer.finish_into(mut line_buf) {
                 .Line => {
-                    let _ = process_stdio_line(state, mut runner, line_buf.view_of())?
+                    let _ = process_stdio_line(state, mut runner, written, line_buf.view_of())?
                     line_buf.clear()
                 }
                 .TooLong => {
-                    let err_line = "${jsonrpc_error("null", -32600i64, "request line exceeded ${STDIO_MAX_LINE_BYTES} bytes")}\n"
+                    let err_line = "${jsonrpc_error("null", -32600i64, "request line exceeded ${max_line} bytes")}\n"
                     std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of())?
                     line_buf.clear()
                 }
@@ -254,7 +302,7 @@ pub fn serve_stdio(
             match framer.feed(chunk[off..chunk.len], mut line_buf) {
                 .Line { consumed } => {
                     off += consumed
-                    let keep_going = process_stdio_line(state, mut runner, line_buf.view_of())?
+                    let keep_going = process_stdio_line(state, mut runner, written, line_buf.view_of())?
                     line_buf.clear()
                     if !keep_going { return }
                     if telemetry_active {
@@ -272,7 +320,7 @@ pub fn serve_stdio(
                 .TooLong { consumed } => {
                     off += consumed
                     line_buf.clear()
-                    let err_line = "${jsonrpc_error("null", -32600i64, "request line exceeded ${STDIO_MAX_LINE_BYTES} bytes")}\n"
+                    let err_line = "${jsonrpc_error("null", -32600i64, "request line exceeded ${max_line} bytes")}\n"
                     std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of())?
                 }
                 .NeedMore => {

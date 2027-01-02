@@ -181,8 +181,11 @@ priv fn build_mcp_session(supports_ui: bool, max_message_bytes: u64) -> mcp.Sess
 /// RFC 6761 `*.localhost`, `--allowed-host`, `Sec-Fetch-Site`, and percent-decoded path checks
 /// before requests reach `McpEndpoint`.
 priv fn build_mcp_http_server(config: ServerConfig, supports_ui: bool) -> mcp.http.Server fails { mcp.http.Error } {
-    let max_sessions = if config.max_sessions == 0u64 { 1u64 } else { config.max_sessions }
-    let max_msg = 4_194_304u64
+    let cap = if config.max_sessions == 0u64 { 1u64 } else { config.max_sessions }
+    // Size inner server to `cap + 1` so valid `initialize` can succeed before `evict_if_full`
+    // evicts the oldest live session, preventing rejected `initialize` requests from evicting any.
+    let inner_max_sessions = if cap == std.u64.MAX { std.u64.MAX } else { cap + 1u64 }
+    let max_msg = effective_max_mcp_body_bytes(config)
     let sess_cfg = build_session_config(supports_ui, max_msg)
     let catalog = build_mcp_catalog(supports_ui) catch {
         e => fail mcp.http.Error { kind: .InvalidConfig, message: e.message }
@@ -193,7 +196,7 @@ priv fn build_mcp_http_server(config: ServerConfig, supports_ui: bool) -> mcp.ht
         require_standard_headers: .IfPresent
         era: .Dual
         max_message_bytes: max_msg
-        max_sessions: max_sessions
+        max_sessions: inner_max_sessions
     }
     mcp.http.Server.new(move http_cfg, move catalog)?
 }

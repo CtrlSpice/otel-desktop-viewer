@@ -331,7 +331,6 @@ priv fn dispatch_http_mcp_core(
     // Step 1: brief mutex lock to advance `mcp.http.Server` state machine.
     let step_res: Result<(mcp.http.Outcome, bool, bool), str> = std.sync.Shared.with_mutex(shared) { mut st =>
         let use_ui = if is_init {
-            evict_if_full(mut st)
             init_supports_ui
         } else {
             match hdr_sid_opt {
@@ -356,6 +355,7 @@ priv fn dispatch_http_mcp_core(
             .Ok(outcome) => {
                 if is_init && outcome.response.status == 200u16 {
                     if outcome.session_id is .Some(new_sid) {
+                        evict_if_full(mut st)
                         st.sessions.insert(
                             new_sid.clone()
                             new_session_context(st.config, init_supports_ui, init_epoch_opt)
@@ -460,7 +460,8 @@ priv fn dispatch_http_mcp_traced(
     shared: std.sync.Shared<std.sync.Mutex<McpState>>
     req: http.Request
 ) -> http.Response needs { query.Engine, std.sys.Clock, std.sys.Random, self_telemetry.SelfTelemetry, ResourceStore } {
-    let mcp_req = mcp.http.from_http_request(req, 4_194_304u64) catch {
+    let max_body = session_max_mcp_body_bytes(shared)
+    let mcp_req = mcp.http.from_http_request(req, max_body) catch {
         err => match err.kind {
             .BodyTooLarge => return http.Response.error_json(413u16, "payload_too_large", "MCP request body exceeds limit")
             _ => return http.Response.error_json(400u16, "bad_request", err.message)

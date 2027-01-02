@@ -94,7 +94,9 @@ priv fn supervise_unified_receiver(
     defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
     defer std.sync.Shared.release_mutex_with(move bg_coord) { move c => session.Coordinator.release(move c) }
 
-    let init_mcp = mcp_server.McpState.new(mcp_server.ServerConfig {}) catch {
+    let init_mcp = mcp_server.McpState.new(mcp_server.ServerConfig {
+        max_mcp_body_bytes: server_cfg.max_mcp_body_bytes
+    }) catch {
         e => return .Some("failed to initialize MCP server: ${e.message}")
     }
     let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(move init_mcp)

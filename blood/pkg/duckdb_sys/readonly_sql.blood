@@ -1,0 +1,310 @@
+namespace duckdb_sys
+
+priv fn skip_sql_ws_and_comments(b: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    loop {
+        while i < b.len && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+            i += 1u64
+        }
+        if i + 1u64 < b.len && b[i] == '-' && b[i + 1u64] == '-' {
+            i += 2u64
+            while i < b.len && b[i] != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if i + 1u64 < b.len && b[i] == '/' && b[i + 1u64] == '*' {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < b.len && depth > 0u64 {
+                if i + 1u64 < b.len && b[i] == '/' && b[i + 1u64] == '*' {
+                    depth += 1u64
+                    i += 2u64
+                } else if i + 1u64 < b.len && b[i] == '*' && b[i + 1u64] == '/' {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn is_sql_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80u8
+}
+
+priv fn is_sql_dollar_tag_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80u8
+}
+
+priv fn skip_sql_quoted(b: [u8], start: u64, quote: u8) -> u64 {
+    let i = start + 1u64
+    while i < b.len {
+        if b[i] == quote {
+            if i + 1u64 < b.len && b[i + 1u64] == quote {
+                i += 2u64
+                continue
+            }
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn skip_sql_escape_quoted(b: [u8], start: u64) -> u64 {
+    let i = start + 1u64
+    while i < b.len {
+        if b[i] == '\\' {
+            if i + 1u64 < b.len {
+                i += 2u64
+            } else {
+                return b.len
+            }
+            continue
+        }
+        if b[i] == '\'' {
+            if i + 1u64 < b.len && b[i + 1u64] == '\'' {
+                i += 2u64
+                continue
+            }
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn try_skip_dollar_quote(b: [u8], start: u64) -> Option<u64> {
+    if start >= b.len || b[start] != '$' {
+        return .None
+    }
+    let j = start + 1u64
+    if j < b.len && b[j] != '$' {
+        if !is_sql_dollar_tag_start(b[j]) {
+            return .None
+        }
+        j += 1u64
+        while j < b.len && is_sql_ident_byte(b[j]) {
+            j += 1u64
+        }
+    }
+    if j >= b.len || b[j] != '$' {
+        return .None
+    }
+    let tag_end = j + 1u64
+    let tag_len = tag_end - start
+    let k = tag_end
+    while k + tag_len <= b.len {
+        if b[k] == '$' {
+            let matched = for t in 0u64..tag_len {
+                if b[k + t] != b[start + t] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return .Some(k + tag_len)
+            }
+        }
+        k += 1u64
+    }
+    .Some(b.len)
+}
+
+priv fn is_blocked_side_effect_fn_name(name: [u8]) -> bool {
+    let n = name.len
+    if n >= 7u64 && std.bytes.eq_ignore_ascii_case(name, 0u64, 7u64, "pragma_") {
+        return true
+    }
+    std.bytes.eq_ignore_ascii_case(name, 0u64, n, "force_checkpoint")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "checkpoint")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "enable_logging")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "disable_logging")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "truncate_duckdb_logs")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "enable_profiling")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "disable_profiling")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "enable_peg_parser")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "disable_peg_parser")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "query")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "query_table")
+}
+
+priv fn sql_calls_blocked_side_effect_fn(sql: str) -> bool {
+    let b: [u8] = sql
+    let i: u64 = 0u64
+    while i < b.len {
+        i = skip_sql_ws_and_comments(b, i)
+        if i >= b.len {
+            break
+        }
+        let c = b[i]
+        if c == '\'' {
+            i = skip_sql_quoted(b, i, '\'')
+            continue
+        }
+        if c == '$' {
+            if try_skip_dollar_quote(b, i) is .Some(next) {
+                i = next
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if c == '"' {
+            let ident: Vec<u8> = []
+            i += 1u64
+            while i < b.len {
+                if b[i] == '"' {
+                    if i + 1u64 < b.len && b[i + 1u64] == '"' {
+                        ident.push('"')
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    break
+                }
+                ident.push(b[i])
+                i += 1u64
+            }
+            let after = skip_sql_ws_and_comments(b, i)
+            if after < b.len && b[after] == '(' && is_blocked_side_effect_fn_name(ident.view_of()) {
+                return true
+            }
+            continue
+        }
+        if is_sql_ident_byte(c) {
+            let start = i
+            while i < b.len && is_sql_ident_byte(b[i]) {
+                i += 1u64
+            }
+            if i - start == 1u64 && (b[start] == 'e' || b[start] == 'E') && i < b.len && b[i] == '\'' {
+                i = skip_sql_escape_quoted(b, i)
+                continue
+            }
+            let after = skip_sql_ws_and_comments(b, i)
+            if after < b.len && b[after] == '(' && is_blocked_side_effect_fn_name(b[start..i]) {
+                return true
+            }
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sql_has_blocked_leading_keyword(sql: str) -> bool {
+    let b: [u8] = sql
+    let i = skip_sql_ws_and_comments(b, 0u64)
+    if i >= b.len || !is_sql_ident_byte(b[i]) {
+        return false
+    }
+    let start = i
+    while i < b.len && is_sql_ident_byte(b[i]) {
+        i += 1u64
+    }
+    // DuckDB rewrites parameterless PRAGMA/CALL statements (e.g. `PRAGMA force_checkpoint`,
+    // `PRAGMA version`, `CALL ...`) into SELECT during prepare; reject them explicitly.
+    std.bytes.eq_ignore_ascii_case(b, start, i, "pragma")
+        || std.bytes.eq_ignore_ascii_case(b, start, i, "call")
+}
+
+priv fn sql_is_explain_analyze(sql: str) -> bool {
+    let b: [u8] = sql
+    let i = skip_sql_ws_and_comments(b, 0u64)
+    if i + 7u64 > b.len || !std.bytes.eq_ignore_ascii_case(b, i, i + 7u64, "explain") {
+        return false
+    }
+    if i + 7u64 < b.len && is_sql_ident_byte(b[i + 7u64]) {
+        return false
+    }
+    i = skip_sql_ws_and_comments(b, i + 7u64)
+    if i + 7u64 <= b.len && std.bytes.eq_ignore_ascii_case(b, i, i + 7u64, "analyze") {
+        if i + 7u64 == b.len || !is_sql_ident_byte(b[i + 7u64]) {
+            return true
+        }
+    }
+    // Reject EXPLAIN (ANALYZE ...) option syntax safely across nested comments and quoted strings/idents.
+    if i < b.len && b[i] == '(' {
+        let j = i + 1u64
+        let paren_depth: u64 = 1u64
+        while j < b.len && paren_depth > 0u64 {
+            j = skip_sql_ws_and_comments(b, j)
+            if j >= b.len {
+                break
+            }
+            let c = b[j]
+            if c == '(' {
+                paren_depth += 1u64
+                j += 1u64
+                continue
+            }
+            if c == ')' {
+                paren_depth -= 1u64
+                j += 1u64
+                continue
+            }
+            if c == '\'' {
+                j = skip_sql_quoted(b, j, '\'')
+                continue
+            }
+            if c == '$' {
+                if try_skip_dollar_quote(b, j) is .Some(next) {
+                    j = next
+                    continue
+                }
+                j += 1u64
+                continue
+            }
+            if c == '"' {
+                let ident: Vec<u8> = []
+                j += 1u64
+                while j < b.len {
+                    if b[j] == '"' {
+                        if j + 1u64 < b.len && b[j + 1u64] == '"' {
+                            ident.push('"')
+                            j += 2u64
+                            continue
+                        }
+                        j += 1u64
+                        break
+                    }
+                    ident.push(b[j])
+                    j += 1u64
+                }
+                let iv = ident.view_of()
+                if std.bytes.eq_ignore_ascii_case(iv, 0u64, iv.len, "analyze") {
+                    return true
+                }
+                continue
+            }
+            if is_sql_ident_byte(c) {
+                let start = j
+                while j < b.len && is_sql_ident_byte(b[j]) {
+                    j += 1u64
+                }
+                if j - start == 1u64 && (b[start] == 'e' || b[start] == 'E') && j < b.len && b[j] == '\'' {
+                    j = skip_sql_escape_quoted(b, j)
+                    continue
+                }
+                if std.bytes.eq_ignore_ascii_case(b, start, j, "analyze") {
+                    return true
+                }
+                continue
+            }
+            j += 1u64
+        }
+    }
+    false
+}
+
+priv fn quote_ident(name: str) -> str {
+    let esc = name.replace("\"", "\"\"")
+    "\"${esc}\""
+}
