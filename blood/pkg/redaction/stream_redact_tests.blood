@@ -250,3 +250,59 @@ test "Redacting streams refuse incomplete finish and support explicit abort with
     let m_ab = p.stream_metrics(MetricBatchBuilder.new().build())
     RedactingMetricStream.abort(move m_ab)
 }
+
+test "RedactingLogStream clears resource and scope scratch on resource/scope advance" {
+    let p: Policy = Policy.default()?
+
+    let res1_mb = RawMapBuilder.with_capacity(1)
+    res1_mb.put_str("service.name", "svc-1")
+    let sc1_mb = RawMapBuilder.with_capacity(1)
+    sc1_mb.put_str("scope.tag", "s1")
+    let sc2_mb = RawMapBuilder.with_capacity(1)
+    sc2_mb.put_str("scope.tag", "s2")
+
+    let sl1 = RawScopeLogsBuilder.new(RawScope.new("scope-1", "1.0", sc1_mb.into_raw()))
+    let sl2 = RawScopeLogsBuilder.new(RawScope.new("scope-2", "2.0", sc2_mb.into_raw()))
+    let rl1 = RawResourceLogsBuilder.new(RawResource.new(res1_mb.into_raw()))
+    rl1.push_scope_logs(sl1.build())
+    rl1.push_scope_logs(sl2.build())
+
+    let res2_mb = RawMapBuilder.with_capacity(1)
+    res2_mb.put_str("service.name", "svc-2")
+    let rl2 = RawResourceLogsBuilder.new(RawResource.new(res2_mb.into_raw()))
+
+    let lb = LogBatchBuilder.new()
+    lb.push_resource_logs(rl1.build())
+    lb.push_resource_logs(rl2.build())
+
+    let stream = p.stream_logs(lb.build())
+    assert stream.next_resource()
+    stream.redact_current_resource()
+    assert map_str(stream.current_resource().attributes(), "service.name") == .Some("svc-1")
+
+    assert stream.next_scope()
+    stream.redact_current_scope()
+    assert stream.current_scope().name() == "scope-1"
+    assert map_str(stream.current_scope().attributes(), "scope.tag") == .Some("s1")
+
+    // Advancing to next scope must clear previous scratch_scope before redact_current_scope().
+    assert stream.next_scope()
+    assert stream.current_scope().name() == ""
+    assert stream.current_scope().attributes().len() == 0u64
+    stream.redact_current_scope()
+    assert stream.current_scope().name() == "scope-2"
+    assert map_str(stream.current_scope().attributes(), "scope.tag") == .Some("s2")
+    assert !stream.next_scope()
+
+    // Advancing to next resource must clear both scratch_res and scratch_scope.
+    assert stream.next_resource()
+    assert stream.current_resource().attributes().len() == 0u64
+    assert stream.current_scope().name() == ""
+    assert stream.current_scope().attributes().len() == 0u64
+    stream.redact_current_resource()
+    assert map_str(stream.current_resource().attributes(), "service.name") == .Some("svc-2")
+    assert !stream.next_resource()
+
+    let proof = RedactingLogStream.finish(move stream)?
+    assert RedactProof.consume(move proof) == 0u64
+}

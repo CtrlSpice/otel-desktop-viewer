@@ -276,3 +276,35 @@ test "SafeFs.Live rejects trailing-slash symlinks, FIFOs, enforces 0700 on exist
         }
     }
 }
+
+test "SafeFs.Live and Memory ensure_dir leave '.' and '/' permissions untouched" {
+    let mem = std.sync.Shared.new_mutex(MemSafeFs.new())
+    defer std.sync.Shared.release_mutex(move mem)
+    std.sync.Shared.with_mutex(mem) { mut fs =>
+        let _ = try fs.plant_dir(".", 493u32)
+        let _ = try fs.plant_dir("/", 493u32)
+    }
+    provide { std.os.Libc, SafeFs.Memory(mem) } {
+        let md1 = SafeFs.ensure_dir(".")?
+        SafeFs.close_dir(move md1)
+        let md2 = SafeFs.ensure_dir("/")?
+        SafeFs.close_dir(move md2)
+        let m_dot = std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode(".") }
+        let m_root = std.sync.Shared.with_mutex(mem) { mut fs => fs.entry_mode("/") }
+        assert m_dot == .Some(493u32)
+        assert m_root == .Some(493u32)
+    }
+
+    provide { std.sys.Host, std.os.Libc, SafeFs.Live } {
+        let dot_mode_before = std.sys.Fs.lstat(".")?.mode & 0x0fffu16
+        let d_dot = SafeFs.ensure_dir(".")?
+        SafeFs.close_dir(move d_dot)
+        let d_dot_slash = SafeFs.ensure_dir("./")?
+        SafeFs.close_dir(move d_dot_slash)
+        let dot_mode_after = std.sys.Fs.lstat(".")?.mode & 0x0fffu16
+        assert dot_mode_after == dot_mode_before
+
+        let d_root = SafeFs.ensure_dir("/")?
+        SafeFs.close_dir(move d_root)
+    }
+}

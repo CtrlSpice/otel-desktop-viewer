@@ -120,7 +120,12 @@ priv fn ensure_dir_live(path: str) -> std.os.DirFd needs { std.os.Libc } fails {
     validate_path(path)?
     let clean = strip_trailing_slashes(path)
     match try std.os.DirFd.open_dir_nofollow(clean) {
-        .Ok(d) => return fchmod_dir_private(move d, clean)?
+        .Ok(d) => {
+            if clean == "/" || clean == "." {
+                return move d
+            }
+            return fchmod_dir_private(move d, clean)?
+        }
         .Err(e) => {
             if e.code != std.os.ENOENT {
                 fail map_dir_path_errno(clean, e)

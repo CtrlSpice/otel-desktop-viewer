@@ -253,6 +253,13 @@ priv fn new_stream_cursor(p: view Policy) -> StreamCursorState from { p } {
     }
 }
 
+priv fn clear_scratch_scope(mut sc: RedactedScope) {
+    sc.name = ""
+    sc.version = ""
+    sc.attributes.entries.clear()
+    sc.dropped_attributes_count = 0u32
+}
+
 priv fn cursor_begin_resource(
     mut c: StreamCursorState
     move raw_res: RawResource
@@ -264,6 +271,11 @@ priv fn cursor_begin_resource(
     c.unvisited_items += rem_items
     c.cur_raw_res = move raw_res
     c.cur_res_schema = move schema_url
+    c.cur_raw_scope = RawScope.empty()
+    c.cur_sc_schema = ""
+    c.scratch_res.attributes.entries.clear()
+    c.scratch_res.dropped_attributes_count = 0u32
+    clear_scratch_scope(mut c.scratch_scope)
 }
 
 priv fn cursor_begin_scope(
@@ -275,6 +287,7 @@ priv fn cursor_begin_scope(
     c.unvisited_items += rem_items
     c.cur_raw_scope = move raw_scope
     c.cur_sc_schema = move schema_url
+    clear_scratch_scope(mut c.scratch_scope)
 }
 
 priv fn cursor_redact_resource(mut c: StreamCursorState) {
