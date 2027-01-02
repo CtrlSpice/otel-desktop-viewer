@@ -1,0 +1,253 @@
+namespace coalescer
+
+/// TelemetrySink layer forwarding writes through coalescer `Client` and mirroring wire/decode
+/// rejections directly into `session.Coordinator`'s epoch-fenced `RejectionRing`.
+// Blood v0.0.23 requires `shareable service` layer parameters to satisfy `Shareable + Portable`,
+// which linear structs (`Client`, `session.Coordinator`) only satisfy through `Shared<Mutex<...>>`.
+pub layer TelemetrySinkCoord(
+    policy: redaction.Policy
+    client: std.sync.Shared<std.sync.Mutex<Client>>
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_traces(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_traces(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_logs(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_logs(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_metrics(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_metrics(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_profiles(move batch)
+        fail .Storage { message: "profiles ingestion is not yet enabled on this store" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_evals(move batch)
+        fail .Storage { message: "evals ingestion is not yet enabled on this store" }
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejection(sample) }
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        if count == 0u64 {
+            return
+        }
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejections(sample, count) }
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.record_rejections(sample, count) }
+    }
+}
+
+/// HealthProbe layer reading schema version directly via a concurrent `ReadLease` on
+/// `session.Coordinator` (never queued behind the writer channel — clears Trap 6 `/healthz` queueing!).
+pub layer HealthProbeCoord(
+    coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+): ingest.HealthProbe needs { duckdb_sys.DuckDb } {
+    fn schema_version() -> i64 fails { ingest.SinkError } {
+        let lease_res = std.sync.Shared.with_mutex(coord) { mut cur =>
+            try { cur.acquire_read_lease()? }
+        }
+        match move lease_res {
+            .Err(session.Error.SwitchingEpoch { .. }) => fail .Overloaded { retry_after_secs: 1u32 }
+            .Err(session.Error.Closed) => fail .ShuttingDown
+            .Err(other) => fail .Storage { message: "${other}" }
+            .Ok(lease) => {
+                let ver = try { lease.schema_version()? }
+                session.ReadLease.release(move lease)
+                match ver {
+                    .Ok(v) => v
+                    .Err(session.Error.Closed) => fail .ShuttingDown
+                    .Err(other) => fail .Storage { message: "${other}" }
+                }
+            }
+        }
+    }
+
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        std.sync.Shared.with_mutex(coord) { mut cur => cur.rejection_snapshot() }
+    }
+}
+
+pub layer IngestStoreCoalesced(client: Client): store.IngestStore {
+    fn ingest_traces(traces: redaction.RedactedTraces) -> store.IngestReport fails { store.Error } {
+        let out = client.submit_traces(traces.clone())?
+        store.IngestReport {
+            accepted: out.accepted
+            rejected: out.rejected
+            timings: out.timings
+        }
+    }
+
+    fn ingest_logs(logs: redaction.RedactedLogs) -> store.IngestReport fails { store.Error } {
+        let out = client.submit_logs(logs.clone())?
+        store.IngestReport {
+            accepted: out.accepted
+            rejected: out.rejected
+            timings: out.timings
+        }
+    }
+
+    fn ingest_metrics(metrics: redaction.RedactedMetrics) -> store.IngestReport fails { store.Error } {
+        let out = client.submit_metrics(metrics.clone())?
+        store.IngestReport {
+            accepted: out.accepted
+            rejected: out.rejected
+            timings: out.timings
+        }
+    }
+}
+
+pub layer ReadStoreCoalesced(client: Client): store.ReadStore {
+    fn schema_version() -> i64 fails { store.Error } {
+        client.schema_version()?
+    }
+
+    fn table_counts() -> store.TableCounts fails { store.Error } {
+        client.table_counts()?
+    }
+
+    fn trace_count() -> u64 fails { store.Error } {
+        client.trace_count()?
+    }
+
+    fn service_names() -> Vec<str> fails { store.Error } {
+        client.service_names()?
+    }
+}
+
+priv fn map_sink_error(e: store.Error) -> ingest.SinkError {
+    if e.overloaded {
+        return .Overloaded { retry_after_secs: 1u32 }
+    }
+    if e.shutting_down {
+        return .ShuttingDown
+    }
+    .Storage { message: e.message.clone() }
+}
+
+priv fn to_submit_report(out: CommitOutcome, redact_ns: u64) -> ingest.SubmitReport {
+    ingest.SubmitReport {
+        accepted: out.accepted
+        rejected: out.rejected
+        redact_ns: redact_ns
+        variant_encode_ns: out.timings.variant_encode_ns
+        signal_write_ns: out.timings.signal_write_ns
+        search_plan_ns: out.timings.search_plan_ns
+        search_write_ns: out.timings.search_write_ns
+        commit_ns: out.timings.commit_ns
+        coalesced_requests: out.coalesced_requests
+        commit_seq: out.commit_seq
+    }
+}
+
+pub layer TelemetrySinkLive(policy: redaction.Policy, client: std.sync.Shared<std.sync.Mutex<Client>>): ingest.TelemetrySink {
+    fn submit_traces(move batch: redaction.UnredactedTraces) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_traces(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_traces(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_logs(move batch: redaction.UnredactedLogs) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_logs(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_logs(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_metrics(move batch: redaction.UnredactedMetrics) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let t0 = std.perf.now_ns()
+        let redacted = policy.redact_metrics(move batch)
+        let redact_ns = std.perf.now_ns() - t0
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.submit_metrics(move redacted)? }
+        Client.release(move c)
+        match res {
+            .Ok(out) => to_submit_report(out, redact_ns)
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn submit_profiles(move batch: redaction.UnredactedProfiles) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_profiles(move batch)
+        fail .Storage { message: "profiles ingestion is not yet enabled on this store" }
+    }
+
+    fn submit_evals(move batch: redaction.UnredactedEvals) -> ingest.SubmitReport fails { ingest.SinkError } {
+        let _redacted = policy.redact_evals(move batch)
+        fail .Storage { message: "evals ingestion is not yet enabled on this store" }
+    }
+
+    fn record_rejection(sample: ingest.RejectionSample) {
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejection(sample) }
+    }
+
+    fn record_rejections(sample: ingest.RejectionSample, count: u64) {
+        if count == 0u64 {
+            return
+        }
+        std.sync.Shared.with_mutex(client) { mut cur => cur.record_rejections(sample, count) }
+    }
+}
+
+pub layer HealthProbeLive(client: std.sync.Shared<std.sync.Mutex<Client>>): ingest.HealthProbe {
+    fn schema_version() -> i64 fails { ingest.SinkError } {
+        let c = std.sync.Shared.with_mutex(client) { mut cur => Client.share(cur) }
+        let res = try { c.schema_version()? }
+        Client.release(move c)
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail map_sink_error(e)
+        }
+    }
+
+    fn rejection_snapshot() -> ingest.RejectionSnapshot fails { ingest.SinkError } {
+        std.sync.Shared.with_mutex(client) { mut cur => cur.rejection_snapshot() }
+    }
+}
