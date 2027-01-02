@@ -103,3 +103,85 @@ test "corrupt, bad header, and truncated inputs map to typed errors" {
     assert Error.OutputTooLarge { limit: 1u64 }.is_limit_exceeded()
     assert !Error.Corrupt.is_limit_exceeded()
 }
+
+test "max_decompressed_bytes enforces exact 0, exact limit, and limit+1 boundaries across all encodings" {
+    let empty: Vec<u8> = []
+    let one_byte: Vec<u8> = [0x41u8]
+    let payload = std.bytes.of_str("0123456789abcdef")
+    let limit = payload.len()
+    let tight = limit - 1u64
+
+    // 1. max_decompressed_bytes == 0 accepts empty output and rejects 1-byte output.
+    assert decompress_bounded(.Identity, empty.view_of(), 0u64)? == empty
+    assert match try decompress_bounded(.Identity, one_byte.view_of(), 0u64) {
+        .Err(.OutputTooLarge { limit: 0u64 }) => true
+        _ => false
+    }
+
+    let gz_empty = std.compress.gzip.compress(empty.view_of())
+    let gz_one = std.compress.gzip.compress(one_byte.view_of())
+    assert decompress_bounded(.Gzip, gz_empty.view_of(), 0u64)? == empty
+    assert match try decompress_bounded(.Gzip, gz_one.view_of(), 0u64) {
+        .Err(.OutputTooLarge { limit: 0u64 }) => true
+        _ => false
+    }
+
+    let zlib_empty = std.compress.deflate.deflate_zlib(empty.view_of())
+    let zlib_one = std.compress.deflate.deflate_zlib(one_byte.view_of())
+    assert decompress_bounded(.Deflate, zlib_empty.view_of(), 0u64)? == empty
+    assert match try decompress_bounded(.Deflate, zlib_one.view_of(), 0u64) {
+        .Err(.OutputTooLarge { limit: 0u64 }) => true
+        _ => false
+    }
+
+    let raw_empty = std.compress.deflate.deflate(empty.view_of())
+    let raw_one = std.compress.deflate.deflate(one_byte.view_of())
+    assert decompress_bounded(.Deflate, raw_empty.view_of(), 0u64)? == empty
+    assert match try decompress_bounded(.Deflate, raw_one.view_of(), 0u64) {
+        .Err(.OutputTooLarge { limit: 0u64 }) => true
+        _ => false
+    }
+
+    let zs_empty = std.compress.zstd.compress(empty.view_of())
+    let zs_one = std.compress.zstd.compress(one_byte.view_of())
+    assert decompress_bounded(.Zstd, zs_empty.view_of(), 0u64)? == empty
+    assert match try decompress_bounded(.Zstd, zs_one.view_of(), 0u64) {
+        .Err(.OutputTooLarge { limit: 0u64 }) => true
+        _ => false
+    }
+
+    // 2. Exact limit succeeds; limit - 1 (output == limit + 1) fails OutputTooLarge.
+    assert decompress_bounded(.Identity, payload.view_of(), limit)? == payload
+    assert match try decompress_bounded(.Identity, payload.view_of(), tight) {
+        .Err(.OutputTooLarge { limit: got }) => got == tight
+        _ => false
+    }
+
+    let gz_exact = std.compress.gzip.compress(payload.view_of())
+    assert decompress_bounded(.Gzip, gz_exact.view_of(), limit)? == payload
+    assert match try decompress_bounded(.Gzip, gz_exact.view_of(), tight) {
+        .Err(.OutputTooLarge { limit: got }) => got == tight
+        _ => false
+    }
+
+    let zlib_exact = std.compress.deflate.deflate_zlib(payload.view_of())
+    assert decompress_bounded(.Deflate, zlib_exact.view_of(), limit)? == payload
+    assert match try decompress_bounded(.Deflate, zlib_exact.view_of(), tight) {
+        .Err(.OutputTooLarge { limit: got }) => got == tight
+        _ => false
+    }
+
+    let raw_exact = std.compress.deflate.deflate(payload.view_of())
+    assert decompress_bounded(.Deflate, raw_exact.view_of(), limit)? == payload
+    assert match try decompress_bounded(.Deflate, raw_exact.view_of(), tight) {
+        .Err(.OutputTooLarge { limit: got }) => got == tight
+        _ => false
+    }
+
+    let zs_exact = std.compress.zstd.compress(payload.view_of())
+    assert decompress_bounded(.Zstd, zs_exact.view_of(), limit)? == payload
+    assert match try decompress_bounded(.Zstd, zs_exact.view_of(), tight) {
+        .Err(.OutputTooLarge { limit: got }) => got == tight
+        _ => false
+    }
+}

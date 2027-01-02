@@ -41,14 +41,14 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
     let seen_logs: u64 = 0
     while stream.next_resource() {
         assert stream.resource_schema_url() == "https://res"
-        stream.redact_current_resource(p)
+        stream.redact_current_resource()
         let r = stream.current_resource()
         assert map_str(r.attributes(), "api_key") == .Some(MASK)
         assert map_str(r.attributes(), "service.name") == .Some("stream-svc")
         while stream.next_scope() {
             assert stream.scope_schema_url() == "https://sc"
-            stream.redact_current_scope(p)
-            while stream.next_log(p) {
+            stream.redact_current_scope()
+            while stream.next_log() {
                 let lr = stream.current_log()
                 let .Some(body_v) = lr.body().as_str() else { assert false; return }
                 assert body_v == "db=${MASK}host:5432/db"
@@ -59,7 +59,7 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
             }
         }
     }
-    let proof = RedactingLogStream.finish(move stream)
+    let proof = RedactingLogStream.finish(move stream)?
     assert RedactProof.consume(move proof) == 1
     assert seen_logs == 1
 
@@ -92,9 +92,9 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
     assert !he && !hl && tids.len() == 2 && sids.len() == 2
     let accepted_spans: u64 = 0
     while tstream.next_resource() {
-        tstream.redact_current_resource(p)
+        tstream.redact_current_resource()
         while tstream.next_scope() {
-            tstream.redact_current_scope(p)
+            tstream.redact_current_scope()
             while tstream.has_next_span() {
                 let .Some((_, sid)) = tstream.peek_span_id() else { tstream.skip_span(); continue }
                 if sid == sid1 {
@@ -102,7 +102,7 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
                     tstream.skip_span()
                     continue
                 }
-                assert tstream.redact_next_span(p)
+                assert tstream.redact_next_span()
                 let sp = tstream.current_span()
                 assert sp.name() == "span-2"
                 assert map_str(sp.attributes(), "authorization") == .Some(MASK)
@@ -110,7 +110,7 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
             }
         }
     }
-    let tproof = RedactingTraceStream.finish(move tstream)
+    let tproof = RedactingTraceStream.finish(move tstream)?
     assert RedactProof.consume(move tproof) == 1
     assert accepted_spans == 1
 
@@ -134,9 +134,9 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
     let skipped_summary: u64 = 0
     let red_metrics: u64 = 0
     while mstream.next_resource() {
-        mstream.redact_current_resource(p)
+        mstream.redact_current_resource()
         while mstream.next_scope() {
-            mstream.redact_current_scope(p)
+            mstream.redact_current_scope()
             while mstream.has_next_metric() {
                 let (k, spts) = mstream.peek_metric_kind()
                 if k == .Summary {
@@ -144,7 +144,7 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
                     mstream.skip_metric()
                     continue
                 }
-                assert mstream.redact_next_metric(p)
+                assert mstream.redact_next_metric()
                 let m = mstream.current_metric()
                 assert m.name() == "req.lat"
                 let .Some(pt) = m.number_point_at(0) else { assert false; return }
@@ -153,7 +153,100 @@ test "1-pass streaming redaction matches classic redact_logs, redact_traces, and
             }
         }
     }
-    let mproof = RedactingMetricStream.finish(move mstream)
+    let mproof = RedactingMetricStream.finish(move mstream)?
     assert RedactProof.consume(move mproof) == 1
     assert skipped_summary == 1 && red_metrics == 1
+}
+
+test "Redacting streams refuse incomplete finish and support explicit abort without RedactProof" {
+    let p: Policy = Policy.default()?
+
+    // Unfinished log stream fails StreamError.Incomplete instead of minting RedactProof.
+    let lr_b = RawLogRecordBuilder.new()
+    lr_b.set_body(RawValue.str_val("Bearer secret"))
+    let sl_b = RawScopeLogsBuilder.new(RawScope.empty())
+    sl_b.push_log_record(lr_b.build())
+    let rl_b = RawResourceLogsBuilder.new(RawResource.empty())
+    rl_b.push_scope_logs(sl_b.build())
+    let lb = LogBatchBuilder.new()
+    lb.push_resource_logs(rl_b.build())
+    let s1 = p.stream_logs(lb.build())
+    let ok1 = try {
+        let pr = RedactingLogStream.finish(move s1)?
+        let _ = RedactProof.consume(move pr)
+        false
+    } catch {
+        StreamError.Incomplete { remaining_resources: 1u64, .. } => true
+        StreamError.Incomplete { .. } => false
+    }
+    assert ok1
+
+    // Advancing past an unvisited scope in an earlier resource is also rejected on finish.
+    let sl_unvisited = RawScopeLogsBuilder.new(RawScope.empty())
+    sl_unvisited.push_log_record(RawLogRecordBuilder.new().build())
+    let rl_first = RawResourceLogsBuilder.new(RawResource.empty())
+    rl_first.push_scope_logs(sl_unvisited.build())
+    let rl_empty = RawResourceLogsBuilder.new(RawResource.empty())
+    let lb2 = LogBatchBuilder.new()
+    lb2.push_resource_logs(rl_first.build())
+    lb2.push_resource_logs(rl_empty.build())
+    let s2 = p.stream_logs(lb2.build())
+    while s2.next_resource() {}
+    let ok2 = try {
+        let pr = RedactingLogStream.finish(move s2)?
+        let _ = RedactProof.consume(move pr)
+        false
+    } catch {
+        StreamError.Incomplete { remaining_scopes: 1u64, .. } => true
+        StreamError.Incomplete { .. } => false
+    }
+    assert ok2
+
+    // Unfinished trace and metric streams also fail Incomplete; abort_unredacted_* and .abort drop cleanly.
+    let ss_b = RawScopeSpansBuilder.new(RawScope.empty())
+    ss_b.push_span(RawSpanBuilder.new("unfinished").build())
+    let rs_b = RawResourceSpansBuilder.new(RawResource.empty())
+    rs_b.push_scope_spans(ss_b.build())
+    let tb = TraceBatchBuilder.new()
+    tb.push_resource_spans(rs_b.build())
+    let ts = p.stream_traces(tb.build())
+    assert ts.next_resource()
+    assert ts.next_scope()
+    let okt = try {
+        let pr = RedactingTraceStream.finish(move ts)?
+        let _ = RedactProof.consume(move pr)
+        false
+    } catch {
+        StreamError.Incomplete { remaining_items: 1u64, .. } => true
+        StreamError.Incomplete { .. } => false
+    }
+    assert okt
+
+    let gm = RawMetricBuilder.new("m.incomplete", "", "").build_gauge([])
+    let sm_b = RawScopeMetricsBuilder.new(RawScope.empty())
+    sm_b.push_metric(move gm)
+    let rm_b = RawResourceMetricsBuilder.new(RawResource.empty())
+    rm_b.push_scope_metrics(sm_b.build())
+    let mb = MetricBatchBuilder.new()
+    mb.push_resource_metrics(rm_b.build())
+    let ms = p.stream_metrics(mb.build())
+    let okm = try {
+        let pr = RedactingMetricStream.finish(move ms)?
+        let _ = RedactProof.consume(move pr)
+        false
+    } catch {
+        StreamError.Incomplete { remaining_resources: 1u64, .. } => true
+        StreamError.Incomplete { .. } => false
+    }
+    assert okm
+
+    abort_unredacted_logs(LogBatchBuilder.new().build())
+    abort_unredacted_traces(TraceBatchBuilder.new().build())
+    abort_unredacted_metrics(MetricBatchBuilder.new().build())
+    let s_ab = p.stream_logs(LogBatchBuilder.new().build())
+    RedactingLogStream.abort(move s_ab)
+    let t_ab = p.stream_traces(TraceBatchBuilder.new().build())
+    RedactingTraceStream.abort(move t_ab)
+    let m_ab = p.stream_metrics(MetricBatchBuilder.new().build())
+    RedactingMetricStream.abort(move m_ab)
 }
