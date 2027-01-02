@@ -266,6 +266,9 @@ priv fn live_cli_span_command(
     sid: cli_views.NormalizedSpanId
     limit: u64
 ) -> cli_views.SpanCommandView needs { duckdb_sys.DuckDb } fails { Error } {
+    if limit == 0u64 || limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
     if tid_opt is .Some(tid) {
         return match load_cli_span_detail_for(conn, tid, sid)? {
             .Some((span, logs)) => .Found { trace_id: tid.hex(), span: move span, logs: move logs }

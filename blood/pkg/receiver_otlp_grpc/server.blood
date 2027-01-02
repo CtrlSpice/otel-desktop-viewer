@@ -127,11 +127,7 @@ priv fn next_gen(cur: u32) -> u32 {
 }
 
 priv fn signal_name(kind: ingest.SignalKind) -> str {
-    match kind {
-        .Traces => "traces"
-        .Logs => "logs"
-        .Metrics => "metrics"
-    }
+    kind.as_str().to_owned()
 }
 
 priv fn build_h2_config(config: ServerConfig) -> http.H2Config {
@@ -281,6 +277,9 @@ priv fn decode_otlp_proto(
             }
             let (batch, rej) = receiver_otlp_http.DecodedMetrics.into_parts(move decoded_metrics)
             (.Metrics(move batch), rej)
+        }
+        .Profiles | .Evals => {
+            fail GrpcError.unimplemented("signal export method not enabled")
         }
     }
     let decode_ns = std.perf.now_ns() - t_dec

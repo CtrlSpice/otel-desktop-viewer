@@ -1,0 +1,375 @@
+namespace mcp_server
+
+// ============================================================================
+// Eval Block Resolvers (`eval_pareto`, `eval_run_tree`, `eval_step_chart`)
+// and Epoch + CommitGen Fenced Multi-Block Resolver
+// ============================================================================
+
+priv fn resolve_eval_pareto_block(
+    mut ctx: ResolveCtx
+    block_id: str
+    blk: ValidatedBlock
+    ref_data: EvalParetoRef
+    overlay: Option<EvalParetoOverlay>
+) -> ResolvedBlock needs { query.Engine } {
+    let ov_wrapped: ResolvedBlockOverlay = match overlay {
+        .Some(ov) => .EvalPareto(ov.clone())
+        .None => .None
+    }
+    let parsed_rids: Vec<ids.EntityUuid> = []
+    for i in 0u64..ref_data.run_ids.len() {
+        if (try { ids.EntityUuid.from_uuid(ref_data.run_ids[i])? }) is .Ok(u) {
+            parsed_rids.push(u)
+        }
+    }
+    // Pass time bounds directly to `search_evals` so filtering happens BEFORE `limit`.
+    let sr = query.Engine.search_evals(query.EvalSearchRequest {
+        kind: .Runs
+        datasets: ref_data.datasets.clone()
+        run_ids: move parsed_rids
+        start_time_ns: ref_data.start_ns
+        end_time_ns: ref_data.end_ns
+        limit: ref_data.limit.to_u64()
+    }) catch {
+        e => {
+            if e.code == "not_found" {
+                return resolved_block_with_status(
+                    block_id, blk, .Empty, move ov_wrapped,
+                    "No evaluation runs matched the requested filters.",
+                    "Eval pareto: no runs found"
+                )
+            }
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, e.message,
+                "Eval pareto: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, sr.epoch, sr.commit_gen)
+    if sr.runs.is_empty() {
+        return resolved_block_with_status(
+            block_id, blk, .Empty, move ov_wrapped,
+            "No evaluation runs matched the requested filters.",
+            "Eval pareto: no runs found"
+        )
+    }
+    let data = ResolvedEvalParetoData {
+        run_count: sr.runs.len()
+        datasets: ref_data.datasets.clone()
+        run_ids: ref_data.run_ids.clone()
+        runs_json: format_eval_runs_array_json(sr.runs.view_of())
+    }
+    let summary = format_eval_pareto_summary(data, overlay)
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: .EvalPareto
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Ok
+        notice: ""
+        summary: move summary
+        overlay: move ov_wrapped
+        data: .EvalPareto(move data)
+    }
+}
+
+priv fn resolve_eval_run_tree_block(
+    mut ctx: ResolveCtx
+    block_id: str
+    blk: ValidatedBlock
+    ref_data: EvalRunTreeRef
+    overlay: Option<EvalRunTreeOverlay>
+) -> ResolvedBlock needs { query.Engine } {
+    let ov_wrapped: ResolvedBlockOverlay = match overlay {
+        .Some(ov) => .EvalRunTree(ov.clone())
+        .None => .None
+    }
+    let base_uuid = ids.EntityUuid.from_uuid(ref_data.base_run_id) catch {
+        e => {
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, "${e}",
+                "Eval run ${short_id(ref_data.base_run_id)}: error (${e})"
+            )
+        }
+    }
+    // Steps stay lazy via `inspect_eval_case` so multi-run trees stay compact.
+    let base_detail = query.Engine.get_eval(query.GetEvalRequest {
+        run_ids: [base_uuid]
+        include_steps: false
+        limit: 100u64
+    }) catch {
+        e => {
+            if e.code == "not_found" {
+                return resolved_block_with_status(
+                    block_id, blk, .Empty, move ov_wrapped,
+                    "Evaluation run ${short_id(ref_data.base_run_id)} was not found in the active session. Call discover_telemetry to list valid evaluation run IDs.",
+                    "Eval run ${short_id(ref_data.base_run_id)}: not found"
+                )
+            }
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, e.message,
+                "Eval run ${short_id(ref_data.base_run_id)}: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, base_detail.epoch, base_detail.commit_gen)
+    if base_detail.runs.is_empty() {
+        return resolved_block_with_status(
+            block_id, blk, .Empty, move ov_wrapped,
+            "Evaluation run ${short_id(ref_data.base_run_id)} has no rows in the active session.",
+            "Eval run ${short_id(ref_data.base_run_id)}: not found"
+        )
+    }
+
+    let runs: Vec<ResolvedEvalRunEntry> = [
+        ResolvedEvalRunEntry {
+            run_id: ref_data.base_run_id.clone()
+            detail_json: format_eval_detail_json(base_detail)
+        }
+    ]
+    let resolved_cmp: Vec<str> = []
+    let missing_cmp: Vec<str> = []
+    for i in 0u64..ref_data.compare_run_ids.len() {
+        let cid_str = ref_data.compare_run_ids[i]
+        let .Ok(cid_uuid) = (try { ids.EntityUuid.from_uuid(cid_str)? }) else {
+            missing_cmp.push(short_id(cid_str))
+            continue
+        }
+        match try { query.Engine.get_eval(query.GetEvalRequest { run_ids: [cid_uuid], include_steps: false, limit: 100u64 })? } {
+            .Ok(cd) => {
+                observe_resolve_snapshot(mut ctx, cd.epoch, cd.commit_gen)
+                if cd.runs.is_empty() {
+                    missing_cmp.push(short_id(cid_str))
+                } else {
+                    resolved_cmp.push(cid_str.clone())
+                    runs.push(ResolvedEvalRunEntry {
+                        run_id: cid_str.clone()
+                        detail_json: format_eval_detail_json(cd)
+                    })
+                }
+            }
+            .Err(e) if e.code == "not_found" => missing_cmp.push(short_id(cid_str))
+            .Err(e) => {
+                return resolved_block_with_status(
+                    block_id, blk, .Error, move ov_wrapped, e.message,
+                    "Eval run ${short_id(ref_data.base_run_id)}: error (${e.message})"
+                )
+            }
+        }
+    }
+
+    let notice = if missing_cmp.is_empty() {
+        ""
+    } else {
+        "Comparison runs not found: ${join_str_list(missing_cmp.view_of(), ", ")}."
+    }
+    let data = ResolvedEvalRunTreeData {
+        base_run_id: ref_data.base_run_id.clone()
+        compare_run_ids: move resolved_cmp
+        runs: move runs
+    }
+    let summary = format_eval_run_tree_summary(data, overlay)
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: .EvalRunTree
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Ok
+        notice: move notice
+        summary: move summary
+        overlay: move ov_wrapped
+        data: .EvalRunTree(move data)
+    }
+}
+
+priv fn resolve_eval_step_chart_block(
+    mut ctx: ResolveCtx
+    block_id: str
+    blk: ValidatedBlock
+    ref_data: EvalStepChartRef
+    overlay: Option<EvalStepChartOverlay>
+) -> ResolvedBlock needs { query.Engine } {
+    let ov_wrapped: ResolvedBlockOverlay = match overlay {
+        .Some(ov) => .EvalStepChart(ov)
+        .None => .None
+    }
+    let rids: Vec<ids.EntityUuid> = []
+    for i in 0u64..ref_data.run_ids.len() {
+        if (try { ids.EntityUuid.from_uuid(ref_data.run_ids[i])? }) is .Ok(u) {
+            rids.push(u)
+        }
+    }
+    let case_uuid_opt: Option<ids.EntityUuid> = match try { ids.EntityUuid.from_uuid(ref_data.case_id)? } {
+        .Ok(u) => .Some(u)
+        .Err(_) => .None
+    }
+    let detail = query.Engine.get_eval(query.GetEvalRequest {
+        run_ids: move rids
+        case_id: case_uuid_opt
+        case_key: .Some(ref_data.case_id.clone())
+        include_steps: true
+        limit: 100u64
+    }) catch {
+        e => {
+            if e.code == "not_found" {
+                return resolved_block_with_status(
+                    block_id, blk, .Empty, move ov_wrapped,
+                    "Evaluation case ${ref_data.case_id} was not found across the requested runs. Inspect eval_cases via query_telemetry for valid case IDs.",
+                    "Eval case ${ref_data.case_id}: not found"
+                )
+            }
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, e.message,
+                "Eval case ${ref_data.case_id}: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, detail.epoch, detail.commit_gen)
+
+    let found_item = for i in 0u64..detail.items.len() {
+        let item = detail.items[i]
+        if case_uuid_opt.is_some()
+            || item.case_name == ref_data.case_id
+            || item.case_id.to_uuid() == ref_data.case_id
+            || item.source_case_id == .Some(ref_data.case_id.clone())
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    let found = found_item || (for i in 0u64..detail.steps.len() {
+        if case_uuid_opt.is_some() || detail.steps[i].case_id.to_uuid() == ref_data.case_id {
+            break true
+        }
+    } else {
+        false
+    })
+    if !found {
+        return resolved_block_with_status(
+            block_id, blk, .Empty, move ov_wrapped,
+            "Evaluation case ${ref_data.case_id} has no rows across the requested runs.",
+            "Eval case ${ref_data.case_id}: not found"
+        )
+    }
+
+    let data = ResolvedEvalStepChartData {
+        run_ids: ref_data.run_ids.clone()
+        case_id: ref_data.case_id.clone()
+        case_json: format_eval_detail_json(detail)
+    }
+    let summary = format_eval_step_chart_summary(data, overlay)
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: .EvalStepChart
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Ok
+        notice: ""
+        summary: move summary
+        overlay: move ov_wrapped
+        data: .EvalStepChart(move data)
+    }
+}
+
+priv fn resolve_blocks_once(
+    mut ctx: ResolveCtx
+    spec: ValidatedIllustrationSpec
+) -> Vec<ResolvedBlock> needs { query.Engine } {
+    let n = spec.block_count()
+    let blocks: Vec<ResolvedBlock> = Vec.with_capacity<ResolvedBlock>(n)
+    for i in 0u64..n {
+        let block_id = "b${i + 1u64}"
+        let blk = validated_spec_block(spec, i)
+        let resolved = match blk.payload {
+            .TraceWaterfall { ref_data, overlay } => resolve_trace_waterfall_block(mut ctx, block_id, blk, ref_data, overlay)
+            .MetricChart { ref_data, overlay } => resolve_metric_chart_block(mut ctx, block_id, blk, ref_data, overlay)
+            .OverviewBubble { ref_data } => resolve_overview_bubble_block(mut ctx, block_id, blk, ref_data)
+            .ServiceMap { ref_data, overlay } => resolve_service_map_block(mut ctx, block_id, blk, ref_data, overlay)
+            .EvalPareto { ref_data, overlay } => resolve_eval_pareto_block(mut ctx, block_id, blk, ref_data, overlay)
+            .EvalRunTree { ref_data, overlay } => resolve_eval_run_tree_block(mut ctx, block_id, blk, ref_data, overlay)
+            .EvalStepChart { ref_data, overlay } => resolve_eval_step_chart_block(mut ctx, block_id, blk, ref_data, overlay)
+        }
+        blocks.push(move resolved)
+    }
+    blocks
+}
+
+priv fn all_blocks_error(spec: ValidatedIllustrationSpec, msg: str) -> ResolvedIllustration {
+    let n = spec.block_count()
+    let err_blocks: Vec<ResolvedBlock> = Vec.with_capacity<ResolvedBlock>(n)
+    for i in 0u64..n {
+        let blk = validated_spec_block(spec, i)
+        err_blocks.push(resolved_block_with_status(
+            "b${i + 1u64}", blk, .Error, move ResolvedBlockOverlay.None, msg,
+            "${blk.kind.as_str()}: error (${msg})"
+        ))
+    }
+    ResolvedIllustration {
+        version: spec.version()
+        title: spec.title().to_owned()
+        mode: spec.mode()
+        blocks: move err_blocks
+    }
+}
+
+/// Epoch- and CommitGen-fenced multi-block resolver: verifies `epoch_state()` before and after
+/// resolving all blocks (plus every per-block result epoch & commit_gen). If an active DB switch
+/// or concurrent ingest mutation occurs mid-illustration, retries ONCE cleanly against the new
+/// `(epoch, commit_gen)` so multi-block illustrations never mix snapshots.
+priv fn resolve_illustration_fenced(
+    spec: ValidatedIllustrationSpec
+) -> (ResolvedIllustration, Option<query.SessionSnapshot>) needs { query.Engine } {
+    let last_snap: Option<query.SessionSnapshot> = .None
+    for attempt in 0u64..2u64 {
+        let before = query.Engine.epoch_state() catch {
+            e => return (all_blocks_error(spec, e.message), .None)
+        }
+        last_snap = .Some(before.clone())
+        let ctx = ResolveCtx {
+            expected_epoch: before.epoch.clone()
+            expected_gen: before.commit_gen
+            drift: .None
+        }
+        let blocks = resolve_blocks_once(mut ctx, spec)
+        let final_drift: ResolveDrift = match try { query.Engine.epoch_state()? } {
+            .Ok(after) => {
+                last_snap = .Some(after.clone())
+                observe_resolve_snapshot(mut ctx, after.epoch, after.commit_gen)
+                ctx.drift
+            }
+            .Err(_) => .Epoch
+        }
+        if final_drift == .None {
+            return (
+                ResolvedIllustration {
+                    version: spec.version()
+                    title: spec.title().to_owned()
+                    mode: spec.mode()
+                    blocks: move blocks
+                },
+                last_snap,
+            )
+        }
+        if attempt == 0u64 {
+            continue
+        }
+        let abort_msg = match final_drift {
+            .Epoch => "active database switched during draw_telemetry resolution; retry request"
+            .CommitGen => "telemetry updated during draw_telemetry resolution; retry request"
+            .None => "illustration resolution retry failed"
+        }
+        return (all_blocks_error(spec, abort_msg), last_snap)
+    }
+    (all_blocks_error(spec, "illustration resolution retry failed"), last_snap)
+}
+
+/// Hydrates a validated `draw_telemetry` spec against `query.Engine` into a `ResolvedIllustration`
+/// with epoch + commit_gen consistency fencing and clean structured JSON block payloads.
+pub fn resolve_illustration(spec: ValidatedIllustrationSpec) -> ResolvedIllustration needs { query.Engine } {
+    let (resolved, _) = resolve_illustration_fenced(spec)
+    resolved
+}

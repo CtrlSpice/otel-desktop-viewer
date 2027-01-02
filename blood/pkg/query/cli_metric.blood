@@ -143,31 +143,36 @@ priv fn load_cli_series_catalog_batch(
     }
 
     let tc = time_cond_sql("d.timestamp", win.start_ns(), win.end_ns())
-    let qb = SqlBuilder.new()
-    qb.push(
-        "select d.metric_id, d.series_id, count(*)::ubigint, min(d.timestamp)::ubigint, max(d.timestamp)::ubigint, ${pv_col_sql("first(d.attributes order by d.timestamp asc, d.id asc)")} from metric_points d where d.metric_id in ("
-    )
-    for di in 0u64..descs.len {
-        if di > 0u64 { qb.push(", ") }
-        qb.bind_uuid_str(descs[di].metric_ref)
-    }
-    qb.push(") and ${tc} group by d.metric_id, d.series_id order by d.series_id asc")
+    let chunk_start: u64 = 0u64
+    while chunk_start < descs.len {
+        let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < descs.len { chunk_start + CLI_IN_BATCH_SIZE } else { descs.len }
+        let qb = SqlBuilder.new()
+        qb.push(
+            "select d.metric_id, d.series_id, count(*)::ubigint, min(d.timestamp)::ubigint, max(d.timestamp)::ubigint, ${pv_col_sql("first(d.attributes order by d.timestamp asc, d.id asc)")} from metric_points d where d.metric_id in ("
+        )
+        for di in chunk_start..chunk_end {
+            if di > chunk_start { qb.push(", ") }
+            qb.bind_uuid_str(descs[di].metric_ref)
+        }
+        qb.push(") and ${tc} group by d.metric_id, d.series_id order by d.series_id asc")
 
-    let rs = qb.query(conn)?
-    defer duckdb_sys.ResultSet.destroy(move rs)
-    for r in 0u64..rs.row_count() {
-        let mid = rs_uuid_str_or_empty(rs, 0u64, r)
-        let .Some(di) = desc_idx.lookup(mid) else { continue }
-        let desc = descs[di]
-        per_desc[di].push(cli_views.MetricSeriesCatalogItem {
-            series_ref: rs_uuid_str_or_empty(rs, 1u64, r)
-            service_name: desc.service_name.clone()
-            datapoint_count: rs.get_u64(2u64, r)
-            first_timestamp_ns: rs_opt_u64(rs, 3u64, r)
-            last_timestamp_ns: rs_opt_u64(rs, 4u64, r)
-            attributes: rs_otel_attrs(rs, 5u64, r)?
-            resource_attrs: desc.resource.attributes.clone()
-        })
+        let rs = qb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let mid = rs_uuid_str_or_empty(rs, 0u64, r)
+            let .Some(di) = desc_idx.lookup(mid) else { continue }
+            let desc = descs[di]
+            per_desc[di].push(cli_views.MetricSeriesCatalogItem {
+                series_ref: rs_uuid_str_or_empty(rs, 1u64, r)
+                service_name: desc.service_name.clone()
+                datapoint_count: rs.get_u64(2u64, r)
+                first_timestamp_ns: rs_opt_u64(rs, 3u64, r)
+                last_timestamp_ns: rs_opt_u64(rs, 4u64, r)
+                attributes: rs_otel_attrs(rs, 5u64, r)?
+                resource_attrs: desc.resource.attributes.clone()
+            })
+        }
+        chunk_start = chunk_end
     }
 
     let all_series: Vec<cli_views.MetricSeriesCatalogItem> = []
@@ -198,48 +203,55 @@ priv fn load_cli_metric_points(
 ) -> Vec<RawMetricPointRow> needs { duckdb_sys.DuckDb } fails { Error } {
     if descs.len == 0u64 { return [] }
     let desc_svc = Map.new<str, str>()
-    let qb = SqlBuilder.new()
-    qb.push(
-        "select metric_id, series_id, id, coalesce(timestamp, 0)::ubigint, coalesce(start_time, 0)::ubigint, coalesce(value_type, ''), int_value, double_value, coalesce(count, 0)::ubigint, sum, min, max, bucket_counts, explicit_bounds, coalesce(scale, 0)::bigint, coalesce(zero_count, 0)::ubigint, coalesce(zero_threshold, 0.0)::double, coalesce(positive_bucket_offset, 0)::bigint, positive_bucket_counts, coalesce(negative_bucket_offset, 0)::bigint, negative_bucket_counts from metric_points where metric_id in ("
-    )
     for di in 0u64..descs.len {
-        if di > 0u64 { qb.push(", ") }
-        qb.bind_uuid_str(descs[di].metric_ref)
         desc_svc.insert(descs[di].metric_ref.clone(), descs[di].service_name.clone())
     }
     let tc = time_cond_sql("timestamp", win.start_ns(), win.end_ns())
-    qb.push(") and (${tc}) order by series_id asc, timestamp asc, id asc")
+    let out: Vec<RawMetricPointRow> = []
+    let chunk_start: u64 = 0u64
+    while chunk_start < descs.len {
+        let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < descs.len { chunk_start + CLI_IN_BATCH_SIZE } else { descs.len }
+        let qb = SqlBuilder.new()
+        qb.push(
+            "select metric_id, series_id, id, coalesce(timestamp, 0)::ubigint, coalesce(start_time, 0)::ubigint, coalesce(value_type, ''), int_value, double_value, coalesce(count, 0)::ubigint, sum, min, max, bucket_counts, explicit_bounds, coalesce(scale, 0)::bigint, coalesce(zero_count, 0)::ubigint, coalesce(zero_threshold, 0.0)::double, coalesce(positive_bucket_offset, 0)::bigint, positive_bucket_counts, coalesce(negative_bucket_offset, 0)::bigint, negative_bucket_counts from metric_points where metric_id in ("
+        )
+        for di in chunk_start..chunk_end {
+            if di > chunk_start { qb.push(", ") }
+            qb.bind_uuid_str(descs[di].metric_ref)
+        }
+        qb.push(") and (${tc}) order by series_id asc, timestamp asc, id asc")
 
-    let rs = qb.query(conn)?
-    defer duckdb_sys.ResultSet.destroy(move rs)
-    let out: Vec<RawMetricPointRow> = Vec.with_capacity<RawMetricPointRow>(rs.row_count())
-    for r in 0u64..rs.row_count() {
-        let .Some(pid) = rs_entity_uuid(rs, 2u64, r) else { continue }
-        let mref = rs_uuid_str_or_empty(rs, 0u64, r)
-        let svc = desc_svc.lookup(mref) ?? ""
-        let scalar = scalar_value_from_cols(rs, 5u64, 6u64, 7u64, r)
-        out.push(RawMetricPointRow {
-            metric_ref: move mref
-            series_ref: rs_uuid_str_or_empty(rs, 1u64, r)
-            service_name: move svc
-            point_id: pid
-            timestamp_ns: rs.get_u64(3u64, r)
-            start_time_ns: rs.get_u64(4u64, r)
-            scalar: scalar
-            count: rs.get_u64(8u64, r)
-            sum: rs_opt_f64(rs, 9u64, r)
-            min: rs_opt_f64(rs, 10u64, r)
-            max: rs_opt_f64(rs, 11u64, r)
-            bucket_counts: rs.get_u64_list(12u64, r)
-            explicit_bounds: rs.get_f64_list(13u64, r)
-            scale: rs.get_i64(14u64, r).to_i32()
-            zero_count: rs.get_u64(15u64, r)
-            zero_threshold: rs.get_f64(16u64, r)
-            pos_offset: rs.get_i64(17u64, r).to_i32()
-            pos_counts: rs.get_u64_list(18u64, r)
-            neg_offset: rs.get_i64(19u64, r).to_i32()
-            neg_counts: rs.get_u64_list(20u64, r)
-        })
+        let rs = qb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rs)
+        for r in 0u64..rs.row_count() {
+            let .Some(pid) = rs_entity_uuid(rs, 2u64, r) else { continue }
+            let mref = rs_uuid_str_or_empty(rs, 0u64, r)
+            let svc = desc_svc.lookup(mref) ?? ""
+            let scalar = scalar_value_from_cols(rs, 5u64, 6u64, 7u64, r)
+            out.push(RawMetricPointRow {
+                metric_ref: move mref
+                series_ref: rs_uuid_str_or_empty(rs, 1u64, r)
+                service_name: move svc
+                point_id: pid
+                timestamp_ns: rs.get_u64(3u64, r)
+                start_time_ns: rs.get_u64(4u64, r)
+                scalar: scalar
+                count: rs.get_u64(8u64, r)
+                sum: rs_opt_f64(rs, 9u64, r)
+                min: rs_opt_f64(rs, 10u64, r)
+                max: rs_opt_f64(rs, 11u64, r)
+                bucket_counts: rs.get_u64_list(12u64, r)
+                explicit_bounds: rs.get_f64_list(13u64, r)
+                scale: rs.get_i64(14u64, r).to_i32()
+                zero_count: rs.get_u64(15u64, r)
+                zero_threshold: rs.get_f64(16u64, r)
+                pos_offset: rs.get_i64(17u64, r).to_i32()
+                pos_counts: rs.get_u64_list(18u64, r)
+                neg_offset: rs.get_i64(19u64, r).to_i32()
+                neg_counts: rs.get_u64_list(20u64, r)
+            })
+        }
+        chunk_start = chunk_end
     }
     out
 }
@@ -252,22 +264,27 @@ priv fn load_cli_metric_series_detail(
     win: cli_views.TimeWindow
     where_specs: [cli_views.MetricWhereSpec]
 ) -> cli_views.MetricSeriesDetailView needs { duckdb_sys.DuckDb } fails { Error } {
-    // Single batched query to locate which descriptor owns this series_ref.
-    let oqb = SqlBuilder.new()
-    oqb.push("select distinct metric_id from metric_points where series_id = ")
-    oqb.bind_uuid_str(sref.uuid())
-    oqb.push(" and metric_id in (")
-    for di in 0u64..descs.len {
-        if di > 0u64 { oqb.push(", ") }
-        oqb.bind_uuid_str(descs[di].metric_ref)
-    }
-    oqb.push(")")
-    let ors = oqb.query(conn)?
+    // Chunked batched query to locate which descriptor owns this series_ref.
     let owner_set = Map.new<str, bool>()
-    for r in 0u64..ors.row_count() {
-        owner_set.insert(rs_uuid_str_or_empty(ors, 0u64, r), true)
+    let chunk_start: u64 = 0u64
+    while chunk_start < descs.len {
+        let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < descs.len { chunk_start + CLI_IN_BATCH_SIZE } else { descs.len }
+        let oqb = SqlBuilder.new()
+        oqb.push("select distinct metric_id from metric_points where series_id = ")
+        oqb.bind_uuid_str(sref.uuid())
+        oqb.push(" and metric_id in (")
+        for di in chunk_start..chunk_end {
+            if di > chunk_start { oqb.push(", ") }
+            oqb.bind_uuid_str(descs[di].metric_ref)
+        }
+        oqb.push(")")
+        let ors = oqb.query(conn)?
+        for r in 0u64..ors.row_count() {
+            owner_set.insert(rs_uuid_str_or_empty(ors, 0u64, r), true)
+        }
+        duckdb_sys.ResultSet.destroy(move ors)
+        chunk_start = chunk_end
     }
-    duckdb_sys.ResultSet.destroy(move ors)
 
     let matched_idx: Option<u64> = for di in 0u64..descs.len {
         if owner_set.contains(descs[di].metric_ref) { break .Some(di) }
@@ -336,6 +353,12 @@ priv fn live_cli_metric(
     conn: session.LeasedReadHandle
     req: CliMetricRequest
 ) -> CliMetricResult needs { duckdb_sys.DuckDb, metrics_math.TimeZone } fails { Error } {
+    if req.step.is_some() && req.buckets.is_some() {
+        fail Error.invalid("--step and --buckets cannot be used together")
+    }
+    if req.buckets is .Some(b) && (b == 0u64 || b > cli_views.MAX_STEP_BUCKETS) {
+        fail Error.invalid("--buckets must be between 1 and ${cli_views.MAX_STEP_BUCKETS}")
+    }
     if req.step.is_some() && (req.all_time || req.window.start_ns().is_none() || req.window.end_ns().is_none()) {
         fail Error.invalid("--step requires a bounded window (--anchor, --since with --start/--end, or --start and --end)")
     }

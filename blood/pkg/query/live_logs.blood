@@ -1,0 +1,209 @@
+namespace query
+
+// Logs: search_logs (with 7-band SeverityHistogram) & get_log.
+
+priv fn append_log_filters(mut qb: SqlBuilder, req: LogSearchRequest) {
+    if req.service_name is .Some(svc) && !svc.is_empty() {
+        sb_push(mut qb, " and l.service_name = ")
+        sb_bind_str(mut qb, svc)
+    }
+    if req.severity_min is .Some(sev) {
+        sb_push(mut qb, " and l.severity_number >= ")
+        sb_bind_i32(mut qb, sev.number().to_i32())
+    }
+    if req.severity_exact is .Some(stxt) && !stxt.is_empty() {
+        let up = stxt.trim()
+        let sev_band_num: Option<(i32, i32)> = if std.bytes.eq_ignore_ascii_case(up, 0u64, up.len(), "trace") {
+            .Some((1i32, 4i32))
+        } else if std.bytes.eq_ignore_ascii_case(up, 0u64, up.len(), "debug") {
+            .Some((5i32, 8i32))
+        } else if std.bytes.eq_ignore_ascii_case(up, 0u64, up.len(), "info") {
+            .Some((9i32, 12i32))
+        } else if std.bytes.eq_ignore_ascii_case(up, 0u64, up.len(), "warn") {
+            .Some((13i32, 16i32))
+        } else if std.bytes.eq_ignore_ascii_case(up, 0u64, up.len(), "error") {
+            .Some((17i32, 20i32))
+        } else if std.bytes.eq_ignore_ascii_case(up, 0u64, up.len(), "fatal") {
+            .Some((21i32, 24i32))
+        } else if std.bytes.eq_ignore_ascii_case(up, 0u64, up.len(), "unspecified") {
+            .Some((0i32, 0i32))
+        } else {
+            .None
+        }
+        match sev_band_num {
+            .Some((lo, hi)) => {
+                sb_push(mut qb, " and ((l.severity_number >= ")
+                sb_bind_i32(mut qb, lo)
+                sb_push(mut qb, " and l.severity_number <= ")
+                sb_bind_i32(mut qb, hi)
+                sb_push(mut qb, ") or upper(coalesce(l.severity_text, '')) = upper(")
+                sb_bind_str(mut qb, up)
+                sb_push(mut qb, "))")
+            }
+            .None => {
+                sb_push(mut qb, " and upper(coalesce(l.severity_text, '')) = upper(")
+                sb_bind_str(mut qb, up)
+                sb_push(mut qb, ")")
+            }
+        }
+    }
+    if req.body_contains is .Some(needle) && !needle.is_empty() {
+        sb_push(mut qb, " and contains(lower(coalesce(otel_value_text(l.body), '')), lower(")
+        sb_bind_str(mut qb, needle)
+        sb_push(mut qb, "))")
+    }
+    if req.trace_id is .Some(tid) {
+        sb_push(mut qb, " and l.trace_id = ")
+        sb_bind_str(mut qb, tid.to_uuid())
+        sb_push(mut qb, "::uuid")
+    }
+    if req.span_id is .Some(sid) {
+        sb_push(mut qb, " and l.span_id = ")
+        sb_bind_u64(mut qb, sid.to_u64())
+    }
+    if req.start_time_ns is .Some(t0) {
+        sb_push(mut qb, " and l.timestamp >= ")
+        sb_bind_u64(mut qb, t0)
+    }
+    if req.end_time_ns is .Some(t1) {
+        sb_push(mut qb, " and l.timestamp <= ")
+        sb_bind_u64(mut qb, t1)
+    }
+    append_where_variant_predicates(
+        mut qb
+        req.where_clauses.view_of()
+        "l.attributes"
+        "l.resource.attributes"
+        "l.scope.attributes"
+    )
+}
+
+priv fn live_search_logs(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: LogSearchRequest
+) -> LogSearchResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+
+    // Compute exact severity histogram counts across bands 0..=6.
+    let hqb = sb_new()
+    sb_push(mut hqb, "select coalesce(l.severity_number, 0)::integer, count(*)::ubigint from logs l where 1 = 1")
+    append_log_filters(mut hqb, req)
+    sb_push(mut hqb, " group by 1")
+    let hrs = sb_query(hqb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move hrs)
+
+    let hist = SeverityHistogram {}
+    for r in 0u64..hrs.row_count() {
+        let sev_num = hrs.get_i64(0u64, r).to_i32()
+        let cnt = hrs.get_u64(1u64, r)
+        let sev = signals.Severity.from_number_clamped(sev_num)
+        hist.add_band(sev.band(), cnt)
+    }
+    let total_matching = hist.total()
+
+    if req.count_only {
+        return LogSearchResult {
+            epoch: epoch.clone()
+            commit_gen: commit_gen
+            total_matching: total_matching
+            severity_histogram: hist
+            logs: []
+            truncated: false
+        }
+    }
+
+    let qb = sb_new()
+    sb_push(
+        mut qb
+        "select l.id, l.timestamp, l.observed_timestamp, l.severity_number, l.severity_text, l.service_name, l.event_name, l.trace_id, l.span_id, variant_to_parquet_variant(variant_normalize(l.body))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(l.attributes))::struct(metadata blob, value blob) from logs l where 1 = 1"
+    )
+    append_log_filters(mut qb, req)
+    sb_push(mut qb, " order by l.timestamp desc, l.id asc limit ")
+    sb_push_u64_lit(mut qb, lim + 1u64)
+
+    let rs = sb_query(qb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let truncated = rs.row_count() > lim
+    let take_rows = if truncated { lim } else { rs.row_count() }
+    let logs: Vec<LogSummary> = Vec.with_capacity<LogSummary>(take_rows)
+
+    for r in 0u64..take_rows {
+        let .Some(lid) = rs_entity_uuid(rs, 0u64, r) else { continue }
+        let ts = ids.TimestampNs.from_u64(rs.get_u64(1u64, r))
+        let obs_ts = ids.TimestampNs.from_u64(rs.get_u64(2u64, r))
+        let sev_num = rs.get_i64(3u64, r).to_i32()
+        let sev = signals.Severity.from_number_clamped(sev_num)
+        let tid_opt = rs_trace_id(rs, 7u64, r)
+        let sid_opt = rs_span_id(rs, 8u64, r)
+        let span_link = signals.SpanLink.from_optional_lossy(tid_opt, sid_opt)
+
+        logs.push(LogSummary {
+            log_id: lid
+            timestamp: ts
+            observed_timestamp: obs_ts
+            severity: sev
+            severity_text: rs_str_or_empty(rs, 4u64, r)
+            service_name: rs_str_or_empty(rs, 5u64, r)
+            event_name: rs_str_or_empty(rs, 6u64, r)
+            span_link: span_link
+            body: rs_variant_blob(rs, 9u64, r)
+            attributes: rs_variant_blob(rs, 10u64, r)
+        })
+    }
+
+    LogSearchResult {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        total_matching: total_matching
+        severity_histogram: hist
+        logs: move logs
+        truncated: truncated
+    }
+}
+
+priv fn live_get_log(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    log_id: ids.EntityUuid
+) -> LogDetail needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = sb_new()
+    sb_push(
+        mut qb
+        "select l.id, l.timestamp, l.observed_timestamp, l.severity_number, l.severity_text, l.service_name, l.event_name, l.flags, l.dropped_attributes_count, l.trace_id, l.span_id, variant_to_parquet_variant(variant_normalize(l.body))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(l.attributes))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(l.resource.attributes))::struct(metadata blob, value blob), l.scope.name, l.scope.version, variant_to_parquet_variant(variant_normalize(l.scope.attributes))::struct(metadata blob, value blob) from logs l where l.id = "
+    )
+    sb_bind_str(mut qb, log_id.to_uuid())
+    sb_push(mut qb, "::uuid limit 1")
+
+    let rs = sb_query(qb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+    if rs.row_count() == 0u64 {
+        fail Error.not_found("log ${log_id.to_uuid()} not found")
+    }
+    let sev = signals.Severity.from_number_clamped(rs.get_i64(3u64, 0u64).to_i32())
+    let span_link = signals.SpanLink.from_optional_lossy(rs_trace_id(rs, 9u64, 0u64), rs_span_id(rs, 10u64, 0u64))
+
+    LogDetail {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        log_id: log_id
+        timestamp: ids.TimestampNs.from_u64(rs.get_u64(1u64, 0u64))
+        observed_timestamp: ids.TimestampNs.from_u64(rs.get_u64(2u64, 0u64))
+        severity: sev
+        severity_text: rs_str_or_empty(rs, 4u64, 0u64)
+        service_name: rs_str_or_empty(rs, 5u64, 0u64)
+        event_name: rs_str_or_empty(rs, 6u64, 0u64)
+        flags: rs.get_u64(7u64, 0u64).to_u32()
+        dropped_attributes_count: rs.get_u64(8u64, 0u64).to_u32()
+        span_link: span_link
+        body: rs_variant_blob(rs, 11u64, 0u64)
+        attributes: rs_variant_blob(rs, 12u64, 0u64)
+        resource_attributes: rs_variant_blob(rs, 13u64, 0u64)
+        scope_name: rs_str_or_empty(rs, 14u64, 0u64)
+        scope_version: rs_str_or_empty(rs, 15u64, 0u64)
+        scope_attributes: rs_variant_blob(rs, 16u64, 0u64)
+    }
+}

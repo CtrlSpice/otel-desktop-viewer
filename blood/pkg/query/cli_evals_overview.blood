@@ -60,10 +60,18 @@ priv fn push_eval_overview_cte(
     )
 }
 
+priv const MAX_EVAL_ERRORS_SCAN_STEPS: u64 = 50_000u64
+
 priv fn live_cli_eval_overview(
     conn: session.LeasedReadHandle
     req: CliEvalOverviewRequest
 ) -> cli_views.EvalDatasetOverviewView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.min_runs == 0u64 || req.min_runs > std.i64.MAX.to_u64() {
+        fail Error.invalid("--min-runs must be between 1 and ${std.i64.MAX}")
+    }
+    if req.limit == 0u64 || req.limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
     let sort_sql = resolve_overview_sort_sql(req.sort)?
 
     let sqb = SqlBuilder.new()
@@ -133,6 +141,9 @@ priv fn live_cli_eval_case_outcomes(
     conn: session.LeasedReadHandle
     req: CliEvalCaseOutcomesRequest
 ) -> cli_views.EvalCaseOutcomesView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.limit == 0u64 || req.limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
     let time_where = time_cond_sql("coalesce(te.start_time, rt.min_start_time, te.observed_timestamp)", req.window.start_ns(), req.window.end_ns())
     let is_err = eval_is_result_error_sql("r")
     let eff_pass = eval_effective_passed_sql("r", "rpg")
@@ -248,6 +259,12 @@ priv fn live_cli_eval_errors(
     conn: session.LeasedReadHandle
     req: CliEvalErrorsRequest
 ) -> cli_views.EvalErrorFacetsView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.run_ids.len() > cli_views.MAX_EVAL_ERRORS_RUN_IDS {
+        fail Error.invalid("too many run IDs (max ${cli_views.MAX_EVAL_ERRORS_RUN_IDS})")
+    }
+    if req.limit == 0u64 || req.limit > cli_views.MAX_EVAL_ERRORS_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_EVAL_ERRORS_LIMIT}")
+    }
     if !req.run_ids.is_empty() {
         let cqb = SqlBuilder.new()
         cqb.push("select count(*)::ubigint from eval_experiments e where e.id in (")
@@ -281,8 +298,9 @@ priv fn live_cli_eval_errors(
     qb.push(" and ")
     append_eval_query_filter(mut qb, req.datasets.view_of(), req.query_text)
     qb.push(
-        " and ${time_where}), case_keys as (select experiment_id, id as case_id, coalesce(nullif(trim(source_case_id), ''), id::varchar) as compare_key from eval_cases where experiment_id in (select id from target_exps)) select s.experiment_id, s.case_id, coalesce(ck.compare_key, s.case_id::varchar), s.result_id, s.id, coalesce(s.step_order, 0)::ubigint, coalesce(nullif(lower(trim(s.kind)), ''), 'unknown'), coalesce(nullif(trim(s.name), ''), nullif(lower(trim(s.kind)), ''), 'step'), coalesce(trim(s.status), ''), coalesce(trim(s.error_message), ''), s.trace_id, s.span_id from eval_step_rows s join target_exps te on te.id = s.experiment_id left join case_keys ck on ck.experiment_id = s.experiment_id and ck.case_id = s.case_id where ${step_err} order by s.experiment_id asc, s.step_order asc, s.id asc"
+        " and ${time_where}), case_keys as (select experiment_id, id as case_id, coalesce(nullif(trim(source_case_id), ''), id::varchar) as compare_key from eval_cases where experiment_id in (select id from target_exps)) select s.experiment_id, s.case_id, coalesce(ck.compare_key, s.case_id::varchar), s.result_id, s.id, coalesce(s.step_order, 0)::ubigint, coalesce(nullif(lower(trim(s.kind)), ''), 'unknown'), coalesce(nullif(trim(s.name), ''), nullif(lower(trim(s.kind)), ''), 'step'), coalesce(trim(s.status), ''), coalesce(trim(s.error_message), ''), s.trace_id, s.span_id from eval_step_rows s join target_exps te on te.id = s.experiment_id left join case_keys ck on ck.experiment_id = s.experiment_id and ck.case_id = s.case_id where ${step_err} order by s.experiment_id asc, s.step_order asc, s.id asc limit "
     )
+    qb.push_u64_lit(MAX_EVAL_ERRORS_SCAN_STEPS)
 
     let rs = qb.query(conn)?
     defer duckdb_sys.ResultSet.destroy(move rs)

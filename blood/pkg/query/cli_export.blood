@@ -306,6 +306,66 @@ priv fn load_cli_otlp_datapoints(
     out
 }
 
+priv struct OrderedMetricExportRow {
+    received_order: u64
+    record: cli_views.OtlpMetricRecord
+}
+
+priv fn cmp_ordered_metric_export(a: OrderedMetricExportRow, b: OrderedMetricExportRow) -> std.Ordering {
+    if a.received_order < b.received_order { return .Less }
+    if a.received_order > b.received_order { return .Greater }
+    std.Ord.cmp(a.record.record_id, b.record.record_id)
+}
+
+priv fn append_cli_export_metric_rows(
+    rs: duckdb_sys.ResultSet
+    include_datapoints: bool
+    dp_by_rec_idx: Map<str, u64>
+    mut dp_by_rec_groups: Vec<Vec<cli_views.OtlpMetricDatapointRecord>>
+    mut out: Vec<OrderedMetricExportRow>
+) needs { duckdb_sys.DuckDb } fails { Error } {
+    for r in 0u64..rs.row_count() {
+        let rec_id = rs_uuid_str_or_empty(rs, 0u64, r)
+        let rec_dps: Vec<cli_views.OtlpMetricDatapointRecord> = if include_datapoints {
+            match dp_by_rec_idx.lookup(rec_id) {
+                .Some(gi) => std.mem.replace(mut dp_by_rec_groups[gi], [])
+                .None => []
+            }
+        } else {
+            []
+        }
+        out.push(OrderedMetricExportRow {
+            received_order: rs.get_u64(18u64, r)
+            record: cli_views.OtlpMetricRecord {
+                record_id: move rec_id
+                name: rs_str_or_empty(rs, 1u64, r)
+                description: rs_str_or_empty(rs, 2u64, r)
+                unit: rs_str_or_empty(rs, 3u64, r)
+                metric_type: rs_str_or_empty(rs, 4u64, r)
+                aggregation_temporality: rs.get_i64(5u64, r).to_i32()
+                is_monotonic: rs_bool_or_false(rs, 6u64, r)
+                metadata: rs_otel_attrs(rs, 7u64, r)?
+                resource: cli_views.OtlpResourceRecord {
+                    id: rs_uuid_str_or_empty(rs, 8u64, r)
+                    schema_url: rs_str_or_empty(rs, 9u64, r)
+                    dropped_attributes_count: rs.get_u64(10u64, r).to_u32()
+                    attributes: rs_otel_attrs(rs, 11u64, r)?
+                }
+                scope: cli_views.OtlpScopeRecord {
+                    id: rs_uuid_str_or_empty(rs, 12u64, r)
+                    name: rs_str_or_empty(rs, 13u64, r)
+                    version: rs_str_or_empty(rs, 14u64, r)
+                    schema_url: rs_str_or_empty(rs, 15u64, r)
+                    dropped_attributes_count: rs.get_u64(16u64, r).to_u32()
+                    attributes: rs_otel_attrs(rs, 17u64, r)?
+                }
+                datapoints: move rec_dps
+                include_datapoints: include_datapoints
+            }
+        })
+    }
+}
+
 priv fn live_cli_export_metrics(
     conn: session.LeasedReadHandle
     req: CliExportMetricRequest
@@ -317,22 +377,22 @@ priv fn live_cli_export_metrics(
         []
     }
 
+    let select_prefix = "select record_id, name, coalesce(description, ''), coalesce(unit, ''), metric_type, coalesce(aggregation_temporality, 0)::bigint, coalesce(is_monotonic, false), ${pv_col_sql("metadata")}, resource.id, coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("resource.attributes")}, scope.id, coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("scope.attributes")}, coalesce(received_order, 0)::ubigint from metric_records where id = "
     let dp_by_rec_idx = Map.new<str, u64>()
     let dp_by_rec_groups: Vec<Vec<cli_views.OtlpMetricDatapointRecord>> = []
+    let collected: Vec<OrderedMetricExportRow> = []
 
-    let rqb = SqlBuilder.new()
-    rqb.push(
-        "select record_id, name, coalesce(description, ''), coalesce(unit, ''), metric_type, coalesce(aggregation_temporality, 0)::bigint, coalesce(is_monotonic, false), ${pv_col_sql("metadata")}, resource.id, coalesce(resource.schema_url, ''), coalesce(resource.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("resource.attributes")}, scope.id, coalesce(scope.name, ''), coalesce(scope.version, ''), coalesce(scope.schema_url, ''), coalesce(scope.dropped_attributes_count, 0)::ubigint, ${pv_col_sql("scope.attributes")} from metric_records where id = "
-    )
-    rqb.bind_uuid_str(m_uuid)
-
-    if !req.include_datapoints {
-        rqb.push(" order by received_order desc limit 1")
-    } else if dps.is_empty() {
-        if req.series_ref.is_some() || req.datapoint_ref.is_some() {
+    if !req.include_datapoints || dps.is_empty() {
+        if req.include_datapoints && (req.series_ref.is_some() || req.datapoint_ref.is_some()) {
             fail Error.not_found("metric ${m_uuid} was not found")
         }
+        let rqb = SqlBuilder.new()
+        rqb.push(select_prefix)
+        rqb.bind_uuid_str(m_uuid)
         rqb.push(" order by received_order desc limit 1")
+        let rrs = rqb.query(conn)?
+        defer duckdb_sys.ResultSet.destroy(move rrs)
+        append_cli_export_metric_rows(rrs, req.include_datapoints, dp_by_rec_idx, mut dp_by_rec_groups, mut collected)?
     } else {
         let rec_ids: Vec<str> = []
         for i in 0u64..dps.len() {
@@ -346,57 +406,34 @@ priv fn live_cli_export_metrics(
                 }
             }
         }
-        rqb.push(" and record_id in (")
-        for i in 0u64..rec_ids.len() {
-            if i > 0u64 { rqb.push(", ") }
-            rqb.bind_uuid_str(rec_ids[i])
+        let chunk_start: u64 = 0u64
+        while chunk_start < rec_ids.len() {
+            let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < rec_ids.len() { chunk_start + CLI_IN_BATCH_SIZE } else { rec_ids.len() }
+            let rqb = SqlBuilder.new()
+            rqb.push(select_prefix)
+            rqb.bind_uuid_str(m_uuid)
+            rqb.push(" and record_id in (")
+            for i in chunk_start..chunk_end {
+                if i > chunk_start { rqb.push(", ") }
+                rqb.bind_uuid_str(rec_ids[i])
+            }
+            rqb.push(") order by received_order asc, record_id asc")
+            let rrs = rqb.query(conn)?
+            defer duckdb_sys.ResultSet.destroy(move rrs)
+            append_cli_export_metric_rows(rrs, req.include_datapoints, dp_by_rec_idx, mut dp_by_rec_groups, mut collected)?
+            chunk_start = chunk_end
         }
-        rqb.push(") order by received_order asc, record_id asc")
     }
 
-    let rrs = rqb.query(conn)?
-    defer duckdb_sys.ResultSet.destroy(move rrs)
-    if rrs.row_count() == 0u64 {
+    if collected.is_empty() {
         fail Error.not_found("metric ${m_uuid} was not found")
     }
-
-    let out: Vec<cli_views.OtlpMetricRecord> = Vec.with_capacity<cli_views.OtlpMetricRecord>(rrs.row_count())
-    for r in 0u64..rrs.row_count() {
-        let rec_id = rs_uuid_str_or_empty(rrs, 0u64, r)
-        let rec_dps: Vec<cli_views.OtlpMetricDatapointRecord> = if req.include_datapoints {
-            match dp_by_rec_idx.lookup(rec_id) {
-                .Some(gi) => std.mem.replace(mut dp_by_rec_groups[gi], [])
-                .None => []
-            }
-        } else {
-            []
-        }
-        out.push(cli_views.OtlpMetricRecord {
-            record_id: move rec_id
-            name: rs_str_or_empty(rrs, 1u64, r)
-            description: rs_str_or_empty(rrs, 2u64, r)
-            unit: rs_str_or_empty(rrs, 3u64, r)
-            metric_type: rs_str_or_empty(rrs, 4u64, r)
-            aggregation_temporality: rrs.get_i64(5u64, r).to_i32()
-            is_monotonic: rs_bool_or_false(rrs, 6u64, r)
-            metadata: rs_otel_attrs(rrs, 7u64, r)?
-            resource: cli_views.OtlpResourceRecord {
-                id: rs_uuid_str_or_empty(rrs, 8u64, r)
-                schema_url: rs_str_or_empty(rrs, 9u64, r)
-                dropped_attributes_count: rrs.get_u64(10u64, r).to_u32()
-                attributes: rs_otel_attrs(rrs, 11u64, r)?
-            }
-            scope: cli_views.OtlpScopeRecord {
-                id: rs_uuid_str_or_empty(rrs, 12u64, r)
-                name: rs_str_or_empty(rrs, 13u64, r)
-                version: rs_str_or_empty(rrs, 14u64, r)
-                schema_url: rs_str_or_empty(rrs, 15u64, r)
-                dropped_attributes_count: rrs.get_u64(16u64, r).to_u32()
-                attributes: rs_otel_attrs(rrs, 17u64, r)?
-            }
-            datapoints: move rec_dps
-            include_datapoints: req.include_datapoints
-        })
+    if collected.len() > 1u64 {
+        collected.sort_by(cmp_ordered_metric_export)
+    }
+    let out: Vec<cli_views.OtlpMetricRecord> = Vec.with_capacity<cli_views.OtlpMetricRecord>(collected.len())
+    for i in 0u64..collected.len() {
+        out.push(collected[i].record.clone())
     }
     out
 }

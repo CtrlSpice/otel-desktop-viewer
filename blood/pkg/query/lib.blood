@@ -34,6 +34,14 @@ priv fn finish_read_tx(move conn: session.LeasedReadHandle) needs { duckdb_sys.D
 }
 
 /// Live pure-columnar `Engine` layer backed by an epoch-fenced `session.Coordinator`.
+///
+/// Every query atomically acquires a linear `session.ReadLease`, converts it into a
+/// lifetime-coupled `session.LeasedReadHandle` (guaranteeing DuckDB disconnect BEFORE
+/// `ReadLease.release`), executes multi-statement signal queries inside a single
+/// `BEGIN TRANSACTION READ ONLY` MVCC snapshot (zero `to_json` in SQL), and reduces
+/// traces/logs/metrics through `pkg/signals` and `pkg/metrics_math`.
+// Blood v0.0.23+ requires `shareable service` layer parameters to satisfy `Shareable + Portable`,
+// which linear structs (`session.Coordinator`) only satisfy through `Shared<Mutex<...>>`.
 pub layer Engine.Live(
     coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
 ): Engine needs { duckdb_sys.DuckDb, metrics_math.TimeZone } {
@@ -68,6 +76,28 @@ pub layer Engine.Live(
         }
         defer finish_read_tx(move conn)
         live_discover_telemetry(conn, ep, gen, ver, rej, req)?
+    }
+
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error } {
+        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
+        let ep = lease.epoch()
+        let gen = lease.commit_gen()
+        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
+        defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
+        live_overview_bubble(conn, ep, gen, req)?
+    }
+
+    fn service_map(req: ServiceMapQuery) -> ServiceMapResult fails { Error } {
+        let (lease, _path, _mode, _rej) = acquire_lease_shared(coord)?
+        let ep = lease.epoch()
+        let gen = lease.commit_gen()
+        let conn = session.ReadLease.into_read_handle(move lease) catch { e => fail map_session_err(e) }
+        defer session.LeasedReadHandle.close(move conn)
+        conn.begin_read_only_tx() catch { e => fail Error.storage(e.message) }
+        defer conn.end_read_only_tx()
+        live_service_map(conn, ep, gen, req)?
     }
 
     fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {

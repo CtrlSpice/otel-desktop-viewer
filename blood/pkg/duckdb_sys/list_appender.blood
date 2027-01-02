@@ -1,0 +1,141 @@
+namespace duckdb_sys
+
+priv fn append_raw_list_values(
+    app: RawAppender
+    elem_type_id: u32
+    items: [RawValue]
+    label: str
+) needs { RawDuckDb } fails { DbError } {
+    let elem_type = make_simple_logical_type(elem_type_id)?
+    let list_opt = if items.len == 0u64 {
+        let dummy: [RawValue; 1] = [raw_value_null()]
+        RawDuckDb.create_list_value(elem_type, dummy, 0u64)
+    } else {
+        RawDuckDb.create_list_value(elem_type, items, items.len)
+    }
+    destroy_lt(elem_type)
+    let .Some(list_val) = list_opt else {
+        fail DbError { message: "duckdb_create_list_value failed for ${label} list" }
+    }
+    let rc: i32 = RawDuckDb.append_value(app, list_val)
+    destroy_val(list_val)
+    if rc != DUCKDB_SUCCESS {
+        fail appender_error(app, "duckdb_append_value failed for ${label} list")
+    }
+}
+
+priv fn destroy_raw_values(items: [RawValue]) needs { RawDuckDb } {
+    for i in 0u64..items.len {
+        destroy_val(items[i])
+    }
+}
+
+priv fn raw_append_bool_list(app: RawAppender, vals: [bool]) needs { RawDuckDb } fails { DbError } {
+    if vals.len > MAX_APPEND_LIST_ELEMS {
+        fail DbError { message: "bool list element count exceeds maximum allowed" }
+    }
+    let items: Vec<RawValue> = Vec.with_capacity<RawValue>(vals.len)
+    let build = try {
+        for v in vals {
+            match RawDuckDb.create_bool(v) {
+                .Some(rv) => items.push(rv)
+                .None => fail DbError { message: "duckdb_create_bool returned NULL" }
+            }
+        }
+    }
+    if build is .Err(e) {
+        destroy_raw_values(items.view_of())
+        fail e
+    }
+    let res = try { append_raw_list_values(app, DUCKDB_TYPE_BOOLEAN, items.view_of(), "BOOLEAN")? }
+    destroy_raw_values(items.view_of())
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn raw_append_u32_list(app: RawAppender, vals: [u32]) needs { RawDuckDb } fails { DbError } {
+    if vals.len > MAX_APPEND_LIST_ELEMS {
+        fail DbError { message: "u32 list element count exceeds maximum allowed" }
+    }
+    let items: Vec<RawValue> = Vec.with_capacity<RawValue>(vals.len)
+    let build = try {
+        for v in vals {
+            match RawDuckDb.create_uint32(v) {
+                .Some(rv) => items.push(rv)
+                .None => fail DbError { message: "duckdb_create_uint32 returned NULL" }
+            }
+        }
+    }
+    if build is .Err(e) {
+        destroy_raw_values(items.view_of())
+        fail e
+    }
+    let res = try { append_raw_list_values(app, DUCKDB_TYPE_UINTEGER, items.view_of(), "UINTEGER")? }
+    destroy_raw_values(items.view_of())
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn raw_append_str_list(app: RawAppender, vals: [str]) needs { RawDuckDb } fails { DbError } {
+    if vals.len > MAX_APPEND_LIST_ELEMS {
+        fail DbError { message: "str list element count exceeds maximum allowed" }
+    }
+    let items: Vec<RawValue> = Vec.with_capacity<RawValue>(vals.len)
+    let dummy: [u8; 1] = [0u8]
+    let build = try {
+        for i in 0u64..vals.len {
+            let bs: [u8] = vals[i]
+            let rv_opt = if bs.len == 0u64 {
+                RawDuckDb.create_varchar_length(dummy, 0u64)
+            } else {
+                RawDuckDb.create_varchar_length(bs, bs.len)
+            }
+            match rv_opt {
+                .Some(rv) => items.push(rv)
+                .None => fail DbError { message: "duckdb_create_varchar_length returned NULL" }
+            }
+        }
+    }
+    if build is .Err(e) {
+        destroy_raw_values(items.view_of())
+        fail e
+    }
+    let res = try { append_raw_list_values(app, DUCKDB_TYPE_VARCHAR, items.view_of(), "VARCHAR")? }
+    destroy_raw_values(items.view_of())
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn raw_append_blob_list(app: RawAppender, vals: [Vec<u8>]) needs { RawDuckDb } fails { DbError } {
+    if vals.len > MAX_APPEND_LIST_ELEMS {
+        fail DbError { message: "blob list element count exceeds maximum allowed" }
+    }
+    let items: Vec<RawValue> = Vec.with_capacity<RawValue>(vals.len)
+    let dummy: [u8; 1] = [0u8]
+    let build = try {
+        for i in 0u64..vals.len {
+            let bs: [u8] = vals[i].view_of()
+            let rv_opt = if bs.len == 0u64 {
+                RawDuckDb.create_blob(dummy, 0u64)
+            } else {
+                RawDuckDb.create_blob(bs, bs.len)
+            }
+            match rv_opt {
+                .Some(rv) => items.push(rv)
+                .None => fail DbError { message: "duckdb_create_blob returned NULL" }
+            }
+        }
+    }
+    if build is .Err(e) {
+        destroy_raw_values(items.view_of())
+        fail e
+    }
+    let res = try { append_raw_list_values(app, DUCKDB_TYPE_BLOB, items.view_of(), "BLOB")? }
+    destroy_raw_values(items.view_of())
+    if res is .Err(e) {
+        fail e
+    }
+}

@@ -1,0 +1,245 @@
+namespace query
+
+// Pure series reduction helpers for metrics (`pkg/metrics_math` scalar, histogram, and exponential histogram).
+
+priv struct RawExpRow {
+    pub timestamp: ids.TimestampNs
+    pub start_time: ids.TimestampNs
+    pub scale: i32
+    pub count: u64
+    pub sum: Option<f64>
+    pub zero_count: u64
+    pub zero_threshold: f64
+    pub positive_offset: i32
+    pub positive_counts: Vec<u64>
+    pub negative_offset: i32
+    pub negative_counts: Vec<u64>
+}
+
+priv struct SeriesBucketAcc {
+    pub series_id: ids.EntityUuid
+    pub metric_id: ids.EntityUuid
+    pub service_name: str
+    pub attribute_key: str
+    pub attributes: VariantBlob
+    pub metric_type: Option<metrics_math.MetricType>
+    pub scalar_points: Vec<metrics_math.ScalarPoint>
+    pub hist_points: Vec<metrics_math.RawHistogramPoint>
+    pub exp_rows: Vec<RawExpRow>
+    pub latest_ts: Option<ids.TimestampNs>
+    pub latest_scalar: Option<metrics_math.ScalarValue>
+    pub datapoint_count: u64
+}
+
+priv fn build_quantiles_list(qs: [f64], vals: [Option<f64>]) -> Vec<MetricQuantile> {
+    let out: Vec<MetricQuantile> = Vec.with_capacity<MetricQuantile>(qs.len)
+    for i in 0u64..qs.len {
+        let v: Option<f64> = if i < vals.len { vals[i] } else { Option.None }
+        out.push(MetricQuantile { q: qs[i], value: v })
+    }
+    out
+}
+
+priv fn reduce_metric_series(
+    acc: SeriesBucketAcc
+    metric_type_opt: Option<metrics_math.MetricType>
+    req: GetMetricRequest
+    cadence_override_ns: Option<i64>
+) -> MetricSeriesSummary needs { metrics_math.TimeZone } {
+    let qs: Vec<f64> = if req.quantiles.is_empty() { [0.5, 0.9, 0.95, 0.99] } else { req.quantiles.clone() }
+    let view_buckets: i64 = if req.buckets == 0u64 { 12i64 } else if req.buckets > 1000u64 { 1000i64 } else { req.buckets.to_i64() }
+
+    let scalar_view: Option<metrics_math.ScalarViewResult> = .None
+    let gauge_buckets: Vec<metrics_math.GaugeBucketStats> = []
+    let histogram_count: Option<metrics_math.Count128> = .None
+    let histogram_sum: Option<f64> = .None
+    let histogram_extents: Option<metrics_math.HistogramExtents> = .None
+    let quantiles: Vec<MetricQuantile> = []
+    let density_cells: Vec<metrics_math.DensityCell> = []
+    let reset_count: u64 = 0u64
+
+    let ws: Option<ids.TimestampNs> = match req.start_time_ns { .Some(v) => Option.Some(ids.TimestampNs.from_u64(v)), .None => Option.None }
+    let we: Option<ids.TimestampNs> = match req.end_time_ns { .Some(v) => Option.Some(ids.TimestampNs.from_u64(v)), .None => Option.None }
+
+    if metric_type_opt is .Some(mt) {
+        match mt {
+            .Gauge => {
+                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, cadence_override_ns)
+                if scalar_view is .Some(sv) {
+                    if sv.width_ns > 0u64 && sv.width_ns <= std.i64.MAX.to_u64() {
+                        gauge_buckets = metrics_math.reduce_gauge_buckets(acc.scalar_points.view_of(), sv.width_ns, view_buckets.to_u64())
+                    }
+                }
+            }
+            .Sum { temporality, is_monotonic } => {
+                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, cadence_override_ns)
+                if temporality is .Cumulative {
+                    let deltas = metrics_math.diff_cumulative_scalar_series(acc.scalar_points.view_of(), is_monotonic)
+                    for i in 0u64..deltas.len() {
+                        if deltas[i].is_reset {
+                            reset_count += 1u64
+                        }
+                    }
+                }
+            }
+            .Histogram { temporality } => {
+                if !acc.hist_points.is_empty() {
+                    let aligned_opt: Option<metrics_math.AlignedHistogram> = match temporality {
+                        .Delta => {
+                            let res = try { metrics_math.AlignedHistogram.try_align(acc.hist_points.view_of())? }
+                            match res { .Ok(h) => .Some(move h), .Err(_) => .None }
+                        }
+                        .Cumulative => {
+                            if acc.hist_points.len() == 1u64 {
+                                let res = try { metrics_math.AlignedHistogram.from_single(acc.hist_points[0u64])? }
+                                match res { .Ok(h) => .Some(move h), .Err(_) => .None }
+                            } else {
+                                let d_res = try { metrics_math.AlignedHistogram.diff_cumulative(acc.hist_points.view_of())? }
+                                match d_res {
+                                    .Ok(items) => {
+                                        for i in 0u64..items.len() {
+                                            if items[i].was_reset() {
+                                                reset_count += 1u64
+                                            }
+                                        }
+                                        let m_res = try { metrics_math.AlignedHistogram.merge_all(items.view_of())? }
+                                        match m_res { .Ok(h) => .Some(move h), .Err(_) => .None }
+                                    }
+                                    .Err(_) => .None
+                                }
+                            }
+                        }
+                    }
+                    if aligned_opt is .Some(h) {
+                        histogram_count = .Some(h.count())
+                        histogram_sum = h.sum()
+                        histogram_extents = h.extents()
+                        let q_vals = h.quantiles(qs.view_of())
+                        quantiles = build_quantiles_list(qs.view_of(), q_vals.view_of())
+                        density_cells = h.density_cells()
+                    }
+                }
+            }
+            .ExponentialHistogram { temporality } => {
+                if !acc.exp_rows.is_empty() {
+                    let deltas_opt: Option<Vec<metrics_math.DeltaExpBuckets>> = match temporality {
+                        .Delta => {
+                            let out: Vec<metrics_math.DeltaExpBuckets> = []
+                            let ok = for i in 0u64..acc.exp_rows.len() {
+                                let row = acc.exp_rows[i]
+                                let raw = metrics_math.RawExpBuckets.new(
+                                    .Delta
+                                    row.timestamp
+                                    row.start_time
+                                    row.scale
+                                    row.count
+                                    row.sum
+                                    row.zero_count
+                                    row.zero_threshold
+                                    row.positive_offset
+                                    row.positive_counts.view_of()
+                                    row.negative_offset
+                                    row.negative_counts.view_of()
+                                )
+                                match try { metrics_math.DeltaExpBuckets.from_raw_delta(raw)? } {
+                                    .Ok(d) => out.push(move d)
+                                    .Err(_) => break false
+                                }
+                            } else {
+                                true
+                            }
+                            if ok && !out.is_empty() { .Some(move out) } else { .None }
+                        }
+                        .Cumulative => {
+                            if acc.exp_rows.len() == 1u64 {
+                                let row = acc.exp_rows[0u64]
+                                let single_delta = metrics_math.RawExpBuckets.new(
+                                    .Delta
+                                    row.timestamp
+                                    row.start_time
+                                    row.scale
+                                    row.count
+                                    row.sum
+                                    row.zero_count
+                                    row.zero_threshold
+                                    row.positive_offset
+                                    row.positive_counts.view_of()
+                                    row.negative_offset
+                                    row.negative_counts.view_of()
+                                )
+                                match try { metrics_math.DeltaExpBuckets.from_raw_delta(single_delta)? } {
+                                    .Ok(d) => .Some([move d])
+                                    .Err(_) => .None
+                                }
+                            } else {
+                                let raw_vec: Vec<metrics_math.RawExpBuckets> = Vec.with_capacity<metrics_math.RawExpBuckets>(acc.exp_rows.len())
+                                for i in 0u64..acc.exp_rows.len() {
+                                    let row = acc.exp_rows[i]
+                                    raw_vec.push(metrics_math.RawExpBuckets.new(
+                                        .Cumulative
+                                        row.timestamp
+                                        row.start_time
+                                        row.scale
+                                        row.count
+                                        row.sum
+                                        row.zero_count
+                                        row.zero_threshold
+                                        row.positive_offset
+                                        row.positive_counts.view_of()
+                                        row.negative_offset
+                                        row.negative_counts.view_of()
+                                    ))
+                                }
+                                let a_res = try { metrics_math.align_cumulative_scales(raw_vec.view_of())? }
+                                match move a_res {
+                                    .Ok(aligned) => {
+                                        let ds = metrics_math.diff_cumulative(move aligned)
+                                        for i in 0u64..ds.len() {
+                                            if ds[i].was_reset() {
+                                                reset_count += 1u64
+                                            }
+                                        }
+                                        if ds.is_empty() { .None } else { .Some(move ds) }
+                                    }
+                                    .Err(_) => .None
+                                }
+                            }
+                        }
+                    }
+                    if deltas_opt is .Some(ds) {
+                        let merged_res = try { metrics_math.sum_time_bucket(ds.view_of())? }
+                        if merged_res is .Ok(merged) {
+                            let folded = metrics_math.fold_zero_threshold(merged)
+                            histogram_count = .Some(folded.count())
+                            histogram_sum = folded.sum()
+                            histogram_extents = folded.extents()
+                            let q_vals = folded.quantiles(qs.view_of())
+                            quantiles = build_quantiles_list(qs.view_of(), q_vals.view_of())
+                            density_cells = folded.density_cells()
+                        }
+                    }
+                }
+            }
+            .Summary => {}
+        }
+    }
+
+    MetricSeriesSummary {
+        series_id: acc.series_id
+        metric_id: acc.metric_id
+        service_name: acc.service_name.clone()
+        attribute_key: acc.attribute_key.clone()
+        attributes: acc.attributes.clone()
+        datapoint_count: acc.datapoint_count
+        latest_timestamp: acc.latest_ts
+        latest_scalar: acc.latest_scalar
+        scalar_view: move scalar_view
+        gauge_buckets: move gauge_buckets
+        histogram_count: histogram_count
+        histogram_sum: histogram_sum
+        histogram_extents: histogram_extents
+        quantiles: move quantiles
+        density_cells: move density_cells
+        reset_count: reset_count
+    }
+}

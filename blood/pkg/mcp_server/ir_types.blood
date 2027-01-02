@@ -1,0 +1,549 @@
+namespace mcp_server
+
+// ============================================================================
+// Authoring IR Constants, Hints, Closed Enums, and Sealed Spec Types
+// ============================================================================
+
+pub const IR_VERSION: i64 = 1i64
+pub const MAX_BLOCKS: u64 = 8u64
+pub const MAX_TITLE_LENGTH: u64 = 160u64
+pub const MAX_NOTE_LENGTH: u64 = 240u64
+pub const MAX_HIGHLIGHT_SPANS: u64 = 32u64
+pub const MAX_OVERLAY_FIELDS: u64 = 6u64
+pub const MAX_FIELD_NAME_LENGTH: u64 = 128u64
+pub const MAX_METRIC_SERIES_REFS: u64 = 10u64
+pub const MAX_EVAL_PARETO_DATASETS: u64 = 16u64
+pub const MAX_EVAL_PARETO_RUN_IDS: u64 = 64u64
+pub const DEFAULT_EVAL_PARETO_LIMIT: i64 = 100i64
+pub const MAX_EVAL_PARETO_LIMIT: i64 = 200i64
+pub const MAX_EVAL_COMPARE_RUN_IDS: u64 = 21u64
+pub const MAX_EVAL_STEP_CHART_RUN_IDS: u64 = 22u64
+pub const MAX_EVAL_CASE_ID_LENGTH: u64 = 256u64
+pub const DEFAULT_SERVICE_MAP_NODES: i64 = 16i64
+pub const MAX_SERVICE_MAP_NODES: i64 = 24i64
+
+priv const DEFAULT_VISIBLE_TIMESERIES: u64 = 10u64
+priv const ONE_HOUR_NS: u64 = 3_600_000_000_000u64
+
+priv const ROOT_HINT: str = "expected {\"version\": 1, \"title\": \"...\", \"mode\": \"stack\"|\"tabs\", \"blocks\": [...]}. Allowed block kinds: \"trace_waterfall\", \"metric_chart\", \"overview_bubble\", \"service_map\", \"eval_pareto\", \"eval_run_tree\", \"eval_step_chart\""
+priv const TRACE_WATERFALL_HINT: str = "trace_waterfall expects ref: {\"traceId\": \"<32-hex>\", \"includeLogs\": bool?} and optional overlay: {\"focusSpanId\": \"<16-hex>\", \"highlightSpanIds\": [\"<16-hex>\", ...], \"fields\": [\"<field-or-attr-key>\", ...]} (at most 6 fields)"
+priv const METRIC_CHART_HINT: str = "metric_chart expects ref: {\"metricRef\": \"<uuid>\", \"startTime\": \"<unix-ns-or-rfc3339>\"?, \"endTime\": \"<unix-ns-or-rfc3339>\"?, \"seriesRefs\": [\"<uuid>\", ...]?} (at most 10 seriesRefs) and optional overlay: {\"view\": \"values\"|\"rate\"|\"heatmap\"|\"histogram\"}"
+priv const OVERVIEW_BUBBLE_HINT: str = "overview_bubble expects ref: {\"signal\": \"home\"|\"traces\"|\"logs\"|\"metrics\", \"serviceName\": \"...\"?, \"startTime\": \"<unix-ns-or-rfc3339>\"?, \"endTime\": \"<unix-ns-or-rfc3339>\"?}"
+priv const SERVICE_MAP_HINT: str = "service_map expects ref: {\"serviceName\": \"...\"?, \"startTime\": \"<unix-ns-or-rfc3339>\"?, \"endTime\": \"<unix-ns-or-rfc3339>\"?, \"maxNodes\": 1..24?} and optional overlay: {\"focusService\": \"...\"?, \"orientation\": \"lr\"|\"tb\"?}"
+priv const EVAL_PARETO_HINT: str = "eval_pareto expects ref: {\"datasets\": [\"<name>\", ...]?, \"startTime\": \"<unix-ns-or-rfc3339>\"?, \"endTime\": \"<unix-ns-or-rfc3339>\"?, \"runIds\": [\"<uuid>\", ...]?, \"limit\": 1..200?} and optional overlay: {\"yMetric\": \"passPowK\"|\"passAt1\"|\"passAtK\", \"xMetric\": \"cost\"|\"tokens\"|\"duration\", \"xScaleMode\": \"linear\"|\"log\", \"highlightRunIds\": [\"<uuid>\", ...]?, \"baseRunId\": \"<uuid>\"?}"
+priv const EVAL_RUN_TREE_HINT: str = "eval_run_tree expects ref: {\"baseRunId\": \"<uuid>\", \"compareRunIds\": [\"<uuid>\", ...]?} (at most 21 compareRunIds) and optional overlay: {\"failedOnly\": bool?, \"outcomes\": [\"regressed\"|\"improved\"|\"all_failed\"|\"all_passed\", ...]?, \"focusCaseId\": \"<case-id>\"?}"
+priv const EVAL_STEP_CHART_HINT: str = "eval_step_chart expects ref: {\"runIds\": [\"<uuid>\", ...], \"caseId\": \"<case-id>\"} (1 to 22 runIds, caseId up to 256 chars) and optional overlay: {\"metric\": \"tokens\"|\"cost\", \"activeStepIndex\": 0..N?}"
+priv const EVAL_RUN_ID_HINT: str = "call discover_telemetry (or query eval_experiments with query_telemetry) to find valid eval run UUIDs"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PresentationMode {
+    Stack
+    Tabs
+}
+
+pub fn PresentationMode.as_str(m: PresentationMode) -> str {
+    match m { .Stack => "stack", .Tabs => "tabs" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Tone {
+    Unspecified
+    Neutral
+    Positive
+    Warning
+    Danger
+    Accent
+}
+
+pub fn Tone.as_str(t: Tone) -> str {
+    match t {
+        .Unspecified => ""
+        .Neutral => "neutral"
+        .Positive => "positive"
+        .Warning => "warning"
+        .Danger => "danger"
+        .Accent => "accent"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockKind {
+    TraceWaterfall
+    MetricChart
+    OverviewBubble
+    ServiceMap
+    EvalPareto
+    EvalRunTree
+    EvalStepChart
+}
+
+pub fn BlockKind.as_str(k: BlockKind) -> str {
+    match k {
+        .TraceWaterfall => "trace_waterfall"
+        .MetricChart => "metric_chart"
+        .OverviewBubble => "overview_bubble"
+        .ServiceMap => "service_map"
+        .EvalPareto => "eval_pareto"
+        .EvalRunTree => "eval_run_tree"
+        .EvalStepChart => "eval_step_chart"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OverviewBubbleSignal {
+    Home
+    Traces
+    Logs
+    Metrics
+}
+
+pub fn OverviewBubbleSignal.as_str(s: OverviewBubbleSignal) -> str {
+    match s { .Home => "home", .Traces => "traces", .Logs => "logs", .Metrics => "metrics" }
+}
+
+priv fn overview_signal_title_label(s: OverviewBubbleSignal) -> str {
+    match s { .Home => "Home", .Traces => "Traces", .Logs => "Logs", .Metrics => "Metrics" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ServiceMapOrientation {
+    Unspecified
+    Lr
+    Tb
+}
+
+pub fn ServiceMapOrientation.as_str(o: ServiceMapOrientation) -> str {
+    match o { .Unspecified => "", .Lr => "lr", .Tb => "tb" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EvalParetoYMetric {
+    Unspecified
+    PassPowK
+    PassAt1
+    PassAtK
+}
+
+pub fn EvalParetoYMetric.as_str(m: EvalParetoYMetric) -> str {
+    match m { .Unspecified => "", .PassPowK => "passPowK", .PassAt1 => "passAt1", .PassAtK => "passAtK" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EvalParetoXMetric {
+    Unspecified
+    Cost
+    Tokens
+    Duration
+}
+
+pub fn EvalParetoXMetric.as_str(m: EvalParetoXMetric) -> str {
+    match m { .Unspecified => "", .Cost => "cost", .Tokens => "tokens", .Duration => "duration" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EvalParetoXScaleMode {
+    Unspecified
+    Linear
+    Log
+}
+
+pub fn EvalParetoXScaleMode.as_str(m: EvalParetoXScaleMode) -> str {
+    match m { .Unspecified => "", .Linear => "linear", .Log => "log" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EvalRunOutcomeFilter {
+    Regressed
+    Improved
+    AllFailed
+    AllPassed
+}
+
+pub fn EvalRunOutcomeFilter.as_str(f: EvalRunOutcomeFilter) -> str {
+    match f {
+        .Regressed => "regressed"
+        .Improved => "improved"
+        .AllFailed => "all_failed"
+        .AllPassed => "all_passed"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EvalStepChartMetric {
+    Unspecified
+    Tokens
+    Cost
+}
+
+pub fn EvalStepChartMetric.as_str(m: EvalStepChartMetric) -> str {
+    match m { .Unspecified => "", .Tokens => "tokens", .Cost => "cost" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MetricChartViewMode {
+    Unspecified
+    Values
+    Rate
+    Heatmap
+    Histogram
+}
+
+pub fn MetricChartViewMode.as_str(m: MetricChartViewMode) -> str {
+    match m {
+        .Unspecified => ""
+        .Values => "values"
+        .Rate => "rate"
+        .Heatmap => "heatmap"
+        .Histogram => "histogram"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockStatus {
+    Ok
+    Empty
+    Truncated
+    Error
+}
+
+pub fn BlockStatus.as_str(s: BlockStatus) -> str {
+    match s { .Ok => "ok", .Empty => "empty", .Truncated => "truncated", .Error => "error" }
+}
+
+/// Validation failure carrying field path, concise error message, and targeted recovery hint.
+@derive(Eq, Show)
+pub struct IrValidationError {
+    pub field: str
+    pub message: str
+    pub hint: str
+}
+
+pub fn IrValidationError.format(e: IrValidationError) -> str {
+    if e.hint.is_empty() { "${e.field}: ${e.message}" } else { "${e.field}: ${e.message}. Hint: ${e.hint}" }
+}
+
+priv fn ir_err(field: str, message: str, hint: str) -> IrValidationError {
+    IrValidationError { field: field.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+@derive(Eq, Show)
+pub struct TraceWaterfallRef {
+    pub trace_id: str
+    pub include_logs: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TraceWaterfallOverlay {
+    pub focus_span_id: str = ""
+    pub highlight_span_ids: Vec<str> = []
+    pub fields: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct MetricChartRef {
+    pub metric_ref: str
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub start_ns: Option<u64> = .None
+    pub end_ns: Option<u64> = .None
+    pub series_refs: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct MetricChartOverlay {
+    pub view: MetricChartViewMode = .Unspecified
+}
+
+@derive(Eq, Show)
+pub struct OverviewBubbleRef {
+    pub signal: OverviewBubbleSignal
+    pub service_name: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub start_ns: Option<u64> = .None
+    pub end_ns: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapRef {
+    pub service_name: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub start_ns: Option<u64> = .None
+    pub end_ns: Option<u64> = .None
+    pub max_nodes: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ServiceMapOverlay {
+    pub focus_service: str = ""
+    pub orientation: ServiceMapOrientation = .Unspecified
+}
+
+@derive(Eq, Show)
+pub struct EvalParetoRef {
+    pub datasets: Vec<str> = []
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub start_ns: Option<u64> = .None
+    pub end_ns: Option<u64> = .None
+    pub run_ids: Vec<str> = []
+    pub limit: i64 = DEFAULT_EVAL_PARETO_LIMIT
+}
+
+@derive(Eq, Show)
+pub struct EvalParetoOverlay {
+    pub y_metric: EvalParetoYMetric = .Unspecified
+    pub x_metric: EvalParetoXMetric = .Unspecified
+    pub x_scale_mode: EvalParetoXScaleMode = .Unspecified
+    pub highlight_run_ids: Vec<str> = []
+    pub base_run_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EvalRunTreeRef {
+    pub base_run_id: str
+    pub compare_run_ids: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct EvalRunTreeOverlay {
+    pub failed_only: bool = false
+    pub outcomes: Vec<EvalRunOutcomeFilter> = []
+    pub focus_case_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EvalStepChartRef {
+    pub run_ids: Vec<str>
+    pub case_id: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvalStepChartOverlay {
+    pub metric: EvalStepChartMetric = .Unspecified
+    pub active_step_index: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+priv enum ValidatedBlockPayload {
+    TraceWaterfall { ref_data: TraceWaterfallRef, overlay: Option<TraceWaterfallOverlay> }
+    MetricChart { ref_data: MetricChartRef, overlay: Option<MetricChartOverlay> }
+    OverviewBubble { ref_data: OverviewBubbleRef }
+    ServiceMap { ref_data: ServiceMapRef, overlay: Option<ServiceMapOverlay> }
+    EvalPareto { ref_data: EvalParetoRef, overlay: Option<EvalParetoOverlay> }
+    EvalRunTree { ref_data: EvalRunTreeRef, overlay: Option<EvalRunTreeOverlay> }
+    EvalStepChart { ref_data: EvalStepChartRef, overlay: Option<EvalStepChartOverlay> }
+}
+
+@derive(Eq, Show)
+priv struct ValidatedBlock {
+    kind: BlockKind
+    title: str
+    note: str
+    tone: Tone
+    payload: ValidatedBlockPayload
+}
+
+/// Sealed, validated `draw_telemetry` authoring specification.
+///
+/// Private fields prevent external callers from constructing unvalidated specs;
+/// all instances pass through `decode_and_validate_spec` or `decode_and_validate_spec_node`.
+@derive(Eq, Show)
+pub struct ValidatedIllustrationSpec {
+    priv version: i64
+    priv title: str
+    priv mode: PresentationMode
+    priv blocks: Vec<ValidatedBlock>
+}
+
+priv fn make_validated_spec(
+    version: i64
+    move title: str
+    mode: PresentationMode
+    move blocks: Vec<ValidatedBlock>
+) -> ValidatedIllustrationSpec {
+    ValidatedIllustrationSpec { version: version, title: move title, mode: mode, blocks: move blocks }
+}
+
+priv fn validated_spec_block(s: ValidatedIllustrationSpec, idx: u64) -> ValidatedBlock { s.blocks[idx].clone() }
+
+pub fn ValidatedIllustrationSpec.version(s: ValidatedIllustrationSpec) -> i64 { s.version }
+pub fn ValidatedIllustrationSpec.title(s: ValidatedIllustrationSpec) -> view str { s.title }
+pub fn ValidatedIllustrationSpec.mode(s: ValidatedIllustrationSpec) -> PresentationMode { s.mode }
+pub fn ValidatedIllustrationSpec.block_count(s: ValidatedIllustrationSpec) -> u64 { s.blocks.len() }
+
+pub fn ValidatedIllustrationSpec.block_kind(s: ValidatedIllustrationSpec, idx: u64) -> Option<BlockKind> {
+    if idx >= s.blocks.len() { .None } else { .Some(s.blocks[idx].kind) }
+}
+
+// ============================================================================
+// Resolved IR Structures (structured JSON payloads, no Arrow wire framing)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ResolvedTraceWaterfallData {
+    pub trace_id: str
+    pub span_count: u64
+    pub log_count: u64
+    pub duration_ns: str
+    pub trace_json: str
+    pub logs_json: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ResolvedMetricChartData {
+    pub metric_ref: str
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub metric_type: str
+    pub aggregation_temporality: str
+    pub is_monotonic: Option<bool>
+    pub service_name: str
+    pub series_count: u64
+    pub visible_series_count: u64
+    pub datapoint_count: u64
+    pub truncated: bool = false
+    pub metric_json: str
+}
+
+@derive(Eq, Show)
+pub struct ResolvedOverviewBubbleData {
+    pub signal: OverviewBubbleSignal
+    pub service_name: str
+    pub bucket_count: u64
+    pub overview_json: str
+}
+
+@derive(Eq, Show)
+pub struct ResolvedServiceMapNode {
+    pub service_identity: str
+    pub service_namespace: str
+    pub service_name: str
+    pub service_name_kind: str = ""
+    pub service_namespace_kind: str = ""
+    pub trace_count: u64 = 0u64
+    pub span_count: u64 = 0u64
+    pub error_span_count: u64 = 0u64
+    pub log_count: u64 = 0u64
+    pub error_log_count: u64 = 0u64
+    pub log_severity_counts: query.ServiceMapSeverityCounts = query.ServiceMapSeverityCounts {}
+    pub metric_count: u64 = 0u64
+    pub datapoint_count: u64 = 0u64
+    pub exemplar_count: u64 = 0u64
+    pub last_seen: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ResolvedServiceMapEdge {
+    pub source: ResolvedServiceMapNode
+    pub target: ResolvedServiceMapNode
+    pub span_count: u64
+    pub trace_count: u64
+    pub error_span_count: u64
+}
+
+@derive(Eq, Show)
+pub struct ResolvedServiceMapData {
+    pub services: Vec<ResolvedServiceMapNode>
+    pub connections: Vec<ResolvedServiceMapEdge>
+    pub total_services: u64
+    pub truncated: bool
+    pub scoped_service: str
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEvalParetoData {
+    pub run_count: u64
+    pub datasets: Vec<str>
+    pub run_ids: Vec<str>
+    pub runs_json: str
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEvalRunEntry {
+    pub run_id: str
+    pub detail_json: str
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEvalRunTreeData {
+    pub base_run_id: str
+    pub compare_run_ids: Vec<str>
+    pub runs: Vec<ResolvedEvalRunEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEvalStepChartData {
+    pub run_ids: Vec<str>
+    pub case_id: str
+    pub case_json: str
+}
+
+@derive(Eq, Show)
+pub enum ResolvedBlockData {
+    None
+    TraceWaterfall(ResolvedTraceWaterfallData)
+    MetricChart(ResolvedMetricChartData)
+    OverviewBubble(ResolvedOverviewBubbleData)
+    ServiceMap(ResolvedServiceMapData)
+    EvalPareto(ResolvedEvalParetoData)
+    EvalRunTree(ResolvedEvalRunTreeData)
+    EvalStepChart(ResolvedEvalStepChartData)
+}
+
+@derive(Eq, Show)
+pub enum ResolvedBlockOverlay {
+    None
+    TraceWaterfall(TraceWaterfallOverlay)
+    MetricChart(MetricChartOverlay)
+    ServiceMap(ServiceMapOverlay)
+    EvalPareto(EvalParetoOverlay)
+    EvalRunTree(EvalRunTreeOverlay)
+    EvalStepChart(EvalStepChartOverlay)
+}
+
+@derive(Eq, Show)
+pub struct ResolvedBlock {
+    pub id: str
+    pub kind: BlockKind
+    pub title: str
+    pub note: str
+    pub tone: Tone
+    pub status: BlockStatus
+    pub notice: str
+    pub summary: str
+    pub overlay: ResolvedBlockOverlay
+    pub data: ResolvedBlockData
+}
+
+@derive(Eq, Show)
+pub struct ResolvedIllustration {
+    pub version: i64
+    pub title: str
+    pub mode: PresentationMode
+    pub blocks: Vec<ResolvedBlock>
+}
+
+priv fn resolved_block_with_status(
+    block_id: str
+    blk: ValidatedBlock
+    status: BlockStatus
+    move overlay: ResolvedBlockOverlay
+    notice: str
+    summary: str
+) -> ResolvedBlock {
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: blk.kind
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: status
+        notice: notice.clone()
+        summary: summary.clone()
+        overlay: move overlay
+        data: .None
+    }
+}

@@ -231,3 +231,90 @@ test "fuzz: JSON-RPC error/tool envelopes escape arbitrary UTF-8 into valid RFC 
         assert !h.is_empty()
     }
 }
+
+priv fn draw_hex_str(mut t: std.Tape, len: u64) -> str {
+    let hex: [u8] = "0123456789abcdefABCDEF"
+    let b = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        b.push_byte(hex[t.pick(hex.len)])
+    }
+    b.into_str_lossy()
+}
+
+test "property: draw_telemetry IR validator never panics and valid specs serialize to valid JSON" {
+    verify.property(.{ name: "ir_validator_arbitrary_and_valid", seed: 701u64, trials: 256u64 }) { mut t =>
+        let raw = if t.bool() { t.utf8(128u64) } else { t.ascii(128u64) }
+        let _ = try { decode_and_validate_spec(raw)? }
+
+        // Valid trace_waterfall spec with random 32-hex traceId & 16-hex spanId always validates.
+        let tid = draw_hex_str(mut t, 32u64)
+        let sid = draw_hex_str(mut t, 16u64)
+        let mode = if t.bool() { "stack" } else { "tabs" }
+        let valid_json = "{\"version\":1,\"title\":\"Prop\",\"mode\":\"${mode}\",\"blocks\":[{\"kind\":\"trace_waterfall\",\"ref\":{\"traceId\":\"${tid}\"},\"overlay\":{\"focusSpanId\":\"${sid}\"}}]}"
+        let spec = match try { decode_and_validate_spec(valid_json)? } {
+            .Ok(s) => move s
+            .Err(_) => return false
+        }
+        if spec.version() != 1i64 || spec.block_count() != 1u64 {
+            return false
+        }
+        let dummy = ResolvedIllustration {
+            version: spec.version()
+            title: spec.title().to_owned()
+            mode: spec.mode()
+            blocks: [
+                ResolvedBlock {
+                    id: "b1"
+                    kind: .TraceWaterfall
+                    title: "T"
+                    note: raw.clone()
+                    tone: .Neutral
+                    status: .Ok
+                    notice: ""
+                    summary: "Trace ${short_id(tid)}"
+                    overlay: .None
+                    data: .None
+                }
+            ]
+        }
+        let serialized = format_resolved_illustration_json(dummy)
+        let fb = format_fallback_text(dummy)
+        (try { std.json.Doc.parse(serialized)? }).is_ok() && !fb.is_empty()
+    }
+}
+
+test "property: parse_timestamp_bound_bytes monotonic across valid dates and rejects invalid years" {
+    verify.property(.{ name: "ir_timestamp_parser_invariants", seed: 702u64, trials: 256u64 }) { mut t =>
+        let y1: i64 = 1970i64 + (t.pick(290u64)).to_i64()
+        let y2: i64 = 1970i64 + (t.pick(290u64)).to_i64()
+        let m: i64 = 1i64 + (t.pick(12u64)).to_i64()
+        let d: i64 = 1i64 + (t.pick(28u64)).to_i64()
+        let ms = if m < 10i64 { "0${m}" } else { "${m}" }
+        let ds = if d < 10i64 { "0${d}" } else { "${d}" }
+        let s1 = "${y1}-${ms}-${ds}T00:00:00Z"
+        let s2 = "${y2}-${ms}-${ds}T00:00:00Z"
+        let .Ok(.Some(ns1)) = parse_timestamp_bound_bytes(s1) else { return false }
+        let .Ok(.Some(ns2)) = parse_timestamp_bound_bytes(s2) else { return false }
+        let mono_ok = if y1 < y2 { ns1 < ns2 } else if y1 > y2 { ns1 > ns2 } else { ns1 == ns2 }
+
+        // Out-of-range years must always fail cleanly.
+        let bad_early = parse_timestamp_bound_bytes("1600-01-01T00:00:00Z") is .Err(.YearOutOfRange)
+        let bad_late = parse_timestamp_bound_bytes("2300-01-01T00:00:00Z") is .Err(.YearOutOfRange)
+        let bad_pre_epoch = parse_timestamp_bound_bytes("1950-06-15T12:00:00Z") is .Err(.BeforeUnixEpoch)
+        mono_ok && bad_early && bad_late && bad_pre_epoch
+    }
+}
+
+test "fuzz: draw_telemetry IR validator, timestamp parser, and client capability check never panic" (_seed: u64, mut t: std.Tape) {
+    let s1 = if t.bool() { t.utf8(128u64) } else { t.ascii(128u64) }
+    let s2 = if t.bool() { t.utf8(64u64) } else { t.ascii(64u64) }
+    let _ = try { decode_and_validate_spec(s1)? }
+    let _ = parse_timestamp_bound_bytes(s2)
+    let _ = is_valid_hex_id_bytes(s2, 32u64)
+    let _ = is_valid_hex_id_bytes(s2, 16u64)
+    if (try { std.json.Doc.parse(s1)? }) is .Ok(doc) {
+        let _ = client_supports_mcp_apps(.Some(doc.root()))
+    }
+    let rr = format_resource_read_result(s2, MCP_APPS_MIME_TYPE, s1)
+    assert (try { std.json.Doc.parse(rr)? }).is_ok()
+}

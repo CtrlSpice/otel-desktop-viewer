@@ -39,11 +39,8 @@ priv fn take_flag_bool(inline_val: Option<str>, flag: str) -> bool fails { CliEr
 
 priv fn parse_cli_limit(raw: str) -> u64 fails { CliError } {
     let lim = parse_u64_strict(raw, "--limit")?
-    if lim == 0u64 {
-        fail cli_err("--limit must be greater than zero")
-    }
-    if lim == std.u64.MAX {
-        fail cli_err("--limit is too large")
+    if lim == 0u64 || lim > cli_views.MAX_CLI_LIMIT {
+        fail cli_err("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
     }
     lim
 }
@@ -133,10 +130,7 @@ priv fn resolve_cli_window(
     win: cli_views.WindowInput
     signal: query.CliLatestSignal
 ) -> cli_views.TimeWindow needs { query.Engine, std.sys.Clock } fails { CliError } {
-    let needs_latest = match win.anchor_raw {
-        .Some(raw) => raw == "latest" || raw.starts_with("latest-")
-        .None => false
-    }
+    let needs_latest = cli_views.window_needs_latest_anchor(win) catch { e => fail cli_err(e.message) }
     let latest_opt: Option<u64> = if needs_latest {
         query.Engine.cli_latest_timestamp(signal) catch { e => fail cli_err(e.message) }
     } else {
@@ -442,7 +436,7 @@ priv fn run_detail_subcommand(
     subcmd: str
     args: [str]
 ) -> (u8, str, str) needs {
-    duckdb_sys.DuckDb, metrics_math.TimeZone, std.sys.Clock, std.sys.Dns, std.sys.Env,
+    duckdb_sys.DuckDb, metrics_math.TimeZone, safe_fs.SafeFs, std.sys.Clock, std.sys.Dns, std.sys.Env,
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
     if subcmd == "skills" { return run_skills_cmd(args) }

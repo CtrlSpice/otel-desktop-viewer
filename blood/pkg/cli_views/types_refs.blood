@@ -1,6 +1,7 @@
 namespace cli_views
 
 pub const DEFAULT_TELEMETRY_LIMIT: u64 = 25u64
+pub const MAX_CLI_LIMIT: u64 = 10_000u64
 pub const DEFAULT_TELEMETRY_SINCE_NS: u64 = 3_600_000_000_000u64
 pub const MAX_SERVICE_CONNECTIONS_LIMIT: u64 = 500u64
 pub const MAX_SERVICE_CONNECTIONS_OFFSET: u64 = 1_000_000_000u64
@@ -271,14 +272,14 @@ pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
         let ipv6_buf = std.bytes.Bytes.with_capacity(close_idx - 1u64)
         ipv6_buf.push_bytes(auth[1u64..close_idx])
         let ipv6_inner = ipv6_buf.into_str_lossy()
-        let _parsed_v6 = std.sys.Ipv6Addr.parse(ipv6_inner) catch {
+        let parsed_v6 = std.sys.Ipv6Addr.parse(ipv6_inner) catch {
             _ => fail CliViewError.invalid("invalid_endpoint", "invalid viewer endpoint \"${raw}\": invalid IPv6 host")
         }
         port_u16 = parse_endpoint_port(auth[(close_idx + 2u64)..auth.len], raw)?
         let hb = std.bytes.Bytes.with_capacity(close_idx + 1u64)
         hb.push_bytes(auth[0u64..(close_idx + 1u64)])
         host_str = hb.into_str_lossy()
-        is_lb = eq_ignore_ascii_case(host_str, "[::1]")
+        is_lb = parsed_v6.text() == "::1"
     } else {
         let colon_opt: Option<u64> = .None
         for i in 0u64..auth.len {
@@ -302,7 +303,10 @@ pub fn ViewerEndpoint.parse(raw: str) -> ViewerEndpoint fails { CliViewError } {
         let hb = std.bytes.Bytes.with_capacity(colon_idx)
         hb.push_bytes(host_bytes)
         host_str = hb.into_str_lossy()
-        is_lb = eq_ignore_ascii_case(host_str, "127.0.0.1") || eq_ignore_ascii_case(host_str, "localhost")
+        // Restrict auto-discovered loopback endpoints strictly to numeric loopback IPs
+        // (`127.0.0.1` / `[::1]`) matching what `register_viewer_endpoint` writes, avoiding
+        // `/etc/hosts` or DNS resolution surprises for hostnames such as `localhost`.
+        is_lb = host_str == "127.0.0.1"
     }
 
     let norm = std.bytes.Bytes.with_capacity(scheme_len + auth_end)

@@ -1,0 +1,311 @@
+namespace otel_blood_ingest
+
+test "live supervisor returns HTTP 503 Retry-After: 1 under PermitPool overload and drains queued_items to zero" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ddl = server_test_ddl_dir()?
+        let policy = redaction.Policy.default()?
+        let tmp = std.test.TempDir.with_prefix("blood-s5-ovl")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = "${tmp.path()}/ovl.duckdb"
+
+        // Tiny queue (1 item) with zero admit timeout so concurrent oversize batches fail fast with 503.
+        let queue_cfg = coalescer.QueueConfig.new(1u64, 1u64, 134_217_728u64, 67_108_864u64, 0u64)?
+        let server_cfg = receiver_otlp_http.ServerConfig {
+            max_body_bytes: 1_048_576u64
+            max_decompressed_bytes: 2_097_152u64
+            worker_count: 16u64
+            idle_ms: 5_000u64
+            profile: false
+        }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+
+        let db = store.Store.open(db_path, ddl)?
+
+        let (stats, db_back) = coalescer.with_coalescer(move db, queue_cfg) { client =>
+            let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            let probe_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => coalescer.Client.release(move c) }
+
+            let stop_src = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop_src)
+            let stop_tok = stop_src.token()
+
+            let ok_200 = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move ok_200)
+            let err_503 = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move err_503)
+            let err_503_retry = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move err_503_retry)
+            let other = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move other)
+            let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+            provide {
+                coalescer.TelemetrySinkLive(policy, sink_ref)
+                coalescer.HealthProbeLive(probe_ref)
+                receiver_otlp_http.HostGuard.Loopback
+            } {
+                scope {
+                    let srv_task = fork {
+                        receiver_otlp_http.serve(listener, stop_tok, server_cfg) catch {
+                            std.sys.IoError { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(1u64, .Release) }
+                            }
+                            http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(2u64, .Release) }
+                            }
+                        }
+                    }
+
+                    assert wait_for_healthz(port)
+
+                    let clients: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for idx in 0u64..24u64 {
+                        let t = fork {
+                            let body = make_multi_span_trace_payload(idx, 20u64)
+                            let res = try { http_post_raw(port, "/v1/traces", "application/json", body)? }
+                            match res {
+                                .Ok(resp) => {
+                                    if resp.starts_with("HTTP/1.1 200 OK\r\n") {
+                                        std.sync.Shared.with(ok_200) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                    } else if resp.starts_with("HTTP/1.1 503 ") {
+                                        std.sync.Shared.with(err_503) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                        if has_retry_after_one(resp) {
+                                            std.sync.Shared.with(err_503_retry) { a =>
+                                                let _ = a.fetch_add(1u64, .AcqRel)
+                                            }
+                                        }
+                                    } else {
+                                        std.sync.Shared.with(other) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                    }
+                                }
+                                .Err(_) => {
+                                    std.sync.Shared.with(other) { a =>
+                                        let _ = a.fetch_add(1u64, .AcqRel)
+                                    }
+                                }
+                            }
+                        }
+                        clients.push_linear(move t)
+                    }
+
+                    for t in move clients {
+                        std.tasks.Task.join_ok(move t)
+                    }
+
+                    stop_src.cancel()
+                    std.tasks.Task.join_ok(move srv_task)
+                }
+            }
+
+            let c200 = std.sync.Shared.with(ok_200) { a => a.load(.Acquire) }
+            let c503 = std.sync.Shared.with(err_503) { a => a.load(.Acquire) }
+            let c503r = std.sync.Shared.with(err_503_retry) { a => a.load(.Acquire) }
+            let coth = std.sync.Shared.with(other) { a => a.load(.Acquire) }
+            let serr = std.sync.Shared.with(srv_err) { a => a.load(.Acquire) }
+            let queued = client.queued_items()
+            (c200, c503, c503r, coth, serr, queued)
+        }?
+
+        store.Store.close(move db_back)
+
+        let (c200, c503, c503r, coth, serr, queued) = stats
+        assert serr == 0u64
+        assert coth == 0u64
+        assert c200 >= 1u64
+        assert c503 >= 1u64
+        assert c503r == c503
+        assert c200 + c503 == 24u64
+        assert queued == 0u64
+    }
+}
+
+test "live supervisor returns HTTP 503 Retry-After: 1 under max_queued_bytes with small item count" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ddl = server_test_ddl_dir()?
+        let policy = redaction.Policy.default()?
+        let tmp = std.test.TempDir.with_prefix("blood-s6-bovl")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = "${tmp.path()}/bovl.duckdb"
+
+        // Huge item capacity (10_000 items), tiny byte capacity (1_024 bytes), zero admit timeout.
+        // Each request only has 2 spans (2 << 10_000) but > 4 KiB payload attributes.
+        let queue_cfg = coalescer.QueueConfig.new(10_000u64, 10_000u64, 1_024u64, 1_024u64, 0u64)?
+        let server_cfg = receiver_otlp_http.ServerConfig {
+            max_body_bytes: 1_048_576u64
+            max_decompressed_bytes: 2_097_152u64
+            worker_count: 16u64
+            idle_ms: 5_000u64
+            profile: false
+        }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+
+        let db = store.Store.open(db_path, ddl)?
+
+        let (stats, db_back) = coalescer.with_coalescer(move db, queue_cfg) { client =>
+            let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+            let sink_ref = std.sync.Shared.share(shared_client)
+            let probe_ref = std.sync.Shared.share(shared_client)
+            defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move sink_ref) { move c => coalescer.Client.release(move c) }
+            defer std.sync.Shared.release_mutex_with(move probe_ref) { move c => coalescer.Client.release(move c) }
+
+            let stop_src = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop_src)
+            let stop_tok = stop_src.token()
+
+            let ok_200 = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move ok_200)
+            let err_503 = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move err_503)
+            let err_503_retry = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move err_503_retry)
+            let other = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move other)
+            let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+            provide {
+                coalescer.TelemetrySinkLive(policy, sink_ref)
+                coalescer.HealthProbeLive(probe_ref)
+                receiver_otlp_http.HostGuard.Loopback
+            } {
+                scope {
+                    let srv_task = fork {
+                        receiver_otlp_http.serve(listener, stop_tok, server_cfg) catch {
+                            std.sys.IoError { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(1u64, .Release) }
+                            }
+                            http.RouteConflict.Duplicate { .. }
+                            | http.RouteConflict.AmbiguousParam { .. }
+                            | http.RouteConflict.AmbiguousAffix { .. }
+                            | http.RouteConflict.DuplicateRouteId { .. }
+                            | http.RouteConflict.InvalidPattern { .. }
+                            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                std.sync.Shared.with(srv_err) { a => a.store(2u64, .Release) }
+                            }
+                        }
+                    }
+
+                    assert wait_for_healthz(port)
+
+                    let clients: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for idx in 0u64..24u64 {
+                        let t = fork {
+                            let body = make_large_attr_trace_payload(idx, 2u64, 2_048u64)
+                            let res = try { http_post_raw(port, "/v1/traces", "application/json", body)? }
+                            match res {
+                                .Ok(resp) => {
+                                    if resp.starts_with("HTTP/1.1 200 OK\r\n") {
+                                        std.sync.Shared.with(ok_200) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                    } else if resp.starts_with("HTTP/1.1 503 ") {
+                                        std.sync.Shared.with(err_503) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                        if has_retry_after_one(resp) {
+                                            std.sync.Shared.with(err_503_retry) { a =>
+                                                let _ = a.fetch_add(1u64, .AcqRel)
+                                            }
+                                        }
+                                    } else {
+                                        std.sync.Shared.with(other) { a =>
+                                            let _ = a.fetch_add(1u64, .AcqRel)
+                                        }
+                                    }
+                                }
+                                .Err(_) => {
+                                    std.sync.Shared.with(other) { a =>
+                                        let _ = a.fetch_add(1u64, .AcqRel)
+                                    }
+                                }
+                            }
+                        }
+                        clients.push_linear(move t)
+                    }
+
+                    for t in move clients {
+                        std.tasks.Task.join_ok(move t)
+                    }
+
+                    stop_src.cancel()
+                    std.tasks.Task.join_ok(move srv_task)
+                }
+            }
+
+            let c200 = std.sync.Shared.with(ok_200) { a => a.load(.Acquire) }
+            let c503 = std.sync.Shared.with(err_503) { a => a.load(.Acquire) }
+            let c503r = std.sync.Shared.with(err_503_retry) { a => a.load(.Acquire) }
+            let coth = std.sync.Shared.with(other) { a => a.load(.Acquire) }
+            let serr = std.sync.Shared.with(srv_err) { a => a.load(.Acquire) }
+            let queued_i = client.queued_items()
+            let queued_b = client.queued_bytes()
+            (c200, c503, c503r, coth, serr, queued_i, queued_b)
+        }?
+
+        store.Store.close(move db_back)
+
+        let (c200, c503, c503r, coth, serr, queued_i, queued_b) = stats
+        assert serr == 0u64
+        assert coth == 0u64
+        assert c200 >= 1u64
+        assert c503 >= 1u64
+        assert c503r == c503
+        assert c200 + c503 == 24u64
+        assert queued_i == 0u64
+        assert queued_b == 0u64
+    }
+}
+
+test "parse_args supports repeatable and comma-separated --allowed-host and fails fast on invalid patterns" {
+    let args_ok: [str] = [
+        "--db", "/tmp/test.duckdb"
+        "--allowed-host", "otel.internal, .ts.net"
+        "--allowed-host=192.168.1.50"
+        "--allowed-host", "fd7a:115c:a1e0::1"
+    ]
+    let opts = parse_args(args_ok)?
+    assert opts.allowed_hosts.matches_host("otel.internal")
+    assert opts.allowed_hosts.matches_host("viewer.tail123.ts.net")
+    assert opts.allowed_hosts.matches_host("192.168.1.50")
+    assert opts.allowed_hosts.matches_host("fd7a:115c:a1e0::1")
+    assert !opts.allowed_hosts.matches_host("evil.example")
+
+    let invalid_cases: [[str]] = [
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "http://otel.internal"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "*.ts.net"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "otel.internal:8000"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "0.0.0.0"]
+        ["--db", "/tmp/test.duckdb", "--allowed-host="]
+        ["--db", "/tmp/test.duckdb", "--allowed-host", "good.internal, "]
+        ["--db", "/tmp/test.duckdb", "--allowed-host"]
+    ]
+    for argv in invalid_cases {
+        let res = try { parse_args(argv)? }
+        assert res is .Err(_)
+    }
+}

@@ -1,9 +1,11 @@
 Package {
     name: "otel_blood_ingest"
     entry: "otel_blood_ingest.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "duckdb_sys", allow_ffi: true }
         Dep { name: "ids" }
+        Dep { name: "safe_fs", allow_ffi: true }
         Dep { name: "hostguard" }
         Dep { name: "signals" }
         Dep { name: "self_telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -16,7 +18,7 @@ Package {
         Dep { name: "coalescer", allow_ffi: true }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "receiver_otlp_grpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "mcp_server", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp_server", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "cli_views" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

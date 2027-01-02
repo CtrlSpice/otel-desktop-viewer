@@ -1,0 +1,105 @@
+namespace query
+
+// Overview bubble bucketing helper for `Engine.Fixture`.
+
+priv fn fixture_overview_buckets(
+    f: FixtureData
+    req: OverviewBubbleQuery
+) -> (Option<u64>, Option<u64>, Option<u64>, Vec<OverviewBubbleBucket>) {
+    let width_ns: u64 = 60_000_000_000u64
+    let has_data = match req.signal {
+        .Home => f.discover.counts.spans + f.discover.counts.logs + f.discover.counts.metric_points > 0u64
+        .Traces => f.discover.counts.spans > 0u64
+        .Logs => f.discover.counts.logs > 0u64
+        .Metrics => f.discover.counts.metric_points > 0u64
+    }
+    if !has_data {
+        return (req.start_time_ns, req.end_time_ns, .None, [])
+    }
+    let eff_start: u64 = match req.start_time_ns {
+        .Some(s) => s
+        .None => match f.discover.time_bounds.traces {
+            .Some(tb) => tb.min_ns.as_u64()
+            .None => 1_000_000_000u64
+        }
+    }
+    let eff_end: u64 = match req.end_time_ns {
+        .Some(e) => e
+        .None => match f.discover.time_bounds.traces {
+            .Some(tb) => tb.max_ns.as_u64()
+            .None => eff_start + width_ns
+        }
+    }
+    let b_start = (eff_start / width_ns) * width_ns
+    let buckets: Vec<OverviewBubbleBucket> = []
+    let y_max: Option<u64> = .None
+    for i in 0u64..f.discover.services.len() {
+        let s = f.discover.services[i]
+        if req.service_name is .Some(want) && !want.is_empty() && s.name != want {
+            continue
+        }
+        match req.signal {
+            .Home => {
+                let tot = s.span_count + s.log_count + s.metric_count
+                if tot > 0u64 {
+                    let tc = if s.span_count > 0u64 { 1u64 } else { 0u64 }
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        trace_count: tc
+                        metric_datapoint_count: s.metric_count
+                        log_count: s.log_count
+                        total_count: tc + s.metric_count + s.log_count
+                        error_span_count: s.error_span_count
+                        error_log_count: 0u64
+                        error_count: s.error_span_count
+                    })
+                }
+            }
+            .Traces => {
+                if s.span_count > 0u64 {
+                    let dur = if eff_end >= eff_start { eff_end - eff_start } else { 0u64 }
+                    y_max = .Some(dur)
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        trace_count: 1u64
+                        error_count: if s.error_span_count > 0u64 { 1u64 } else { 0u64 }
+                        median_duration_ns: .Some(dur)
+                        max_duration_ns: .Some(dur)
+                    })
+                }
+            }
+            .Logs => {
+                if s.log_count > 0u64 {
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        severity_category: "INFO"
+                        log_count: s.log_count
+                        error_count: 0u64
+                    })
+                }
+            }
+            .Metrics => {
+                if s.metric_count > 0u64 {
+                    buckets.push(OverviewBubbleBucket {
+                        bucket_start: b_start
+                        service_identity: s.name.clone()
+                        service_name: s.name.clone()
+                        service_namespace: ""
+                        metric_count: s.metric_count
+                        datapoint_count: f.discover.counts.metric_points
+                    })
+                }
+            }
+        }
+    }
+    (.Some(eff_start), .Some(eff_end), y_max, move buckets)
+}

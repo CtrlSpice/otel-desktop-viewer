@@ -1,0 +1,230 @@
+namespace store
+
+priv fn stream_unredacted_traces_to_appender(
+    policy: redaction.Policy
+    mut stream: redaction.RedactingTraceStream
+    app: duckdb_sys.Appender
+    has_events: bool
+    has_links: bool
+    existing_keys: std.SecureMap<SpanKey, u8>
+    mut seen_keys: std.SecureMap<SpanKey, u8>
+    mut ctx_stager: ContextStager
+    mut enc: variant.Encoder
+    mut vbuf: variant.EncodedVariantBuf
+    mut list_sc: SpanListScratch
+    mut ugen: UuidGen
+    mut plan_builder: searchindex.PlanBuilder
+    mut redact_ns: u64
+    mut variant_encode_ns: u64
+    mut signal_write_ns: u64
+    mut search_plan_ns: u64
+) -> (u64, u64) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let accepted: u64 = 0
+    let rejected: u64 = 0
+    let ev_ids_uuid: Vec<ids.EntityUuid> = []
+    let lk_ids_uuid: Vec<ids.EntityUuid> = []
+
+    while stream.next_resource() {
+        let res_interned: Option<(u32, ids.EntityUuid)> = .None
+        let svc_name: str = ""
+
+        while stream.next_scope() {
+            let sc_interned: Option<(u32, ids.EntityUuid)> = .None
+
+            while stream.has_next_span() {
+                let .Some((tid, sid)) = stream.peek_span_id() else {
+                    stream.skip_span()
+                    rejected += 1
+                    continue
+                }
+                let key = SpanKey { trace_hi: tid.hi(), trace_lo: tid.lo(), span_id: sid.to_u64() }
+                if existing_keys.contains(key) || seen_keys.contains(key) {
+                    stream.skip_span()
+                    rejected += 1
+                    continue
+                }
+                seen_keys.insert(key, 1u8)
+
+                let (res_local_id, res_id) = match res_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        let tr_res = std.perf.now_ns()
+                        stream.redact_current_resource(policy)
+                        redact_ns += std.perf.now_ns() - tr_res
+                        let res = stream.current_resource()
+                        let res_schema = stream.resource_schema_url().to_owned()
+                        svc_name = searchindex.service_name_with_key(res.attributes(), ctx_stager.sip_key)
+                        let (lid, rid, _) = intern_resource(mut ctx_stager, res, res_schema, mut enc, mut vbuf, mut variant_encode_ns)?
+                        let tp = std.perf.now_ns()
+                        plan_builder.add_resource_with_schema(rid, res, res_schema)
+                        search_plan_ns += std.perf.now_ns() - tp
+                        res_interned = .Some((lid, rid))
+                        (lid, rid)
+                    }
+                }
+                let (sc_local_id, sc_id) = match sc_interned {
+                    .Some(pair) => pair
+                    .None => {
+                        let tr_sc = std.perf.now_ns()
+                        stream.redact_current_scope(policy)
+                        redact_ns += std.perf.now_ns() - tr_sc
+                        let sc = stream.current_scope()
+                        let sc_schema = stream.scope_schema_url().to_owned()
+                        let (lid, scid) = intern_scope(mut ctx_stager, sc, sc_schema, mut enc, mut vbuf, mut variant_encode_ns)?
+                        let tp = std.perf.now_ns()
+                        plan_builder.add_scope_with_schema(scid, sc, sc_schema)
+                        search_plan_ns += std.perf.now_ns() - tp
+                        sc_interned = .Some((lid, scid))
+                        (lid, scid)
+                    }
+                }
+
+                let tr_sp = std.perf.now_ns()
+                let ok = stream.redact_next_span(policy)
+                redact_ns += std.perf.now_ns() - tr_sp
+                if !ok {
+                    break
+                }
+                let res_row: view StagedResource = ctx_stager.res_rows.items.get(res_local_id.to_u64())
+                let sc_row: view StagedScope = ctx_stager.sc_rows.items.get(sc_local_id.to_u64())
+                let sp = stream.current_span()
+                write_one_span(
+                    sp, tid, sid, res_row, sc_row, res_id, sc_id, svc_name, app, has_events, has_links,
+                    mut enc, mut vbuf, mut list_sc, mut ev_ids_uuid, mut lk_ids_uuid, mut ugen, mut plan_builder,
+                    mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+                )?
+                accepted += 1
+            }
+        }
+    }
+    (accepted, rejected)
+}
+
+priv fn write_unredacted_traces_inner(
+    conn: duckdb_sys.Connection
+    policy: redaction.Policy
+    move raw: redaction.UnredactedTraces
+) -> (searchindex.BatchPlan, u64, u64, StageTimings) needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let redact_ns: u64 = 0
+    let variant_encode_ns: u64 = 0
+    let signal_write_ns: u64 = 0
+    let search_plan_ns: u64 = 0
+
+    let stream = policy.stream_traces(move raw)
+    let ugen = make_uuid_gen()
+    let sip_key = match try next_sip_key(mut ugen) {
+        .Ok(k) => k
+        .Err(e) => {
+            let pr = redaction.RedactingTraceStream.finish(move stream)
+            let _ = redaction.RedactProof.consume(move pr)
+            fail e
+        }
+    }
+
+    let tids: Vec<ids.TraceId> = []
+    let sids: Vec<ids.SpanId> = []
+    let (has_events, has_links) = stream.collect_span_ids(mut tids, mut sids)
+    let candidate_keys: Vec<SpanKey> = Vec.with_capacity<SpanKey>(tids.len())
+    for i in 0..tids.len() {
+        let tid = tids.items.get(i)
+        let sid = sids.items.get(i)
+        candidate_keys.push(SpanKey { trace_hi: tid.hi(), trace_lo: tid.lo(), span_id: sid.to_u64() })
+    }
+    let t_dedup = std.perf.now_ns()
+    let existing_keys = match try load_existing_span_keys(conn, candidate_keys, sip_key) {
+        .Ok(m) => move m
+        .Err(e) => {
+            let pr = redaction.RedactingTraceStream.finish(move stream)
+            let _ = redaction.RedactProof.consume(move pr)
+            fail e
+        }
+    }
+    signal_write_ns += std.perf.now_ns() - t_dedup
+
+    let seen_keys = std.SecureMap.with_key<SpanKey, u8>(sip_key)
+    let ctx_stager = make_context_stager(sip_key)
+    let enc = variant.Encoder.with_sip_key(sip_key)
+    let vbuf = variant.EncodedVariantBuf.new()
+    let list_sc = make_span_list_scratch()
+    let plan_builder = searchindex.PlanBuilder.with_options(false, redaction.DEFAULT_MAX_TOKENS_PER_OWNER, sip_key)
+
+    let t_open = std.perf.now_ns()
+    let app = match try open_spans_query_appender(conn, has_events, has_links) {
+        .Ok(a) => move a
+        .Err(e) => {
+            let pr = redaction.RedactingTraceStream.finish(move stream)
+            let _ = redaction.RedactProof.consume(move pr)
+            fail e
+        }
+    }
+    signal_write_ns += std.perf.now_ns() - t_open
+
+    let stream_res = try {
+        stream_unredacted_traces_to_appender(
+            policy, mut stream, app, has_events, has_links, existing_keys, mut seen_keys,
+            mut ctx_stager, mut enc, mut vbuf, mut list_sc, mut ugen, mut plan_builder,
+            mut redact_ns, mut variant_encode_ns, mut signal_write_ns, mut search_plan_ns,
+        )?
+    }
+    let proof = redaction.RedactingTraceStream.finish(move stream)
+    let _ = redaction.RedactProof.consume(move proof)
+    let (accepted, rejected) = match stream_res {
+        .Err(e) => {
+            app_close_quiet(move app)
+            fail e
+        }
+        .Ok(pair) => {
+            let t_close = std.perf.now_ns()
+            app_close(move app)?
+            signal_write_ns += std.perf.now_ns() - t_close
+            pair
+        }
+    }
+
+    let t_plan_finish = std.perf.now_ns()
+    let plan = plan_builder.finish()
+    search_plan_ns += std.perf.now_ns() - t_plan_finish
+
+    (
+        move plan, accepted, rejected,
+        StageTimings { redact_ns, variant_encode_ns, signal_write_ns, search_plan_ns, search_write_ns: 0, commit_ns: 0 }
+    )
+}
+
+pub fn OpenTx.write_unredacted_traces(
+    move tx: OpenTx
+    policy: redaction.Policy
+    move raw: redaction.UnredactedTraces
+) -> SignalWrittenTx needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let OpenTx { conn } = tx
+    let res = try { write_unredacted_traces_inner(conn, policy, move raw)? }
+    match res {
+        .Err(e) => {
+            rollback_and_disconnect(move conn)
+            fail e
+        }
+        .Ok((plan, accepted, rejected, timings)) => SignalWrittenTx {
+            conn: move conn, plan: move plan, accepted, rejected,
+            caller_outcomes: [CallerOutcome { accepted, rejected }], timings,
+        }
+    }
+}
+
+pub fn Store.ingest_unredacted_traces(
+    s: Store
+    policy: redaction.Policy
+    move raw: redaction.UnredactedTraces
+) -> IngestReport needs { duckdb_sys.DuckDb, std.sys.Random } fails { Error } {
+    let tx0 = match try s.begin_ingest() {
+        .Ok(tx) => move tx
+        .Err(e) => {
+            let st = policy.stream_traces(move raw)
+            let pr = redaction.RedactingTraceStream.finish(move st)
+            let _ = redaction.RedactProof.consume(move pr)
+            fail e
+        }
+    }
+    let tx1 = tx0.write_unredacted_traces(policy, move raw)?
+    let tx2 = tx1.write_search_index()?
+    tx2.commit()?
+}

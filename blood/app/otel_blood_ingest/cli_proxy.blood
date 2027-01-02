@@ -1,6 +1,8 @@
 namespace otel_blood_ingest
 
 // HTTP viewer identity probing, loopback endpoint discovery, and Streamable HTTP `/mcp` proxy client.
+// All HTTP client requests use `http.ClientFetch`, which executes a single-hop HTTP/1.1 exchange
+// with automatic redirects disabled (`max_redirects: 0`).
 
 priv const PROXY_CONNECT_TIMEOUT_MS: u64 = 2_000u64
 priv const PROXY_HEADERS_TIMEOUT_MS: u64 = 30_000u64
@@ -11,11 +13,26 @@ priv const PROXY_MAX_RESPONSE_BYTES: u64 = 33_554_432u64
 priv const PROXY_IDENTITY_MAX_BYTES: u64 = 16_384u64
 priv const PROXY_CLOSE_MAX_BYTES: u64 = 4_096u64
 
+priv struct DiscoveredViewer {
+    endpoint: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
+}
+
+priv fn nonce_matches(expected_nonce: Option<str>, actual_nonce: Option<str>) -> bool {
+    match (expected_nonce, actual_nonce) {
+        (.Some(want), .Some(got)) => got == want
+        (.Some(_), .None) => false
+        (.None, _) => true
+    }
+}
+
 priv fn probe_viewer_identity(
     ep: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
 ) -> bool needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
+    // `http.ClientFetch` is single-hop (`max_redirects: 0`), so 3xx responses are never followed.
     let cfg = http.ClientFetchConfig { allow_http: ep.is_http(), allow_private_ips: true }
     let timeout = http.ClientTimeout {
         connect_ms: PROXY_HEALTHZ_TIMEOUT_MS, headers_ms: PROXY_HEALTHZ_TIMEOUT_MS
@@ -44,7 +61,9 @@ priv fn probe_viewer_identity(
             .Err(_) => return false
         }
         let sid_hdr = mresp.header("Mcp-Session-Id")
-        let is_viewer = if mresp.status == 200u16 {
+        let nonce_hdr = mresp.header(VIEWER_NONCE_HEADER)
+        let nonce_ok = nonce_matches(expected_nonce, nonce_hdr)
+        let is_viewer = if mresp.status == 200u16 && nonce_ok {
             match try { mresp.text()? } {
                 .Ok(body) => match try { std.json.Doc.parse(body)? } {
                     .Ok(doc) => match doc.root().get("result") {
@@ -87,21 +106,27 @@ priv fn probe_viewer_identity(
 priv fn discover_viewer_endpoint(
     db_path: str
     sessions_dir: str
-) -> Option<cli_views.ViewerEndpoint> needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net,
+) -> Option<DiscoveredViewer> needs {
+    safe_fs.SafeFs, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net,
     std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
     let env_res = try { std.os.env("OTEL_DESKTOP_ENDPOINT")? }
     if env_res is .Ok(raw_env) && !raw_env.trim().is_empty() {
         if try { cli_views.ViewerEndpoint.parse(raw_env)? } is .Ok(ep) && ep.is_loopback() {
-            if probe_viewer_identity(ep) { return .Some(move ep) }
+            if probe_viewer_identity(ep, .None) {
+                return .Some(DiscoveredViewer { endpoint: move ep, expected_nonce: .None })
+            }
         }
     }
-    let candidates = sidecar_paths_for(db_path, sessions_dir, "")
+    let candidates = sidecar_candidates_for(db_path, sessions_dir, "")
     for i in 0u64..candidates.len() {
-        if read_sidecar_endpoint_file(candidates[i]) is .Some((raw_url, _nonce)) {
-            if try { cli_views.ViewerEndpoint.parse(raw_url)? } is .Ok(ep) && ep.is_loopback() {
-                if probe_viewer_identity(ep) { return .Some(move ep) }
+        let cand = candidates[i]
+        let .Some(sc) = read_sidecar_endpoint_file(cand.path) else { continue }
+        // Canonical target path must match the requested --db / --sessions-dir before dialing.
+        if canonicalize_target_path(sc.target) != cand.target { continue }
+        if try { cli_views.ViewerEndpoint.parse(sc.url)? } is .Ok(ep) && ep.is_loopback() {
+            if probe_viewer_identity(ep, .Some(sc.nonce.clone())) {
+                return .Some(DiscoveredViewer { endpoint: move ep, expected_nonce: .Some(sc.nonce) })
             }
         }
     }
@@ -125,9 +150,10 @@ pub fn McpProxySession.post_raw(
     s: McpProxySession
     body_json: str
     send_session_id: bool
-) -> (u16, Option<str>, Option<str>, str) needs {
+) -> (u16, Option<str>, Option<str>, Option<str>, str) needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } fails { CliError } {
+    // `http.ClientFetch` executes a single-hop exchange with redirects disabled (`max_redirects: 0`).
     let cfg = http.ClientFetchConfig { allow_http: s.endpoint.is_http(), allow_private_ips: true }
     provide { http.DnsLookup, http.ClientFetch(cfg) } {
         let req0 = http.ClientRequest.post(s.endpoint.mcp_url())
@@ -152,19 +178,21 @@ pub fn McpProxySession.post_raw(
         }
         let sid_hdr = resp.header("Mcp-Session-Id")
         let ct_hdr = resp.header("Content-Type")
+        let nonce_hdr = resp.header(VIEWER_NONCE_HEADER)
         let text = resp.text() catch { e => fail cli_err("failed to decode viewer response: ${e}") }
-        (resp.status, move sid_hdr, move ct_hdr, move text)
+        (resp.status, move sid_hdr, move ct_hdr, move nonce_hdr, move text)
     }
 }
 
-pub fn McpProxySession.connect(
+pub fn McpProxySession.connect_checked(
     endpoint: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
 ) -> McpProxySession needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } fails { CliError } {
     let sess = McpProxySession { endpoint: endpoint.clone(), session_id: .None, next_id: 2u64 }
     let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"otel-blood-cli\",\"version\":\"0.1.0\"}}}"
-    let (status, sid_hdr, _ct_hdr, body) = sess.post_raw(init_req, false)?
+    let (status, sid_hdr, _ct_hdr, nonce_hdr, body) = sess.post_raw(init_req, false)?
     if status < 200u16 || status >= 300u16 {
         fail cli_err("viewer MCP initialize failed with HTTP ${status}: ${body}")
     }
@@ -172,8 +200,20 @@ pub fn McpProxySession.connect(
         fail cli_err("viewer MCP initialize did not return Mcp-Session-Id header")
     }
     sess.session_id = .Some(move sid)
+    if !nonce_matches(expected_nonce, nonce_hdr) {
+        sess.close()
+        fail cli_err("viewer endpoint nonce mismatch (port may belong to a different database)")
+    }
     let _ = sess.post_raw("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", true)?
     sess
+}
+
+pub fn McpProxySession.connect(
+    endpoint: cli_views.ViewerEndpoint
+) -> McpProxySession needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
+} fails { CliError } {
+    McpProxySession.connect_checked(endpoint, .None)?
 }
 
 pub fn McpProxySession.close(
@@ -235,7 +275,7 @@ pub fn McpProxySession.call_tool_once(
     b.push_str(",\"arguments\":")
     b.push_str(args_json)
     b.push_str("}}")
-    let (status, _sid, _ct, body) = s.post_raw(b.into_str_lossy(), true)?
+    let (status, _sid, _ct, _nonce, body) = s.post_raw(b.into_str_lossy(), true)?
     if status < 200u16 || status >= 300u16 {
         fail cli_err("viewer MCP tool '${tool_name}' returned HTTP ${status}: ${body}")
     }
@@ -311,7 +351,7 @@ pub fn McpProxySession.call_cli_rpc(
         std.json.push_str(mut b, args[i])
     }
     b.push_str("]}}")
-    let (status, _sid, _ct, body) = s.post_raw(b.into_str_lossy(), true)?
+    let (status, _sid, _ct, _nonce, body) = s.post_raw(b.into_str_lossy(), true)?
     if status < 200u16 || status >= 300u16 {
         fail cli_err("viewer CLI RPC '${subcmd}' returned HTTP ${status}: ${body}")
     }

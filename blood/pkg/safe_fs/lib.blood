@@ -1,0 +1,141 @@
+namespace safe_fs
+
+/// Strict owner-only directory permissions (`0700`).
+pub const DIR_MODE_PRIVATE: u32 = 448u32
+
+/// Strict owner-only regular file permissions (`0600`).
+pub const FILE_MODE_PRIVATE: u32 = 384u32
+
+/// Typed filesystem safety failures covering symlinks, special files, path traversal, and size caps.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidPath { message: str }
+    NotFound { path: str }
+    NotDirectory { path: str }
+    NotRegularFile { path: str }
+    SymlinkRefused { path: str }
+    TooLarge { path: str, limit: u64 }
+    PermissionDenied { path: str }
+    AlreadyExists { path: str }
+    Io { path: str, message: str }
+}
+
+priv linear enum SafeDirRepr {
+    Os(std.os.DirFd)
+    Mem(str)
+}
+
+/// Sealed linear directory handle opened with `O_NOFOLLOW` and private `0700` semantics.
+/// Cannot be forged outside `safe_fs` and must be consumed via `SafeFs.close_dir`.
+@sealed
+pub linear struct SafeDir {
+    priv repr: SafeDirRepr
+}
+
+/// Hardened filesystem capability with `O_NOFOLLOW`, `0700` directories, `0600` atomic writes,
+/// and bounded regular-file reads rejecting symlinks, FIFOs, and devices.
+pub shareable service SafeFs {
+    fn open_dir(path: str) -> SafeDir fails { Error }
+    fn ensure_dir(path: str) -> SafeDir fails { Error }
+    fn open_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error }
+    fn ensure_subdir(dir: SafeDir, name: str) -> SafeDir fails { Error }
+    fn read_file_bounded(dir: SafeDir, name: str, max_bytes: u64) -> Vec<u8> fails { Error }
+    fn read_private_file_bounded(dir: SafeDir, name: str, max_bytes: u64) -> Vec<u8> fails { Error }
+    fn write_file_atomic(dir: SafeDir, name: str, data: [u8]) fails { Error }
+    fn remove_file(dir: SafeDir, name: str) fails { Error }
+    fn close_dir(move dir: SafeDir)
+}
+
+/// Validates a single relative path component (no empty, NUL, `/`, `\`, `.`, or `..`).
+pub fn validate_leaf_name(name: str) fails { Error } {
+    if name.is_empty() || name == "." || name == ".." {
+        fail Error.InvalidPath { message: "invalid relative entry name" }
+    }
+    let bs: [u8] = name
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b == 0u8 || b == '/' || b == '\\' {
+            fail Error.InvalidPath { message: "entry name must be a single path segment" }
+        }
+    }
+}
+
+/// Validates a filesystem path for non-emptiness and absence of interior NUL bytes.
+pub fn validate_path(path: str) fails { Error } {
+    if path.is_empty() {
+        fail Error.InvalidPath { message: "path must not be empty" }
+    }
+    let bs: [u8] = path
+    for i in 0u64..bs.len {
+        if bs[i] == 0u8 {
+            fail Error.InvalidPath { message: "path contains NUL byte" }
+        }
+    }
+}
+
+/// Splits `path` into `(parent_dir, leaf_name)` and validates the leaf as a single segment.
+pub fn split_parent_and_leaf(path: str) -> (str, str) fails { Error } {
+    validate_path(path)?
+    let bs: [u8] = path
+    let end = bs.len
+    while end > 1u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let trimmed = path[0u64..end]
+    let tbs: [u8] = trimmed
+    let last_slash: Option<u64> = .None
+    for i in 0u64..tbs.len {
+        if tbs[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let (parent, leaf): (str, str) = match last_slash {
+        .None => (".", trimmed.clone())
+        .Some(0u64) => ("/", trimmed[1u64..tbs.len].clone())
+        .Some(idx) => (trimmed[0u64..idx].clone(), trimmed[(idx + 1u64)..tbs.len].clone())
+    }
+    validate_leaf_name(leaf)?
+    (move parent, move leaf)
+}
+
+/// Opens the parent directory with `O_NOFOLLOW` and reads `path` as a bounded regular file.
+pub fn read_regular_bounded(
+    path: str
+    max_bytes: u64
+) -> Vec<u8> needs { SafeFs } fails { Error } {
+    let (parent, leaf) = split_parent_and_leaf(path)?
+    let dir = SafeFs.open_dir(parent)?
+    defer SafeFs.close_dir(move dir)
+    SafeFs.read_file_bounded(dir, leaf, max_bytes)?
+}
+
+/// Opens the parent directory with `O_NOFOLLOW` and reads `path` as a bounded, owner-only
+/// (`0600`, matching effective UID) regular file.
+pub fn read_private_regular_bounded(
+    path: str
+    max_bytes: u64
+) -> Vec<u8> needs { SafeFs } fails { Error } {
+    let (parent, leaf) = split_parent_and_leaf(path)?
+    let dir = SafeFs.open_dir(parent)?
+    defer SafeFs.close_dir(move dir)
+    SafeFs.read_private_file_bounded(dir, leaf, max_bytes)?
+}
+
+/// Ensures the parent directory (`0700`) and atomically writes `path` (`0600`).
+pub fn write_atomic_private(
+    path: str
+    data: [u8]
+) needs { SafeFs } fails { Error } {
+    let (parent, leaf) = split_parent_and_leaf(path)?
+    let dir = SafeFs.ensure_dir(parent)?
+    defer SafeFs.close_dir(move dir)
+    SafeFs.write_file_atomic(dir, leaf, data)?
+}
+
+/// Opens the parent directory with `O_NOFOLLOW` and unlinks `path`.
+pub fn remove_file_at(path: str) needs { SafeFs } fails { Error } {
+    let (parent, leaf) = split_parent_and_leaf(path)?
+    let dir = SafeFs.open_dir(parent)?
+    defer SafeFs.close_dir(move dir)
+    SafeFs.remove_file(dir, leaf)?
+}

@@ -1,5 +1,15 @@
 namespace query
 
+priv const CLI_IN_BATCH_SIZE: u64 = 256u64
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    !std.f64.is_nan(v) && !std.f64.is_infinite(v)
+}
+
 priv enum SqlParam {
     Null
     I32(i32)
@@ -355,4 +365,85 @@ priv fn query_time_bound(
         min_ns: ids.TimestampNs.from_u64(rs.get_u64(0u64, 0u64))
         max_ns: ids.TimestampNs.from_u64(rs.get_u64(1u64, 0u64))
     })
+}
+
+// ============================================================================
+// Package-internal `sb_*` aliases and time-condition helpers
+// ============================================================================
+
+priv fn sb_new() -> SqlBuilder { SqlBuilder.new() }
+priv fn sb_push(mut b: SqlBuilder, s: str) { b.push(s) }
+priv fn sb_push_u64_lit(mut b: SqlBuilder, v: u64) { b.push_u64_lit(v) }
+priv fn sb_bind_str(mut b: SqlBuilder, s: str) { b.bind_str(s) }
+priv fn sb_bind_u64(mut b: SqlBuilder, v: u64) { b.bind_u64(v) }
+priv fn sb_bind_i32(mut b: SqlBuilder, v: i32) { b.bind_i32(v) }
+priv fn sb_bind_opt_u64(mut b: SqlBuilder, v: Option<u64>) { b.bind_opt_u64(v) }
+
+priv fn sb_query(
+    b: SqlBuilder
+    conn: session.LeasedReadHandle
+) -> duckdb_sys.ResultSet needs { duckdb_sys.DuckDb } fails { Error } {
+    b.query(conn)?
+}
+
+priv fn append_time_cond(mut qb: SqlBuilder, col: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, col)
+        sb_push(mut qb, " >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, col)
+        sb_push(mut qb, " <= ")
+        sb_bind_u64(mut qb, e)
+    }
+}
+
+priv fn append_log_time_cond(mut qb: SqlBuilder, alias: str, start_ns: Option<u64>, end_ns: Option<u64>) {
+    if start_ns.is_none() && end_ns.is_none() {
+        return
+    }
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and greatest(")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp, ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp) >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    sb_push(mut qb, " and ((")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp > 0")
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".timestamp <= ")
+        sb_bind_u64(mut qb, e)
+    }
+    sb_push(mut qb, ") or ((")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp is null or ")
+    sb_push(mut qb, alias)
+    sb_push(mut qb, ".timestamp = 0)")
+    if start_ns is .Some(s) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp >= ")
+        sb_bind_u64(mut qb, s)
+    }
+    if end_ns is .Some(e) {
+        sb_push(mut qb, " and ")
+        sb_push(mut qb, alias)
+        sb_push(mut qb, ".observed_timestamp <= ")
+        sb_bind_u64(mut qb, e)
+    }
+    sb_push(mut qb, "))")
 }

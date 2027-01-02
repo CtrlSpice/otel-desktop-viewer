@@ -3,6 +3,8 @@ Workspace {
     members: [
         "pkg/duckdb_sys"
         "pkg/ids"
+        "pkg/decompress"
+        "pkg/safe_fs"
         "pkg/hostguard"
         "pkg/signals"
         "pkg/self_telemetry"
@@ -23,6 +25,7 @@ Workspace {
         "pkg/shell_state"
         "pkg/cli_views"
         "app/otel_blood_ingest"
+        "app/store_bench"
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

@@ -109,7 +109,7 @@ test "trace, span, detail ref, service identity, and endpoint parsers normalize 
     let ep_v6 = ViewerEndpoint.parse("http://[::1]:4318")?
     assert ep_v6.is_loopback()
     let ep_lh = ViewerEndpoint.parse("http://LOCALHOST:8080")?
-    assert ep_lh.is_loopback()
+    assert !ep_lh.is_loopback()
     let ep_remote = ViewerEndpoint.parse("https://viewer.example.com:8443")?
     assert !ep_remote.is_loopback()
     assert !ep_remote.is_http()

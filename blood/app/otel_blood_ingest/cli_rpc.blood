@@ -1,0 +1,228 @@
+namespace otel_blood_ingest
+
+// Read-only `otel_viewer/cli` JSON-RPC endpoint wrapped behind `HostGuard` and
+// `mcp_server.McpEndpointLive`, validating active MCP sessions and emitting self-telemetry spans.
+
+priv const MAX_REMOTE_CLI_ARGS: u64 = 128u64
+priv const VIEWER_NONCE_HEADER: str = "X-Otel-Viewer-Nonce"
+
+priv fn content_type_is_json(ct_opt: Option<str>) -> bool {
+    let .Some(ct) = ct_opt else { return false }
+    let low = cli_views.ascii_lower(ct.trim())
+    low == "application/json" || low.starts_with("application/json;")
+}
+
+priv fn extract_cli_rpc_parent_ctx(
+    req: http.Request
+    root: std.json.DocNode
+) -> Option<self_telemetry.TraceContext> {
+    if req.header("traceparent") is .Some(tp) {
+        return self_telemetry.parse_traceparent(tp)
+    }
+    let .Some(params) = root.get("params") else { return .None }
+    let .Some(meta) = params.get("_meta") else { return .None }
+    let .Some(tp_node) = meta.get("traceparent") else { return .None }
+    let .Some(tp_str) = tp_node.as_str() else { return .None }
+    self_telemetry.parse_traceparent(tp_str)
+}
+
+priv fn jsonrpc_cli_error_resp(
+    status: u16
+    id_raw: str
+    code: i64
+    msg: str
+    sid_opt: Option<str>
+) -> (http.Response, i64) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"error\":{\"code\":")
+    b.push_i64(code)
+    b.push_str(",\"message\":")
+    std.json.push_str(mut b, msg)
+    b.push_str("}}")
+    let body = b.into_str_lossy()
+    let body_len = body.len().to_i64()
+    let resp = http.Response.text(status, move body).with_content_type("application/json")
+    if sid_opt is .Some(sid) && !sid.is_empty() {
+        return (resp.with_header("Mcp-Session-Id", sid), body_len)
+    }
+    (move resp, body_len)
+}
+
+priv fn finish_cli_rpc_error(
+    rpc_tok: self_telemetry.SpanToken
+    pre_session: bool
+    status: u16
+    id_raw: str
+    code: i64
+    msg: str
+    sid_opt: Option<str>
+) -> http.Response needs { self_telemetry.SelfTelemetry } {
+    let enc_tok = self_telemetry.SelfTelemetry.begin_rpc_encode(rpc_tok)
+    let (resp, body_len) = jsonrpc_cli_error_resp(status, id_raw, code, msg, sid_opt)
+    self_telemetry.SelfTelemetry.end_rpc_encode(enc_tok, .None)
+    if pre_session {
+        self_telemetry.SelfTelemetry.end_rpc_pre_session(rpc_tok, "otel_viewer/cli", body_len, .Some(msg))
+    } else {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, "otel_viewer/cli", body_len, .Some(msg))
+    }
+    move resp
+}
+
+priv fn handle_cli_jsonrpc_if_matched(
+    req: http.Request
+    mcp_ref: std.sync.Shared<std.sync.Mutex<mcp_server.McpState>>
+    db_coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+) -> Option<http.Response> needs {
+    query.Engine
+    duckdb_sys.DuckDb
+    std.sys.Clock
+    std.sys.Fs
+    self_telemetry.SelfTelemetry
+} {
+    if req.method() != .Post || !content_type_is_json(req.header("Content-Type")) {
+        return .None
+    }
+    let body_str = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => return .None }
+    let doc = std.json.Doc.parse(body_str) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let .Some(method_node) = root.get("method") else { return .None }
+    if method_node.as_str() != .Some("otel_viewer/cli") {
+        return .None
+    }
+
+    let parent_ctx = extract_cli_rpc_parent_ctx(req, root)
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(parent_ctx)
+
+    let id_raw = match root.get("id") {
+        .Some(idn) => match try { std.bytes.to_str(idn.raw_bytes())? } {
+            .Ok(s) => match try { cli_views.compact_json_single_line(s)? } {
+                .Ok(c) => move c
+                .Err(_) => "null"
+            }
+            .Err(_) => "null"
+        }
+        .None => "null"
+    }
+
+    let sid_opt = req.header("Mcp-Session-Id")
+    let sid = match sid_opt {
+        .Some(s) if !s.is_empty() => s
+        _ => {
+            return .Some(finish_cli_rpc_error(
+                rpc_tok, true, 400u16, id_raw, -32600i64, "Mcp-Session-Id header is required", .None
+            ))
+        }
+    }
+    if !mcp_server.has_active_http_session(mcp_ref, sid, std.sys.Clock.now()) {
+        return .Some(finish_cli_rpc_error(
+            rpc_tok, true, 404u16, id_raw, -32001i64, "MCP session not found or expired", .None
+        ))
+    }
+
+    let .Some(params) = root.get("params") else {
+        return .Some(finish_cli_rpc_error(rpc_tok, false, 400u16, id_raw, -32602i64, "params object is required", .Some(sid)))
+    }
+    let .Some(sub_node) = params.get("subcmd") else {
+        return .Some(finish_cli_rpc_error(rpc_tok, false, 400u16, id_raw, -32602i64, "params.subcmd is required", .Some(sid)))
+    }
+    let .Some(subcmd) = sub_node.as_str() else {
+        return .Some(finish_cli_rpc_error(rpc_tok, false, 400u16, id_raw, -32602i64, "params.subcmd must be a string", .Some(sid)))
+    }
+    if !is_allowed_remote_cli_subcommand(subcmd) {
+        return .Some(finish_cli_rpc_error(
+            rpc_tok, false, 400u16, id_raw, -32602i64, "unsupported remote CLI subcommand '${subcmd}'", .Some(sid)
+        ))
+    }
+
+    let args: Vec<str> = []
+    if params.get("args") is .Some(arr) {
+        if !arr.is_array() {
+            return .Some(finish_cli_rpc_error(rpc_tok, false, 400u16, id_raw, -32602i64, "params.args must be a string array", .Some(sid)))
+        }
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if args.len() >= MAX_REMOTE_CLI_ARGS {
+                return .Some(finish_cli_rpc_error(rpc_tok, false, 400u16, id_raw, -32602i64, "params.args exceeds maximum argument count", .Some(sid)))
+            }
+            let .Some(av) = el.as_str() else {
+                return .Some(finish_cli_rpc_error(rpc_tok, false, 400u16, id_raw, -32602i64, "params.args elements must be strings", .Some(sid)))
+            }
+            args.push(move av)
+        }
+    }
+    if args_have_forbidden_remote_flags(args.view_of()) is .Some(bad_flag) {
+        return .Some(finish_cli_rpc_error(
+            rpc_tok, false, 400u16, id_raw, -32602i64, "flag '${bad_flag}' is forbidden over remote CLI RPC", .Some(sid)
+        ))
+    }
+
+    let db_size_bytes: u64 = if subcmd == "stats" {
+        let c_handle = std.sync.Shared.with_mutex(db_coord) { mut cur => session.Coordinator.share(cur) }
+        let sz = coord_current_size_bytes(c_handle) ?? stat_db_file_size_bytes(c_handle.active_path())
+        session.Coordinator.release(move c_handle)
+        sz
+    } else {
+        0u64
+    }
+
+    let (code, stdout_txt, stderr_txt) = run_detail_subcommand_on_engine(subcmd, args.view_of(), db_size_bytes)
+
+    let enc_tok = self_telemetry.SelfTelemetry.begin_rpc_encode(rpc_tok)
+    let rb = std.bytes.Bytes.with_capacity(stdout_txt.len() + stderr_txt.len() + 96u64)
+    rb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    rb.push_str(id_raw)
+    rb.push_str(",\"result\":{\"code\":")
+    rb.push_u64(code.to_u64())
+    rb.push_str(",\"stdout\":")
+    std.json.push_str(mut rb, stdout_txt)
+    rb.push_str(",\"stderr\":")
+    std.json.push_str(mut rb, stderr_txt)
+    rb.push_str("}}")
+    let body = rb.into_str_lossy()
+    let body_len = body.len().to_i64()
+    self_telemetry.SelfTelemetry.end_rpc_encode(enc_tok, .None)
+
+    if code == 0u8 {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, "otel_viewer/cli", body_len, .None)
+    } else {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, "otel_viewer/cli", body_len, .Some(stderr_txt))
+    }
+
+    let resp = http.Response.text(200u16, move body)
+        .with_content_type("application/json")
+        .with_header("Mcp-Session-Id", sid)
+    .Some(move resp)
+}
+
+/// Wraps `mcp_server.McpEndpointLive` behind `HostGuard` to serve read-only `otel_viewer/cli`
+/// RPCs against active MCP sessions and expose the process nonce on `/mcp` responses.
+priv layer CliMcpEndpoint(
+    mcp_ref: std.sync.Shared<std.sync.Mutex<mcp_server.McpState>>
+    db_coord: std.sync.Shared<std.sync.Mutex<session.Coordinator>>
+    viewer_nonce: str
+): receiver_otlp_http.McpEndpoint needs {
+    query.Engine
+    duckdb_sys.DuckDb
+    std.sys.Clock
+    std.sys.Fs
+    std.sys.Random
+    self_telemetry.SelfTelemetry
+    mcp_server.ResourceStore
+} {
+    fn enabled() -> bool { true }
+
+    fn handle(req: http.Request) -> http.Response {
+        let resp = match handle_cli_jsonrpc_if_matched(req, mcp_ref, db_coord) {
+            .Some(r) => move r
+            .None => provide { mcp_server.McpEndpointLive(mcp_ref) } {
+                receiver_otlp_http.McpEndpoint.handle(req)
+            }
+        }
+        if !viewer_nonce.is_empty() && resp.status == 200u16 && req.method() == .Post {
+            return resp.with_header(VIEWER_NONCE_HEADER, viewer_nonce)
+        }
+        move resp
+    }
+}

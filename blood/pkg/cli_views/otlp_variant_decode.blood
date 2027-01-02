@@ -45,88 +45,70 @@ priv fn PvBudget.new() -> PvBudget {
     }
 }
 
-priv fn PvBudget.take_node(mut b: PvBudget) -> Result<(), CliViewError> {
+priv fn PvBudget.take_node(mut b: PvBudget) fails { CliViewError } {
     if b.remaining_nodes == 0u64 {
-        return .Err(CliViewError.invalid("variant_decode", "variant node budget exceeded"))
+        fail CliViewError.invalid("variant_decode", "variant node budget exceeded")
     }
     b.remaining_nodes -= 1u64
-    .Ok(())
 }
 
-priv fn PvBudget.take_bytes(mut b: PvBudget, n: u64) -> Result<(), CliViewError> {
+priv fn PvBudget.take_bytes(mut b: PvBudget, n: u64) fails { CliViewError } {
     if n > b.remaining_bytes {
-        return .Err(CliViewError.invalid("variant_decode", "variant byte budget exceeded"))
+        fail CliViewError.invalid("variant_decode", "variant byte budget exceeded")
     }
     b.remaining_bytes -= n
-    .Ok(())
 }
 
-priv fn pv_read_le_uint(buf: [u8], pos: u64, width: u64) -> Result<u64, CliViewError> {
+priv fn pv_read_le_uint(buf: [u8], pos: u64, width: u64) -> u64 fails { CliViewError } {
     if pos > buf.len || width > buf.len - pos {
-        return .Err(CliViewError.invalid("variant_decode", "truncated variant integer"))
+        fail CliViewError.invalid("variant_decode", "truncated variant integer")
     }
     let out: u64 = 0u64
     for i in 0u64..width {
         out = out | (buf[pos + i].to_u64() << (i * 8u64))
     }
-    .Ok(out)
+    out
 }
 
-priv fn pv_parse_meta(meta: [u8]) -> Result<PvMeta, CliViewError> {
+priv fn pv_parse_meta(meta: [u8]) -> PvMeta fails { CliViewError } {
     if meta.len < 3u64 {
-        return .Err(CliViewError.invalid("variant_decode", "variant metadata too short"))
+        fail CliViewError.invalid("variant_decode", "variant metadata too short")
     }
     let header = meta[0]
     if (header & 0x0Fu8) != VAR_VERSION {
-        return .Err(CliViewError.invalid("variant_decode", "unsupported variant version"))
+        fail CliViewError.invalid("variant_decode", "unsupported variant version")
     }
     let offset_size = ((header >> 6u8) & 3u8).to_u64() + 1u64
-    let dict_size = match pv_read_le_uint(meta, 1u64, offset_size) {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
-    }
+    let dict_size = pv_read_le_uint(meta, 1u64, offset_size)?
     if dict_size > 1_048_576u64 {
-        return .Err(CliViewError.invalid("variant_decode", "variant dictionary too large"))
+        fail CliViewError.invalid("variant_decode", "variant dictionary too large")
     }
     let offsets_start = 1u64 + offset_size
     let offsets_bytes = (dict_size + 1u64) * offset_size
     if offsets_start > meta.len || offsets_bytes > meta.len - offsets_start {
-        return .Err(CliViewError.invalid("variant_decode", "variant offsets truncated"))
+        fail CliViewError.invalid("variant_decode", "variant offsets truncated")
     }
     let strings_start = offsets_start + offsets_bytes
-    let last_off = match pv_read_le_uint(meta, offsets_start + dict_size * offset_size, offset_size) {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
-    }
+    let last_off = pv_read_le_uint(meta, offsets_start + dict_size * offset_size, offset_size)?
     if last_off > meta.len - strings_start {
-        return .Err(CliViewError.invalid("variant_decode", "variant string table out of bounds"))
+        fail CliViewError.invalid("variant_decode", "variant string table out of bounds")
     }
-    .Ok(PvMeta { offset_size, dict_size, offsets_start, strings_start })
+    PvMeta { offset_size, dict_size, offsets_start, strings_start }
 }
 
-priv fn pv_meta_key(meta: [u8], vm: PvMeta, id: u64, mut budget: PvBudget) -> Result<str, CliViewError> {
+priv fn pv_meta_key(meta: [u8], vm: PvMeta, id: u64, mut budget: PvBudget) -> str fails { CliViewError } {
     if id >= vm.dict_size {
-        return .Err(CliViewError.invalid("variant_decode", "variant key id out of range"))
+        fail CliViewError.invalid("variant_decode", "variant key id out of range")
     }
-    let o0 = match pv_read_le_uint(meta, vm.offsets_start + id * vm.offset_size, vm.offset_size) {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
-    }
-    let o1 = match pv_read_le_uint(meta, vm.offsets_start + (id + 1u64) * vm.offset_size, vm.offset_size) {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
-    }
+    let o0 = pv_read_le_uint(meta, vm.offsets_start + id * vm.offset_size, vm.offset_size)?
+    let o1 = pv_read_le_uint(meta, vm.offsets_start + (id + 1u64) * vm.offset_size, vm.offset_size)?
     if o1 < o0 || o1 > meta.len - vm.strings_start {
-        return .Err(CliViewError.invalid("variant_decode", "variant key slice out of bounds"))
+        fail CliViewError.invalid("variant_decode", "variant key slice out of bounds")
     }
-    match budget.take_bytes(o1 - o0) {
-        .Ok(_) => {}
-        .Err(e) => return .Err(e)
+    budget.take_bytes(o1 - o0)?
+    std.text.from_utf8_slice(meta[(vm.strings_start + o0)..(vm.strings_start + o1)]) catch {
+        std.Malformed { .. } => fail CliViewError.invalid("variant_decode", "invalid UTF-8 in variant key")
     }
-    let s = std.text.from_utf8_slice(meta[(vm.strings_start + o0)..(vm.strings_start + o1)]) catch {
-        std.Malformed { .. } => return .Err(CliViewError.invalid("variant_decode", "invalid UTF-8 in variant key"))
-    }
-    .Ok(move s)
 }
 
 priv fn cmp_otel_kv(a: OtelKv, b: OtelKv) -> std.Ordering {
@@ -140,16 +122,13 @@ priv fn pv_decode_node(
     pos: u64
     depth: u64
     mut budget: PvBudget
-) -> Result<OtelValue, CliViewError> {
+) -> OtelValue fails { CliViewError } {
     if depth > VAR_MAX_DEPTH {
-        return .Err(CliViewError.invalid("variant_decode", "variant nesting depth exceeded"))
+        fail CliViewError.invalid("variant_decode", "variant nesting depth exceeded")
     }
-    match budget.take_node() {
-        .Ok(_) => {}
-        .Err(e) => return .Err(e)
-    }
+    budget.take_node()?
     if pos >= val.len {
-        return .Err(CliViewError.invalid("variant_decode", "empty variant value"))
+        fail CliViewError.invalid("variant_decode", "empty variant value")
     }
     let header = val[pos]
     let basic = header & 0x03u8
@@ -158,60 +137,45 @@ priv fn pv_decode_node(
     if basic == VAR_BASIC_SHORT_STR {
         let slen = vh.to_u64()
         if 1u64 + slen > val.len - pos {
-            return .Err(CliViewError.invalid("variant_decode", "truncated short string"))
+            fail CliViewError.invalid("variant_decode", "truncated short string")
         }
-        match budget.take_bytes(slen) {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e)
-        }
+        budget.take_bytes(slen)?
         let s = std.text.from_utf8_slice(val[(pos + 1u64)..(pos + 1u64 + slen)]) catch {
-            std.Malformed { .. } => return .Err(CliViewError.invalid("variant_decode", "invalid UTF-8 string"))
+            std.Malformed { .. } => fail CliViewError.invalid("variant_decode", "invalid UTF-8 string")
         }
-        return .Ok(.Str(move s))
+        return .Str(move s)
     }
 
     if basic == VAR_BASIC_ARRAY {
         let offset_size = (vh & 0x03u8).to_u64() + 1u64
         let is_large = ((vh >> 2u8) & 0x01u8) != 0u8
         let count_width: u64 = if is_large { 4u64 } else { 1u64 }
-        let num_elems = match pv_read_le_uint(val, pos + 1u64, count_width) {
-            .Ok(v) => v
-            .Err(e) => return .Err(e)
-        }
+        let num_elems = pv_read_le_uint(val, pos + 1u64, count_width)?
         if num_elems > budget.remaining_nodes {
-            return .Err(CliViewError.invalid("variant_decode", "variant node budget exceeded"))
+            fail CliViewError.invalid("variant_decode", "variant node budget exceeded")
         }
         let offset_start = pos + 1u64 + count_width
         let offsets_bytes = (num_elems + 1u64) * offset_size
         if offset_start > val.len || offsets_bytes > val.len - offset_start {
-            return .Err(CliViewError.invalid("variant_decode", "variant array offsets truncated"))
+            fail CliViewError.invalid("variant_decode", "variant array offsets truncated")
         }
         let data_start = offset_start + offsets_bytes
-        let payload_size = match pv_read_le_uint(val, offset_start + num_elems * offset_size, offset_size) {
-            .Ok(v) => v
-            .Err(e) => return .Err(e)
-        }
+        let payload_size = pv_read_le_uint(val, offset_start + num_elems * offset_size, offset_size)?
         if data_start > val.len || payload_size > val.len - data_start {
-            return .Err(CliViewError.invalid("variant_decode", "variant array data out of bounds"))
+            fail CliViewError.invalid("variant_decode", "variant array data out of bounds")
         }
         // Confine child decoding to `val[data_start..(data_start + payload_size)]` so
         // cyclic backward offsets are impossible and offsets cannot escape `payload_size`.
         let child_val = val[data_start..(data_start + payload_size)]
         let elems: Vec<OtelValue> = Vec.with_capacity<OtelValue>(num_elems)
         for i in 0u64..num_elems {
-            let elem_off = match pv_read_le_uint(val, offset_start + i * offset_size, offset_size) {
-                .Ok(v) => v
-                .Err(e) => return .Err(e)
-            }
+            let elem_off = pv_read_le_uint(val, offset_start + i * offset_size, offset_size)?
             if elem_off >= payload_size {
-                return .Err(CliViewError.invalid("variant_decode", "variant array element offset out of bounds"))
+                fail CliViewError.invalid("variant_decode", "variant array element offset out of bounds")
             }
-            match pv_decode_node(meta, vm, child_val, elem_off, depth + 1u64, mut budget) {
-                .Ok(v) => elems.push(move v)
-                .Err(e) => return .Err(e)
-            }
+            elems.push(pv_decode_node(meta, vm, child_val, elem_off, depth + 1u64, mut budget)?)
         }
-        return .Ok(.Array(move elems))
+        return .Array(move elems)
     }
 
     if basic == VAR_BASIC_OBJECT {
@@ -219,138 +183,107 @@ priv fn pv_decode_node(
         let id_size = ((vh >> 2u8) & 0x03u8).to_u64() + 1u64
         let is_large = ((vh >> 4u8) & 0x01u8) != 0u8
         let count_width: u64 = if is_large { 4u64 } else { 1u64 }
-        let num_elems = match pv_read_le_uint(val, pos + 1u64, count_width) {
-            .Ok(v) => v
-            .Err(e) => return .Err(e)
-        }
+        let num_elems = pv_read_le_uint(val, pos + 1u64, count_width)?
         if num_elems > budget.remaining_nodes {
-            return .Err(CliViewError.invalid("variant_decode", "variant node budget exceeded"))
+            fail CliViewError.invalid("variant_decode", "variant node budget exceeded")
         }
         let id_start = pos + 1u64 + count_width
         let ids_bytes = num_elems * id_size
         if id_start > val.len || ids_bytes > val.len - id_start {
-            return .Err(CliViewError.invalid("variant_decode", "variant object ids truncated"))
+            fail CliViewError.invalid("variant_decode", "variant object ids truncated")
         }
         let offset_start = id_start + ids_bytes
         let offsets_bytes = (num_elems + 1u64) * offset_size
         if offset_start > val.len || offsets_bytes > val.len - offset_start {
-            return .Err(CliViewError.invalid("variant_decode", "variant object offsets truncated"))
+            fail CliViewError.invalid("variant_decode", "variant object offsets truncated")
         }
         let data_start = offset_start + offsets_bytes
-        let payload_size = match pv_read_le_uint(val, offset_start + num_elems * offset_size, offset_size) {
-            .Ok(v) => v
-            .Err(e) => return .Err(e)
-        }
+        let payload_size = pv_read_le_uint(val, offset_start + num_elems * offset_size, offset_size)?
         if data_start > val.len || payload_size > val.len - data_start {
-            return .Err(CliViewError.invalid("variant_decode", "variant object data out of bounds"))
+            fail CliViewError.invalid("variant_decode", "variant object data out of bounds")
         }
         let child_val = val[data_start..(data_start + payload_size)]
         let kvs: Vec<OtelKv> = Vec.with_capacity<OtelKv>(num_elems)
         for i in 0u64..num_elems {
-            let fid = match pv_read_le_uint(val, id_start + i * id_size, id_size) {
-                .Ok(v) => v
-                .Err(e) => return .Err(e)
-            }
-            let key = match pv_meta_key(meta, vm, fid, mut budget) {
-                .Ok(k) => move k
-                .Err(e) => return .Err(e)
-            }
-            let foff = match pv_read_le_uint(val, offset_start + i * offset_size, offset_size) {
-                .Ok(v) => v
-                .Err(e) => return .Err(e)
-            }
+            let fid = pv_read_le_uint(val, id_start + i * id_size, id_size)?
+            let key = pv_meta_key(meta, vm, fid, mut budget)?
+            let foff = pv_read_le_uint(val, offset_start + i * offset_size, offset_size)?
             if foff >= payload_size {
-                return .Err(CliViewError.invalid("variant_decode", "variant field offset out of bounds"))
+                fail CliViewError.invalid("variant_decode", "variant field offset out of bounds")
             }
-            let fval = match pv_decode_node(meta, vm, child_val, foff, depth + 1u64, mut budget) {
-                .Ok(v) => move v
-                .Err(e) => return .Err(e)
-            }
+            let fval = pv_decode_node(meta, vm, child_val, foff, depth + 1u64, mut budget)?
             kvs.push(OtelKv { key: move key, value: move fval })
         }
         if kvs.len() > 1u64 {
             kvs.sort_by(cmp_otel_kv)
         }
-        return .Ok(.KvList(move kvs))
+        return .KvList(move kvs)
     }
 
     // Primitive types
-    if vh == VAR_PRIM_NULL {
-        return .Ok(.Empty)
-    }
-    if vh == VAR_PRIM_TRUE {
-        return .Ok(.Bool(true))
-    }
-    if vh == VAR_PRIM_FALSE {
-        return .Ok(.Bool(false))
-    }
+    if vh == VAR_PRIM_NULL { return .Empty }
+    if vh == VAR_PRIM_TRUE { return .Bool(true) }
+    if vh == VAR_PRIM_FALSE { return .Bool(false) }
     if vh == VAR_PRIM_INT8 {
         if pos + 2u64 > val.len {
-            return .Err(CliViewError.invalid("variant_decode", "truncated int8"))
+            fail CliViewError.invalid("variant_decode", "truncated int8")
         }
-        return .Ok(.Int64(val[pos + 1u64].to_i8().to_i64()))
+        return .Int64(val[pos + 1u64].to_i8().to_i64())
     }
     if vh == VAR_PRIM_INT16 {
-        let raw = match pv_read_le_uint(val, pos + 1u64, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        return .Ok(.Int64(raw.to_u16().to_i16().to_i64()))
+        let raw = pv_read_le_uint(val, pos + 1u64, 2u64)?
+        return .Int64(raw.to_u16().to_i16().to_i64())
     }
     if vh == VAR_PRIM_INT32 {
-        let raw = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        return .Ok(.Int64(raw.to_u32().to_i32().to_i64()))
+        let raw = pv_read_le_uint(val, pos + 1u64, 4u64)?
+        return .Int64(raw.to_u32().to_i32().to_i64())
     }
     if vh == VAR_PRIM_INT64 {
-        let raw = match pv_read_le_uint(val, pos + 1u64, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        return .Ok(.Int64(raw.to_i64()))
+        let raw = pv_read_le_uint(val, pos + 1u64, 8u64)?
+        return .Int64(raw.to_i64())
     }
     if vh == VAR_PRIM_FLOAT {
-        let raw = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let raw = pv_read_le_uint(val, pos + 1u64, 4u64)?
         let f = std.f32.from_bits(raw.to_u32()).to_f64()
-        return .Ok(.Double { bits: std.f64.to_bits(f) })
+        return .Double { bits: std.f64.to_bits(f) }
     }
     if vh == VAR_PRIM_DOUBLE {
-        let bits = match pv_read_le_uint(val, pos + 1u64, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        return .Ok(.Double { bits: bits })
+        let bits = pv_read_le_uint(val, pos + 1u64, 8u64)?
+        return .Double { bits: bits }
     }
     if vh == VAR_PRIM_BINARY {
-        let blen = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let blen = pv_read_le_uint(val, pos + 1u64, 4u64)?
         if 5u64 + blen > val.len - pos {
-            return .Err(CliViewError.invalid("variant_decode", "truncated binary"))
+            fail CliViewError.invalid("variant_decode", "truncated binary")
         }
-        match budget.take_bytes(blen) {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e)
-        }
-        return .Ok(.Bytes(val[(pos + 5u64)..(pos + 5u64 + blen)].to_vec()))
+        budget.take_bytes(blen)?
+        return .Bytes(val[(pos + 5u64)..(pos + 5u64 + blen)].to_vec())
     }
     if vh == VAR_PRIM_STRING {
-        let slen = match pv_read_le_uint(val, pos + 1u64, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let slen = pv_read_le_uint(val, pos + 1u64, 4u64)?
         if 5u64 + slen > val.len - pos {
-            return .Err(CliViewError.invalid("variant_decode", "truncated string"))
+            fail CliViewError.invalid("variant_decode", "truncated string")
         }
-        match budget.take_bytes(slen) {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e)
-        }
+        budget.take_bytes(slen)?
         let s = std.text.from_utf8_slice(val[(pos + 5u64)..(pos + 5u64 + slen)]) catch {
-            std.Malformed { .. } => return .Err(CliViewError.invalid("variant_decode", "invalid UTF-8 string"))
+            std.Malformed { .. } => fail CliViewError.invalid("variant_decode", "invalid UTF-8 string")
         }
-        return .Ok(.Str(move s))
+        return .Str(move s)
     }
-    .Err(CliViewError.invalid("variant_decode", "unsupported variant primitive type"))
+    fail CliViewError.invalid("variant_decode", "unsupported variant primitive type")
 }
 
 /// Decodes a Parquet VARIANT `(metadata, value)` pair into a lossless `OtelValue`.
 /// Empty slices decode as `OtelValue.Empty`.
 pub fn decode_parquet_variant(meta: [u8], val: [u8]) -> Result<OtelValue, CliViewError> {
-    if meta.len == 0u64 && val.len == 0u64 {
-        return .Ok(.Empty)
+    try {
+        if meta.len == 0u64 && val.len == 0u64 {
+            return .Ok(.Empty)
+        }
+        let vm = pv_parse_meta(meta)?
+        let budget = PvBudget.new()
+        pv_decode_node(meta, vm, val, 0u64, 0u64, mut budget)?
     }
-    let vm = match pv_parse_meta(meta) {
-        .Ok(m) => m
-        .Err(e) => return .Err(e)
-    }
-    let budget = PvBudget.new()
-    pv_decode_node(meta, vm, val, 0u64, 0u64, mut budget)
 }
 
 /// Decodes a Parquet VARIANT map into a sorted list of `OtelKv` attributes.

@@ -8,7 +8,7 @@ SLICE_B4_MCP_DEPS='        Dep { name: "ids" }
         Dep { name: "query", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "receiver_otlp_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "mcp_server", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }'
+        Dep { name: "mcp_server", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }'
 
 SLICE_B4_STORE_DEPS='        Dep { name: "duckdb_sys", allow_ffi: true }
         Dep { name: "store", allow_ffi: true }'

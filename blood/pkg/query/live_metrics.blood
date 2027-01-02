@@ -1,6 +1,6 @@
 namespace query
 
-// Live columnar metric queries (`search_metrics`, `get_metric`) reduced through `pkg/metrics_math`.
+// Metrics: search_metrics & get_metric (reduced through `pkg/metrics_math`).
 
 priv fn live_search_metrics(
     conn: session.LeasedReadHandle
@@ -9,31 +9,32 @@ priv fn live_search_metrics(
     req: MetricSearchRequest
 ) -> MetricSearchResult needs { duckdb_sys.DuckDb } fails { Error } {
     let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
-    let qb = SqlBuilder.new()
-    qb.push(
+    let qb = sb_new()
+    sb_push(
+        mut qb
         "select m.id, m.name, m.description, m.unit, m.service_name, m.metric_type, m.aggregation_temporality, m.is_monotonic, count(distinct d.series_id)::ubigint as series_count, count(d.id)::ubigint as dp_count, min(d.timestamp), max(d.timestamp) from metrics m left join metric_points d on d.metric_id = m.id"
     )
     if req.start_time_ns is .Some(t0) {
-        qb.push(" and d.timestamp >= ")
-        qb.bind_u64(t0)
+        sb_push(mut qb, " and d.timestamp >= ")
+        sb_bind_u64(mut qb, t0)
     }
     if req.end_time_ns is .Some(t1) {
-        qb.push(" and d.timestamp <= ")
-        qb.bind_u64(t1)
+        sb_push(mut qb, " and d.timestamp <= ")
+        sb_bind_u64(mut qb, t1)
     }
-    qb.push(" where 1 = 1")
+    sb_push(mut qb, " where 1 = 1")
     if req.service_name is .Some(svc) && !svc.is_empty() {
-        qb.push(" and m.service_name = ")
-        qb.bind_str(svc)
+        sb_push(mut qb, " and m.service_name = ")
+        sb_bind_str(mut qb, svc)
     }
     if req.name is .Some(nm) && !nm.is_empty() {
-        qb.push(" and m.name = ")
-        qb.bind_str(nm)
+        sb_push(mut qb, " and m.name = ")
+        sb_bind_str(mut qb, nm)
     }
-    qb.push(" group by m.id, m.name, m.description, m.unit, m.service_name, m.metric_type, m.aggregation_temporality, m.is_monotonic order by dp_count desc, m.name asc, m.service_name asc limit ")
-    qb.push_u64_lit(lim + 1u64)
+    sb_push(mut qb, " group by m.id, m.name, m.description, m.unit, m.service_name, m.metric_type, m.aggregation_temporality, m.is_monotonic order by dp_count desc, m.name asc, m.service_name asc limit ")
+    sb_push_u64_lit(mut qb, lim + 1u64)
 
-    let rs = qb.query(conn)?
+    let rs = sb_query(qb, conn)?
     defer duckdb_sys.ResultSet.destroy(move rs)
 
     let truncated = rs.row_count() > lim
@@ -75,211 +76,15 @@ priv struct MetricDescRow {
     metric_type_raw: str
     temporality_code: i32
     is_monotonic: bool
-}
-
-priv struct RawExpRow {
-    timestamp: ids.TimestampNs
-    start_time: ids.TimestampNs
-    scale: i32
-    count: u64
-    sum: Option<f64>
-    zero_count: u64
-    zero_threshold: f64
-    positive_offset: i32
-    positive_counts: Vec<u64>
-    negative_offset: i32
-    negative_counts: Vec<u64>
-}
-
-priv struct SeriesBucketAcc {
-    series_id: ids.EntityUuid
-    metric_id: ids.EntityUuid
-    service_name: str
-    attribute_key: str
-    attributes: VariantBlob
-    metric_type: Option<metrics_math.MetricType>
-    scalar_points: Vec<metrics_math.ScalarPoint>
-    hist_points: Vec<metrics_math.RawHistogramPoint>
-    exp_rows: Vec<RawExpRow>
-    latest_ts: Option<ids.TimestampNs>
-    latest_scalar: Option<metrics_math.ScalarValue>
-    datapoint_count: u64
-}
-
-priv fn build_quantiles_list(qs: [f64], vals: [Option<f64>]) -> Vec<MetricQuantile> {
-    let out: Vec<MetricQuantile> = Vec.with_capacity<MetricQuantile>(qs.len)
-    for i in 0u64..qs.len {
-        let v: Option<f64> = if i < vals.len { vals[i] } else { Option.None }
-        out.push(MetricQuantile { q: qs[i], value: v })
-    }
-    out
-}
-
-priv fn reduce_metric_series(
-    acc: SeriesBucketAcc
-    metric_type_opt: Option<metrics_math.MetricType>
-    req: GetMetricRequest
-) -> MetricSeriesSummary needs { metrics_math.TimeZone } {
-    let qs: Vec<f64> = if req.quantiles.is_empty() { [0.5, 0.9, 0.95, 0.99] } else { req.quantiles.clone() }
-    let view_buckets: i64 = if req.buckets == 0u64 { 12i64 } else if req.buckets > 1000u64 { 1000i64 } else { req.buckets.to_i64() }
-
-    let scalar_view: Option<metrics_math.ScalarViewResult> = .None
-    let gauge_buckets: Vec<metrics_math.GaugeBucketStats> = []
-    let histogram_count: Option<metrics_math.Count128> = .None
-    let histogram_sum: Option<f64> = .None
-    let histogram_extents: Option<metrics_math.HistogramExtents> = .None
-    let quantiles: Vec<MetricQuantile> = []
-    let density_cells: Vec<metrics_math.DensityCell> = []
-    let reset_count: u64 = 0u64
-
-    let ws: Option<ids.TimestampNs> = match req.start_time_ns { .Some(v) => Option.Some(ids.TimestampNs.from_u64(v)), .None => Option.None }
-    let we: Option<ids.TimestampNs> = match req.end_time_ns { .Some(v) => Option.Some(ids.TimestampNs.from_u64(v)), .None => Option.None }
-
-    if metric_type_opt is .Some(mt) {
-        match mt {
-            .Gauge => {
-                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, .None)
-                if scalar_view is .Some(sv) && sv.width_ns > 0u64 && sv.width_ns <= std.i64.MAX.to_u64() {
-                    gauge_buckets = metrics_math.reduce_gauge_buckets(acc.scalar_points.view_of(), sv.width_ns, view_buckets.to_u64())
-                }
-            }
-            .Sum { temporality, is_monotonic } => {
-                scalar_view = metrics_math.reduce_scalar_view_buckets(mt, acc.scalar_points.view_of(), ws, we, view_buckets, .None)
-                if temporality is .Cumulative {
-                    let deltas = metrics_math.diff_cumulative_scalar_series(acc.scalar_points.view_of(), is_monotonic)
-                    for i in 0u64..deltas.len() {
-                        if deltas[i].is_reset { reset_count += 1u64 }
-                    }
-                }
-            }
-            .Histogram { temporality } => {
-                if !acc.hist_points.is_empty() {
-                    let aligned_opt: Option<metrics_math.AlignedHistogram> = match temporality {
-                        .Delta => match try { metrics_math.AlignedHistogram.try_align(acc.hist_points.view_of())? } {
-                            .Ok(h) => .Some(move h)
-                            .Err(_) => .None
-                        }
-                        .Cumulative => {
-                            if acc.hist_points.len() == 1u64 {
-                                match try { metrics_math.AlignedHistogram.from_single(acc.hist_points[0u64])? } {
-                                    .Ok(h) => .Some(move h)
-                                    .Err(_) => .None
-                                }
-                            } else {
-                                match try { metrics_math.AlignedHistogram.diff_cumulative(acc.hist_points.view_of())? } {
-                                    .Ok(items) => {
-                                        for i in 0u64..items.len() {
-                                            if items[i].was_reset() { reset_count += 1u64 }
-                                        }
-                                        match try { metrics_math.AlignedHistogram.merge_all(items.view_of())? } {
-                                            .Ok(h) => .Some(move h)
-                                            .Err(_) => .None
-                                        }
-                                    }
-                                    .Err(_) => .None
-                                }
-                            }
-                        }
-                    }
-                    if aligned_opt is .Some(h) {
-                        histogram_count = .Some(h.count())
-                        histogram_sum = h.sum()
-                        histogram_extents = h.extents()
-                        let q_vals = h.quantiles(qs.view_of())
-                        quantiles = build_quantiles_list(qs.view_of(), q_vals.view_of())
-                        density_cells = h.density_cells()
-                    }
-                }
-            }
-            .ExponentialHistogram { temporality } => {
-                if !acc.exp_rows.is_empty() {
-                    let deltas_opt: Option<Vec<metrics_math.DeltaExpBuckets>> = match temporality {
-                        .Delta => {
-                            let out: Vec<metrics_math.DeltaExpBuckets> = []
-                            let ok = for i in 0u64..acc.exp_rows.len() {
-                                let row = acc.exp_rows[i]
-                                let raw = metrics_math.RawExpBuckets.new(
-                                    .Delta, row.timestamp, row.start_time, row.scale, row.count, row.sum,
-                                    row.zero_count, row.zero_threshold, row.positive_offset, row.positive_counts.view_of(),
-                                    row.negative_offset, row.negative_counts.view_of()
-                                )
-                                match try { metrics_math.DeltaExpBuckets.from_raw_delta(raw)? } {
-                                    .Ok(d) => out.push(move d)
-                                    .Err(_) => break false
-                                }
-                            } else { true }
-                            if ok && !out.is_empty() { .Some(move out) } else { .None }
-                        }
-                        .Cumulative => {
-                            if acc.exp_rows.len() == 1u64 {
-                                let row = acc.exp_rows[0u64]
-                                let single_delta = metrics_math.RawExpBuckets.new(
-                                    .Delta, row.timestamp, row.start_time, row.scale, row.count, row.sum,
-                                    row.zero_count, row.zero_threshold, row.positive_offset, row.positive_counts.view_of(),
-                                    row.negative_offset, row.negative_counts.view_of()
-                                )
-                                match try { metrics_math.DeltaExpBuckets.from_raw_delta(single_delta)? } {
-                                    .Ok(d) => .Some([move d])
-                                    .Err(_) => .None
-                                }
-                            } else {
-                                let raw_vec: Vec<metrics_math.RawExpBuckets> = Vec.with_capacity<metrics_math.RawExpBuckets>(acc.exp_rows.len())
-                                for i in 0u64..acc.exp_rows.len() {
-                                    let row = acc.exp_rows[i]
-                                    raw_vec.push(metrics_math.RawExpBuckets.new(
-                                        .Cumulative, row.timestamp, row.start_time, row.scale, row.count, row.sum,
-                                        row.zero_count, row.zero_threshold, row.positive_offset, row.positive_counts.view_of(),
-                                        row.negative_offset, row.negative_counts.view_of()
-                                    ))
-                                }
-                                match try { metrics_math.align_cumulative_scales(raw_vec.view_of())? } {
-                                    .Ok(aligned) => {
-                                        let ds = metrics_math.diff_cumulative(move aligned)
-                                        for i in 0u64..ds.len() {
-                                            if ds[i].was_reset() { reset_count += 1u64 }
-                                        }
-                                        if ds.is_empty() { .None } else { .Some(move ds) }
-                                    }
-                                    .Err(_) => .None
-                                }
-                            }
-                        }
-                    }
-                    if deltas_opt is .Some(ds) {
-                        if try { metrics_math.sum_time_bucket(ds.view_of())? } is .Ok(merged) {
-                            let folded = metrics_math.fold_zero_threshold(merged)
-                            histogram_count = .Some(folded.count())
-                            histogram_sum = folded.sum()
-                            histogram_extents = folded.extents()
-                            let q_vals = folded.quantiles(qs.view_of())
-                            quantiles = build_quantiles_list(qs.view_of(), q_vals.view_of())
-                            density_cells = folded.density_cells()
-                        }
-                    }
-                }
-            }
-            .Summary => {}
-        }
-    }
-
-    MetricSeriesSummary {
-        series_id: acc.series_id
-        metric_id: acc.metric_id
-        service_name: acc.service_name.clone()
-        attribute_key: acc.attribute_key.clone()
-        attributes: acc.attributes.clone()
-        datapoint_count: acc.datapoint_count
-        latest_timestamp: acc.latest_ts
-        latest_scalar: acc.latest_scalar
-        scalar_view: move scalar_view
-        gauge_buckets: move gauge_buckets
-        histogram_count: histogram_count
-        histogram_sum: histogram_sum
-        histogram_extents: histogram_extents
-        quantiles: move quantiles
-        density_cells: move density_cells
-        reset_count: reset_count
-    }
+    metadata: VariantBlob
+    resource_attributes: VariantBlob
+    resource_dropped_attributes_count: u32
+    resource_schema_url: str
+    scope_name: str
+    scope_version: str
+    scope_attributes: VariantBlob
+    scope_dropped_attributes_count: u32
+    scope_schema_url: str
 }
 
 priv fn live_get_metric(
@@ -288,33 +93,43 @@ priv fn live_get_metric(
     commit_gen: session.CommitGen
     req: GetMetricRequest
 ) -> MetricDetail needs { duckdb_sys.DuckDb, metrics_math.TimeZone } fails { Error } {
-    if req.name.is_none() && req.metric_id.is_none() && req.series_id.is_none() {
+    if req.name.is_none() && req.metric_id.is_none() && req.series_id.is_none() && req.series_ids.is_empty() {
         fail Error.invalid("name, metricRef, or seriesRef is required")
     }
     let lim = clamp_limit(req.limit, 50u64, MAX_QUERY_LIMIT)
 
-    let mqb = SqlBuilder.new()
-    mqb.push("select m.id, m.name, m.description, m.unit, m.service_name, m.metric_type, m.aggregation_temporality, m.is_monotonic from metrics m where 1 = 1")
+    // Resolve matching metric descriptors.
+    let mqb = sb_new()
+    sb_push(mut mqb, "select m.id, m.name, m.description, m.unit, m.service_name, m.metric_type, m.aggregation_temporality, m.is_monotonic, variant_to_parquet_variant(variant_normalize(m.metadata))::struct(metadata blob, value blob), variant_to_parquet_variant(variant_normalize(m.resource.attributes))::struct(metadata blob, value blob), coalesce(m.resource.dropped_attributes_count, 0)::ubigint, coalesce(m.resource.schema_url, ''), coalesce(m.scope.name, ''), coalesce(m.scope.version, ''), variant_to_parquet_variant(variant_normalize(m.scope.attributes))::struct(metadata blob, value blob), coalesce(m.scope.dropped_attributes_count, 0)::ubigint, coalesce(m.scope.schema_url, '') from metrics m where 1 = 1")
     if req.metric_id is .Some(mid) {
-        mqb.push(" and m.id = ")
-        mqb.bind_uuid_str(mid.to_uuid())
+        sb_push(mut mqb, " and m.id = ")
+        sb_bind_str(mut mqb, mid.to_uuid())
+        sb_push(mut mqb, "::uuid")
     }
     if req.name is .Some(nm) && !nm.is_empty() {
-        mqb.push(" and m.name = ")
-        mqb.bind_str(nm)
+        sb_push(mut mqb, " and m.name = ")
+        sb_bind_str(mut mqb, nm)
     }
     if req.service_name is .Some(svc) && !svc.is_empty() {
-        mqb.push(" and m.service_name = ")
-        mqb.bind_str(svc)
+        sb_push(mut mqb, " and m.service_name = ")
+        sb_bind_str(mut mqb, svc)
     }
     if req.series_id is .Some(sid) {
-        mqb.push(" and exists (select 1 from metric_points mp where mp.metric_id = m.id and mp.series_id = ")
-        mqb.bind_uuid_str(sid.to_uuid())
-        mqb.push(")")
+        sb_push(mut mqb, " and exists (select 1 from metric_points mp where mp.metric_id = m.id and mp.series_id = ")
+        sb_bind_str(mut mqb, sid.to_uuid())
+        sb_push(mut mqb, "::uuid)")
+    } else if !req.series_ids.is_empty() {
+        sb_push(mut mqb, " and exists (select 1 from metric_points mp where mp.metric_id = m.id and mp.series_id in (")
+        for si in 0u64..req.series_ids.len() {
+            if si > 0u64 { sb_push(mut mqb, ", ") }
+            sb_bind_str(mut mqb, req.series_ids[si].to_uuid())
+            sb_push(mut mqb, "::uuid")
+        }
+        sb_push(mut mqb, "))")
     }
-    mqb.push(" order by m.service_name asc, m.id asc")
+    sb_push(mut mqb, " order by m.service_name asc, m.id asc")
 
-    let mrs = mqb.query(conn)?
+    let mrs = sb_query(mqb, conn)?
     defer duckdb_sys.ResultSet.destroy(move mrs)
     if mrs.row_count() == 0u64 {
         fail Error.not_found("metric not found")
@@ -332,6 +147,15 @@ priv fn live_get_metric(
             metric_type_raw: rs_str_or_empty(mrs, 5u64, r)
             temporality_code: mrs.get_i64(6u64, r).to_i32()
             is_monotonic: mrs.get_bool(7u64, r)
+            metadata: rs_variant_blob(mrs, 8u64, r)
+            resource_attributes: rs_variant_blob(mrs, 9u64, r)
+            resource_dropped_attributes_count: mrs.get_u64(10u64, r).to_u32()
+            resource_schema_url: rs_str_or_empty(mrs, 11u64, r)
+            scope_name: rs_str_or_empty(mrs, 12u64, r)
+            scope_version: rs_str_or_empty(mrs, 13u64, r)
+            scope_attributes: rs_variant_blob(mrs, 14u64, r)
+            scope_dropped_attributes_count: mrs.get_u64(15u64, r).to_u32()
+            scope_schema_url: rs_str_or_empty(mrs, 16u64, r)
         })
     }
     let first = descs[0u64]
@@ -340,27 +164,40 @@ priv fn live_get_metric(
     let series_pos = Map.new<str, u64>()
     let out_dps: Vec<MetricDatapointSummary> = []
     let truncated = false
+    let want_dps = req.mode is .Datapoints || req.include_datapoints
+    let dp_cap = if req.include_datapoints { 5_000u64 } else { lim }
 
+    // Read points strictly through the kept pure columnar `metric_points_for` table macro.
     for di in 0u64..descs.len() {
         let desc = descs[di]
         let desc_metric_type = parse_metric_type(desc.metric_type_raw, desc.temporality_code, desc.is_monotonic)
-        let pqb = SqlBuilder.new()
-        pqb.push(
-            "select p.id, p.series_id, p.timestamp, p.start_time, p.double_value, p.int_value, p.value_type, p.count, p.sum, p.min, p.max, p.bucket_counts, p.explicit_bounds, p.scale, p.zero_count, p.zero_threshold, p.positive_bucket_offset, p.positive_bucket_counts, p.negative_bucket_offset, p.negative_bucket_counts, variant_to_parquet_variant(variant_normalize(p.attributes))::struct(metadata blob, value blob), coalesce(ms.attribute_key, '') from metric_points_for("
+        let pqb = sb_new()
+        sb_push(
+            mut pqb
+            "select p.id, p.series_id, p.timestamp, p.start_time, p.double_value, p.int_value, p.value_type, p.count, p.sum, p.min, p.max, p.bucket_counts, p.explicit_bounds, p.scale, p.zero_count, p.zero_threshold, p.positive_bucket_offset, p.positive_bucket_counts, p.negative_bucket_offset, p.negative_bucket_counts, variant_to_parquet_variant(variant_normalize(p.attributes))::struct(metadata blob, value blob), coalesce(ms.attribute_key, ''), coalesce(p.flags, 0)::ubigint from metric_points_for("
         )
-        pqb.bind_uuid_str(desc.metric_id.to_uuid())
-        pqb.push(", ")
-        pqb.bind_opt_u64(req.start_time_ns)
-        pqb.push(", ")
-        pqb.bind_opt_u64(req.end_time_ns)
-        pqb.push(") p left join metric_series ms on ms.id = p.series_id and ms.metric_id = p.metric_id where 1 = 1")
+        sb_bind_str(mut pqb, desc.metric_id.to_uuid())
+        sb_push(mut pqb, "::uuid, ")
+        sb_bind_opt_u64(mut pqb, req.start_time_ns)
+        sb_push(mut pqb, ", ")
+        sb_bind_opt_u64(mut pqb, req.end_time_ns)
+        sb_push(mut pqb, ") p left join metric_series ms on ms.id = p.series_id and ms.metric_id = p.metric_id where 1 = 1")
         if req.series_id is .Some(sid) {
-            pqb.push(" and p.series_id = ")
-            pqb.bind_uuid_str(sid.to_uuid())
+            sb_push(mut pqb, " and p.series_id = ")
+            sb_bind_str(mut pqb, sid.to_uuid())
+            sb_push(mut pqb, "::uuid")
+        } else if !req.series_ids.is_empty() {
+            sb_push(mut pqb, " and p.series_id in (")
+            for si in 0u64..req.series_ids.len() {
+                if si > 0u64 { sb_push(mut pqb, ", ") }
+                sb_bind_str(mut pqb, req.series_ids[si].to_uuid())
+                sb_push(mut pqb, "::uuid")
+            }
+            sb_push(mut pqb, ")")
         }
-        pqb.push(" order by p.series_id asc, p.timestamp asc, p.id asc")
+        sb_push(mut pqb, " order by p.series_id asc, p.timestamp asc, p.id asc")
 
-        let prs = pqb.query(conn)?
+        let prs = sb_query(pqb, conn)?
         defer duckdb_sys.ResultSet.destroy(move prs)
 
         for r in 0u64..prs.row_count() {
@@ -370,6 +207,8 @@ priv fn live_get_metric(
             let st_ts = ids.TimestampNs.from_u64(prs.get_u64(3u64, r))
             let attrs = rs_variant_blob(prs, 20u64, r)
             let attr_key = rs_str_or_empty(prs, 21u64, r)
+            let dp_flags = prs.get_u64(22u64, r).to_u32()
+
             let sv = scalar_value_from_cols(prs, 6u64, 5u64, 4u64, r)
             let has_scalar = !(sv is .Empty)
             let dp_count = rs_opt_u64(prs, 7u64, r)
@@ -377,12 +216,39 @@ priv fn live_get_metric(
             let dp_min = rs_opt_f64(prs, 9u64, r)
             let dp_max = rs_opt_f64(prs, 10u64, r)
 
-            if req.mode is .Datapoints {
-                if out_dps.len() < lim {
+            let bcounts: Vec<u64> = if desc.metric_type_raw == "Histogram" { prs.get_u64_list(11u64, r) } else { [] }
+            let ebounds: Vec<f64> = if desc.metric_type_raw == "Histogram" { prs.get_f64_list(12u64, r) } else { [] }
+            let exp_scale: i32 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_i64(13u64, r).to_i32() } else { 0i32 }
+            let exp_zc: u64 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_u64(14u64, r) } else { 0u64 }
+            let exp_zt: f64 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_f64(15u64, r) } else { 0.0 }
+            let exp_poff: i32 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_i64(16u64, r).to_i32() } else { 0i32 }
+            let exp_pcounts: Vec<u64> = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_u64_list(17u64, r) } else { [] }
+            let exp_noff: i32 = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_i64(18u64, r).to_i32() } else { 0i32 }
+            let exp_ncounts: Vec<u64> = if desc.metric_type_raw == "ExponentialHistogram" { prs.get_u64_list(19u64, r) } else { [] }
+
+            if want_dps {
+                if out_dps.len() < dp_cap {
                     out_dps.push(MetricDatapointSummary {
-                        point_id: pid, series_id: sid, timestamp: ts, start_time: st_ts
+                        point_id: pid
+                        series_id: sid
+                        timestamp: ts
+                        start_time: st_ts
+                        flags: dp_flags
                         value_scalar: if has_scalar { .Some(sv) } else { .None }
-                        count: dp_count, sum: dp_sum, min: dp_min, max: dp_max, attributes: attrs.clone()
+                        count: dp_count
+                        sum: dp_sum
+                        min: dp_min
+                        max: dp_max
+                        bucket_counts: bcounts.clone()
+                        explicit_bounds: ebounds.clone()
+                        scale: exp_scale
+                        zero_count: exp_zc
+                        zero_threshold: exp_zt
+                        positive_offset: exp_poff
+                        positive_counts: exp_pcounts.clone()
+                        negative_offset: exp_noff
+                        negative_counts: exp_ncounts.clone()
+                        attributes: attrs.clone()
                     })
                 } else {
                     truncated = true
@@ -396,10 +262,18 @@ priv fn live_get_metric(
                     let idx = series_accs.len()
                     series_pos.insert(move skey, idx)
                     series_accs.push(SeriesBucketAcc {
-                        series_id: sid, metric_id: desc.metric_id, service_name: desc.service_name.clone()
-                        attribute_key: attr_key.clone(), attributes: attrs.clone(), metric_type: desc_metric_type
-                        scalar_points: [], hist_points: [], exp_rows: []
-                        latest_ts: .None, latest_scalar: .None, datapoint_count: 0u64
+                        series_id: sid
+                        metric_id: desc.metric_id
+                        service_name: desc.service_name.clone()
+                        attribute_key: attr_key.clone()
+                        attributes: attrs.clone()
+                        metric_type: desc_metric_type
+                        scalar_points: []
+                        hist_points: []
+                        exp_rows: []
+                        latest_ts: .None
+                        latest_scalar: .None
+                        datapoint_count: 0u64
                     })
                     idx
                 }
@@ -412,26 +286,67 @@ priv fn live_get_metric(
             }
             if update_latest {
                 series_accs[s_idx].latest_ts = .Some(ts)
-                if has_scalar { series_accs[s_idx].latest_scalar = .Some(sv) }
+                if has_scalar {
+                    series_accs[s_idx].latest_scalar = .Some(sv)
+                }
             }
 
             if desc.metric_type_raw == "Gauge" || desc.metric_type_raw == "Sum" {
-                series_accs[s_idx].scalar_points.push(metrics_math.ScalarPoint { timestamp: ts, point_id: pid, value: sv })
+                series_accs[s_idx].scalar_points.push(metrics_math.ScalarPoint {
+                    timestamp: ts
+                    point_id: pid
+                    value: sv
+                })
             } else if desc.metric_type_raw == "Histogram" {
                 series_accs[s_idx].hist_points.push(metrics_math.RawHistogramPoint {
-                    timestamp: ts, start_time: st_ts, count: dp_count ?? 0u64, sum: dp_sum
-                    explicit_bounds: prs.get_f64_list(12u64, r), bucket_counts: prs.get_u64_list(11u64, r)
+                    timestamp: ts
+                    start_time: st_ts
+                    count: dp_count ?? 0u64
+                    sum: dp_sum
+                    explicit_bounds: move ebounds
+                    bucket_counts: move bcounts
                 })
             } else if desc.metric_type_raw == "ExponentialHistogram" {
                 series_accs[s_idx].exp_rows.push(RawExpRow {
-                    timestamp: ts, start_time: st_ts, scale: prs.get_i64(13u64, r).to_i32()
-                    count: dp_count ?? 0u64, sum: dp_sum, zero_count: prs.get_u64(14u64, r)
-                    zero_threshold: prs.get_f64(15u64, r), positive_offset: prs.get_i64(16u64, r).to_i32()
-                    positive_counts: prs.get_u64_list(17u64, r), negative_offset: prs.get_i64(18u64, r).to_i32()
-                    negative_counts: prs.get_u64_list(19u64, r)
+                    timestamp: ts
+                    start_time: st_ts
+                    scale: exp_scale
+                    count: dp_count ?? 0u64
+                    sum: dp_sum
+                    zero_count: exp_zc
+                    zero_threshold: exp_zt
+                    positive_offset: exp_poff
+                    positive_counts: move exp_pcounts
+                    negative_offset: exp_noff
+                    negative_counts: move exp_ncounts
                 })
             }
         }
+    }
+
+    // Compute metric-wide median positive cadence across all scalar series (matches Go `series_cadence`).
+    let shared_cadence_ns: Option<i64> = if first.metric_type_raw == "Gauge" || first.metric_type_raw == "Sum" {
+        let per_series_cads: Vec<i64> = []
+        for i in 0u64..series_accs.len() {
+            if metrics_math.compute_series_cadence_ns(series_accs[i].scalar_points.view_of()) is .Some(c) && c > 0i64 {
+                per_series_cads.push(c)
+            }
+        }
+        if per_series_cads.is_empty() {
+            .None
+        } else {
+            per_series_cads.sort()
+            let m = per_series_cads.len()
+            if m % 2u64 == 1u64 {
+                .Some(per_series_cads[m / 2u64])
+            } else {
+                let a = per_series_cads[m / 2u64 - 1u64]
+                let b = per_series_cads[m / 2u64]
+                .Some(a + (b - a) / 2i64)
+            }
+        }
+    } else {
+        .None
     }
 
     let out_series: Vec<MetricSeriesSummary> = Vec.with_capacity<MetricSeriesSummary>(series_accs.len())
@@ -443,21 +358,51 @@ priv fn live_get_metric(
         if req.mode is .Metadata {
             let acc = series_accs[i]
             out_series.push(MetricSeriesSummary {
-                series_id: acc.series_id, metric_id: acc.metric_id, service_name: acc.service_name.clone()
-                attribute_key: acc.attribute_key.clone(), attributes: acc.attributes.clone()
-                datapoint_count: acc.datapoint_count, latest_timestamp: acc.latest_ts, latest_scalar: acc.latest_scalar
-                scalar_view: .None, gauge_buckets: [], histogram_count: .None, histogram_sum: .None
-                histogram_extents: .None, quantiles: [], density_cells: [], reset_count: 0u64
+                series_id: acc.series_id
+                metric_id: acc.metric_id
+                service_name: acc.service_name.clone()
+                attribute_key: acc.attribute_key.clone()
+                attributes: acc.attributes.clone()
+                datapoint_count: acc.datapoint_count
+                latest_timestamp: acc.latest_ts
+                latest_scalar: acc.latest_scalar
+                scalar_view: .None
+                gauge_buckets: []
+                histogram_count: .None
+                histogram_sum: .None
+                histogram_extents: .None
+                quantiles: []
+                density_cells: []
+                reset_count: 0u64
             })
         } else {
-            out_series.push(reduce_metric_series(series_accs[i], series_accs[i].metric_type, req))
+            out_series.push(reduce_metric_series(series_accs[i], series_accs[i].metric_type, req, shared_cadence_ns))
         }
     }
 
     MetricDetail {
-        epoch: epoch.clone(), commit_gen: commit_gen, name: first.name.clone()
-        description: first.description.clone(), unit: first.unit.clone(), metric_type_raw: first.metric_type_raw.clone()
-        temporality_code: first.temporality_code, is_monotonic: first.is_monotonic, mode: req.mode
-        series: move out_series, datapoints: move out_dps, truncated: truncated
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        metric_id: .Some(first.metric_id)
+        name: first.name.clone()
+        description: first.description.clone()
+        unit: first.unit.clone()
+        service_name: first.service_name.clone()
+        metric_type_raw: first.metric_type_raw.clone()
+        temporality_code: first.temporality_code
+        is_monotonic: first.is_monotonic
+        mode: req.mode
+        metadata: first.metadata.clone()
+        resource_attributes: first.resource_attributes.clone()
+        resource_dropped_attributes_count: first.resource_dropped_attributes_count
+        resource_schema_url: first.resource_schema_url.clone()
+        scope_name: first.scope_name.clone()
+        scope_version: first.scope_version.clone()
+        scope_attributes: first.scope_attributes.clone()
+        scope_dropped_attributes_count: first.scope_dropped_attributes_count
+        scope_schema_url: first.scope_schema_url.clone()
+        series: move out_series
+        datapoints: move out_dps
+        truncated: truncated
     }
 }

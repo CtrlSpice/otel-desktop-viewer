@@ -1,0 +1,399 @@
+namespace mcp_server
+
+// ============================================================================
+// Signal Block Resolvers (`trace_waterfall`, `metric_chart`, `overview_bubble`, `service_map`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ResolveDrift {
+    None
+    CommitGen
+    Epoch
+}
+
+priv struct ResolveCtx {
+    expected_epoch: session.Epoch
+    expected_gen: session.CommitGen
+    drift: ResolveDrift
+}
+
+priv fn observe_resolve_snapshot(mut ctx: ResolveCtx, ep: session.Epoch, gen: session.CommitGen) {
+    if ep.id() != ctx.expected_epoch.id() || ep.db_name() != ctx.expected_epoch.db_name() {
+        ctx.drift = .Epoch
+    } else if gen.value() != ctx.expected_gen.value() && ctx.drift == .None {
+        ctx.drift = .CommitGen
+    }
+}
+
+priv fn resolve_trace_waterfall_block(
+    mut ctx: ResolveCtx
+    block_id: str
+    blk: ValidatedBlock
+    ref_data: TraceWaterfallRef
+    overlay: Option<TraceWaterfallOverlay>
+) -> ResolvedBlock needs { query.Engine } {
+    let ov_wrapped: ResolvedBlockOverlay = match overlay {
+        .Some(ov) => .TraceWaterfall(ov.clone())
+        .None => .None
+    }
+    let tid = ids.TraceId.from_hex(ref_data.trace_id) catch {
+        e => {
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, "${e}",
+                "Trace ${short_id(ref_data.trace_id)}: error (${e})"
+            )
+        }
+    }
+    let detail = query.Engine.get_trace(query.GetTraceRequest {
+        trace_id: .Some(tid)
+        span_id: .None
+        limit: 500u64
+    }) catch {
+        e => {
+            if e.code == "not_found" {
+                return resolved_block_with_status(
+                    block_id, blk, .Empty, move ov_wrapped,
+                    "Trace ${short_id(ref_data.trace_id)} was not found in the active session. Call discover_telemetry or query_telemetry on spans to find valid 32-hex trace IDs.",
+                    "Trace ${short_id(ref_data.trace_id)}: not found"
+                )
+            }
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, e.message,
+                "Trace ${short_id(ref_data.trace_id)}: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, detail.epoch, detail.commit_gen)
+    if detail.total_spans == 0u64 && detail.spans.is_empty() {
+        return resolved_block_with_status(
+            block_id, blk, .Empty, move ov_wrapped,
+            "Trace ${short_id(ref_data.trace_id)} was not found in the active session. Call discover_telemetry or query_telemetry on spans to find valid 32-hex trace IDs.",
+            "Trace ${short_id(ref_data.trace_id)}: not found"
+        )
+    }
+
+    let dur_ns: u64 = match (detail.trace_start, detail.trace_end) {
+        (.Some(s), .Some(e)) if e.as_u64() >= s.as_u64() => e.as_u64() - s.as_u64()
+        _ => 0u64
+    }
+    let log_count = detail.linked_logs.len()
+    let dur_str = if dur_ns > 0u64 { "${dur_ns}" } else { "" }
+    let trace_json = format_trace_detail_json(detail)
+    let logs_json = if ref_data.include_logs && !detail.linked_logs.is_empty() {
+        format_log_summaries_array_json(detail.linked_logs.view_of())
+    } else {
+        ""
+    }
+    let data = ResolvedTraceWaterfallData {
+        trace_id: ref_data.trace_id.clone()
+        span_count: detail.total_spans
+        log_count: log_count
+        duration_ns: move dur_str
+        trace_json: move trace_json
+        logs_json: move logs_json
+    }
+    let summary = format_trace_summary(ref_data.trace_id, detail.total_spans, log_count, dur_ns, overlay)
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: .TraceWaterfall
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Ok
+        notice: ""
+        summary: move summary
+        overlay: move ov_wrapped
+        data: .TraceWaterfall(move data)
+    }
+}
+
+priv fn filter_metric_detail_to_series(move detail: query.MetricDetail, visible_refs: [str]) -> query.MetricDetail {
+    let series = [
+        s.clone()
+        for s in detail.series
+        if vec_contains_str(visible_refs, s.series_id.to_uuid())
+    ]
+    let datapoints = [
+        dp.clone()
+        for dp in detail.datapoints
+        if vec_contains_str(visible_refs, dp.series_id.to_uuid())
+    ]
+    query.MetricDetail {
+        series: move series
+        datapoints: move datapoints
+        ..detail
+    }
+}
+
+priv fn resolve_metric_chart_block(
+    mut ctx: ResolveCtx
+    block_id: str
+    blk: ValidatedBlock
+    ref_data: MetricChartRef
+    overlay: Option<MetricChartOverlay>
+) -> ResolvedBlock needs { query.Engine } {
+    let ov_wrapped: ResolvedBlockOverlay = match overlay {
+        .Some(ov) => .MetricChart(ov)
+        .None => .None
+    }
+    let mid = ids.EntityUuid.from_uuid(ref_data.metric_ref) catch {
+        e => {
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, "${e}",
+                "Metric ${short_id(ref_data.metric_ref)}: error (${e})"
+            )
+        }
+    }
+    // Step 1: lightweight metadata query resolves total_series and validates requested seriesRefs
+    // before datapoint fetching so unselected series never exhaust the datapoint cap.
+    let meta = query.Engine.get_metric(query.GetMetricRequest {
+        metric_id: .Some(mid)
+        mode: .Metadata
+        start_time_ns: ref_data.start_ns
+        end_time_ns: ref_data.end_ns
+        limit: query.MAX_QUERY_LIMIT
+        include_datapoints: false
+    }) catch {
+        e => {
+            if e.code == "not_found" {
+                return resolved_block_with_status(
+                    block_id, blk, .Empty, move ov_wrapped,
+                    "Metric ${short_id(ref_data.metric_ref)} was not found in the active session. Call discover_telemetry to list current metricRef IDs.",
+                    "Metric ${short_id(ref_data.metric_ref)}: not found"
+                )
+            }
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, e.message,
+                "Metric ${short_id(ref_data.metric_ref)}: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, meta.epoch, meta.commit_gen)
+
+    let total_series = meta.series.len()
+    let is_hist = meta.metric_type_raw == "Histogram" || meta.metric_type_raw == "ExponentialHistogram"
+    let visible_refs: Vec<str> = []
+    let visible_uuids: Vec<ids.EntityUuid> = []
+    let total_dps: u64 = 0u64
+    let svc_name: str = ""
+    let pushdown_series = false
+
+    if !ref_data.series_refs.is_empty() {
+        pushdown_series = true
+        for i in 0u64..meta.series.len() {
+            let s = meta.series[i]
+            let sid = s.series_id.to_uuid()
+            if vec_contains_str(ref_data.series_refs.view_of(), sid) {
+                if svc_name.is_empty() && !s.service_name.is_empty() {
+                    svc_name = s.service_name.clone()
+                }
+                visible_refs.push(move sid)
+                visible_uuids.push(s.series_id)
+                total_dps += s.datapoint_count
+            }
+        }
+        if visible_refs.is_empty() {
+            return resolved_block_with_status(
+                block_id, blk, .Empty, move ov_wrapped,
+                "None of the requested seriesRefs were found on metric ${meta.name}. Omit seriesRefs or inspect metric_series via query_telemetry.",
+                "${meta.name}: requested series not found"
+            )
+        }
+        if svc_name.is_empty() {
+            svc_name = meta.service_name.clone()
+        }
+    } else {
+        svc_name = if !meta.service_name.is_empty() {
+            meta.service_name.clone()
+        } else if !meta.series.is_empty() {
+            meta.series[0u64].service_name.clone()
+        } else {
+            ""
+        }
+        let max_vis = if is_hist || total_series <= DEFAULT_VISIBLE_TIMESERIES {
+            total_series
+        } else {
+            DEFAULT_VISIBLE_TIMESERIES
+        }
+        pushdown_series = total_series > max_vis && max_vis > 0u64
+        for i in 0u64..meta.series.len() {
+            total_dps += meta.series[i].datapoint_count
+            if visible_refs.len() < max_vis {
+                visible_refs.push(meta.series[i].series_id.to_uuid())
+                visible_uuids.push(meta.series[i].series_id)
+            }
+        }
+    }
+
+    let series_lim = if visible_refs.len() > 50u64 { visible_refs.len() } else { 50u64 }
+    let default_quantiles: Vec<f64> = [0.5, 0.95, 0.99]
+    let detail = query.Engine.get_metric(query.GetMetricRequest {
+        metric_id: .Some(mid)
+        series_ids: if pushdown_series { move visible_uuids } else { [] }
+        mode: .Summary
+        start_time_ns: ref_data.start_ns
+        end_time_ns: ref_data.end_ns
+        buckets: 120u64
+        quantiles: move default_quantiles
+        limit: series_lim
+        include_datapoints: true
+    }) catch {
+        e => {
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ov_wrapped, e.message,
+                "Metric ${short_id(ref_data.metric_ref)}: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, detail.epoch, detail.commit_gen)
+
+    let was_truncated = detail.truncated || meta.truncated
+    let filtered = if pushdown_series { move detail } else { filter_metric_detail_to_series(move detail, visible_refs.view_of()) }
+    let metric_json = format_metric_detail_json(filtered)
+    let temp = ir_temporality_label(filtered.metric_type_raw, filtered.temporality_code)
+    let is_mono_opt: Option<bool> = if filtered.metric_type_raw == "Sum" { .Some(filtered.is_monotonic) } else { .None }
+    let data = ResolvedMetricChartData {
+        metric_ref: ref_data.metric_ref.clone()
+        name: filtered.name.clone()
+        description: filtered.description.clone()
+        unit: filtered.unit.clone()
+        metric_type: filtered.metric_type_raw.clone()
+        aggregation_temporality: move temp
+        is_monotonic: is_mono_opt
+        service_name: move svc_name
+        series_count: total_series
+        visible_series_count: visible_refs.len()
+        datapoint_count: total_dps
+        truncated: was_truncated
+        metric_json: move metric_json
+    }
+    let summary = format_metric_summary(data, overlay)
+    let notice = if was_truncated {
+        "Metric datapoints were truncated at the server budget; narrow startTime/endTime or filter seriesRefs."
+    } else {
+        ""
+    }
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: .MetricChart
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Ok
+        notice: move notice
+        summary: move summary
+        overlay: move ov_wrapped
+        data: .MetricChart(move data)
+    }
+}
+
+priv fn signal_time_bound(bounds: query.SignalTimeBounds, sig: OverviewBubbleSignal) -> Option<query.TimeBound> {
+    match sig {
+        .Traces => bounds.traces
+        .Logs => bounds.logs
+        .Metrics => bounds.metrics
+        .Home => {
+            let min_opt: Option<u64> = .None
+            let max_opt: Option<u64> = .None
+            let items: [Option<query.TimeBound>; 3] = [bounds.traces, bounds.logs, bounds.metrics]
+            for i in 0u64..3u64 {
+                if items[i] is .Some(tb) {
+                    min_opt = match min_opt {
+                        .None => .Some(tb.min_ns.as_u64())
+                        .Some(cur) => .Some(if tb.min_ns.as_u64() < cur { tb.min_ns.as_u64() } else { cur })
+                    }
+                    max_opt = match max_opt {
+                        .None => .Some(tb.max_ns.as_u64())
+                        .Some(cur) => .Some(if tb.max_ns.as_u64() > cur { tb.max_ns.as_u64() } else { cur })
+                    }
+                }
+            }
+            match (min_opt, max_opt) {
+                (.Some(lo), .Some(hi)) => .Some(query.TimeBound {
+                    min_ns: ids.TimestampNs.from_u64(lo)
+                    max_ns: ids.TimestampNs.from_u64(hi)
+                })
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn default_overview_window_ns(mut ctx: ResolveCtx, sig: OverviewBubbleSignal) -> (Option<u64>, Option<u64>) needs { query.Engine } {
+    let .Ok(disc) = (try { query.Engine.discover_telemetry(query.DiscoverRequest { kind: .Overview, limit: 1u64 })? }) else {
+        return (.None, .None)
+    }
+    observe_resolve_snapshot(mut ctx, disc.epoch, disc.commit_gen)
+    let .Some(tb) = signal_time_bound(disc.time_bounds, sig) else { return (.None, .None) }
+    let latest = tb.max_ns.as_u64()
+    if latest == 0u64 { return (.None, .None) }
+    let start = if latest > ONE_HOUR_NS { latest - ONE_HOUR_NS } else { 0u64 }
+    (.Some(start), .Some(latest))
+}
+
+priv fn resolve_overview_bubble_block(
+    mut ctx: ResolveCtx
+    block_id: str
+    blk: ValidatedBlock
+    ref_data: OverviewBubbleRef
+) -> ResolvedBlock needs { query.Engine } {
+    let svc_opt: Option<str> = if ref_data.service_name.is_empty() { .None } else { .Some(ref_data.service_name.clone()) }
+    let (eff_start, eff_end) = if ref_data.start_ns.is_none() && ref_data.end_ns.is_none() {
+        default_overview_window_ns(mut ctx, ref_data.signal)
+    } else {
+        (ref_data.start_ns, ref_data.end_ns)
+    }
+    let qsig: query.OverviewSignalKind = match ref_data.signal {
+        .Home => .Home
+        .Traces => .Traces
+        .Logs => .Logs
+        .Metrics => .Metrics
+    }
+    let ob = query.Engine.overview_bubble(query.OverviewBubbleQuery {
+        signal: qsig
+        service_name: svc_opt
+        start_time_ns: eff_start
+        end_time_ns: eff_end
+        target_buckets: 48u64
+    }) catch {
+        e => {
+            return resolved_block_with_status(
+                block_id, blk, .Error, move ResolvedBlockOverlay.None, e.message,
+                "${ref_data.signal.as_str()} overview: error (${e.message})"
+            )
+        }
+    }
+    observe_resolve_snapshot(mut ctx, ob.epoch, ob.commit_gen)
+    let bucket_count = ob.buckets.len()
+    if bucket_count == 0u64 {
+        return resolved_block_with_status(
+            block_id, blk, .Empty, move ResolvedBlockOverlay.None,
+            "No ${ref_data.signal.as_str()} telemetry found in the requested time range. Call discover_telemetry to inspect stored time bounds.",
+            "${ref_data.signal.as_str()} overview: no buckets"
+        )
+    }
+    let overview_json = format_overview_bubble_json(ref_data.signal, ob)
+    let label = overview_signal_title_label(ref_data.signal)
+    let summary = if ref_data.service_name.is_empty() {
+        "${label} overview: ${bucket_count} buckets"
+    } else {
+        "${label} overview (${ref_data.service_name}): ${bucket_count} buckets"
+    }
+    ResolvedBlock {
+        id: block_id.clone()
+        kind: .OverviewBubble
+        title: blk.title.clone()
+        note: blk.note.clone()
+        tone: blk.tone
+        status: .Ok
+        notice: ""
+        summary: move summary
+        overlay: .None
+        data: .OverviewBubble(ResolvedOverviewBubbleData {
+            signal: ref_data.signal
+            service_name: ref_data.service_name.clone()
+            bucket_count: bucket_count
+            overview_json: move overview_json
+        })
+    }
+}

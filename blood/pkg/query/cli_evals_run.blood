@@ -81,6 +81,21 @@ priv fn push_eval_run_primary_cte(mut qb: SqlBuilder, run_uuid: str) {
     )
 }
 
+@derive(Copy, Eq)
+priv struct CaseTally {
+    trials: u64 = 0u64
+    passed: u64 = 0u64
+    failed: u64 = 0u64
+    errors: u64 = 0u64
+}
+
+priv fn finite_opt_f64(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) if is_finite_f64(x) => .Some(x)
+        _ => .None
+    }
+}
+
 priv fn load_cli_eval_run_view(
     conn: session.LeasedReadHandle
     run_uuid: str
@@ -104,7 +119,7 @@ priv fn load_cli_eval_run_view(
     let exp_source = rs_str_or_empty(ers, 5u64, 0u64)
     let stored_dur = rs_opt_u64(ers, 6u64, 0u64)
     let stored_tok = rs_opt_u64(ers, 7u64, 0u64)
-    let stored_cost = rs_opt_f64(ers, 8u64, 0u64)
+    let stored_cost = finite_opt_f64(rs_opt_f64(ers, 8u64, 0u64))
     let stored_curr = rs_str_or_empty(ers, 9u64, 0u64)
     duckdb_sys.ResultSet.destroy(move ers)
 
@@ -173,7 +188,7 @@ priv fn load_cli_eval_run_view(
     let any_grade_passed_rule = if pm_rs.row_count() == 0u64 { false } else { rs_bool_or_false(pm_rs, 1u64, 0u64) }
     let any_summary_passed_rule = if pm_rs.row_count() == 0u64 { false } else { rs_bool_or_false(pm_rs, 2u64, 0u64) }
     let summary_first_passed: Option<bool> = if pm_rs.row_count() == 0u64 { .None } else { rs_opt_bool(pm_rs, 3u64, 0u64) }
-    let summary_first_score: Option<f64> = if pm_rs.row_count() == 0u64 { .None } else { rs_opt_f64(pm_rs, 4u64, 0u64) }
+    let summary_first_score: Option<f64> = if pm_rs.row_count() == 0u64 { .None } else { finite_opt_f64(rs_opt_f64(pm_rs, 4u64, 0u64)) }
     duckdb_sys.ResultSet.destroy(move pm_rs)
 
     let rpg_qb = SqlBuilder.new()
@@ -268,10 +283,10 @@ priv fn load_cli_eval_run_view(
         if has_err { case_has_err.insert(cid.clone(), true) }
         let sc = res_step_counts.lookup(rid) ?? 0u64
         let dur = rs_opt_u64(rrs, 7u64, r)
-        if dur is .Some(d) { sum_res_dur += d; any_res_dur = true }
+        if dur is .Some(d) { sum_res_dur = sat_add_u64(sum_res_dur, d); any_res_dur = true }
         let tot = rs_opt_u64(rrs, 10u64, r)
-        if tot is .Some(t) { sum_res_tok += t; any_res_tok = true }
-        let c = rs_opt_f64(rrs, 11u64, r)
+        if tot is .Some(t) { sum_res_tok = sat_add_u64(sum_res_tok, t); any_res_tok = true }
+        let c = finite_opt_f64(rs_opt_f64(rrs, 11u64, r))
         let cc = rs_str_or_empty(rrs, 12u64, r)
         if c is .Some(cv) {
             sum_res_cost += cv
@@ -344,15 +359,12 @@ priv fn load_cli_eval_run_view(
     let any_result_pass_rule = false
     let score_sum: f64 = 0.0
     let score_cnt: u64 = 0u64
-    let case_trials = Vec.filled<u64>(cases.len(), 0u64)
-    let case_passed = Vec.filled<u64>(cases.len(), 0u64)
-    let case_failed = Vec.filled<u64>(cases.len(), 0u64)
-    let case_errors = Vec.filled<u64>(cases.len(), 0u64)
+    let case_tallies = Vec.filled<CaseTally>(cases.len(), CaseTally {})
 
     for ri in 0u64..results.len() {
         let rr = results[ri]
         let (pg_passed, pg_score) = primary_grade_by_res.lookup(rr.id) ?? (.None, .None)
-        if pg_score is .Some(sc) { score_sum += sc; score_cnt += 1u64 }
+        if pg_score is .Some(sc) && is_finite_f64(sc) { score_sum += sc; score_cnt += 1u64 }
         let eff_pass: Option<bool> = match pg_passed {
             .Some(b) => .Some(b)
             .None => {
@@ -368,10 +380,10 @@ priv fn load_cli_eval_run_view(
         else if eff_pass == .Some(false) { failed_res += 1u64 }
 
         if case_idx.lookup(rr.case_id) is .Some(ci) {
-            case_trials[ci] += 1u64
-            if rr.has_error { case_errors[ci] += 1u64 }
-            else if eff_pass == .Some(true) { case_passed[ci] += 1u64 }
-            else if eff_pass == .Some(false) { case_failed[ci] += 1u64 }
+            case_tallies[ci].trials += 1u64
+            if rr.has_error { case_tallies[ci].errors += 1u64 }
+            else if eff_pass == .Some(true) { case_tallies[ci].passed += 1u64 }
+            else if eff_pass == .Some(false) { case_tallies[ci].failed += 1u64 }
         }
     }
 
@@ -384,16 +396,17 @@ priv fn load_cli_eval_run_view(
     let min_rep: Option<u64> = .None
     let max_rep: Option<u64> = .None
     for ci in 0u64..cases.len() {
-        let tr = case_trials[ci]
+        let tally = case_tallies[ci]
+        let tr = tally.trials
         if tr == 0u64 { unrun_cases += 1u64; continue }
         min_rep = match min_rep { .Some(m) => .Some(if tr < m { tr } else { m }), .None => .Some(tr) }
         max_rep = match max_rep { .Some(m) => .Some(if tr > m { tr } else { m }), .None => .Some(tr) }
-        if case_passed[ci] + case_failed[ci] + case_errors[ci] > 0u64 {
+        if tally.passed + tally.failed + tally.errors > 0u64 {
             eval_cases_cnt += 1u64
-            pass_at_1_sum += case_passed[ci].to_f64() / tr.to_f64()
+            pass_at_1_sum += tally.passed.to_f64() / tr.to_f64()
         }
-        if case_passed[ci] == tr && case_errors[ci] == 0u64 { passed_all_cases += 1u64 }
-        if case_passed[ci] >= 1u64 { passed_any_cases += 1u64 }
+        if tally.passed == tr && tally.errors == 0u64 { passed_all_cases += 1u64 }
+        if tally.passed >= 1u64 { passed_any_cases += 1u64 }
     }
 
     let repeat_scope = if cases.is_empty() && has_pass_rule { "summary" }
@@ -409,11 +422,11 @@ priv fn load_cli_eval_run_view(
     let pass_pow_k: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 { .Some(passed_all_cases.to_f64() / eval_cases_cnt.to_f64()) } else if has_pass_rule && cases.is_empty() { .Some(summary_pass_val) } else { .None }
     let pass_at_k: Option<f64> = if has_pass_rule && eval_cases_cnt > 0u64 { .Some(passed_any_cases.to_f64() / eval_cases_cnt.to_f64()) } else if has_pass_rule && cases.is_empty() { .Some(summary_pass_val) } else { .None }
     let pass_rate: Option<f64> = if has_pass_rule && (passed_res + failed_res + error_res) > 0u64 { .Some(passed_res.to_f64() / (passed_res + failed_res + error_res).to_f64()) } else { .None }
-    let primary_metric_mean: Option<f64> = if score_cnt > 0u64 { .Some(score_sum / score_cnt.to_f64()) } else if cases.is_empty() { summary_first_score } else { .None }
+    let primary_metric_mean: Option<f64> = if score_cnt > 0u64 && is_finite_f64(score_sum) { .Some(score_sum / score_cnt.to_f64()) } else if cases.is_empty() { summary_first_score } else { .None }
 
     let eff_dur: Option<u64> = match stored_dur { .Some(d) => .Some(d), .None => if any_res_dur { .Some(sum_res_dur) } else { .None } }
     let eff_tok: Option<u64> = match stored_tok { .Some(t) => .Some(t), .None => if any_res_tok { .Some(sum_res_tok) } else { .None } }
-    let eff_cost: Option<f64> = match stored_cost { .Some(c) => .Some(c), .None => if any_res_cost && !multi_currency { .Some(sum_res_cost) } else { .None } }
+    let eff_cost: Option<f64> = match stored_cost { .Some(c) => .Some(c), .None => if any_res_cost && !multi_currency && is_finite_f64(sum_res_cost) { .Some(sum_res_cost) } else { .None } }
     let eff_curr = if !stored_curr.is_empty() { move stored_curr } else if !multi_currency { move res_currency } else { "" }
 
     cli_views.EvalRunViewData {

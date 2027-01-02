@@ -1,6 +1,6 @@
 namespace query
 
-// Pure-columnar live DuckDB discovery and safe read-only SQL queries.
+// Pure-columnar live DuckDB discovery and read-only SQL queries (zero `to_json` inside SQL).
 
 priv fn live_discover_telemetry(
     conn: session.LeasedReadHandle
@@ -31,19 +31,21 @@ priv fn live_discover_telemetry(
         evals: query_time_bound(conn, "select min(observed_timestamp), max(observed_timestamp) from eval_experiments")?
     }
 
+    // Per-service counts across spans, logs, and metrics using pure columnar SQL.
     let services: Vec<ServiceSummary> = []
     if req.kind is .Overview | .Services {
-        let qb = SqlBuilder.new()
-        qb.push(
+        let qb = sb_new()
+        sb_push(
+            mut qb
             "with sp as (select service_name as name, count(*) as spans, count(*) filter (where status_code = 2) as err_spans from spans where service_name <> '' group by service_name), lg as (select service_name as name, count(*) as logs from logs where service_name <> '' group by service_name), mt as (select service_name as name, count(*) as metrics from metrics where service_name <> '' group by service_name), all_svc as (select name from sp union select name from lg union select name from mt union select name from search_services where name <> '') select a.name, coalesce(sp.spans, 0)::ubigint, coalesce(sp.err_spans, 0)::ubigint, coalesce(lg.logs, 0)::ubigint, coalesce(mt.metrics, 0)::ubigint from all_svc a left join sp on sp.name = a.name left join lg on lg.name = a.name left join mt on mt.name = a.name"
         )
         if req.service_name is .Some(svc) && !svc.is_empty() {
-            qb.push(" where a.name = ")
-            qb.bind_str(svc)
+            sb_push(mut qb, " where a.name = ")
+            sb_bind_str(mut qb, svc)
         }
-        qb.push(" order by (coalesce(sp.spans, 0) + coalesce(lg.logs, 0) + coalesce(mt.metrics, 0)) desc, a.name asc limit ")
-        qb.push_u64_lit(lim)
-        let rs = qb.query(conn)?
+        sb_push(mut qb, " order by (coalesce(sp.spans, 0) + coalesce(lg.logs, 0) + coalesce(mt.metrics, 0)) desc, a.name asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
         defer duckdb_sys.ResultSet.destroy(move rs)
         for r in 0u64..rs.row_count() {
             services.push(ServiceSummary {
@@ -58,20 +60,21 @@ priv fn live_discover_telemetry(
 
     let connections: Vec<ServiceConnection> = []
     if req.kind is .Connections | .Overview {
-        let qb = SqlBuilder.new()
-        qb.push(
+        let qb = sb_new()
+        sb_push(
+            mut qb
             "select p.service_name, c.service_name, count(*)::ubigint, count(*) filter (where c.status_code = 2)::ubigint from spans c join spans p on p.trace_id = c.trace_id and p.span_id = c.parent_span_id where p.service_name <> '' and c.service_name <> '' and p.service_name <> c.service_name"
         )
         if req.service_name is .Some(svc) && !svc.is_empty() {
-            qb.push(" and (p.service_name = ")
-            qb.bind_str(svc)
-            qb.push(" or c.service_name = ")
-            qb.bind_str(svc)
-            qb.push(")")
+            sb_push(mut qb, " and (p.service_name = ")
+            sb_bind_str(mut qb, svc)
+            sb_push(mut qb, " or c.service_name = ")
+            sb_bind_str(mut qb, svc)
+            sb_push(mut qb, ")")
         }
-        qb.push(" group by p.service_name, c.service_name order by count(*) desc, p.service_name asc, c.service_name asc limit ")
-        qb.push_u64_lit(lim)
-        let rs = qb.query(conn)?
+        sb_push(mut qb, " group by p.service_name, c.service_name order by count(*) desc, p.service_name asc, c.service_name asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
         defer duckdb_sys.ResultSet.destroy(move rs)
         for r in 0u64..rs.row_count() {
             connections.push(ServiceConnection {
@@ -85,12 +88,13 @@ priv fn live_discover_telemetry(
 
     let top_attribute_keys: Vec<AttributeKeySummary> = []
     if req.kind is .Overview | .AttributeKeys {
-        let qb = SqlBuilder.new()
-        qb.push(
+        let qb = sb_new()
+        sb_push(
+            mut qb
             "select sp.key_text, sp.attribute_scope, count(distinct p.owner_id)::ubigint as owner_count from search_paths sp join search_postings p on p.path_id = sp.id where sp.is_attribute and sp.key_text <> '' group by sp.key_text, sp.attribute_scope order by owner_count desc, sp.key_text asc limit "
         )
-        qb.push_u64_lit(lim)
-        let rs = qb.query(conn)?
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
         defer duckdb_sys.ResultSet.destroy(move rs)
         for r in 0u64..rs.row_count() {
             top_attribute_keys.push(AttributeKeySummary {
@@ -109,14 +113,15 @@ priv fn live_discover_telemetry(
         if attr_key.trim().is_empty() {
             fail Error.invalid("attributeKey must be non-empty")
         }
-        let qb = SqlBuilder.new()
-        qb.push(
+        let qb = sb_new()
+        sb_push(
+            mut qb
             "select distinct sv.value from search_paths sp join search_postings p on p.path_id = sp.id join search_values sv on sv.id = p.value_id where sp.is_attribute and sp.key_text = "
         )
-        qb.bind_str(attr_key.trim())
-        qb.push(" and sv.value is not null order by sv.value asc limit ")
-        qb.push_u64_lit(lim)
-        let rs = qb.query(conn)?
+        sb_bind_str(mut qb, attr_key.trim())
+        sb_push(mut qb, " and sv.value is not null order by sv.value asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
         defer duckdb_sys.ResultSet.destroy(move rs)
         for r in 0u64..rs.row_count() {
             attribute_values.push(rs_str_or_empty(rs, 0u64, r))
@@ -125,17 +130,18 @@ priv fn live_discover_telemetry(
 
     let top_metric_names: Vec<MetricNameSummary> = []
     if req.kind is .Overview {
-        let qb = SqlBuilder.new()
-        qb.push(
+        let qb = sb_new()
+        sb_push(
+            mut qb
             "select m.name, m.metric_type, m.unit, m.service_name, count(d.id)::ubigint as dp_count from metrics m left join metric_points d on d.metric_id = m.id"
         )
         if req.service_name is .Some(svc) && !svc.is_empty() {
-            qb.push(" where m.service_name = ")
-            qb.bind_str(svc)
+            sb_push(mut qb, " where m.service_name = ")
+            sb_bind_str(mut qb, svc)
         }
-        qb.push(" group by m.name, m.metric_type, m.unit, m.service_name order by dp_count desc, m.name asc limit ")
-        qb.push_u64_lit(lim)
-        let rs = qb.query(conn)?
+        sb_push(mut qb, " group by m.name, m.metric_type, m.unit, m.service_name order by dp_count desc, m.name asc limit ")
+        sb_push_u64_lit(mut qb, lim)
+        let rs = sb_query(qb, conn)?
         defer duckdb_sys.ResultSet.destroy(move rs)
         for r in 0u64..rs.row_count() {
             top_metric_names.push(MetricNameSummary {
@@ -163,6 +169,7 @@ priv fn live_discover_telemetry(
     }
 }
 
+/// Safe read-only SQL execution capped at `MAX_QUERY_LIMIT`.
 priv fn live_query_telemetry(
     conn: session.LeasedReadHandle
     epoch: session.Epoch

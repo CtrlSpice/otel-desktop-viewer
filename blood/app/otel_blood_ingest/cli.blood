@@ -1,10 +1,17 @@
 namespace otel_blood_ingest
 
-// Database target validation and top-level CLI entrypoints (`run_subcommand_capture`, `run_mcp_stdio_subcommand`).
+// ============================================================================
+// CLI Subcommand Runner (Target Validation, Session, Clear, Retention, Read Dispatch)
+// ============================================================================
 
 priv enum DbTarget {
     Pinned { db_path: str }
     Managed { sessions_dir: str }
+}
+
+priv enum DbTargetResolution {
+    Target(DbTarget)
+    Unspecified
 }
 
 priv fn open_target_coordinator(
@@ -12,22 +19,13 @@ priv fn open_target_coordinator(
     ddl_dir: str
 ) -> session.Coordinator needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random } fails { CliError } {
     match target {
-        .Pinned { db_path } => {
-            session.Coordinator.open_pinned(db_path, ddl_dir) catch {
-                e => fail cli_err("failed to open pinned database '${db_path}': ${e}")
-            }
+        .Pinned { db_path } => session.Coordinator.open_pinned(db_path, ddl_dir) catch {
+            e => fail cli_err("failed to open pinned database '${db_path}': ${e}")
         }
-        .Managed { sessions_dir } => {
-            session.Coordinator.open_managed(sessions_dir, ddl_dir) catch {
-                e => fail cli_err("failed to open managed sessions in '${sessions_dir}': ${e}")
-            }
+        .Managed { sessions_dir } => session.Coordinator.open_managed(sessions_dir, ddl_dir) catch {
+            e => fail cli_err("failed to open managed sessions in '${sessions_dir}': ${e}")
         }
     }
-}
-
-priv enum DbTargetResolution {
-    Target(DbTarget)
-    Unspecified
 }
 
 priv fn validate_db_target_flags(
@@ -84,20 +82,24 @@ priv fn format_database_list_json(list: session.DatabaseList) -> str {
 }
 
 priv fn parse_cli_status_filter(raw: str) -> query.StatusFilter fails { CliError } {
-    if raw == "UNSET" || raw == "unset" { return .Unset }
-    if raw == "OK" || raw == "ok" { return .Ok }
-    if raw == "ERROR" || raw == "error" { return .Error }
-    fail cli_err("invalid --status '${raw}' (expected UNSET, OK, or ERROR)")
+    match raw {
+        "UNSET" | "unset" => .Unset
+        "OK" | "ok" => .Ok
+        "ERROR" | "error" => .Error
+        _ => fail cli_err("invalid --status '${raw}' (expected UNSET, OK, or ERROR)")
+    }
 }
 
 priv fn parse_cli_severity_min(raw: str) -> signals.Severity fails { CliError } {
-    if raw == "TRACE" || raw == "trace" { return .Trace { sub: 0u8 } }
-    if raw == "DEBUG" || raw == "debug" { return .Debug { sub: 0u8 } }
-    if raw == "INFO" || raw == "info" { return .Info { sub: 0u8 } }
-    if raw == "WARN" || raw == "warn" || raw == "WARNING" || raw == "warning" { return .Warn { sub: 0u8 } }
-    if raw == "ERROR" || raw == "error" { return .Error { sub: 0u8 } }
-    if raw == "FATAL" || raw == "fatal" { return .Fatal { sub: 0u8 } }
-    fail cli_err("invalid --severity-min '${raw}' (expected TRACE, DEBUG, INFO, WARN, ERROR, or FATAL)")
+    match raw {
+        "TRACE" | "trace" => .Trace { sub: 0u8 }
+        "DEBUG" | "debug" => .Debug { sub: 0u8 }
+        "INFO" | "info" => .Info { sub: 0u8 }
+        "WARN" | "warn" | "WARNING" | "warning" => .Warn { sub: 0u8 }
+        "ERROR" | "error" => .Error { sub: 0u8 }
+        "FATAL" | "fatal" => .Fatal { sub: 0u8 }
+        _ => fail cli_err("invalid --severity-min '${raw}' (expected TRACE, DEBUG, INFO, WARN, ERROR, or FATAL)")
+    }
 }
 
 priv struct CliReadArgs {
@@ -124,11 +126,13 @@ priv struct CliReadArgs {
     positionals: Vec<str>
 }
 
+/// Executes a read/session/retention CLI subcommand (`status`, `query`, `traces`, `logs`,
+/// `metrics`, `evals`, `clear`, `db`, `retention`) and returns `(exit_code, stdout_text, stderr_text)`.
 pub fn run_subcommand_capture(
     subcmd: str
     args: [str]
 ) -> (u8, str, str) needs {
-    duckdb_sys.DuckDb, metrics_math.TimeZone, std.sys.Clock, std.sys.Dns, std.sys.Env,
+    duckdb_sys.DuckDb, metrics_math.TimeZone, safe_fs.SafeFs, std.sys.Clock, std.sys.Dns, std.sys.Env,
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
     let db_path: str = ""
@@ -164,72 +168,44 @@ pub fn run_subcommand_capture(
     let parse_res: Result<(), CliError> = try {
         while i < args.len {
             let a = args[i]
-            if a == "--db" {
-                db_path = next_flag_value(args, mut i, "--db")?
-            } else if a == "--sessions-dir" {
-                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
-            } else if a == "--ddl-dir" {
-                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
-            } else if a == "--endpoint" {
+            if a == "--db" { db_path = next_flag_value(args, mut i, "--db")? }
+            else if a == "--sessions-dir" { sessions_dir = next_flag_value(args, mut i, "--sessions-dir")? }
+            else if a == "--ddl-dir" { ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?) }
+            else if a == "--endpoint" {
                 let raw_v = next_flag_value(args, mut i, "--endpoint")?
                 let ep = cli_views.ViewerEndpoint.parse(raw_v) catch { e => fail cli_err(e.message) }
                 endpoint_opt = .Some(move ep)
-            } else if a == "--self-telemetry-endpoint" {
+            }
+            else if a == "--self-telemetry-endpoint" {
                 let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
                 st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
                     e => fail cli_err("invalid --self-telemetry-endpoint '${raw_ep}': ${e}")
                 }
-            } else if a == "--max-bytes" || a == "--db-max-size" {
-                let raw_mb = next_flag_value(args, mut i, a)?
-                max_bytes_opt = .Some(parse_u64_strict(raw_mb, a)?)
-            } else if a == "--service" {
-                service_opt = .Some(next_flag_value(args, mut i, "--service")?)
-            } else if a == "--name" {
-                name_opt = .Some(next_flag_value(args, mut i, "--name")?)
-            } else if a == "--status" {
-                status_opt = .Some(next_flag_value(args, mut i, "--status")?)
-            } else if a == "--trace-id" {
-                trace_id_opt = .Some(next_flag_value(args, mut i, "--trace-id")?)
-            } else if a == "--span-id" {
-                span_id_opt = .Some(next_flag_value(args, mut i, "--span-id")?)
-            } else if a == "--log-id" || a == "--log-ref" {
-                log_id_opt = .Some(next_flag_value(args, mut i, a)?)
-            } else if a == "--metric-id" || a == "--metric-ref" {
-                metric_id_opt = .Some(next_flag_value(args, mut i, a)?)
-            } else if a == "--series-id" || a == "--series-ref" {
-                series_id_opt = .Some(next_flag_value(args, mut i, a)?)
-            } else if a == "--run-id" {
-                run_id_opt = .Some(next_flag_value(args, mut i, "--run-id")?)
-            } else if a == "--case-id" {
-                case_id_opt = .Some(next_flag_value(args, mut i, "--case-id")?)
-            } else if a == "--step-id" {
-                step_id_opt = .Some(next_flag_value(args, mut i, "--step-id")?)
-            } else if a == "--severity-min" {
-                severity_min_opt = .Some(next_flag_value(args, mut i, "--severity-min")?)
-            } else if a == "--body" {
-                body_opt = .Some(next_flag_value(args, mut i, "--body")?)
-            } else if a == "--mode" {
-                mode_opt = .Some(next_flag_value(args, mut i, "--mode")?)
-            } else if a == "--kind" {
-                kind_opt = .Some(next_flag_value(args, mut i, "--kind")?)
-            } else if a == "--signal" {
-                signal_opt = .Some(next_flag_value(args, mut i, "--signal")?)
-            } else if a == "--sql" {
-                sql_opt = .Some(next_flag_value(args, mut i, "--sql")?)
-            } else if a == "--format" {
-                format_opt = next_flag_value(args, mut i, "--format")?
-            } else if a == "--limit" {
-                let raw_lim = next_flag_value(args, mut i, "--limit")?
-                limit_opt = .Some(parse_u64_strict(raw_lim, "--limit")?)
-            } else if a == "--count-only" {
-                count_only = true
-            } else if a == "--detail" {
-                detail_flag = true
-            } else if a.starts_with("-") {
-                fail cli_err("unknown flag for ${subcmd}: ${a}")
-            } else {
-                positionals.push(a.clone())
             }
+            else if a == "--max-bytes" || a == "--db-max-size" { max_bytes_opt = .Some(parse_u64_strict(next_flag_value(args, mut i, a)?, a)?) }
+            else if a == "--service" { service_opt = .Some(next_flag_value(args, mut i, "--service")?) }
+            else if a == "--name" { name_opt = .Some(next_flag_value(args, mut i, "--name")?) }
+            else if a == "--status" { status_opt = .Some(next_flag_value(args, mut i, "--status")?) }
+            else if a == "--trace-id" { trace_id_opt = .Some(next_flag_value(args, mut i, "--trace-id")?) }
+            else if a == "--span-id" { span_id_opt = .Some(next_flag_value(args, mut i, "--span-id")?) }
+            else if a == "--log-id" || a == "--log-ref" { log_id_opt = .Some(next_flag_value(args, mut i, a)?) }
+            else if a == "--metric-id" || a == "--metric-ref" { metric_id_opt = .Some(next_flag_value(args, mut i, a)?) }
+            else if a == "--series-id" || a == "--series-ref" { series_id_opt = .Some(next_flag_value(args, mut i, a)?) }
+            else if a == "--run-id" { run_id_opt = .Some(next_flag_value(args, mut i, "--run-id")?) }
+            else if a == "--case-id" { case_id_opt = .Some(next_flag_value(args, mut i, "--case-id")?) }
+            else if a == "--step-id" { step_id_opt = .Some(next_flag_value(args, mut i, "--step-id")?) }
+            else if a == "--severity-min" { severity_min_opt = .Some(next_flag_value(args, mut i, "--severity-min")?) }
+            else if a == "--body" { body_opt = .Some(next_flag_value(args, mut i, "--body")?) }
+            else if a == "--mode" { mode_opt = .Some(next_flag_value(args, mut i, "--mode")?) }
+            else if a == "--kind" { kind_opt = .Some(next_flag_value(args, mut i, "--kind")?) }
+            else if a == "--signal" { signal_opt = .Some(next_flag_value(args, mut i, "--signal")?) }
+            else if a == "--sql" { sql_opt = .Some(next_flag_value(args, mut i, "--sql")?) }
+            else if a == "--format" { format_opt = next_flag_value(args, mut i, "--format")? }
+            else if a == "--limit" { limit_opt = .Some(parse_u64_strict(next_flag_value(args, mut i, "--limit")?, "--limit")?) }
+            else if a == "--count-only" { count_only = true }
+            else if a == "--detail" { detail_flag = true }
+            else if a.starts_with("-") { fail cli_err("unknown flag for ${subcmd}: ${a}") }
+            else { positionals.push(a.clone()) }
             i += 1u64
         }
     }
@@ -251,29 +227,29 @@ pub fn run_subcommand_capture(
     }
 
     if endpoint_opt is .Some(ep) {
-        return proxy_existing_read_subcommand(ep, subcmd, read_args)
+        return proxy_existing_read_subcommand(ep, .None, subcmd, read_args)
     }
 
     let target = match move target_res {
         .Target(t) => t
         .Unspecified => {
             if subcmd != "retention" && subcmd != "clear" && subcmd != "db" {
-                if discover_viewer_endpoint("", "") is .Some(ep) {
-                    return proxy_existing_read_subcommand(ep, subcmd, read_args)
+                if discover_viewer_endpoint("", "") is .Some(disc) {
+                    return proxy_existing_read_subcommand(disc.endpoint, disc.expected_nonce, subcmd, read_args)
                 }
             }
             return (1u8, "", "error: missing required flag --db <path> or --sessions-dir <dir>")
         }
     }
     let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch { e => return (1u8, "", "error: ${e.message}") }
-    let is_managed = match target { .Managed { .. } => true, .Pinned { .. } => false }
+    let is_managed = target is .Managed { .. }
     let managed_dir = match target { .Managed { sessions_dir: d } => d.clone(), .Pinned { .. } => "" }
 
     let coord = open_target_coordinator(target, ddl_dir) catch {
         e => {
             if subcmd != "retention" && subcmd != "clear" && subcmd != "db" && cli_views.is_duckdb_lock_error(e.message) {
-                if discover_viewer_endpoint(db_path, sessions_dir) is .Some(ep) {
-                    return proxy_existing_read_subcommand(ep, subcmd, read_args)
+                if discover_viewer_endpoint(db_path, sessions_dir) is .Some(disc) {
+                    return proxy_existing_read_subcommand(disc.endpoint, disc.expected_nonce, subcmd, read_args)
                 }
             }
             return (1u8, "", "error: ${e.message}")
@@ -306,86 +282,105 @@ pub fn run_subcommand_capture(
     out_tuple
 }
 
-priv fn run_mcp_stdio_subcommand(
-    args: [str]
-) -> u8 needs {
-    duckdb_sys.DuckDb, metrics_math.TimeZone, std.sys.Clock, std.sys.Dns, std.sys.Env,
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls
-} {
-    let db_path: str = ""
-    let sessions_dir: str = ""
-    let ddl_dir_opt: Option<str> = .None
-    let endpoint_opt: Option<cli_views.ViewerEndpoint> = .None
-    let st_endpoint_opt: Option<self_telemetry.ValidatedEndpoint> = .None
-    let i: u64 = 0u64
-    let parse_res: Result<(), CliError> = try {
-        while i < args.len {
-            let a = args[i]
-            if a == "--db" {
-                db_path = next_flag_value(args, mut i, "--db")?
-            } else if a == "--sessions-dir" {
-                sessions_dir = next_flag_value(args, mut i, "--sessions-dir")?
-            } else if a == "--ddl-dir" {
-                ddl_dir_opt = .Some(next_flag_value(args, mut i, "--ddl-dir")?)
-            } else if a == "--endpoint" {
-                let raw_v = next_flag_value(args, mut i, "--endpoint")?
-                let ep = cli_views.ViewerEndpoint.parse(raw_v) catch { e => fail cli_err(e.message) }
-                endpoint_opt = .Some(move ep)
-            } else if a == "--self-telemetry-endpoint" {
-                let raw_ep = next_flag_value(args, mut i, "--self-telemetry-endpoint")?
-                st_endpoint_opt = self_telemetry.parse_optional_endpoint(raw_ep) catch {
-                    e => fail cli_err("invalid --self-telemetry-endpoint '${raw_ep}': ${e}")
-                }
-            } else if a == "--help" || a == "-h" {
-                std.sys.Stdio.eprintln("Usage: otel-blood-ingest mcp (--db <path> | --sessions-dir <dir> | --endpoint <url>) [--ddl-dir <path>] [--self-telemetry-endpoint <url>]")
-                return 0u8
-            } else {
-                fail cli_err("unknown flag for mcp: ${a}")
-            }
-            i += 1u64
-        }
+priv fn finish_cli_rpc_outcome(
+    rpc_tok: self_telemetry.SpanToken
+    method: view str
+    move out_tuple: (u8, str, str)
+) -> (u8, str, str) needs { self_telemetry.SelfTelemetry } {
+    let resp_bytes = out_tuple.1.len().to_i64()
+    if out_tuple.0 == 0u8 {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .None)
+    } else {
+        self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method, resp_bytes, .Some(out_tuple.2))
     }
-    if parse_res is .Err(e) { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
-    let target_res = validate_db_target_flags(db_path, sessions_dir) catch {
-        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 }
-    }
-    if endpoint_opt is .Some(ep) { return run_mcp_stdio_proxy(ep) }
+    out_tuple
+}
 
-    let target = match move target_res {
-        .Target(t) => t
-        .Unspecified => {
-            if discover_viewer_endpoint("", "") is .Some(ep) { return run_mcp_stdio_proxy(ep) }
-            std.sys.Stdio.eprintln("error: missing required flag --db <path> or --sessions-dir <dir>")
-            return 1u8
+priv fn run_cli_clear_traced(
+    coord: session.Coordinator
+    signal_opt: Option<str>
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, self_telemetry.SelfTelemetry } {
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(.None)
+    let sig = signal_opt ?? "all"
+    let out_tuple: (u8, str, str) = match sig {
+        "all" => match try { coord.clear_all()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"all\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
         }
-    }
-    let ddl_dir = resolve_ddl_dir(ddl_dir_opt) catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1u8 } }
-    let coord = open_target_coordinator(target, ddl_dir) catch {
-        e => {
-            if cli_views.is_duckdb_lock_error(e.message) {
-                if discover_viewer_endpoint(db_path, sessions_dir) is .Some(ep) {
-                    return run_mcp_stdio_proxy(ep)
-                }
-            }
-            std.sys.Stdio.eprintln("error: ${e.message}")
-            return 1u8
+        "traces" => match try { coord.clear_traces()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"traces\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
         }
+        "logs" => match try { coord.clear_logs()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"logs\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+        "metrics" => match try { coord.clear_metrics()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"metrics\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+        "evals" => match try { coord.clear_evals()? } {
+            .Ok((_rep, gen)) => (0u8, "{\"cleared\":\"evals\",\"commitGen\":${gen.value()}}", "")
+            .Err(e) => (1u8, "", "error: clear failed: ${e}")
+        }
+        _ => (1u8, "", "error: unknown --signal '${sig}' (expected all, traces, logs, metrics, or evals)")
     }
+    finish_cli_rpc_outcome(rpc_tok, "cli.clear", move out_tuple)
+}
 
-    let shared = std.sync.Shared.new_mutex(session.Coordinator.share(coord))
-    let eng_ref = std.sync.Shared.share(shared)
-    let serve_res: Result<(), std.sys.IoError> = provide {
-        query.Engine.Live(eng_ref)
-        self_telemetry.SelfTelemetry.Configured(st_endpoint_opt, .Enabled)
-    } {
-        try { mcp_server.serve_stdio(mcp_server.ServerConfig {})? }
+priv fn run_cli_db_traced(
+    coord: session.Coordinator
+    is_managed: bool
+    managed_dir: str
+    positionals: Vec<str>
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, std.sys.Random, self_telemetry.SelfTelemetry } {
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(.None)
+    let action = if positionals.is_empty() { "list" } else { positionals[0u64].clone() }
+    let arg_name = if positionals.len() >= 2u64 { positionals[1u64].clone() } else { "" }
+    let db_res: Result<session.DatabaseList, session.Error> = if is_managed {
+        provide { session.Catalog.Managed(coord, managed_dir) } { run_db_catalog_action(action, arg_name) }
+    } else {
+        provide { session.Catalog.Pinned(coord) } { run_db_catalog_action(action, arg_name) }
     }
-    std.sync.Shared.release_mutex_with(move eng_ref) { move c => session.Coordinator.release(move c) }
-    std.sync.Shared.release_mutex_with(move shared) { move c => session.Coordinator.release(move c) }
-    session.Coordinator.close(move coord)
+    let out_tuple: (u8, str, str) = match db_res {
+        .Ok(list) => (0u8, format_database_list_json(list), "")
+        .Err(e) => (1u8, "", "error: db ${action} failed: ${e}")
+    }
+    finish_cli_rpc_outcome(rpc_tok, "cli.db", move out_tuple)
+}
 
-    match serve_res {
-        .Ok(_) => 0u8
-        .Err(e) => { std.sys.Stdio.eprintln("error: mcp stdio failed: ${e}"); 1u8 }
+priv fn run_cli_retention_body(
+    coord: session.Coordinator
+    max_bytes: u64
+) -> (u8, str, str) needs { duckdb_sys.DuckDb, std.sys.Fs, self_telemetry.SelfTelemetry } {
+    match run_instrumented_retention(coord, max_bytes) {
+        .Ok(rep) => {
+            let reclaimed = rep.size_before_bytes.to_i64() - rep.size_after_bytes.to_i64()
+            let json = "{\"roundsRun\":${rep.rounds_run},\"didMutate\":${rep.did_mutate},\"sizeBeforeBytes\":${rep.size_before_bytes},\"sizeAfterBytes\":${rep.size_after_bytes},\"bytesReclaimed\":${reclaimed}}"
+            (0u8, move json, "")
+        }
+        .Err(e) => (1u8, "", "error: retention failed: ${e}")
+    }
+}
+
+priv fn run_db_catalog_action(
+    action: str
+    arg_name: str
+) -> Result<session.DatabaseList, session.Error> needs { session.Catalog } {
+    match action {
+        "list" => try { session.Catalog.list_databases()? }
+        "create" => {
+            if arg_name.is_empty() { return .Err(session.Error.InvalidDatabaseName { raw: "", reason: "database name is required" }) }
+            try { session.Catalog.create_database(arg_name)? }
+        }
+        "use" | "open" => {
+            if arg_name.is_empty() { return .Err(session.Error.InvalidDatabaseName { raw: "", reason: "database name is required" }) }
+            try { session.Catalog.open_database(arg_name)? }
+        }
+        "delete" => {
+            if arg_name.is_empty() { return .Err(session.Error.InvalidDatabaseName { raw: "", reason: "database name is required" }) }
+            try { session.Catalog.delete_database(arg_name)? }
+        }
+        _ => .Err(session.Error.InvalidDatabaseName { raw: action.clone(), reason: "unknown db action (expected list, create, use, open, or delete)" })
     }
 }

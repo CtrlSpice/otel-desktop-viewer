@@ -1,0 +1,123 @@
+namespace store
+
+priv fn make_parity_logs_batch() -> redaction.UnredactedLogs {
+    let res = sample_resource("svc-parity", "api_key", "secret-val-1")
+    let sc = sample_scope("sc-parity", "1.0")
+    let attrs = redaction.RawMapBuilder.with_capacity(2)
+    attrs.put_str("authorization", "Bearer top-secret-token")
+    attrs.put_str("http.method", "POST")
+    let lr = redaction.RawLogRecordBuilder.new()
+    lr.set_time(ids.TimestampNs.from_u64(1700000000000000000u64))
+    lr.set_severity(9i32, "INFO")
+    lr.set_body(redaction.RawValue.str_val("handled Bearer tok123456 ok"))
+    lr.with_attributes(attrs.into_raw())
+    let sl = redaction.RawScopeLogsBuilder.new(move sc, "https://sc")
+    sl.push_log_record(lr.build())
+    let rl = redaction.RawResourceLogsBuilder.new(move res, "https://res")
+    rl.push_scope_logs(sl.build())
+    let lb = redaction.LogBatchBuilder.new()
+    lb.push_resource_logs(rl.build())
+    lb.build()
+}
+
+priv fn make_parity_metrics_batch() -> redaction.UnredactedMetrics {
+    let res = sample_resource("svc-parity", "token", "secret-val-2")
+    let sc = sample_scope("sc-parity", "1.0")
+    let gp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(1700000000000000000u64), .Double(12.5))
+    let ga = redaction.RawMapBuilder.with_capacity(2)
+    ga.put_str("http.route", "/api")
+    ga.put_str("secret_key", "shhh")
+    gp.with_attributes(ga.into_raw())
+    let gm = redaction.RawMetricBuilder.new("http.dur", "latency", "ms").build_gauge([gp.build()])
+    let sum_pt = redaction.RawSummaryPointBuilder.new(ids.TimestampNs.from_u64(1700000000000000000u64), 1u64, 1.0).build()
+    let sum_m = redaction.RawMetricBuilder.new("legacy.summary", "", "").build_summary([sum_pt])
+    let sm = redaction.RawScopeMetricsBuilder.new(move sc, "https://sc")
+    sm.push_metric(move gm)
+    sm.push_metric(move sum_m)
+    let rm = redaction.RawResourceMetricsBuilder.new(move res, "https://res")
+    rm.push_scope_metrics(sm.build())
+    let mb = redaction.MetricBatchBuilder.new()
+    mb.push_resource_metrics(rm.build())
+    mb.build()
+}
+
+priv fn make_parity_traces_batch() -> redaction.UnredactedTraces fails { Error } {
+    let tid = test_trace_id(10u64, 20u64)?
+    let sid1 = test_span_id(30u64)?
+    let sid2 = test_span_id(31u64)?
+    let res = sample_resource("svc-parity", "api_key", "secret-val-t")
+    let sc = sample_scope("sc-parity", "1.0")
+    let ev_attrs = redaction.RawMapBuilder.with_capacity(1)
+    ev_attrs.put_str("password", "ev-secret")
+    let ev = redaction.RawEventBuilder.new("ev.one", ids.TimestampNs.from_u64(1700000000000000010u64))
+    ev.with_attributes(ev_attrs.into_raw())
+    let lk = redaction.RawLinkBuilder.new(.Some(tid), .Some(sid1))
+    let sp1_attrs = redaction.RawMapBuilder.with_capacity(2)
+    sp1_attrs.put_str("http.method", "GET")
+    sp1_attrs.put_str("authorization", "Bearer secret-span-tok")
+    let sp1 = redaction.RawSpanBuilder.new("root-span")
+    sp1.set_trace_id(.Some(tid))
+    sp1.set_span_id(.Some(sid1))
+    sp1.set_times(ids.TimestampNs.from_u64(1700000000000000000u64), ids.TimestampNs.from_u64(1700000000000001000u64))
+    sp1.with_attributes(sp1_attrs.into_raw())
+    sp1.push_event(ev.build())
+    sp1.push_link(lk.build())
+    let sp2 = redaction.RawSpanBuilder.new("child-span")
+    sp2.set_trace_id(.Some(tid))
+    sp2.set_span_id(.Some(sid2))
+    sp2.set_parent_span_id(.Some(sid1))
+    sp2.set_times(ids.TimestampNs.from_u64(1700000000000000100u64), ids.TimestampNs.from_u64(1700000000000000900u64))
+    let ss = redaction.RawScopeSpansBuilder.new(move sc, "https://sc")
+    ss.push_span(sp1.build())
+    ss.push_span(sp2.build())
+    let rs = redaction.RawResourceSpansBuilder.new(move res, "https://res")
+    rs.push_scope_spans(ss.build())
+    let tb = redaction.TraceBatchBuilder.new()
+    tb.push_resource_spans(rs.build())
+    tb.build()
+}
+
+test "1-pass ingest_unredacted_{logs,traces,metrics} matches classic 2-pass redact + ingest parity" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir() catch { e => fail Error { message: "ddl: ${e}" } }
+        let policy = make_policy()?
+
+        let s_classic = Store.open_memory(ddl)?
+        defer Store.close(move s_classic)
+        let s_stream = Store.open_memory(ddl)?
+        defer Store.close(move s_stream)
+
+        // 1. Logs with secrets
+        let r_l1 = s_classic.ingest_logs(policy.redact_logs(make_parity_logs_batch()))?
+        let r_l2 = s_stream.ingest_unredacted_logs(policy, make_parity_logs_batch())?
+        assert r_l1.accepted == 1 && r_l2.accepted == 1
+
+        // 2. Traces with duplicate span + secrets
+        let r_t1 = s_classic.ingest_traces(policy.redact_traces(make_parity_traces_batch()?))?
+        let r_t2 = s_stream.ingest_unredacted_traces(policy, make_parity_traces_batch()?)?
+        assert r_t1.accepted == 2 && r_t2.accepted == 2 && r_t1.rejected == 0 && r_t2.rejected == 0
+        let r_t1_dup = s_classic.ingest_traces(policy.redact_traces(make_parity_traces_batch()?))?
+        let r_t2_dup = s_stream.ingest_unredacted_traces(policy, make_parity_traces_batch()?)?
+        assert r_t1_dup.accepted == 0 && r_t2_dup.accepted == 0
+        assert r_t1_dup.rejected == 2 && r_t2_dup.rejected == 2
+
+        // 3. Metrics with Gauge + Summary rejection
+        let r_m1 = s_classic.ingest_metrics(policy.redact_metrics(make_parity_metrics_batch()))?
+        let r_m2 = s_stream.ingest_unredacted_metrics(policy, make_parity_metrics_batch())?
+        assert r_m1.accepted == 1 && r_m2.accepted == 1
+        assert r_m1.rejected == 1 && r_m2.rejected == 1
+
+        // 4. Exact DuckDB table counts parity across all 13 tables!
+        let c1 = s_classic.table_counts()?
+        let c2 = s_stream.table_counts()?
+        assert c1 == c2
+        assert s_classic.service_names()? == s_stream.service_names()?
+
+        // 5. Verify zero unredacted secrets landed in DuckDB logs/spans/metrics!
+        let leaked = store_query_u64(
+            s_stream
+            "select count(*) from logs where cast(body as varchar) like '%tok123456%' or cast(attributes as varchar) like '%top-secret-token%'"
+        )?
+        assert leaked == .Some(0u64)
+    }
+}

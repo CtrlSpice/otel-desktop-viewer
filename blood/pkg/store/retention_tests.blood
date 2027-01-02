@@ -1,0 +1,233 @@
+namespace store
+
+test "retention: high-bit u64 cutoff, small-table progress, 3-round bounded prune, and orphan cleanup" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let policy = make_policy()?
+        let s = Store.open_memory(ddl)?
+        defer Store.close(move s)
+
+        // 1. High-bit u64::MAX timestamp preservation in quantile_disc.
+        {
+            let conn = duckdb_sys.Connection.connect(s.db)?
+            defer duckdb_sys.Connection.disconnect(move conn)
+            conn.exec("insert into spans (trace_id, span_id, name, start_time, end_time, resource, scope, attributes) values ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'::uuid, 1::ubigint, 'hi-bit', 18446744073709551615::ubigint, 18446744073709551615::ubigint, {'id': 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'::uuid, 'payload_id': 'dddddddd-dddd-dddd-dddd-dddddddddddd'::uuid, 'schema_url': '', 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0}::otel_resource, {'id': 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid, 'name': 's', 'version': '1', 'schema_url': '', 'attributes': '{}'::json::variant, 'dropped_attributes_count': 0}::otel_scope, '{}'::json::variant)")?
+            let hi_cutoff = prune_cutoff_for_table_conn(conn, "spans", "start_time")?
+            assert hi_cutoff == .Some(18446744073709551615u64)
+            conn.exec("delete from spans")?
+        }
+
+        // 2. Empty OTLP tables with eval_records present must stop early with did_mutate = false.
+        {
+            let c_ev = duckdb_sys.Connection.connect(s.db)?
+            defer duckdb_sys.Connection.disconnect(move c_ev)
+            c_ev.exec("insert into eval_records (id, record_id, evaluation, name, source, observed_timestamp) values (uuid(), uuid(), 'suite', 'run-1', 'json', 100)")?
+        }
+
+        let early = s.enforce_retention(1u64)?
+        assert !early.did_mutate
+        assert early.rounds_run == 0u64
+        assert store_query_u64(s, "select count(*) from eval_records")? == .Some(1u64)
+
+        // 3. Seed 20 spans across distinct timestamps, 20 logs (odd rows timestamp=0 -> observed_timestamp fallback),
+        // and 20 metric datapoints (including an old metric whose points get completely pruned).
+        for i in 0u64..20u64 {
+            let ts = (i + 1u64) * 1_000_000u64
+            let tid = test_trace_id(1u64, i + 1u64)?
+            let sp = redaction.RawSpanBuilder.new("op-${i}")
+            sp.set_trace_id(.Some(tid))
+            sp.set_span_id(.Some(test_span_id(i + 100u64)?))
+            sp.set_times(ids.TimestampNs.from_u64(ts), ids.TimestampNs.from_u64(ts + 500u64))
+            let a = redaction.RawMapBuilder.new()
+            a.put_str("span.seq", "seq-${i}")
+            sp.with_attributes(a.into_raw())
+            let ss = redaction.RawScopeSpansBuilder.new(sample_scope("ret.tracer", "1"), "")
+            ss.push_span(sp.build())
+            let rs = redaction.RawResourceSpansBuilder.new(sample_resource("svc-${i}", "k", "v-${i}"), "")
+            rs.push_scope_spans(ss.build())
+            let tb = redaction.TraceBatchBuilder.new()
+            tb.push_resource_spans(rs.build())
+            let _ = s.ingest_traces(policy.redact_traces(tb.build()))?
+
+            let lb = redaction.RawLogRecordBuilder.new()
+            let log_ts = if i % 2u64 == 0u64 { ts } else { 0u64 }
+            lb.set_time(ids.TimestampNs.from_u64(log_ts))
+            lb.set_observed_time(ids.TimestampNs.from_u64(ts))
+            lb.set_body(redaction.RawValue.str_val("log-entry-${i}"))
+            let sl = redaction.RawScopeLogsBuilder.new(sample_scope("ret.logger", "1"))
+            sl.push_log_record(lb.build())
+            let rl = redaction.RawResourceLogsBuilder.new(sample_resource("log-svc-${i}", "", ""))
+            rl.push_scope_logs(sl.build())
+            let lbatch = redaction.LogBatchBuilder.new()
+            lbatch.push_resource_logs(rl.build())
+            let _ = s.ingest_logs(policy.redact_logs(lbatch.build()))?
+
+            let dp = redaction.RawNumberPointBuilder.new(ids.TimestampNs.from_u64(ts), .Double(i.to_f64()))
+            let mname = if i < 2u64 { "old.metric" } else { "live.metric" }
+            let gm = redaction.RawMetricBuilder.new(mname, "", "1").build_gauge([dp.build()])
+            let sm = redaction.RawScopeMetricsBuilder.new(sample_scope("ret.meter", "1"))
+            sm.push_metric(gm)
+            let rm = redaction.RawResourceMetricsBuilder.new(sample_resource("metric-svc", "", ""))
+            rm.push_scope_metrics(sm.build())
+            let mb = redaction.MetricBatchBuilder.new()
+            mb.push_resource_metrics(rm.build())
+            let _ = s.ingest_metrics(policy.redact_metrics(mb.build()))?
+        }
+
+        // Disabled retention (0) and huge cap are strict no-ops.
+        assert !s.enforce_retention(0u64)?.did_mutate
+        assert !s.enforce_retention(1u64 << 44u64)?.did_mutate
+        assert s.table_counts()?.spans == 20u64
+        assert s.table_counts()?.logs == 20u64
+        assert s.table_counts()?.metric_points == 20u64
+
+        // Unreachable 1-byte cap runs exactly MAX_PRUNE_ROUNDS (3) rounds and stops.
+        let rep = s.enforce_retention(1u64)?
+        assert rep.did_mutate
+        assert rep.rounds_run == MAX_PRUNE_ROUNDS
+        assert rep.pruned_spans
+        assert rep.pruned_logs
+        assert rep.pruned_datapoints
+
+        let after = s.table_counts()?
+        assert after.spans < 20u64 && after.spans > 0u64
+        assert after.logs < 20u64 && after.logs > 0u64
+        assert after.metric_points < 20u64 && after.metric_points > 0u64
+        // Oldest span (start_time = 1_000_000) was pruned, newest (20_000_000) survived.
+        assert (store_query_u64(s, "select min(start_time) from spans")? ?? 0u64) > 1_000_000u64
+        assert store_query_u64(s, "select max(start_time) from spans")? == .Some(20_000_000u64)
+        // Fully pruned old.metric record was cleaned up while live.metric survived.
+        assert store_query_u64(s, "select count(*) from metrics where name = 'old.metric'")? == .Some(0u64)
+        assert store_query_u64(s, "select count(*) from metrics where name = 'live.metric'")? == .Some(1u64)
+        // Zero orphaned search_postings or search_owners referencing deleted spans/logs.
+        assert store_query_u64(s, "select count(*) from search_postings p where not exists (select 1 from search_owners o where o.id = p.owner_id)")? == .Some(0u64)
+        assert store_query_u64(s, "select count(*) from search_owners where signal = 'log' and root_key not in (select id::varchar from logs)")? == .Some(0u64)
+        // Eval record untouched by OTLP retention.
+        assert store_query_u64(s, "select count(*) from eval_records")? == .Some(1u64)
+    }
+}
+
+test "retention: size_bytes on disk and explicit signal clear_traces, clear_logs, clear_metrics, clear_evals, clear_all" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-ret-clear")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("clear.duckdb")?
+
+        let s = Store.open(db_path, ddl)?
+        defer Store.close(move s)
+        seed_v30_sample_telemetry(s)?
+        {
+            let c_ev = duckdb_sys.Connection.connect(s.db)?
+            defer duckdb_sys.Connection.disconnect(move c_ev)
+            c_ev.exec("insert into eval_records (id, record_id, evaluation, name, source, observed_timestamp) values (uuid(), uuid(), 'suite', 'run-1', 'json', 100)")?
+        }
+        s.checkpoint()?
+
+        assert s.size_bytes()? > 0u64
+
+        // Clear traces only.
+        let ct = s.clear_traces()?
+        assert ct.did_mutate && ct.deleted_rows == 2u64
+        assert s.table_counts()?.spans == 0u64
+        assert s.table_counts()?.logs == 1u64
+        assert s.table_counts()?.metric_points == 1u64
+        assert store_query_u64(s, "select count(*) from search_owners where signal = 'span'")? == .Some(0u64)
+        assert store_query_u64(s, "select count(*) from search_token_postings where signal = 2")? == .Some(0u64)
+
+        // Clear logs only.
+        let cl = s.clear_logs()?
+        assert cl.did_mutate && cl.deleted_rows == 1u64
+        assert s.table_counts()?.logs == 0u64
+        assert s.table_counts()?.metric_points == 1u64
+        assert store_query_u64(s, "select count(*) from search_owners where signal = 'log'")? == .Some(0u64)
+
+        // Clear metrics only.
+        let cm = s.clear_metrics()?
+        assert cm.did_mutate && cm.deleted_rows == 2u64
+        assert s.table_counts()?.metric_records == 0u64
+        assert s.table_counts()?.metric_points == 0u64
+        assert s.table_counts()?.exemplars == 0u64
+        assert store_query_u64(s, "select count(*) from search_owners where signal = 'metric'")? == .Some(0u64)
+
+        // Clear evals only.
+        let ce = s.clear_evals()?
+        assert ce.did_mutate && ce.deleted_rows == 1u64
+        assert store_query_u64(s, "select count(*) from eval_records")? == .Some(0u64)
+
+        // Every derived search catalogue/token table must now be completely swept!
+        let empty = s.table_counts()?
+        assert empty.search_owners == 0u64
+        assert empty.search_paths == 0u64
+        assert empty.search_values == 0u64
+        assert empty.search_postings == 0u64
+        assert empty.search_tokens == 0u64
+        assert empty.search_token_postings == 0u64
+        assert empty.search_services == 0u64
+        assert empty.search_service_resources == 0u64
+
+        // Re-seed and test clear_all in one shot.
+        seed_v30_sample_telemetry(s)?
+        let ca = s.clear_all()?
+        assert ca.did_mutate && ca.deleted_rows >= 4u64
+        let after_all = s.table_counts()?
+        assert after_all.spans == 0u64
+        assert after_all.logs == 0u64
+        assert after_all.metric_records == 0u64
+        assert after_all.metric_points == 0u64
+        assert after_all.exemplars == 0u64
+        assert after_all.search_owners == 0u64
+        assert after_all.search_tokens == 0u64
+        assert after_all.search_token_postings == 0u64
+    }
+}
+
+test "migrations: interrupted v30 after reclaim_started='done' resumes atomically without data loss" {
+    provide { duckdb_sys.DuckDbLive, std.sys.Host } {
+        let ddl = test_ddl_dir()?
+        let tmp = std.r#test.TempDir.with_prefix("blood-mig30-resume")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("resume_v29.duckdb")?
+
+        // Start from a full v30 database, rewind it to real v29 schema, then simulate a crash
+        // right BEFORE the single atomic finalization transaction committed:
+        // schema_meta=29, `_mig30_reclaim_started='done'`, migrated eval_step_rows + search_tokens
+        // already populated, and legacy `eval_records.steps` still present.
+        {
+            let s0 = Store.open(db_path, ddl)?
+            defer Store.close(move s0)
+            seed_v30_sample_telemetry(s0)?
+            s0.checkpoint()?
+        }
+        {
+            let db = duckdb_sys.Database.open(db_path)?
+            defer duckdb_sys.Database.close(move db)
+            let conn = duckdb_sys.Connection.connect(db)?
+            defer duckdb_sys.Connection.disconnect(move conn)
+            rewind_db_to_v29(conn)?
+            conn.exec("create table eval_step_rows (id uuid not null, experiment_id uuid not null, result_id uuid not null, case_id uuid not null, source_step_id varchar, parent_step_id varchar, turn_step_id varchar, ordinal ubigint, step_order uinteger not null, kind varchar, name varchar, status varchar, error_message varchar, observed_timestamp ubigint, start_time ubigint, end_time ubigint, duration ubigint, input_tokens ubigint, output_tokens ubigint, cache_tokens ubigint, reasoning_tokens ubigint, total_tokens ubigint, cost double, cost_currency varchar, trace_id uuid, span_id ubigint)")?
+            conn.exec("insert into eval_step_rows (id, experiment_id, result_id, case_id, step_order, kind, name) values ('33333333-3333-3333-3333-333333333333'::uuid, '11111111-1111-1111-1111-111111111111'::uuid, '44444444-4444-4444-4444-444444444444'::uuid, '55555555-5555-5555-5555-555555555555'::uuid, 0, 'model', 'preserved-step')")?
+            conn.exec("create table eval_step_payloads (experiment_id uuid not null, step_id uuid not null, input variant, output variant, extras variant)")?
+            conn.exec("create sequence search_token_ids")?
+            conn.exec("create table search_tokens (id bigint not null default nextval('search_token_ids'), token_hash ubigint not null, token_len uinteger not null, sig0 ubigint not null, sig1 ubigint not null, sig2 ubigint not null, sig3 ubigint not null, token varchar not null)")?
+            conn.exec("insert into search_tokens (token_hash, token_len, sig0, sig1, sig2, sig3, token) values (1, 9, 1, 0, 0, 0, 'preserved')")?
+            conn.exec("create table search_token_postings (signal utinyint not null, root_id uuid not null, token_id bigint not null)")?
+            conn.exec("insert into search_token_postings values (2, '66666666-6666-6666-6666-666666666666'::uuid, 1)")?
+            conn.exec("create table _mig30_reclaim_started (stage varchar not null)")?
+            conn.exec("insert into _mig30_reclaim_started values ('done')")?
+            conn.exec("checkpoint")?
+        }
+
+        let verified = open_verified_v30(db_path, ddl) catch { e => fail e.to_store_error() }
+        assert verified.upgraded_from() == 29i64
+        let s = VerifiedV30Db.into_store(move verified)
+        defer Store.close(move s)
+
+        assert_pure_columnar_v30_catalog(s)?
+        assert s.schema_version()? == 30i64
+        assert store_query_u64(s, "select count(*) from eval_step_rows where name = 'preserved-step'")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from search_tokens where token = 'preserved'")? == .Some(1u64)
+        assert store_query_u64(s, "select count(*) from duckdb_tables() where table_name = '_mig30_reclaim_started'")? == .Some(0u64)
+        assert store_query_u64(s, "select count(*) from duckdb_columns() where table_name = 'eval_records' and column_name = 'steps'")? == .Some(0u64)
+    }
+}

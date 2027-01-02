@@ -106,7 +106,9 @@ priv fn run_metric_on_engine(args: [str]) -> (u8, str, str) needs { query.Engine
             else if k == "--quantiles" { quantiles_raw = .Some(take_flag_str(args, mut i, "--quantiles", iv)?) }
             else if k == "--buckets" {
                 let b = parse_u64_strict(take_flag_str(args, mut i, "--buckets", iv)?, "--buckets")?
-                if b == 0u64 { fail cli_err("--buckets must be greater than zero") }
+                if b == 0u64 || b > cli_views.MAX_STEP_BUCKETS {
+                    fail cli_err("--buckets must be between 1 and ${cli_views.MAX_STEP_BUCKETS}")
+                }
                 buckets_opt = .Some(b)
             } else if k == "--step" { step_raw = .Some(take_flag_str(args, mut i, "--step", iv)?) }
             else if k.starts_with("-") { fail cli_err("unknown flag for metric: ${k}") }
@@ -284,7 +286,9 @@ priv fn run_evals_overview_on_engine(args: [str]) -> (u8, str, str) needs { quer
             else if k == "--query" { query_opt = .Some(take_flag_str(args, mut i, "--query", iv)?) }
             else if k == "--min-runs" {
                 min_runs = parse_u64_strict(take_flag_str(args, mut i, "--min-runs", iv)?, "--min-runs")?
-                if min_runs == 0u64 { fail cli_err("--min-runs must be greater than zero") }
+                if min_runs == 0u64 || min_runs > std.i64.MAX.to_u64() {
+                    fail cli_err("--min-runs must be between 1 and ${std.i64.MAX}")
+                }
             } else if k == "--sort" { sort_opt = .Some(take_flag_str(args, mut i, "--sort", iv)?) }
             else if k == "--case" { case_opt = .Some(take_flag_str(args, mut i, "--case", iv)?) }
             else if k == "--limit" { limit = parse_cli_limit(take_flag_str(args, mut i, "--limit", iv)?)? }

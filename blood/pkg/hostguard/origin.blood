@@ -1,0 +1,308 @@
+namespace hostguard
+
+// ============================================================================
+// Zero-Allocation Host, Port, Origin, Loopback, and `/mcp` Path Parsers
+// ============================================================================
+
+@derive(Copy)
+priv enum ParsedHostView {
+    Ipv4 { addr: Ipv4 }
+    Ipv6 { addr: Ipv6 }
+    Hostname { raw: [u8] }
+}
+
+priv fn parse_valid_port_bytes(port: [u8]) -> Option<u16> {
+    if port.len == 0u64 || port.len > 5u64 || port[0] < '1' || port[0] > '9' {
+        return .None
+    }
+    let n: u32 = 0u32
+    for i in 0u64..port.len {
+        let c = port[i]
+        if c < '0' || c > '9' { return .None }
+        n = n * 10u32 + (c - '0').to_u32()
+    }
+    if n > 65_535u32 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Reports whether `port` is a canonical decimal TCP port in `1..65535` with no
+/// leading zero, sign, or whitespace.
+pub fn is_valid_port(port: str) -> bool {
+    let b: [u8] = port
+    parse_valid_port_bytes(b) is .Some(_)
+}
+
+/// Splits `hostport` into `(host, port)` matching Go `net.SplitHostPort` rules
+/// with zero heap allocations.
+priv fn split_host_port_bytes(b: [u8]) -> Option<([u8], [u8])> {
+    if b.len == 0u64 { return .None }
+    let last_colon: Option<u64> = .None
+    let idx = b.len
+    while idx > 0u64 {
+        idx -= 1u64
+        if b[idx] == ':' {
+            last_colon = .Some(idx)
+            break
+        }
+    }
+    let .Some(colon_pos) = last_colon else { return .None }
+
+    if b[0] == '[' {
+        let close_pos: Option<u64> = for j in 1u64..b.len {
+            if b[j] == ']' { break .Some(j) }
+        } else {
+            .None
+        }
+        let .Some(end_pos) = close_pos else { return .None }
+        if end_pos + 1u64 != colon_pos { return .None }
+        let host = b[1u64..end_pos]
+        let port = b[(colon_pos + 1u64)..b.len]
+        if contains_byte(host, '[') || contains_byte(host, ']')
+            || contains_byte(port, '[') || contains_byte(port, ']')
+        {
+            return .None
+        }
+        return .Some((host, port))
+    }
+
+    let host = b[0u64..colon_pos]
+    let port = b[(colon_pos + 1u64)..b.len]
+    if contains_byte(host, ':') || contains_byte(host, '[') || contains_byte(host, ']')
+        || contains_byte(port, '[') || contains_byte(port, ']')
+    {
+        return .None
+    }
+    .Some((host, port))
+}
+
+priv fn is_valid_host_header_hostname(host: [u8]) -> bool {
+    if host.len == 0u64 || host[0] == '.' || host[host.len - 1u64] == '.' || contains_double_dot(host) {
+        return false
+    }
+    for i in 0u64..host.len {
+        let c = host[i]
+        if !is_ascii_alnum_ci(c) && c != '-' && c != '.' && c != '_' { return false }
+    }
+    !ends_in_numeric_or_hex_label(host)
+}
+
+/// Validates a bare host (without brackets or port) matching Go `normalizeHost`.
+priv fn normalize_host_view(host: [u8], bracketed: bool) -> Option<ParsedHostView> {
+    if host.len == 0u64 { return .None }
+    if bracketed {
+        let .Some(ip) = Ipv6.parse_canonical_bytes(host) else { return .None }
+        return if ip.is_unspecified() { .None } else { .Some(.Ipv6 { addr: ip }) }
+    }
+    if Ipv4.parse_bytes(host) is .Some(ip) {
+        return if ip.is_unspecified() { .None } else { .Some(.Ipv4 { addr: ip }) }
+    }
+    if !is_valid_host_header_hostname(host) { return .None }
+    .Some(.Hostname { raw: host })
+}
+
+priv fn parse_host_port_view(raw_host: [u8]) -> Option<(ParsedHostView, Option<u16>)> {
+    if raw_host.len == 0u64 || !is_visible_ascii_bytes(raw_host) || contains_any_host_port_forbidden(raw_host) {
+        return .None
+    }
+    let bracketed = raw_host[0] == '['
+    if bracketed && raw_host[raw_host.len - 1u64] == ']' {
+        let inner = raw_host[1u64..(raw_host.len - 1u64)]
+        let .Some(host) = normalize_host_view(inner, true) else { return .None }
+        return .Some((host, .None))
+    }
+    if bracketed || contains_byte(raw_host, ':') {
+        let .Some((host_slice, port_slice)) = split_host_port_bytes(raw_host) else { return .None }
+        let .Some(port) = parse_valid_port_bytes(port_slice) else { return .None }
+        let .Some(host) = normalize_host_view(host_slice, bracketed) else { return .None }
+        return .Some((host, .Some(port)))
+    }
+    let .Some(host) = normalize_host_view(raw_host, false) else { return .None }
+    .Some((host, .None))
+}
+
+priv fn parse_origin_view(origin: [u8]) -> Option<(OriginScheme, ParsedHostView, Option<u16>)> {
+    if origin.len == 0u64 || !is_visible_ascii_bytes(origin) || contains_byte(origin, '#') || contains_byte(origin, '?') {
+        return .None
+    }
+    let (scheme, host_start): (OriginScheme, u64) = if origin.len >= 7u64
+        && std.bytes.eq_ignore_ascii_case(origin, 0u64, 7u64, "http://")
+    {
+        (.Http, 7u64)
+    } else if origin.len >= 8u64
+        && std.bytes.eq_ignore_ascii_case(origin, 0u64, 8u64, "https://")
+    {
+        (.Https, 8u64)
+    } else {
+        return .None
+    }
+    let .Some((host, port)) = parse_host_port_view(origin[host_start..origin.len]) else { return .None }
+    .Some((scheme, host, port))
+}
+
+priv fn is_loopback_parsed(host: ParsedHostView) -> bool {
+    match host {
+        .Ipv4 { addr } => addr.is_loopback_exact()
+        .Ipv6 { addr } => addr.is_loopback()
+        .Hostname { raw } => {
+            eq_ascii_case_bytes(raw, "localhost")
+                || (has_suffix_ascii_case(raw, ".localhost") && is_valid_hostname_bytes_ci(raw))
+        }
+    }
+}
+
+priv fn parsed_host_eq(a: ParsedHostView, b: ParsedHostView) -> bool {
+    match (a, b) {
+        (.Ipv4 { addr: x }, .Ipv4 { addr: y }) => x == y
+        (.Ipv6 { addr: x }, .Ipv6 { addr: y }) => x == y
+        (.Hostname { raw: x }, .Hostname { raw: y }) => eq_ascii_case_bytes(x, y)
+        _ => false
+    }
+}
+
+priv fn parsed_host_view_to_owned(h: ParsedHostView) -> HostKind {
+    match h {
+        .Ipv4 { addr } => .Ipv4 { addr }
+        .Ipv6 { addr } => .Ipv6 { addr }
+        .Hostname { raw } => .Hostname { host: lowercase_ascii_owned(raw) }
+    }
+}
+
+/// Strictly validates an HTTP `Host` header or URL `host:port` value and returns
+/// its canonical host and optional explicit port.
+pub fn parse_host_port(raw_host: str) -> Option<ParsedHostPort> {
+    let b: [u8] = raw_host
+    let .Some((host, port)) = parse_host_port_view(b) else { return .None }
+    .Some(ParsedHostPort { host: parsed_host_view_to_owned(host), port })
+}
+
+/// Strictly validates an HTTP or HTTPS `Origin` header with no user info, path,
+/// query, fragment, or whitespace.
+pub fn parse_origin(origin: str) -> Option<ParsedOrigin> {
+    let b: [u8] = origin
+    let .Some((scheme, host, port)) = parse_origin_view(b) else { return .None }
+    .Some(ParsedOrigin { scheme, host: parsed_host_view_to_owned(host), port })
+}
+
+/// Reports whether a bare host (without brackets or port) is a loopback address
+/// or RFC 6761 loopback domain (`localhost`, valid `*.localhost`, `127.0.0.1`,
+/// or `::1`), with zero heap allocations.
+pub fn is_loopback_host(bare_host: str) -> bool {
+    let b: [u8] = bare_host
+    if eq_ascii_case_bytes(b, "localhost") || bytes_eq(b, "127.0.0.1") || bytes_eq(b, "::1") {
+        return true
+    }
+    has_suffix_ascii_case(b, ".localhost") && is_valid_hostname_bytes_ci(b)
+}
+
+/// Reports whether `origin` is a clean HTTP loopback origin (`http://localhost`,
+/// `http://*.localhost`, `http://127.0.0.1`, or `http://[::1]` with an optional
+/// valid port), with zero heap allocations.
+pub fn is_loopback_origin(origin: str) -> bool {
+    let b: [u8] = origin
+    let .Some((scheme, host, _port)) = parse_origin_view(b) else { return false }
+    scheme == .Http && is_loopback_parsed(host)
+}
+
+/// Reports whether `origin` matches `request_host` by canonical host and exact
+/// explicit port, with zero heap allocations.
+pub fn is_same_origin(origin: str, request_host: str) -> bool {
+    let ob: [u8] = origin
+    let .Some((_scheme, origin_host, origin_port)) = parse_origin_view(ob) else { return false }
+    let rb: [u8] = request_host
+    let .Some((req_host, req_port)) = parse_host_port_view(rb) else { return false }
+    origin_port == req_port && parsed_host_eq(origin_host, req_host)
+}
+
+/// Reports whether `raw_host` (HTTP `Host` header, optionally with `:port` or bracketed
+/// IPv6) is a permitted loopback host, with zero heap allocations.
+pub fn is_loopback_host_header(raw_host: str) -> bool {
+    let rb: [u8] = raw_host
+    let .Some((host, _port)) = parse_host_port_view(rb) else { return false }
+    is_loopback_parsed(host)
+}
+
+/// Evaluates default loopback-only `Origin` / `Sec-Fetch-Site` policy (equivalent to a
+/// loopback-bound `HostMatcher` with empty `AllowedHosts`), with zero heap allocations.
+pub fn allow_loopback_origin(origin: str, sec_fetch_site: str, request_host: str) -> bool {
+    let ob: [u8] = origin
+    if ob.len > 0u64 {
+        return is_loopback_origin(origin) || is_same_origin(origin, request_host)
+    }
+    let sfs: [u8] = sec_fetch_site
+    !eq_fold_cross_site_bytes(trim_unicode_space_bytes(sfs))
+}
+
+priv fn hex_nibble_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10u8).to_i32() }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10u8).to_i32() }
+    -1i32
+}
+
+priv fn next_percent_decoded_byte(path: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= path.len { return .None }
+    let c = path[pos]
+    if c == '%' {
+        if pos + 2u64 >= path.len { return .None }
+        let hi = hex_nibble_val(path[pos + 1u64])
+        let lo = hex_nibble_val(path[pos + 2u64])
+        if hi < 0i32 || lo < 0i32 { return .None }
+        pos += 3u64
+        return .Some(((hi << 4i32) | lo).to_u8())
+    }
+    pos += 1u64
+    .Some(c)
+}
+
+/// Reports whether `path.Clean(unescape(path)) == "/mcp"` using constant stack space
+/// and zero heap allocations (handles `//mcp`, `/mcp/`, `/./mcp`, `/a/../mcp`,
+/// `/mcp/a/..`, `/%6dcp`, `/%2e/mcp`, `/a/%2e%2e/mcp`, etc.).
+/// Returns `false` on malformed percent escapes.
+pub fn is_mcp_clean_path(raw_path: [u8]) -> bool {
+    let q_end: u64 = 0u64
+    while q_end < raw_path.len && raw_path[q_end] != '?' && raw_path[q_end] != '#' {
+        q_end += 1u64
+    }
+    let path = raw_path[0u64..q_end]
+    if path.len == 0u64 { return false }
+    let pos: u64 = 0u64
+    let .Some(first) = next_percent_decoded_byte(path, mut pos) else { return false }
+    if first != '/' { return false }
+
+    let depth: u64 = 0u64
+    let depth1_is_mcp = false
+    let cur: Option<u8> = next_percent_decoded_byte(path, mut pos)
+    loop {
+        while cur is .Some(b) && b == '/' {
+            cur = next_percent_decoded_byte(path, mut pos)
+        }
+        if cur.is_none() {
+            if pos < path.len { return false }
+            break
+        }
+        let seg_len: u64 = 0u64
+        let b0: u8 = 0u8
+        let b1: u8 = 0u8
+        let b2: u8 = 0u8
+        while cur is .Some(b) && b != '/' {
+            if seg_len == 0u64 { b0 = b }
+            else if seg_len == 1u64 { b1 = b }
+            else if seg_len == 2u64 { b2 = b }
+            seg_len += 1u64
+            cur = next_percent_decoded_byte(path, mut pos)
+        }
+        if cur.is_none() && pos < path.len { return false }
+        if seg_len == 1u64 && b0 == '.' { continue }
+        if seg_len == 2u64 && b0 == '.' && b1 == '.' {
+            if depth > 0u64 {
+                depth -= 1u64
+                if depth == 0u64 { depth1_is_mcp = false }
+            }
+            continue
+        }
+        if depth == 0u64 {
+            depth1_is_mcp = seg_len == 3u64 && b0 == 'm' && b1 == 'c' && b2 == 'p'
+        }
+        depth += 1u64
+    }
+    depth == 1u64 && depth1_is_mcp
+}

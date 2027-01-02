@@ -1,0 +1,291 @@
+namespace receiver_otlp_http
+
+priv fn make_padded_json(prefix: str, suffix: str, pad_bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + pad_bytes + suffix.len())
+    out.push_str(prefix)
+    let spaces: str = "                                                                "
+    let rem = pad_bytes
+    while rem >= 64u64 {
+        out.push_str(spaces)
+        rem -= 64u64
+    }
+    while rem > 0u64 {
+        out.push_byte(' ')
+        rem -= 1u64
+    }
+    out.push_str(suffix)
+    out
+}
+
+priv fn build_post_json_req(path: str, body: [u8], close: bool) -> std.bytes.Bytes {
+    let req = std.bytes.Bytes.with_capacity(body.len + 160u64)
+    req.push_str("POST ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n")
+    if close {
+        req.push_str("Connection: close\r\n")
+    }
+    req.push_str("Content-Length: ")
+    req.push_u64(body.len)
+    req.push_str("\r\n\r\n")
+    req.push_bytes(body)
+    req
+}
+
+test "gzipped large OTLP payloads decode and submit cleanly across traces, logs, and metrics" {
+    let tr_plain = make_padded_json(
+        "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"gz-span\"}]}]}]",
+        "}",
+        262_144u64,
+    )
+    let lg_plain = make_padded_json(
+        "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1791359760000000000\",\"body\":{\"stringValue\":\"gz-log\"}}]}]}]",
+        "}",
+        262_144u64,
+    )
+    let mt_plain = make_padded_json(
+        "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"gz.metric\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"1791359760000000000\",\"asDouble\":7.5}]}}]}]}]",
+        "}",
+        262_144u64,
+    )
+    let tr_gz = std.compress.gzip.compress(tr_plain.view_of())
+    let lg_gz = std.compress.gzip.compress(lg_plain.view_of())
+    let mt_gz = std.compress.gzip.compress(mt_plain.view_of())
+    assert tr_gz.len() < 4_096u64
+    assert lg_gz.len() < 4_096u64
+    assert mt_gz.len() < 4_096u64
+
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    let cfg = ServerConfig {}
+    let http_cfg = http.Config { max_body: 33_554_432u64 }
+
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        assert http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(tr_gz.view_of()),
+            http_cfg,
+        ).status == 200u16
+        assert http.call_req(
+            http.TestReq.post("/v1/logs")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(lg_gz.view_of()),
+            http_cfg,
+        ).status == 200u16
+        assert http.call_req(
+            http.TestReq.post("/v1/metrics")
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body_bytes(mt_gz.view_of()),
+            http_cfg,
+        ).status == 200u16
+    }
+
+    assert fake_sink_traces_calls(sink) == 1u64
+    assert fake_sink_logs_calls(sink) == 1u64
+    assert fake_sink_metrics_calls(sink) == 1u64
+    assert fake_sink_spans_seen(sink) == 1u64
+    assert fake_sink_logs_seen(sink) == 1u64
+    assert fake_sink_points_seen(sink) == 1u64
+}
+
+test "idle keep-alive conn shrinks oversized rx/tx and preserves pipelined burst" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    let cfg = ServerConfig {
+        max_body_bytes: 1_048_576u64
+        max_decompressed_bytes: 2_097_152u64
+        worker_count: 1u64
+        idle_ms: 5_000u64
+        profile: false
+    }
+    let http_cfg = http.Config {
+        max_body: cfg.max_body_bytes
+        idle_ms: cfg.idle_ms
+        linger_ms: DEFAULT_LINGER_MS
+        linger_max_bytes: DEFAULT_LINGER_MAX_BYTES
+    }
+    let big_body = make_padded_json(
+        "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\",\"name\":\"big-keepalive\"}]}]}]",
+        "}",
+        140_000u64,
+    )
+    let big_req = build_post_json_req("/v1/traces", big_body.view_of(), false)
+    let health_req: str = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+
+    // Part A: direct http.Conn lifecycle check + reset_oversized_idle_conn guard.
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        let router = http.compile_app()?
+        let dc = http.DateCache.new()
+        let now = dc.now()
+        let conn = http.Conn.open(http_cfg, now.ms)
+
+        // Large (> 128 KiB) request drains back to <= 64 KiB when idle.
+        conn.rx.push_bytes(big_req.view_of())
+        assert conn.rx.cap() > 131_072u64
+        http.received_service(mut conn, router, http_cfg, now)
+        let tx_len = conn.tx.len()
+        assert tx_len > 0u64
+        http.wrote(mut conn, tx_len, http_cfg, now.ms)
+        reset_oversized_idle_conn(mut conn)
+        assert conn.phase() is http.Phase.Reading { .. }
+        assert !conn.owed()
+        assert conn.rx.cap() <= IDLE_CONN_SCRATCH_CAP
+        assert conn.tx.cap() <= IDLE_CONN_SCRATCH_CAP
+
+        // Even if an idle conn somehow retains oversized rx/tx, the guard drops only those buffers.
+        let phase_before = conn.phase()
+        conn.rx.reserve(131_072u64)
+        conn.tx.reserve(131_072u64)
+        assert conn.rx.cap() > IDLE_CONN_SCRATCH_CAP
+        assert conn.tx.cap() > IDLE_CONN_SCRATCH_CAP
+        reset_oversized_idle_conn(mut conn)
+        assert conn.phase() == phase_before
+        assert conn.rx.cap() <= IDLE_CONN_SCRATCH_CAP
+        assert conn.tx.cap() <= IDLE_CONN_SCRATCH_CAP
+        assert conn.at == 0u64
+        assert conn.sent == 0u64
+
+        // When pipelined bytes sit unread in conn.rx, the guard must never drop them.
+        conn.rx.push_bytes(big_req.view_of())
+        conn.rx.push_str(health_req)
+        assert conn.rx.cap() > IDLE_CONN_SCRATCH_CAP
+        assert conn.owed()
+        reset_oversized_idle_conn(mut conn)
+        assert conn.owed()
+        http.received_service(mut conn, router, http_cfg, now)
+        let tx_buf = std.bytes.Bytes.new()
+        tx_buf.push_bytes(conn.tx.view_of())
+        let pipe_resp = tx_buf.into_str_lossy()
+        assert count_substr(pipe_resp, "HTTP/1.1 200 OK") == 2u64
+        http.wrote(mut conn, conn.tx.len(), http_cfg, now.ms)
+        reset_oversized_idle_conn(mut conn)
+        assert conn.rx.cap() <= IDLE_CONN_SCRATCH_CAP
+        assert conn.tx.cap() <= IDLE_CONN_SCRATCH_CAP
+    }
+
+    // Part B: end-to-end TCP pipelined burst (> 128 KiB request + immediate follow-up).
+    provide {
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.Tasks = std.tasks.PoolTasks
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop_src)
+        let stop_tok = stop_src.token()
+        let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+        let combined = scope {
+            let srv_task = fork {
+                run_server_for_test(listener, stop_tok, cfg, srv_err)
+            }
+            let tcp_res = try {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                let burst = std.bytes.Bytes.with_capacity(big_req.len() + 64u64)
+                burst.push_bytes(big_req.view_of())
+                burst.push_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                std.sys.Net.send(fd, burst.view_of())?
+
+                let resp = std.bytes.Bytes.new()
+                loop {
+                    let got = std.sys.Net.recv_upto(fd, mut resp, 8_192u64)?
+                    if got == 0u64 {
+                        break
+                    }
+                }
+                resp.into_str_lossy()
+            }
+            stop_src.cancel()
+            std.tasks.Task.join_ok<()>(move srv_task)
+            tcp_res
+        }
+
+        let got_err = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(srv_err, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert got_err == 0u64
+        let resp_text = combined?
+        assert count_substr(resp_text, "HTTP/1.1 200 OK") == 2u64
+    }
+
+    assert fake_sink_spans_seen(sink) == 3u64
+    assert fake_sink_health_calls(sink) == 2u64
+}
+
+test "OtlpApp returns 413 on budget overflow, 400 on invalid UTF-8, and records typed RejectionSamples" {
+    let tight_budget = redaction.IngestBudget.new(2u64, 100u64, 4u64, 4u64, 64u64)?
+    let cfg = ServerConfig { budget: tight_budget }
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+
+    provide {
+        std.sys.Host
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        OtlpApp(cfg)
+    } {
+        // 3 spans exceeds tight max_items=2 -> 413 + BudgetExceeded sample.
+        let over_items_json: str = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"1112131415161718\"},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"2112131415161718\"},{\"traceId\":\"0102030405060708090a0b0c0d0e0f10\",\"spanId\":\"3112131415161718\"}]}]}]}"
+        let r_budget = http.call_req(
+            http.TestReq.post("/v1/traces")
+                .header("Content-Type", "application/json")
+                .body_text(over_items_json),
+        )
+        assert r_budget.status == 413u16
+
+        // Invalid UTF-8 JSON -> 400 + InvalidUtf8 sample.
+        let bad_utf8: [u8; 7] = ['{', '"', 'a', '"', ':', 0xFFu8, '}']
+        let r_utf8 = http.call_req(
+            http.TestReq.post("/v1/logs")
+                .header("Content-Type", "application/json")
+                .body_bytes(bad_utf8),
+        )
+        assert r_utf8.status == 400u16
+
+        // Malformed JSON -> 400 + MalformedWire sample.
+        let r_bad = http.call_req(
+            http.TestReq.post("/v1/metrics")
+                .header("Content-Type", "application/json")
+                .body_text("{not-json"),
+        )
+        assert r_bad.status == 400u16
+
+        let snap = ingest.HealthProbe.rejection_snapshot()?
+        assert snap.total_rejected == 3u64
+        assert snap.counts.budget_exceeded == 1u64
+        assert snap.counts.invalid_utf8 == 1u64
+        assert snap.counts.malformed_wire == 1u64
+        assert snap.recent.len() == 3u64
+        assert snap.recent.items.get(0) == ingest.RejectionSample.MalformedWire { signal: .Metrics }
+        assert snap.recent.items.get(1) == ingest.RejectionSample.InvalidUtf8 { signal: .Logs }
+        assert snap.recent.items.get(2) == ingest.RejectionSample.BudgetExceeded { signal: .Traces }
+    }
+}
+

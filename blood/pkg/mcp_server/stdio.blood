@@ -1,0 +1,388 @@
+namespace mcp_server
+
+// ============================================================================
+// Stdio JSON-RPC 2.0 MCP Transport (powered by `mcp.LineFramer`, `mcp.Session`,
+// and `mcp.stdio.Runner`)
+// ============================================================================
+
+pub const STDIO_FLUSH_REQUEST_INTERVAL: u64 = 64u64
+pub const STDIO_FLUSH_INTERVAL_NS: u64 = 2_000_000_000u64
+priv const STDIO_MAX_LINE_BYTES: u64 = 4_194_304u64
+
+priv fn end_rpc_opt(
+    rpc_tok: self_telemetry.SpanToken
+    method_name: str
+    resp_bytes: i64
+    err_opt: Option<str>
+) needs { self_telemetry.SelfTelemetry } {
+    match err_opt {
+        .Some(msg) => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method_name, resp_bytes, .Some(msg))
+        .None => self_telemetry.SelfTelemetry.end_rpc(rpc_tok, method_name, resp_bytes, .None)
+    }
+}
+
+priv fn end_rpc_pre_session_opt(
+    rpc_tok: self_telemetry.SpanToken
+    method_name: str
+    resp_bytes: i64
+    err_opt: Option<str>
+) needs { self_telemetry.SelfTelemetry } {
+    match err_opt {
+        .Some(msg) => self_telemetry.SelfTelemetry.end_rpc_pre_session(rpc_tok, method_name, resp_bytes, .Some(msg))
+        .None => self_telemetry.SelfTelemetry.end_rpc_pre_session(rpc_tok, method_name, resp_bytes, .None)
+    }
+}
+
+priv fn feed_stdio_session_line(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    trimmed: str
+) -> (Option<mcp.Event>, bool, self_telemetry.SpanToken, str) needs { query.Engine, self_telemetry.SelfTelemetry } {
+    let (method, parent_ctx, init_supports_ui, norm_body) = extract_post_probe(trimmed, .None)
+    let is_init = method == "initialize"
+    let init_epoch_opt: Option<session.Epoch> = if is_init {
+        match try { query.Engine.epoch_state()? } {
+            .Ok(snap) => .Some(snap.epoch)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let rpc_tok = self_telemetry.SelfTelemetry.begin_rpc(parent_ctx)
+    let feed_str = if is_init { move norm_body } else { trimmed.clone() }
+    let feed_bytes = std.bytes.of_str(feed_str)
+
+    let (ev_opt, supports_ui): (Option<mcp.Event>, bool) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let cur_sess = std.mem.replace<Option<mcp.Session>>(mut st.stdio_session, .None)
+        let sess_opt: Option<mcp.Session> = match move cur_sess {
+            .Some(existing) => {
+                if is_init && (existing.phase() is .Uninitialized) && init_supports_ui && !st.stdio_ctx.supports_ui {
+                    st.stdio_ctx.supports_ui = true
+                    st.stdio_ctx.last_seen_epoch = init_epoch_opt.clone()
+                    match try build_mcp_session(true, STDIO_MAX_LINE_BYTES) {
+                        .Ok(upgraded) => .Some(move upgraded)
+                        .Err(_) => .Some(move existing)
+                    }
+                } else {
+                    .Some(move existing)
+                }
+            }
+            .None => {
+                if is_init {
+                    st.stdio_ctx.supports_ui = init_supports_ui
+                    st.stdio_ctx.last_seen_epoch = init_epoch_opt.clone()
+                }
+                match try build_mcp_session(st.stdio_ctx.supports_ui, STDIO_MAX_LINE_BYTES) {
+                    .Ok(created) => .Some(move created)
+                    .Err(_) => .None
+                }
+            }
+        }
+        let .Some(sess) = move sess_opt else {
+            return (Option.None<mcp.Event>, false)
+        }
+        let s = move sess
+        let ev = s.feed(feed_bytes.view_of())
+        let sup_ui = st.stdio_ctx.supports_ui
+        st.stdio_session = .Some(move s)
+        (move ev, sup_ui)
+    }
+    (move ev_opt, supports_ui, rpc_tok, move method)
+}
+
+priv fn apply_stdio_event_reply(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    rpc_tok: self_telemetry.SpanToken
+    move reply: EventReply
+) -> Option<str> needs { self_telemetry.SelfTelemetry } {
+    let enc_tok = self_telemetry.SelfTelemetry.begin_rpc_encode(rpc_tok)
+    let err_out: Option<str> = std.sync.Shared.with_mutex(shared) { mut st =>
+        let cur = std.mem.replace<Option<mcp.Session>>(mut st.stdio_session, .None)
+        let .Some(s) = move cur else { return .None }
+        let sess = move s
+        let err_msg: Option<str> = match move reply {
+            .RawResult { call_id, result_json, error_msg } => {
+                match try mcp.JsonObject.parse(result_json) {
+                    .Ok(obj) => { let _ = sess.reply_raw(call_id, move obj) }
+                    .Err(e) => { let _ = sess.reply_error(call_id, jsonrpc.RpcError.internal_error(e.message)) }
+                }
+                move error_msg
+            }
+            .RpcError { call_id, error, error_msg } => {
+                let _ = sess.reply_error(call_id, move error)
+                .Some(move error_msg)
+            }
+            .NoReply => .None
+        }
+        st.stdio_session = .Some(move sess)
+        move err_msg
+    }
+    self_telemetry.SelfTelemetry.end_rpc_encode(enc_tok, .None)
+    err_out
+}
+
+priv fn extract_stdio_outbound_error(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    rpc_tok: self_telemetry.SpanToken
+) -> Option<str> needs { self_telemetry.SelfTelemetry } {
+    let has_out = std.sync.Shared.with_mutex(shared) { mut st =>
+        match st.stdio_session {
+            .Some(s) => s.has_outbound()
+            .None => false
+        }
+    }
+    if has_out {
+        let enc_tok = self_telemetry.SelfTelemetry.begin_rpc_encode(rpc_tok)
+        self_telemetry.SelfTelemetry.end_rpc_encode(enc_tok, .None)
+    }
+    .None
+}
+
+priv fn flush_stdio_session_runner(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    mut runner: mcp.stdio.Runner
+) -> i64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sess_opt = std.sync.Shared.with_mutex(shared) { mut st =>
+        std.mem.replace<Option<mcp.Session>>(mut st.stdio_session, .None)
+    }
+    let .Some(sess) = move sess_opt else { return 0i64 }
+    let s = move sess
+    let flushed_bytes: i64 = 0i64
+    let flush_res: Result<(), mcp.stdio.Error> = if s.has_outbound() {
+        flushed_bytes = 1i64
+        try { let _ = runner.flush(mut s)?; () }
+    } else {
+        .Ok(())
+    }
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.stdio_session = .Some(move s)
+    }
+    if runner.stop_reason() == .BrokenPipe {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, "stdout")
+    }
+    match flush_res {
+        .Ok(_) => flushed_bytes
+        .Err(_) => fail std.sys.io(std.sys.IoKind.BrokenPipe, "stdout")
+    }
+}
+
+priv fn process_stdio_line(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    mut runner: mcp.stdio.Runner
+    raw_line: [u8]
+) -> bool needs { query.Engine, std.sys.Stdio, self_telemetry.SelfTelemetry, ResourceStore } fails { std.sys.IoError } {
+    let line_str = std.bytes.to_str(raw_line) catch {
+        std.Malformed { .. } => {
+            let err_line = "${jsonrpc_error("null", -32600i64, "request line was not valid UTF-8")}\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of())?
+            return true
+        }
+    }
+    let trimmed = line_str.trim()
+    if trimmed.is_empty() { return true }
+
+    let (ev_opt, supports_ui, rpc_tok, method_name) = feed_stdio_session_line(shared, trimmed)
+    let err_opt: Option<str> = match move ev_opt {
+        .Some(ev) => {
+            let reply = handle_mcp_event(shared, .None, false, supports_ui, move ev)
+            apply_stdio_event_reply(shared, rpc_tok, move reply)
+        }
+        .None => extract_stdio_outbound_error(shared, rpc_tok)
+    }
+
+    let flush_res: Result<i64, std.sys.IoError> = try { flush_stdio_session_runner(shared, mut runner)? }
+    match flush_res {
+        .Ok(resp_bytes) => {
+            end_rpc_opt(rpc_tok, method_name, resp_bytes, err_opt)
+            true
+        }
+        .Err(io_err) => {
+            end_rpc_opt(rpc_tok, method_name, 0i64, err_opt)
+            fail io_err
+        }
+    }
+}
+
+/// Serves newline-delimited JSON-RPC 2.0 MCP messages over stdin/stdout until EOF.
+///
+/// Uses first-party `mcp.LineFramer`, `mcp.Session`, and `mcp.stdio.Runner` for bounded
+/// framing, strict JSON-RPC/MCP lifecycle enforcement, and stdout flushing while flushing
+/// active self-telemetry periodically and unconditionally on exit via `defer`.
+pub fn serve_stdio(
+    config: ServerConfig
+) needs { query.Engine, std.sys.Clock, std.sys.Stdio, self_telemetry.SelfTelemetry, ResourceStore } fails { std.sys.IoError } {
+    defer self_telemetry.SelfTelemetry.flush()
+
+    let init_state = McpState.new(config) catch {
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "mcp_server_init")
+    }
+    let state = std.sync.Shared.new_mutex(move init_state)
+    defer std.sync.Shared.release_mutex(move state)
+
+    let framer = mcp.LineFramer.new(STDIO_MAX_LINE_BYTES) catch {
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "mcp_line_framer")
+    }
+    let runner = mcp.stdio.Runner.new()
+    let read_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let line_buf = std.bytes.Bytes.new()
+    let telemetry_active = self_telemetry.SelfTelemetry.mode().is_active()
+    let requests_since_flush: u64 = 0u64
+    let last_flush_ns: u64 = if telemetry_active { std.sys.Clock.now() } else { 0u64 }
+
+    loop {
+        read_buf.clear()
+        let n = std.sys.Stdio.read_in(mut read_buf) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 {
+            match framer.finish_into(mut line_buf) {
+                .Line => {
+                    let _ = process_stdio_line(state, mut runner, line_buf.view_of())?
+                    line_buf.clear()
+                }
+                .TooLong => {
+                    let err_line = "${jsonrpc_error("null", -32600i64, "request line exceeded ${STDIO_MAX_LINE_BYTES} bytes")}\n"
+                    std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of())?
+                    line_buf.clear()
+                }
+                .Empty => {}
+            }
+            break
+        }
+        let chunk = read_buf.view_of()
+        let off: u64 = 0u64
+        while off < chunk.len {
+            match framer.feed(chunk[off..chunk.len], mut line_buf) {
+                .Line { consumed } => {
+                    off += consumed
+                    let keep_going = process_stdio_line(state, mut runner, line_buf.view_of())?
+                    line_buf.clear()
+                    if !keep_going { return }
+                    if telemetry_active {
+                        requests_since_flush += 1u64
+                        let now_mono = std.sys.Clock.now()
+                        let elapsed_due = now_mono >= last_flush_ns
+                            && (now_mono - last_flush_ns) >= STDIO_FLUSH_INTERVAL_NS
+                        if requests_since_flush >= STDIO_FLUSH_REQUEST_INTERVAL || elapsed_due {
+                            self_telemetry.SelfTelemetry.flush()
+                            requests_since_flush = 0u64
+                            last_flush_ns = now_mono
+                        }
+                    }
+                }
+                .TooLong { consumed } => {
+                    off += consumed
+                    line_buf.clear()
+                    let err_line = "${jsonrpc_error("null", -32600i64, "request line exceeded ${STDIO_MAX_LINE_BYTES} bytes")}\n"
+                    std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of())?
+                }
+                .NeedMore => {
+                    off = chunk.len
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches one JSON-RPC 2.0 MCP message with full `SelfTelemetry` instrumentation
+/// through first-party `mcp.http.Server` (HTTP mode) or `mcp.Session` (stdio mode).
+pub fn dispatch_jsonrpc_traced(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    allocate_http_session: bool
+    raw_body: str
+    traceparent_opt: Option<str>
+) -> DispatchOutcome needs { query.Engine, std.sys.Random, self_telemetry.SelfTelemetry, ResourceStore } {
+    if allocate_http_session {
+        let headers: Vec<mcp.http.Header> = [
+            mcp.http.Header { name: "Content-Type", value: "application/json" },
+            mcp.http.Header { name: "Accept", value: "application/json, text/event-stream" },
+        ]
+        if session_id_opt is .Some(sid) {
+            headers.push(mcp.http.Header { name: "Mcp-Session-Id", value: sid.clone() })
+        }
+        let mcp_req = mcp.http.Request {
+            method: .Post
+            headers: move headers
+            body: std.bytes.of_str(raw_body)
+        }
+        let resp = dispatch_http_mcp_core(shared, mut mcp_req, 0u64, traceparent_opt)
+        let out_sid: Option<str> = match resp.header("mcp-session-id") {
+            .Some(s) => .Some(move s)
+            .None => session_id_opt.clone()
+        }
+        if resp.status == 202u16 {
+            return DispatchOutcome {
+                http_status: 202u16
+                response_json: .None
+                session_id: move out_sid
+                is_notification: true
+            }
+        }
+        let body_str = std.bytes.to_str(resp.body.as_bytes()) catch { std.Malformed { .. } => "{}" }
+        return DispatchOutcome {
+            http_status: resp.status
+            response_json: .Some(move body_str)
+            session_id: move out_sid
+            is_notification: false
+        }
+    }
+
+    let (ev_opt, supports_ui, rpc_tok, method_name) = feed_stdio_session_line(shared, raw_body.trim())
+    let err_opt: Option<str> = match move ev_opt {
+        .Some(ev) => {
+            let reply = handle_mcp_event(shared, .None, false, supports_ui, move ev)
+            apply_stdio_event_reply(shared, rpc_tok, move reply)
+        }
+        .None => extract_stdio_outbound_error(shared, rpc_tok)
+    }
+    let out_bytes: Option<Vec<u8>> = std.sync.Shared.with_mutex(shared) { mut st =>
+        let cur = std.mem.replace<Option<mcp.Session>>(mut st.stdio_session, .None)
+        let .Some(s) = move cur else { return .None }
+        let sess = move s
+        let frames = sess.take_outbound()
+        st.stdio_session = .Some(move sess)
+        if frames.is_empty() {
+            .None
+        } else {
+            .Some(frames[0u64].bytes.view_of().to_vec())
+        }
+    }
+    match move out_bytes {
+        .Some(bs) => {
+            let eff_err: Option<str> = match move err_opt {
+                .Some(m) => .Some(move m)
+                .None => extract_jsonrpc_error_msg(bs.view_of())
+            }
+            let txt = std.bytes.to_str(bs.view_of()) catch { std.Malformed { .. } => "{}" }
+            end_rpc_opt(rpc_tok, method_name, txt.len().to_i64(), eff_err)
+            DispatchOutcome {
+                http_status: 200u16
+                response_json: .Some(move txt)
+                session_id: .None
+                is_notification: false
+            }
+        }
+        .None => {
+            end_rpc_opt(rpc_tok, method_name, 0i64, err_opt)
+            DispatchOutcome {
+                http_status: 202u16
+                response_json: .None
+                session_id: .None
+                is_notification: true
+            }
+        }
+    }
+}
+
+/// Dispatches one JSON-RPC 2.0 MCP message (shared by HTTP `/mcp` and stdio) without
+/// external telemetry wiring (uses `SelfTelemetry.Disabled`).
+pub fn dispatch_jsonrpc(
+    shared: std.sync.Shared<std.sync.Mutex<McpState>>
+    session_id_opt: Option<str>
+    allocate_http_session: bool
+    raw_body: str
+) -> DispatchOutcome needs { query.Engine, std.sys.Random } {
+    provide { self_telemetry.SelfTelemetry.Disabled, ResourceStore.Unavailable } {
+        dispatch_jsonrpc_traced(shared, session_id_opt, allocate_http_session, raw_body, .None)
+    }
+}

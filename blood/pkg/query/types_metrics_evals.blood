@@ -1,214 +1,6 @@
 namespace query
 
 // ============================================================================
-// Traces Types
-// ============================================================================
-
-@derive(Eq, Show)
-pub struct WhereClause {
-    pub scope: str
-    pub key: str
-    pub value: str
-}
-
-@derive(Copy, Eq, Hash, Show)
-pub enum StatusFilter {
-    Unset
-    Ok
-    Error
-}
-
-@derive(Eq, Show)
-pub struct TraceSearchRequest {
-    pub service_name: Option<str> = .None
-    pub span_name: Option<str> = .None
-    pub status: Option<StatusFilter> = .None
-    pub min_duration_ns: Option<u64> = .None
-    pub start_time_ns: Option<u64> = .None
-    pub end_time_ns: Option<u64> = .None
-    pub where_clauses: Vec<WhereClause> = []
-    pub limit: u64 = DEFAULT_SEARCH_LIMIT
-}
-
-@derive(Eq, Show)
-pub struct TraceSummary {
-    pub trace_id: ids.TraceId
-    pub root_service: str
-    pub root_span_name: str
-    pub start_time: ids.TimestampNs
-    pub end_time: ids.TimestampNs
-    pub duration_ns: u64
-    pub span_count: u64
-    pub error_count: u64
-    pub error_services: Vec<str>
-}
-
-@derive(Eq, Show)
-pub struct TraceSearchResult {
-    pub epoch: session.Epoch
-    pub commit_gen: session.CommitGen
-    pub traces: Vec<TraceSummary>
-    pub truncated: bool
-}
-
-@derive(Copy, Eq, Show)
-pub struct GetTraceRequest {
-    pub trace_id: Option<ids.TraceId> = .None
-    pub span_id: Option<ids.SpanId> = .None
-    pub limit: u64 = 100u64
-}
-
-@derive(Eq, Show)
-pub struct SpanEventRecord {
-    pub name: str
-    pub timestamp: ids.TimestampNs
-    pub attributes: VariantBlob
-    pub dropped_attributes_count: u32
-}
-
-@derive(Eq, Show)
-pub struct SpanLinkRecord {
-    pub linked_trace_id: Option<ids.TraceId>
-    pub linked_span_id: Option<ids.SpanId>
-    pub trace_state: str
-    pub attributes: VariantBlob
-    pub flags: u32
-}
-
-@derive(Eq, Show)
-pub struct TraceSpanNode {
-    pub span_id: ids.SpanId
-    pub parent_span_id: Option<ids.SpanId> = .None
-    pub parent_link: signals.ParentLink
-    pub depth: u32
-    pub salvaged: bool
-    pub name: str
-    pub service_name: str
-    pub kind: i32
-    pub interval: signals.SpanInterval
-    pub self_duration_ns: u64
-    pub status: signals.SpanStatus
-    pub flags: u32
-    pub trace_state: str
-    pub attributes: VariantBlob
-    pub resource_attributes: VariantBlob
-    pub scope_name: str
-    pub scope_version: str
-    pub events: Vec<SpanEventRecord>
-    pub links: Vec<SpanLinkRecord>
-}
-
-@derive(Eq, Show)
-pub struct TraceDetail {
-    pub epoch: session.Epoch
-    pub commit_gen: session.CommitGen
-    pub trace_id: ids.TraceId
-    pub focused_span_id: Option<ids.SpanId>
-    pub trace_start: Option<ids.TimestampNs>
-    pub trace_end: Option<ids.TimestampNs>
-    pub total_spans: u64
-    pub error_count: u64
-    pub error_indices: Vec<u32>
-    pub salvaged_count: u64
-    pub cycle_cut_count: u64
-    pub spans: Vec<TraceSpanNode>
-    pub linked_logs: Vec<LogSummary>
-    pub truncated: bool
-}
-
-// ============================================================================
-// Logs Types
-// ============================================================================
-
-@derive(Eq, Show)
-pub struct LogSearchRequest {
-    pub service_name: Option<str> = .None
-    pub severity_min: Option<signals.Severity> = .None
-    pub severity_exact: Option<str> = .None
-    pub body_contains: Option<str> = .None
-    pub trace_id: Option<ids.TraceId> = .None
-    pub span_id: Option<ids.SpanId> = .None
-    pub start_time_ns: Option<u64> = .None
-    pub end_time_ns: Option<u64> = .None
-    pub where_clauses: Vec<WhereClause> = []
-    pub count_only: bool = false
-    pub limit: u64 = DEFAULT_SEARCH_LIMIT
-}
-
-@derive(Eq, Show)
-pub struct LogSummary {
-    pub log_id: ids.EntityUuid
-    pub timestamp: ids.TimestampNs
-    pub observed_timestamp: ids.TimestampNs
-    pub severity: signals.Severity
-    pub severity_text: str
-    pub service_name: str
-    pub event_name: str
-    pub span_link: Option<signals.SpanLink>
-    pub body: VariantBlob
-    pub attributes: VariantBlob
-}
-
-@derive(Copy, Eq, Show)
-pub struct SeverityHistogram {
-    pub unspecified: u64 = 0u64
-    pub trace: u64 = 0u64
-    pub debug: u64 = 0u64
-    pub info: u64 = 0u64
-    pub warn: u64 = 0u64
-    pub error: u64 = 0u64
-    pub fatal: u64 = 0u64
-}
-
-pub fn SeverityHistogram.add_band(mut h: SeverityHistogram, band: u8, count: u64) {
-    match band {
-        0u8 => h.unspecified += count
-        1u8 => h.trace += count
-        2u8 => h.debug += count
-        3u8 => h.info += count
-        4u8 => h.warn += count
-        5u8 => h.error += count
-        _ => h.fatal += count
-    }
-}
-
-pub fn SeverityHistogram.total(h: SeverityHistogram) -> u64 {
-    h.unspecified + h.trace + h.debug + h.info + h.warn + h.error + h.fatal
-}
-
-@derive(Eq, Show)
-pub struct LogSearchResult {
-    pub epoch: session.Epoch
-    pub commit_gen: session.CommitGen
-    pub total_matching: u64
-    pub severity_histogram: SeverityHistogram
-    pub logs: Vec<LogSummary>
-    pub truncated: bool
-}
-
-@derive(Eq, Show)
-pub struct LogDetail {
-    pub epoch: session.Epoch
-    pub commit_gen: session.CommitGen
-    pub log_id: ids.EntityUuid
-    pub timestamp: ids.TimestampNs
-    pub observed_timestamp: ids.TimestampNs
-    pub severity: signals.Severity
-    pub severity_text: str
-    pub service_name: str
-    pub event_name: str
-    pub flags: u32
-    pub dropped_attributes_count: u32
-    pub span_link: Option<signals.SpanLink>
-    pub body: VariantBlob
-    pub attributes: VariantBlob
-    pub resource_attributes: VariantBlob
-    pub scope_name: str
-    pub scope_version: str
-    pub scope_attributes: VariantBlob
-}
-
-// ============================================================================
 // Metrics Types
 // ============================================================================
 
@@ -257,8 +49,10 @@ pub struct GetMetricRequest {
     pub name: Option<str> = .None
     pub metric_id: Option<ids.EntityUuid> = .None
     pub series_id: Option<ids.EntityUuid> = .None
+    pub series_ids: Vec<ids.EntityUuid> = []
     pub service_name: Option<str> = .None
     pub mode: MetricReadMode = .Summary
+    pub include_datapoints: bool = false
     pub start_time_ns: Option<u64> = .None
     pub end_time_ns: Option<u64> = .None
     pub buckets: u64 = 12u64
@@ -278,11 +72,21 @@ pub struct MetricDatapointSummary {
     pub series_id: ids.EntityUuid
     pub timestamp: ids.TimestampNs
     pub start_time: ids.TimestampNs
+    pub flags: u32 = 0u32
     pub value_scalar: Option<metrics_math.ScalarValue>
     pub count: Option<u64>
     pub sum: Option<f64>
     pub min: Option<f64>
     pub max: Option<f64>
+    pub bucket_counts: Vec<u64> = []
+    pub explicit_bounds: Vec<f64> = []
+    pub scale: i32 = 0i32
+    pub zero_count: u64 = 0u64
+    pub zero_threshold: f64 = 0.0
+    pub positive_offset: i32 = 0i32
+    pub positive_counts: Vec<u64> = []
+    pub negative_offset: i32 = 0i32
+    pub negative_counts: Vec<u64> = []
     pub attributes: VariantBlob
 }
 
@@ -310,13 +114,24 @@ pub struct MetricSeriesSummary {
 pub struct MetricDetail {
     pub epoch: session.Epoch
     pub commit_gen: session.CommitGen
+    pub metric_id: Option<ids.EntityUuid> = .None
     pub name: str
     pub description: str
     pub unit: str
+    pub service_name: str = ""
     pub metric_type_raw: str
     pub temporality_code: i32
     pub is_monotonic: bool
     pub mode: MetricReadMode
+    pub metadata: VariantBlob = VariantBlob.empty()
+    pub resource_attributes: VariantBlob = VariantBlob.empty()
+    pub resource_dropped_attributes_count: u32 = 0u32
+    pub resource_schema_url: str = ""
+    pub scope_name: str = ""
+    pub scope_version: str = ""
+    pub scope_attributes: VariantBlob = VariantBlob.empty()
+    pub scope_dropped_attributes_count: u32 = 0u32
+    pub scope_schema_url: str = ""
     pub series: Vec<MetricSeriesSummary>
     pub datapoints: Vec<MetricDatapointSummary>
     pub truncated: bool
@@ -340,6 +155,8 @@ pub struct EvalSearchRequest {
     pub datasets: Vec<str> = []
     pub query_text: Option<str> = .None
     pub run_ids: Vec<ids.EntityUuid> = []
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
     pub limit: u64 = DEFAULT_SEARCH_LIMIT
 }
 
@@ -349,18 +166,48 @@ pub struct EvalRunSummary {
     pub evaluation: str
     pub name: str
     pub source: str
+    pub source_eval_id: Option<str> = .None
+    pub source_path: Option<str> = .None
     pub model: str
     pub agent: str
     pub prompt_variant: str
     pub observed_timestamp: ids.TimestampNs
+    pub start_time: Option<ids.TimestampNs> = .None
+    pub end_time: Option<ids.TimestampNs> = .None
     pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
     pub total_tokens: Option<u64>
     pub cost: Option<f64>
     pub cost_currency: str
     pub case_count: u64
+    pub result_count: u64 = 0u64
+    pub repeat_count: Option<u64> = .None
+    pub min_repeats: Option<u64> = .None
+    pub max_repeats: Option<u64> = .None
+    pub repeat_scope: str = ""
     pub passed_count: u64
     pub failed_count: u64
+    pub error_count: u64 = 0u64
+    pub graded_case_count: Option<u64> = .None
+    pub ungraded_case_count: Option<u64> = .None
+    pub unrun_case_count: Option<u64> = .None
+    pub graded_result_count: Option<u64> = .None
+    pub ungraded_result_count: Option<u64> = .None
+    pub error_result_count: Option<u64> = .None
+    pub passed_any_count: Option<u64> = .None
+    pub has_pass_rule: Option<bool> = .None
+    pub has_error: Option<bool> = .None
+    pub pass_rate: Option<f64> = .None
+    pub pass_at_1: Option<f64> = .None
+    pub pass_pow_k: Option<f64> = .None
+    pub pass_at_k: Option<f64> = .None
+    pub primary_metric_name: Option<str> = .None
     pub avg_score: Option<f64>
+    pub tool_call_count: u64 = 0u64
+    pub has_tool_error: bool = false
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
 }
 
 @derive(Eq, Show)
@@ -393,32 +240,58 @@ pub struct EvalSearchResult {
 pub struct GetEvalRequest {
     pub run_ids: Vec<ids.EntityUuid> = []
     pub case_id: Option<ids.EntityUuid> = .None
+    pub case_key: Option<str> = .None
     pub step_id: Option<ids.EntityUuid> = .None
+    pub step_key: Option<str> = .None
+    pub include_steps: bool = false
     pub limit: u64 = 50u64
 }
 
 @derive(Eq, Show)
 pub struct EvalGradeRecord {
+    pub grade_id: Option<ids.EntityUuid> = .None
+    pub source_grade_id: Option<str> = .None
     pub name: str
+    pub raw_name: Option<str> = .None
     pub grader: str
     pub passed: Option<bool>
     pub score: Option<f64>
     pub explanation: str
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
+    pub observed_timestamp: Option<ids.TimestampNs> = .None
+    pub extras: VariantBlob = VariantBlob.empty()
 }
 
 @derive(Eq, Show)
 pub struct EvalCaseResultRecord {
     pub run_id: ids.EntityUuid
+    pub result_id: Option<ids.EntityUuid> = .None
+    pub source_result_id: Option<str> = .None
+    pub repeat_index: Option<i64> = .None
+    pub result_ordinal: Option<i64> = .None
     pub case_id: ids.EntityUuid
+    pub source_case_id: Option<str> = .None
+    pub ordinal: Option<i64> = .None
     pub case_name: str
     pub status: str
     pub error_message: str
+    pub observed_timestamp: Option<ids.TimestampNs> = .None
+    pub start_time: Option<ids.TimestampNs> = .None
+    pub end_time: Option<ids.TimestampNs> = .None
     pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
     pub total_tokens: Option<u64>
     pub cost: Option<f64>
+    pub cost_currency: str = ""
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
     pub input: VariantBlob
     pub target: VariantBlob
+    pub metadata: VariantBlob = VariantBlob.empty()
     pub output: VariantBlob
+    pub extras: VariantBlob = VariantBlob.empty()
     pub grades: Vec<EvalGradeRecord>
 }
 
@@ -426,15 +299,28 @@ pub struct EvalCaseResultRecord {
 pub struct EvalStepRecord {
     pub step_id: ids.EntityUuid
     pub run_id: ids.EntityUuid
+    pub result_id: Option<ids.EntityUuid> = .None
     pub case_id: ids.EntityUuid
+    pub source_step_id: Option<str> = .None
+    pub ordinal: Option<i64> = .None
     pub step_order: u32
     pub kind: str
     pub name: str
     pub status: str
     pub error_message: str
+    pub observed_timestamp: Option<ids.TimestampNs> = .None
+    pub start_time: Option<ids.TimestampNs> = .None
+    pub end_time: Option<ids.TimestampNs> = .None
     pub duration_ns: Option<u64>
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub cache_tokens: Option<u64> = .None
+    pub reasoning_tokens: Option<u64> = .None
     pub total_tokens: Option<u64>
     pub cost: Option<f64>
+    pub cost_currency: str = ""
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
     pub input: VariantBlob
     pub output: VariantBlob
     pub extras: VariantBlob

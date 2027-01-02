@@ -75,6 +75,9 @@ priv fn live_cli_services(
     conn: session.LeasedReadHandle
     req: CliServicesRequest
 ) -> cli_views.ServicesView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.limit == 0u64 || req.limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
     let fetch_lim = cli_views.sat_add_one_u64(req.limit)
     let qb = build_cli_services_qb(req.window.start_ns(), req.window.end_ns(), .None, .Some(fetch_lim))
     let rs = qb.query(conn)?
@@ -106,6 +109,12 @@ priv fn live_cli_service_connections(
     conn: session.LeasedReadHandle
     req: CliServiceConnectionsRequest
 ) -> cli_views.ServiceConnectionsView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.limit == 0u64 || req.limit > cli_views.MAX_SERVICE_CONNECTIONS_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_SERVICE_CONNECTIONS_LIMIT}")
+    }
+    if req.offset > cli_views.MAX_SERVICE_CONNECTIONS_OFFSET {
+        fail Error.invalid("--offset must be between 0 and ${cli_views.MAX_SERVICE_CONNECTIONS_OFFSET}")
+    }
     let sp_time = time_cond_sql("s.start_time", req.window.start_ns(), req.window.end_ns())
     let fetch_lim = cli_views.sat_add_one_u64(req.limit)
     let svc_id = req.service_ref.as_str().to_owned()
@@ -152,8 +161,11 @@ priv fn live_cli_service_connections(
 
     let summary_idx = Map.new<str, u64>()
     let summaries: Vec<cli_views.ServiceSummaryView> = []
-    if !needed_refs.is_empty() {
-        let sqb = build_cli_services_qb(req.window.start_ns(), req.window.end_ns(), .Some(needed_refs.view_of()), .None)
+    let chunk_start: u64 = 0u64
+    while chunk_start < needed_refs.len() {
+        let chunk_end = if chunk_start + CLI_IN_BATCH_SIZE < needed_refs.len() { chunk_start + CLI_IN_BATCH_SIZE } else { needed_refs.len() }
+        let chunk_slice = needed_refs.slice(chunk_start, chunk_end)
+        let sqb = build_cli_services_qb(req.window.start_ns(), req.window.end_ns(), .Some(chunk_slice.view_of()), .None)
         let srs = sqb.query(conn)?
         defer duckdb_sys.ResultSet.destroy(move srs)
         for r in 0u64..srs.row_count() {
@@ -161,6 +173,7 @@ priv fn live_cli_service_connections(
             summary_idx.insert(sv.service_identity.clone(), summaries.len())
             summaries.push(move sv)
         }
+        chunk_start = chunk_end
     }
 
     let edges: Vec<cli_views.ServiceConnectionEdgeView> = Vec.with_capacity<cli_views.ServiceConnectionEdgeView>(take)
@@ -317,6 +330,9 @@ priv fn live_cli_attr_keys(
     conn: session.LeasedReadHandle
     req: CliAttrKeysRequest
 ) -> cli_views.AttrKeysView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.limit == 0u64 || req.limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
     let locs = attr_owner_locations(req.signal, req.owner_type)
     let entry_idx = Map.new<str, u64>()
     let entries: Vec<cli_views.AttrKeyEntry> = []
@@ -381,6 +397,9 @@ priv fn live_cli_attr_values(
     conn: session.LeasedReadHandle
     req: CliAttrValuesRequest
 ) -> cli_views.AttrValuesView needs { duckdb_sys.DuckDb } fails { Error } {
+    if req.limit == 0u64 || req.limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
     let locs = attr_owner_locations(req.signal, req.owner_type)
     let acc_idx = Map.new<str, u64>()
     let accs: Vec<AttrValAcc> = []

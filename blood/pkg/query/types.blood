@@ -183,89 +183,218 @@ pub struct DiscoverResult {
 }
 
 // ============================================================================
-// Read-Only SQL Query Types
+// Traces Types
 // ============================================================================
 
 @derive(Eq, Show)
-pub struct SqlColumn {
-    pub name: str
-    pub type_name: str
+pub struct WhereClause {
+    pub scope: str
+    pub key: str
+    pub value: str
 }
 
-/// Lossless typed SQL cell value returned by `Engine.query_telemetry`.
-@derive(Eq, Show)
-pub enum Cell {
-    Null
-    Bool(bool)
-    Int64(i64)
-    UInt64(u64)
-    Int128 { hi: i64, lo: u64 }
-    UInt128 { hi: u64, lo: u64 }
-    Float64(f64)
-    Decimal(str)
-    Text(str)
-    Blob(Vec<u8>)
-    Uuid(ids.EntityUuid)
-    Variant(VariantBlob)
-    Formatted(str)
-}
-
-pub fn format_u128_dec(hi: u64, lo: u64) -> str {
-    duckdb_sys.format_u128_dec(hi, lo)
-}
-
-pub fn format_i128_dec(hi: i64, lo: u64) -> str {
-    duckdb_sys.format_i128_dec(hi, lo)
+@derive(Copy, Eq, Hash, Show)
+pub enum StatusFilter {
+    Unset
+    Ok
+    Error
 }
 
 @derive(Eq, Show)
-pub struct SqlQueryResult {
+pub struct TraceSearchRequest {
+    pub service_name: Option<str> = .None
+    pub span_name: Option<str> = .None
+    pub status: Option<StatusFilter> = .None
+    pub min_duration_ns: Option<u64> = .None
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
+    pub where_clauses: Vec<WhereClause> = []
+    pub limit: u64 = DEFAULT_SEARCH_LIMIT
+}
+
+@derive(Eq, Show)
+pub struct TraceSummary {
+    pub trace_id: ids.TraceId
+    pub root_service: str
+    pub root_span_name: str
+    pub start_time: ids.TimestampNs
+    pub end_time: ids.TimestampNs
+    pub duration_ns: u64
+    pub span_count: u64
+    pub error_count: u64
+    pub error_services: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct TraceSearchResult {
     pub epoch: session.Epoch
     pub commit_gen: session.CommitGen
-    pub columns: Vec<SqlColumn>
-    pub rows: Vec<Vec<Cell>>
+    pub traces: Vec<TraceSummary>
+    pub truncated: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct GetTraceRequest {
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
+    pub limit: u64 = 100u64
+}
+
+@derive(Eq, Show)
+pub struct SpanEventRecord {
+    pub name: str
+    pub timestamp: ids.TimestampNs
+    pub attributes: VariantBlob
+    pub dropped_attributes_count: u32
+}
+
+@derive(Eq, Show)
+pub struct SpanLinkRecord {
+    pub linked_trace_id: Option<ids.TraceId>
+    pub linked_span_id: Option<ids.SpanId>
+    pub trace_state: str
+    pub attributes: VariantBlob
+    pub dropped_attributes_count: u32 = 0u32
+    pub flags: u32
+}
+
+@derive(Eq, Show)
+pub struct TraceSpanNode {
+    pub span_id: ids.SpanId
+    pub parent_span_id: Option<ids.SpanId> = .None
+    pub parent_link: signals.ParentLink
+    pub depth: u32
+    pub salvaged: bool
+    pub name: str
+    pub service_name: str
+    pub kind: i32
+    pub interval: signals.SpanInterval
+    pub self_duration_ns: u64
+    pub status: signals.SpanStatus
+    pub flags: u32
+    pub trace_state: str
+    pub attributes: VariantBlob
+    pub dropped_attributes_count: u32 = 0u32
+    pub dropped_events_count: u32 = 0u32
+    pub dropped_links_count: u32 = 0u32
+    pub resource_attributes: VariantBlob
+    pub resource_dropped_attributes_count: u32 = 0u32
+    pub resource_schema_url: str = ""
+    pub scope_name: str
+    pub scope_version: str
+    pub scope_attributes: VariantBlob = VariantBlob.empty()
+    pub scope_dropped_attributes_count: u32 = 0u32
+    pub scope_schema_url: str = ""
+    pub events: Vec<SpanEventRecord>
+    pub links: Vec<SpanLinkRecord>
+}
+
+@derive(Eq, Show)
+pub struct TraceDetail {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub trace_id: ids.TraceId
+    pub focused_span_id: Option<ids.SpanId>
+    pub trace_start: Option<ids.TimestampNs>
+    pub trace_end: Option<ids.TimestampNs>
+    pub total_spans: u64
+    pub error_count: u64
+    pub error_indices: Vec<u32>
+    pub salvaged_count: u64
+    pub cycle_cut_count: u64
+    pub spans: Vec<TraceSpanNode>
+    pub linked_logs: Vec<LogSummary>
     pub truncated: bool
 }
 
 // ============================================================================
-// Algebraic Effect Seam: query.Engine
+// Logs Types
 // ============================================================================
 
-/// Pure-columnar observability read service.
-///
-/// Decouples MCP, CLI, and HTTP handlers from DuckDB and `store`, guaranteeing
-/// every read executes via epoch-fenced `session.Coordinator` leases or pure in-memory fixtures.
-pub shareable service Engine {
-    fn epoch_state() -> SessionSnapshot fails { Error }
-    fn discover_telemetry(req: DiscoverRequest) -> DiscoverResult fails { Error }
-    fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error }
-    fn get_trace(req: GetTraceRequest) -> TraceDetail fails { Error }
-    fn search_logs(req: LogSearchRequest) -> LogSearchResult fails { Error }
-    fn get_log(log_id: ids.EntityUuid) -> LogDetail fails { Error }
-    fn search_metrics(req: MetricSearchRequest) -> MetricSearchResult fails { Error }
-    fn get_metric(req: GetMetricRequest) -> MetricDetail fails { Error }
-    fn search_evals(req: EvalSearchRequest) -> EvalSearchResult fails { Error }
-    fn get_eval(req: GetEvalRequest) -> EvalDetail fails { Error }
-    fn query_telemetry(sql: str, limit: u64) -> SqlQueryResult fails { Error }
+@derive(Eq, Show)
+pub struct LogSearchRequest {
+    pub service_name: Option<str> = .None
+    pub severity_min: Option<signals.Severity> = .None
+    pub severity_exact: Option<str> = .None
+    pub body_contains: Option<str> = .None
+    pub trace_id: Option<ids.TraceId> = .None
+    pub span_id: Option<ids.SpanId> = .None
+    pub start_time_ns: Option<u64> = .None
+    pub end_time_ns: Option<u64> = .None
+    pub where_clauses: Vec<WhereClause> = []
+    pub count_only: bool = false
+    pub limit: u64 = DEFAULT_SEARCH_LIMIT
+}
 
-    // Typed CLI read projections (direct native DuckDB + `cli_views` view models).
-    fn cli_latest_timestamp(signal: CliLatestSignal) -> Option<u64> fails { Error }
-    fn cli_trace_overview(trace_id: cli_views.NormalizedTraceId) -> cli_views.TraceOverviewView fails { Error }
-    fn cli_span_command(trace_id: Option<cli_views.NormalizedTraceId>, span_id: cli_views.NormalizedSpanId, limit: u64) -> cli_views.SpanCommandView fails { Error }
-    fn cli_log_detail(log_ref: cli_views.DetailRef) -> cli_views.LogDetailView fails { Error }
-    fn cli_stats(db_size_bytes: u64) -> cli_views.StatsView fails { Error }
-    fn cli_services(req: CliServicesRequest) -> cli_views.ServicesView fails { Error }
-    fn cli_service_connections(req: CliServiceConnectionsRequest) -> cli_views.ServiceConnectionsView fails { Error }
-    fn cli_attr_keys(req: CliAttrKeysRequest) -> cli_views.AttrKeysView fails { Error }
-    fn cli_attr_values(req: CliAttrValuesRequest) -> cli_views.AttrValuesView fails { Error }
-    fn cli_export_spans(trace_id: Option<cli_views.NormalizedTraceId>, span_id: Option<cli_views.NormalizedSpanId>) -> Vec<cli_views.OtlpSpanRecord> fails { Error }
-    fn cli_export_log(log_ref: cli_views.DetailRef) -> cli_views.OtlpLogRecord fails { Error }
-    fn cli_export_metrics(req: CliExportMetricRequest) -> Vec<cli_views.OtlpMetricRecord> fails { Error }
-    fn cli_metric(req: CliMetricRequest) -> CliMetricResult fails { Error }
-    fn cli_eval_runs(run_ids: Vec<cli_views.DetailRef>) -> Vec<cli_views.EvalRunViewData> fails { Error }
-    fn cli_eval_case(run_ids: Vec<cli_views.DetailRef>, case_query: str) -> cli_views.EvalCaseViewData fails { Error }
-    fn cli_eval_step(step_ref: cli_views.DetailRef, run_id: Option<cli_views.DetailRef>, limit: u64) -> cli_views.EvalStepView fails { Error }
-    fn cli_eval_overview(req: CliEvalOverviewRequest) -> cli_views.EvalDatasetOverviewView fails { Error }
-    fn cli_eval_case_outcomes(req: CliEvalCaseOutcomesRequest) -> cli_views.EvalCaseOutcomesView fails { Error }
-    fn cli_eval_errors(req: CliEvalErrorsRequest) -> cli_views.EvalErrorFacetsView fails { Error }
+@derive(Eq, Show)
+pub struct LogSummary {
+    pub log_id: ids.EntityUuid
+    pub timestamp: ids.TimestampNs
+    pub observed_timestamp: ids.TimestampNs
+    pub severity: signals.Severity
+    pub severity_text: str
+    pub service_name: str
+    pub event_name: str
+    pub span_link: Option<signals.SpanLink>
+    pub body: VariantBlob
+    pub attributes: VariantBlob
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeverityHistogram {
+    pub unspecified: u64 = 0u64
+    pub trace: u64 = 0u64
+    pub debug: u64 = 0u64
+    pub info: u64 = 0u64
+    pub warn: u64 = 0u64
+    pub error: u64 = 0u64
+    pub fatal: u64 = 0u64
+}
+
+pub fn SeverityHistogram.add_band(mut h: SeverityHistogram, band: u8, count: u64) {
+    match band {
+        0u8 => h.unspecified += count
+        1u8 => h.trace += count
+        2u8 => h.debug += count
+        3u8 => h.info += count
+        4u8 => h.warn += count
+        5u8 => h.error += count
+        _ => h.fatal += count
+    }
+}
+
+pub fn SeverityHistogram.total(h: SeverityHistogram) -> u64 {
+    h.unspecified + h.trace + h.debug + h.info + h.warn + h.error + h.fatal
+}
+
+@derive(Eq, Show)
+pub struct LogSearchResult {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub total_matching: u64
+    pub severity_histogram: SeverityHistogram
+    pub logs: Vec<LogSummary>
+    pub truncated: bool
+}
+
+@derive(Eq, Show)
+pub struct LogDetail {
+    pub epoch: session.Epoch
+    pub commit_gen: session.CommitGen
+    pub log_id: ids.EntityUuid
+    pub timestamp: ids.TimestampNs
+    pub observed_timestamp: ids.TimestampNs
+    pub severity: signals.Severity
+    pub severity_text: str
+    pub service_name: str
+    pub event_name: str
+    pub flags: u32
+    pub dropped_attributes_count: u32
+    pub span_link: Option<signals.SpanLink>
+    pub body: VariantBlob
+    pub attributes: VariantBlob
+    pub resource_attributes: VariantBlob
+    pub scope_name: str
+    pub scope_version: str
+    pub scope_attributes: VariantBlob
 }

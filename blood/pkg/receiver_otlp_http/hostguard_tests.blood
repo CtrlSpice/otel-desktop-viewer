@@ -1,0 +1,316 @@
+namespace receiver_otlp_http
+
+priv layer FakeMcpOk: McpEndpoint {
+    fn enabled() -> bool { true }
+    fn handle(req: http.Request) -> http.Response {
+        if req.method() == http.Method.Delete {
+            return http.Response.no_content()
+        }
+        http.Response.text(200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}")
+            .with_content_type("application/json")
+    }
+}
+
+priv fn send_post_mcp_tcp(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\n\r\n")
+    req.push_str(body)
+
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req.view_of())?
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if got == 0u64 {
+            break
+        }
+    }
+    resp.into_str_lossy()
+}
+
+test "Trap 6 cleared: 40 slowloris peers sending partial headers never starve 4-worker OTLP and MCP requests" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    let cfg = ServerConfig {
+        max_body_bytes: 1_048_576u64
+        max_decompressed_bytes: 2_097_152u64
+        worker_count: 4u64
+        max_conns: 128u64
+        idle_ms: 4_000u64
+        read_progress_ms: 400u64
+        write_ms: 5_000u64
+        drain_ms: 300u64
+        profile: false
+    }
+
+    provide {
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.Tasks = std.tasks.PoolTasks
+        HostGuard.Loopback
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        FakeMcpOk
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop_src)
+        let stop_tok = stop_src.token()
+        let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+        let dc = http.DateCache.new()
+        let fast_elapsed_ms: u64 = 0u64
+        let trace_ok: bool = false
+        let health_ok: bool = false
+        let mcp_ok: bool = false
+        let slowloris_evicted: bool = false
+
+        let test_res = scope {
+            let srv_task = fork {
+                serve_with_mcp(listener, stop_tok, cfg) catch {
+                    std.sys.IoError { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(1u64, std.sync.Ordering.Release)
+                        })
+                    }
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(2u64, std.sync.Ordering.Release)
+                        })
+                    }
+                }
+            }
+
+            let slow_fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            let body_res = try {
+                // Open 40 slowloris connections (10x worker_count=4) sending partial headers without \r\n\r\n.
+                for _ in 0u64..40u64 {
+                    let sfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                    let sres = try { std.sys.Net.send(sfd, "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")? }
+                    if sres is .Err(e) {
+                        std.sys.Net.close_quiet(move sfd)
+                        fail e
+                    }
+                    slow_fds.push_linear(move sfd)
+                }
+
+                // While all 40 slowloris sockets stay open and stalled, fast /healthz, /v1/traces,
+                // and /mcp requests must complete immediately without starvation.
+                let t0 = dc.now().ms
+                let h_resp = send_get_healthz_tcp(port)?
+                let t_resp = send_post_traces_tcp(port)?
+                let m_resp = send_post_mcp_tcp(port)?
+                fast_elapsed_ms = dc.now().ms - t0
+                health_ok = h_resp.starts_with("HTTP/1.1 200 OK\r\n")
+                trace_ok = t_resp.starts_with("HTTP/1.1 200 OK\r\n")
+                mcp_ok = m_resp.starts_with("HTTP/1.1 200 OK\r\n") && m_resp.contains("\"ok\":true")
+
+                // Confirm read_progress_ms (400ms) evicts a stalled slowloris connection cleanly
+                // by blocking directly on recv_upto until the reactor closes or replies 408.
+                let probe_fd = match try { slow_fds.pop_linear()? } {
+                    .Ok(f) => move f
+                    .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "slow_fds")
+                }
+                let evict_buf = std.bytes.Bytes.new()
+                let r = try { std.sys.Net.recv_upto(probe_fd, mut evict_buf, 1024u64)? }
+                std.sys.Net.close_quiet(move probe_fd)
+                match r {
+                    .Ok(0u64) => slowloris_evicted = true
+                    .Ok(_) => {
+                        let s = evict_buf.into_str_lossy()
+                        slowloris_evicted = s.starts_with("HTTP/1.1 408 ") || s.contains("close")
+                    }
+                    .Err(_) => slowloris_evicted = true
+                }
+            }
+
+            for fd in move slow_fds {
+                std.sys.Net.close_quiet(move fd)
+            }
+
+            stop_src.cancel()
+            std.tasks.Task.join_ok<()>(move srv_task)
+            body_res
+        }
+        test_res?
+
+        let got_err = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(srv_err, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert got_err == 0u64
+        assert health_ok
+        assert trace_ok
+        assert mcp_ok
+        assert fast_elapsed_ms < 1_000u64
+        assert slowloris_evicted
+    }
+}
+
+priv fn send_raw_http_tcp(port: u16, raw_req: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, raw_req)?
+
+    let resp = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 4096u64)?
+        if got == 0u64 {
+            break
+        }
+    }
+    resp.into_str_lossy()
+}
+
+test "HostGuard enforces Host, Origin, Sec-Fetch-Site, CORS preflight, and nosniff across all routes" {
+    let sink = fake_sink_new(0u64)?
+    defer fake_sink_release(move sink)
+    let cfg = ServerConfig {
+        max_body_bytes: 1_048_576u64
+        max_decompressed_bytes: 2_097_152u64
+        worker_count: 2u64
+        idle_ms: 5_000u64
+        profile: false
+    }
+
+    let raw_allowed: [str] = ["otel.internal", ".ts.net", "192.168.1.50"]
+    let allowed = hostguard.parse_allowed_hosts(raw_allowed)?
+    let matcher = hostguard.HostMatcher.new("0.0.0.0:8000", move allowed)
+    let guard = HostGuardHandle.new(move matcher)
+    defer HostGuardHandle.release(move guard)
+
+    provide {
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Stdio.Null
+        std.tasks.Tasks = std.tasks.PoolTasks
+        HostGuard.Live(guard)
+        FakeSink(sink)
+        FakeHealth(sink, 30i64)
+        FakeMcpOk
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let stop_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop_src)
+        let stop_tok = stop_src.token()
+        let srv_err = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move srv_err)
+
+        let res = scope {
+            let srv_task = fork {
+                serve_with_mcp(listener, stop_tok, cfg) catch {
+                    std.sys.IoError { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(1u64, std.sync.Ordering.Release)
+                        })
+                    }
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(srv_err, |a: std.sync.Atomic<u64>| {
+                            a.store(2u64, std.sync.Ordering.Release)
+                        })
+                    }
+                }
+            }
+
+            let checks = try {
+                // 1. Evil Host blocked with 403 + nosniff + no-store + no ACAO across /healthz, /v1/traces, /mcp, and unknown /nope.
+                let r_evil_health = send_raw_http_tcp(port, "GET /healthz HTTP/1.1\r\nHost: evil.example:8000\r\nOrigin: http://localhost:8000\r\nConnection: close\r\n\r\n")?
+                assert r_evil_health.starts_with("HTTP/1.1 403 ")
+                assert r_evil_health.contains("X-Content-Type-Options: nosniff")
+                assert r_evil_health.contains("Cache-Control: no-store")
+                assert !r_evil_health.contains("Access-Control-Allow-Origin")
+                assert r_evil_health.contains(hostguard.FORBIDDEN_HOST_BODY)
+
+                let r_evil_nope = send_raw_http_tcp(port, "GET /nope HTTP/1.1\r\nHost: evil.example:8000\r\nConnection: close\r\n\r\n")?
+                assert r_evil_nope.starts_with("HTTP/1.1 403 ")
+
+                let r_evil_preflight = send_raw_http_tcp(port, "OPTIONS /mcp HTTP/1.1\r\nHost: evil.example:8000\r\nOrigin: http://localhost:8000\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n")?
+                assert r_evil_preflight.starts_with("HTTP/1.1 403 ")
+                assert !r_evil_preflight.contains("Access-Control-Allow-Origin")
+
+                // 2. Wildcard bind allows non-unspecified IP literals (10.244.0.15) and --allowed-host patterns.
+                let r_wild_ip = send_raw_http_tcp(port, "GET /healthz HTTP/1.1\r\nHost: 10.244.0.15:8000\r\nConnection: close\r\n\r\n")?
+                assert r_wild_ip.starts_with("HTTP/1.1 200 OK\r\n")
+                assert r_wild_ip.contains("X-Content-Type-Options: nosniff")
+                assert r_wild_ip.contains("Vary: Origin")
+
+                let r_unspec = send_raw_http_tcp(port, "GET /healthz HTTP/1.1\r\nHost: 0.0.0.0:8000\r\nConnection: close\r\n\r\n")?
+                assert r_unspec.starts_with("HTTP/1.1 403 ")
+
+                let r_allowed_suffix = send_raw_http_tcp(port, "GET /healthz HTTP/1.1\r\nHost: viewer.tail123.ts.net:8000\r\nOrigin: https://viewer.tail123.ts.net\r\nConnection: close\r\n\r\n")?
+                assert r_allowed_suffix.starts_with("HTTP/1.1 200 OK\r\n")
+                assert r_allowed_suffix.contains("Access-Control-Allow-Origin: https://viewer.tail123.ts.net")
+                assert r_allowed_suffix.contains("Vary: Origin")
+
+                // 3. OPTIONS CORS preflight: allowed origin gets 204 + ACAO + ACAM + ACAH; evil origin gets 204 without ACAO.
+                let r_pre_ok = send_raw_http_tcp(port, "OPTIONS /v1/traces HTTP/1.1\r\nHost: otel.internal\r\nOrigin: https://otel.internal\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type\r\nConnection: close\r\n\r\n")?
+                assert r_pre_ok.starts_with("HTTP/1.1 204 ")
+                assert r_pre_ok.contains("Access-Control-Allow-Origin: https://otel.internal")
+                assert r_pre_ok.contains("Access-Control-Allow-Methods: POST")
+                assert r_pre_ok.contains("Access-Control-Allow-Headers: Content-Type")
+                assert !r_pre_ok.contains("Access-Control-Expose-Headers")
+
+                let r_pre_evil = send_raw_http_tcp(port, "OPTIONS /mcp HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n")?
+                assert r_pre_evil.starts_with("HTTP/1.1 204 ")
+                assert !r_pre_evil.contains("Access-Control-Allow-Origin")
+
+                // 4. Origin / Sec-Fetch-Site guard blocks cross-origin POST /v1/traces and POST/GET /mcp.
+                let r_xorig_otlp = send_raw_http_tcp(port, "POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")?
+                assert r_xorig_otlp.starts_with("HTTP/1.1 403 ")
+                assert r_xorig_otlp.contains(hostguard.FORBIDDEN_ORIGIN_BODY)
+                assert r_xorig_otlp.contains("Vary: Origin")
+
+                let r_sfs_mcp = send_raw_http_tcp(port, "POST /mcp HTTP/1.1\r\nHost: localhost:8000\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")?
+                assert r_sfs_mcp.starts_with("HTTP/1.1 403 ")
+                assert r_sfs_mcp.contains(hostguard.FORBIDDEN_MCP_ORIGIN_BODY)
+
+                let r_get_mcp_sfs = send_raw_http_tcp(port, "GET /mcp HTTP/1.1\r\nHost: localhost:8000\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")?
+                assert r_get_mcp_sfs.starts_with("HTTP/1.1 403 ")
+                assert r_get_mcp_sfs.contains(hostguard.FORBIDDEN_MCP_ORIGIN_BODY)
+
+                // 5. Same-origin / allowed-origin MCP POST succeeds with ACAO + Vary + nosniff.
+                let mcp_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+                let r_mcp_ok = send_raw_http_tcp(port, "POST /mcp HTTP/1.1\r\nHost: otel.internal\r\nOrigin: https://otel.internal\r\nContent-Type: application/json\r\nContent-Length: ${mcp_body.len()}\r\nConnection: close\r\n\r\n${mcp_body}")?
+                assert r_mcp_ok.starts_with("HTTP/1.1 200 OK\r\n")
+                assert r_mcp_ok.contains("Access-Control-Allow-Origin: https://otel.internal")
+                assert r_mcp_ok.contains("Vary: Origin")
+                assert r_mcp_ok.contains("X-Content-Type-Options: nosniff")
+            }
+
+            stop_src.cancel()
+            std.tasks.Task.join_ok<()>(move srv_task)
+            checks
+        }
+        res?
+
+        let got_err = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(srv_err, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert got_err == 0u64
+        assert fake_sink_traces_calls(sink) == 0u64
+    }
+}

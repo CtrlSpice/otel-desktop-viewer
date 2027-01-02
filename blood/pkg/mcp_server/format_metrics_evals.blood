@@ -1,0 +1,547 @@
+namespace mcp_server
+
+// ============================================================================
+// Structured Outer-Edge Formatters: Metrics, Evals, and SQL Queries
+// ============================================================================
+
+pub fn format_metric_search_json(r: query.MetricSearchResult) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"metrics\":[")
+    for i in 0u64..r.metrics.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let m = r.metrics[i]
+        jw_raw(mut w, "{\"metricId\":")
+        jw_str(mut w, m.metric_id.to_uuid())
+        jw_raw(mut w, ",\"name\":")
+        jw_str(mut w, m.name)
+        jw_raw(mut w, ",\"description\":")
+        jw_str(mut w, m.description)
+        jw_raw(mut w, ",\"unit\":")
+        jw_str(mut w, m.unit)
+        jw_raw(mut w, ",\"serviceName\":")
+        jw_str(mut w, m.service_name)
+        jw_raw(mut w, ",\"metricType\":")
+        jw_str(mut w, m.metric_type_raw)
+        jw_raw(mut w, ",\"temporality\":")
+        jw_str(mut w, temporality_label(m.temporality_code))
+        jw_raw(mut w, ",\"isMonotonic\":")
+        jw_bool(mut w, m.is_monotonic)
+        jw_raw(mut w, ",\"seriesCount\":")
+        jw_u64(mut w, m.series_count)
+        jw_raw(mut w, ",\"datapointCount\":")
+        jw_u64(mut w, m.datapoint_count)
+        jw_raw(mut w, ",\"firstSeenNs\":")
+        jw_opt_ts_ns(mut w, m.first_seen)
+        jw_raw(mut w, ",\"lastSeenNs\":")
+        jw_opt_ts_ns(mut w, m.last_seen)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+priv fn write_metric_series_json(mut w: JsonWriter, s: query.MetricSeriesSummary) {
+    jw_raw(mut w, "{\"seriesId\":")
+    jw_str(mut w, s.series_id.to_uuid())
+    jw_raw(mut w, ",\"metricId\":")
+    jw_str(mut w, s.metric_id.to_uuid())
+    jw_raw(mut w, ",\"serviceName\":")
+    jw_str(mut w, s.service_name)
+    jw_raw(mut w, ",\"attributeKey\":")
+    jw_str(mut w, s.attribute_key)
+    jw_raw(mut w, ",\"attributes\":")
+    jw_variant_edge(mut w, s.attributes)
+    jw_raw(mut w, ",\"datapointCount\":")
+    jw_u64(mut w, s.datapoint_count)
+    jw_raw(mut w, ",\"latestTimestampNs\":")
+    jw_opt_ts_ns(mut w, s.latest_timestamp)
+    jw_raw(mut w, ",\"latestScalar\":")
+    match s.latest_scalar {
+        .Some(sv) => jw_scalar_val(mut w, sv)
+        .None => jw_raw(mut w, "null")
+    }
+    jw_raw(mut w, ",\"resetCount\":")
+    jw_u64(mut w, s.reset_count)
+    if s.scalar_view is .Some(sv) {
+        jw_raw(mut w, ",\"scalarView\":{\"widthNs\":\"")
+        jw_u64(mut w, sv.width_ns)
+        jw_raw(mut w, "\",\"bucketCount\":")
+        jw_u64(mut w, sv.buckets.len())
+        if sv.rate_stats is .Some(rs) {
+            jw_raw(mut w, ",\"rateStats\":{\"min\":")
+            jw_f64(mut w, rs.min)
+            jw_raw(mut w, ",\"max\":")
+            jw_f64(mut w, rs.max)
+            jw_raw(mut w, ",\"avg\":")
+            jw_f64(mut w, rs.avg)
+            jw_byte(mut w, '}')
+        }
+        jw_raw(mut w, ",\"buckets\":[")
+        for bi in 0u64..sv.buckets.len() {
+            if bi > 0u64 { jw_byte(mut w, ',') }
+            let b = sv.buckets[bi]
+            jw_raw(mut w, "{\"bucketStartNs\":\"")
+            jw_i64(mut w, b.bucket_start_ns)
+            jw_raw(mut w, "\",\"sampleCount\":")
+            jw_u64(mut w, b.sample_count)
+            jw_raw(mut w, ",\"sum\":")
+            jw_opt_f64(mut w, b.sum)
+            jw_raw(mut w, ",\"avg\":")
+            jw_opt_f64(mut w, b.avg)
+            jw_raw(mut w, ",\"increase\":")
+            jw_opt_f64(mut w, b.increase)
+            jw_raw(mut w, ",\"rate\":")
+            jw_opt_f64(mut w, b.rate)
+            jw_raw(mut w, ",\"hasReset\":")
+            jw_bool(mut w, b.has_reset)
+            jw_byte(mut w, '}')
+        }
+        jw_raw(mut w, "]}")
+    }
+    if !s.gauge_buckets.is_empty() {
+        jw_raw(mut w, ",\"gaugeBuckets\":[")
+        for bi in 0u64..s.gauge_buckets.len() {
+            if bi > 0u64 { jw_byte(mut w, ',') }
+            let gb = s.gauge_buckets[bi]
+            jw_raw(mut w, "{\"bucketStartNs\":\"")
+            jw_i64(mut w, gb.bucket_start_ns)
+            jw_raw(mut w, "\",\"sampleCount\":")
+            jw_u64(mut w, gb.sample_count)
+            jw_raw(mut w, ",\"min\":")
+            jw_f64(mut w, gb.min)
+            jw_raw(mut w, ",\"max\":")
+            jw_f64(mut w, gb.max)
+            jw_raw(mut w, ",\"avg\":")
+            jw_f64(mut w, gb.avg)
+            jw_raw(mut w, ",\"last\":")
+            jw_f64(mut w, gb.last)
+            jw_byte(mut w, '}')
+        }
+        jw_byte(mut w, ']')
+    }
+    if s.histogram_count is .Some(hc) {
+        jw_raw(mut w, ",\"histogramCount\":")
+        jw_str(mut w, query.format_u128_dec(hc.hi(), hc.lo()))
+        jw_raw(mut w, ",\"histogramSum\":")
+        jw_opt_f64(mut w, s.histogram_sum)
+        if s.histogram_extents is .Some(ext) {
+            jw_raw(mut w, ",\"extents\":{\"min\":")
+            jw_f64(mut w, ext.min)
+            jw_raw(mut w, ",\"max\":")
+            jw_f64(mut w, ext.max)
+            jw_byte(mut w, '}')
+        }
+        jw_raw(mut w, ",\"quantiles\":[")
+        for qi in 0u64..s.quantiles.len() {
+            if qi > 0u64 { jw_byte(mut w, ',') }
+            let q = s.quantiles[qi]
+            jw_raw(mut w, "{\"q\":")
+            jw_f64(mut w, q.q)
+            jw_raw(mut w, ",\"value\":")
+            jw_opt_f64(mut w, q.value)
+            jw_byte(mut w, '}')
+        }
+        jw_raw(mut w, "],\"densityCells\":[")
+        for di in 0u64..s.density_cells.len() {
+            if di > 0u64 { jw_byte(mut w, ',') }
+            let dc = s.density_cells[di]
+            jw_raw(mut w, "{\"lo\":")
+            jw_f64(mut w, dc.lo)
+            jw_raw(mut w, ",\"hi\":")
+            jw_f64(mut w, dc.hi)
+            jw_raw(mut w, ",\"count\":")
+            jw_str(mut w, query.format_u128_dec(dc.count.hi(), dc.count.lo()))
+            jw_raw(mut w, ",\"fraction\":")
+            jw_f64(mut w, dc.fraction)
+            jw_byte(mut w, '}')
+        }
+        jw_byte(mut w, ']')
+    }
+    jw_byte(mut w, '}')
+}
+
+pub fn format_metric_detail_json(r: query.MetricDetail) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"name\":")
+    jw_str(mut w, r.name)
+    jw_raw(mut w, ",\"description\":")
+    jw_str(mut w, r.description)
+    jw_raw(mut w, ",\"unit\":")
+    jw_str(mut w, r.unit)
+    jw_raw(mut w, ",\"metricType\":")
+    jw_str(mut w, r.metric_type_raw)
+    jw_raw(mut w, ",\"temporality\":")
+    jw_str(mut w, temporality_label(r.temporality_code))
+    jw_raw(mut w, ",\"isMonotonic\":")
+    jw_bool(mut w, r.is_monotonic)
+    jw_raw(mut w, ",\"mode\":")
+    let mode_lbl = match r.mode {
+        .Summary => "summary"
+        .Metadata => "metadata"
+        .Datapoints => "datapoints"
+    }
+    jw_str(mut w, mode_lbl)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"series\":[")
+    for i in 0u64..r.series.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_metric_series_json(mut w, r.series[i])
+    }
+    jw_raw(mut w, "],\"datapoints\":[")
+    for i in 0u64..r.datapoints.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let dp = r.datapoints[i]
+        jw_raw(mut w, "{\"pointId\":")
+        jw_str(mut w, dp.point_id.to_uuid())
+        jw_raw(mut w, ",\"seriesId\":")
+        jw_str(mut w, dp.series_id.to_uuid())
+        jw_raw(mut w, ",\"timestampNs\":")
+        jw_ts_ns(mut w, dp.timestamp)
+        jw_raw(mut w, ",\"startTimeNs\":")
+        jw_ts_ns(mut w, dp.start_time)
+        jw_raw(mut w, ",\"value\":")
+        match dp.value_scalar {
+            .Some(sv) => jw_scalar_val(mut w, sv)
+            .None => jw_raw(mut w, "null")
+        }
+        jw_raw(mut w, ",\"count\":")
+        jw_opt_u64(mut w, dp.count)
+        jw_raw(mut w, ",\"sum\":")
+        jw_opt_f64(mut w, dp.sum)
+        jw_raw(mut w, ",\"min\":")
+        jw_opt_f64(mut w, dp.min)
+        jw_raw(mut w, ",\"max\":")
+        jw_opt_f64(mut w, dp.max)
+        jw_raw(mut w, ",\"attributes\":")
+        jw_variant_edge(mut w, dp.attributes)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+priv fn write_eval_run_json(mut w: JsonWriter, run: query.EvalRunSummary) {
+    jw_raw(mut w, "{\"runId\":")
+    jw_str(mut w, run.run_id.to_uuid())
+    jw_raw(mut w, ",\"evaluation\":")
+    jw_str(mut w, run.evaluation)
+    jw_raw(mut w, ",\"name\":")
+    jw_str(mut w, run.name)
+    jw_raw(mut w, ",\"source\":")
+    jw_str(mut w, run.source)
+    jw_raw(mut w, ",\"model\":")
+    jw_str(mut w, run.model)
+    jw_raw(mut w, ",\"agent\":")
+    jw_str(mut w, run.agent)
+    jw_raw(mut w, ",\"promptVariant\":")
+    jw_str(mut w, run.prompt_variant)
+    jw_raw(mut w, ",\"observedTimestampNs\":")
+    jw_ts_ns(mut w, run.observed_timestamp)
+    jw_raw(mut w, ",\"durationNs\":")
+    jw_opt_dur_ns_str(mut w, run.duration_ns)
+    jw_raw(mut w, ",\"totalTokens\":")
+    jw_opt_u64(mut w, run.total_tokens)
+    jw_raw(mut w, ",\"cost\":")
+    jw_opt_f64(mut w, run.cost)
+    jw_raw(mut w, ",\"costCurrency\":")
+    jw_str(mut w, run.cost_currency)
+    jw_raw(mut w, ",\"caseCount\":")
+    jw_u64(mut w, run.case_count)
+    jw_raw(mut w, ",\"resultCount\":")
+    jw_u64(mut w, run.result_count)
+    if run.repeat_count is .Some(rc) {
+        jw_raw(mut w, ",\"repeatCount\":")
+        jw_u64(mut w, rc)
+    }
+    if !run.repeat_scope.is_empty() {
+        jw_raw(mut w, ",\"repeatScope\":")
+        jw_str(mut w, run.repeat_scope)
+    }
+    jw_raw(mut w, ",\"passedCount\":")
+    jw_u64(mut w, run.passed_count)
+    jw_raw(mut w, ",\"failedCount\":")
+    jw_u64(mut w, run.failed_count)
+    jw_raw(mut w, ",\"errorCount\":")
+    jw_u64(mut w, run.error_count)
+    if run.has_pass_rule is .Some(hpr) {
+        jw_raw(mut w, ",\"hasPassRule\":")
+        jw_bool(mut w, hpr)
+    }
+    if run.has_error is .Some(he) {
+        jw_raw(mut w, ",\"hasError\":")
+        jw_bool(mut w, he)
+    }
+    if run.pass_rate is .Some(pr) {
+        jw_raw(mut w, ",\"passRate\":")
+        jw_f64(mut w, pr)
+    }
+    if run.pass_at_1 is .Some(p1) {
+        jw_raw(mut w, ",\"passAt1\":")
+        jw_f64(mut w, p1)
+    }
+    if run.pass_pow_k is .Some(ppk) {
+        jw_raw(mut w, ",\"passPowK\":")
+        jw_f64(mut w, ppk)
+    }
+    if run.pass_at_k is .Some(pak) {
+        jw_raw(mut w, ",\"passAtK\":")
+        jw_f64(mut w, pak)
+    }
+    if run.primary_metric_name is .Some(pmn) {
+        jw_raw(mut w, ",\"primaryMetricName\":")
+        jw_str(mut w, pmn)
+    }
+    jw_raw(mut w, ",\"avgScore\":")
+    jw_opt_f64(mut w, run.avg_score)
+    jw_raw(mut w, ",\"toolCallCount\":")
+    jw_u64(mut w, run.tool_call_count)
+    jw_raw(mut w, ",\"hasToolError\":")
+    jw_bool(mut w, run.has_tool_error)
+    jw_byte(mut w, '}')
+}
+
+priv fn format_eval_runs_array_json(runs: [query.EvalRunSummary]) -> str {
+    let w = jw_new()
+    jw_byte(mut w, '[')
+    for i in 0u64..runs.len {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_eval_run_json(mut w, runs[i])
+    }
+    jw_byte(mut w, ']')
+    jw_finish(move w)
+}
+
+pub fn format_eval_search_json(r: query.EvalSearchResult) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"kind\":")
+    let kind_lbl = match r.kind {
+        .Runs => "runs"
+        .Overview => "overview"
+        .Errors => "errors"
+        .Tags => "tags"
+    }
+    jw_str(mut w, kind_lbl)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"runs\":[")
+    for i in 0u64..r.runs.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_eval_run_json(mut w, r.runs[i])
+    }
+    jw_raw(mut w, "],\"errorFacets\":[")
+    for i in 0u64..r.error_facets.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let ef = r.error_facets[i]
+        jw_raw(mut w, "{\"errorMessage\":")
+        jw_str(mut w, ef.error_message)
+        jw_raw(mut w, ",\"stepKind\":")
+        jw_str(mut w, ef.step_kind)
+        jw_raw(mut w, ",\"count\":")
+        jw_u64(mut w, ef.count)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "],\"tags\":[")
+    for i in 0u64..r.tags.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let tg = r.tags[i]
+        jw_raw(mut w, "{\"scopeKind\":")
+        jw_str(mut w, tg.scope_kind)
+        jw_raw(mut w, ",\"evaluation\":")
+        jw_str(mut w, tg.evaluation)
+        jw_raw(mut w, ",\"scopeKey\":")
+        jw_str(mut w, tg.scope_key)
+        jw_raw(mut w, ",\"tag\":")
+        jw_str(mut w, tg.tag)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+priv fn write_eval_step_json(mut w: JsonWriter, st: query.EvalStepRecord) {
+    jw_raw(mut w, "{\"stepId\":")
+    jw_str(mut w, st.step_id.to_uuid())
+    if st.source_step_id is .Some(ssid) {
+        jw_raw(mut w, ",\"sourceStepId\":")
+        jw_str(mut w, ssid)
+    }
+    jw_raw(mut w, ",\"runId\":")
+    jw_str(mut w, st.run_id.to_uuid())
+    if st.result_id is .Some(rid) {
+        jw_raw(mut w, ",\"resultId\":")
+        jw_str(mut w, rid.to_uuid())
+    }
+    jw_raw(mut w, ",\"caseId\":")
+    jw_str(mut w, st.case_id.to_uuid())
+    jw_raw(mut w, ",\"stepOrder\":")
+    jw_u64(mut w, st.step_order.to_u64())
+    jw_raw(mut w, ",\"kind\":")
+    jw_str(mut w, st.kind)
+    jw_raw(mut w, ",\"name\":")
+    jw_str(mut w, st.name)
+    jw_raw(mut w, ",\"status\":")
+    jw_str(mut w, st.status)
+    jw_raw(mut w, ",\"errorMessage\":")
+    jw_str(mut w, st.error_message)
+    jw_raw(mut w, ",\"durationNs\":")
+    jw_opt_dur_ns_str(mut w, st.duration_ns)
+    jw_raw(mut w, ",\"totalTokens\":")
+    jw_opt_u64(mut w, st.total_tokens)
+    jw_raw(mut w, ",\"cost\":")
+    jw_opt_f64(mut w, st.cost)
+    jw_raw(mut w, ",\"input\":")
+    jw_variant_edge(mut w, st.input)
+    jw_raw(mut w, ",\"output\":")
+    jw_variant_edge(mut w, st.output)
+    jw_raw(mut w, ",\"extras\":")
+    jw_variant_edge(mut w, st.extras)
+    jw_byte(mut w, '}')
+}
+
+priv fn format_eval_step_json(st: query.EvalStepRecord) -> str {
+    let w = jw_new()
+    write_eval_step_json(mut w, st)
+    jw_finish(move w)
+}
+
+pub fn format_eval_detail_json(r: query.EvalDetail) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"runs\":[")
+    for i in 0u64..r.runs.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_eval_run_json(mut w, r.runs[i])
+    }
+    jw_raw(mut w, "],\"items\":[")
+    for i in 0u64..r.items.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        let it = r.items[i]
+        jw_raw(mut w, "{\"runId\":")
+        jw_str(mut w, it.run_id.to_uuid())
+        if it.result_id is .Some(rid) {
+            jw_raw(mut w, ",\"resultId\":")
+            jw_str(mut w, rid.to_uuid())
+        }
+        if it.source_result_id is .Some(srid) {
+            jw_raw(mut w, ",\"sourceResultId\":")
+            jw_str(mut w, srid)
+        }
+        if it.repeat_index is .Some(ri) {
+            jw_raw(mut w, ",\"repeatIndex\":")
+            jw_i64(mut w, ri)
+        }
+        jw_raw(mut w, ",\"caseId\":")
+        jw_str(mut w, it.case_id.to_uuid())
+        if it.source_case_id is .Some(scid) {
+            jw_raw(mut w, ",\"sourceCaseId\":")
+            jw_str(mut w, scid)
+        }
+        jw_raw(mut w, ",\"caseName\":")
+        jw_str(mut w, it.case_name)
+        jw_raw(mut w, ",\"status\":")
+        jw_str(mut w, it.status)
+        jw_raw(mut w, ",\"errorMessage\":")
+        jw_str(mut w, it.error_message)
+        jw_raw(mut w, ",\"durationNs\":")
+        jw_opt_dur_ns_str(mut w, it.duration_ns)
+        jw_raw(mut w, ",\"totalTokens\":")
+        jw_opt_u64(mut w, it.total_tokens)
+        jw_raw(mut w, ",\"cost\":")
+        jw_opt_f64(mut w, it.cost)
+        jw_raw(mut w, ",\"input\":")
+        jw_variant_edge(mut w, it.input)
+        jw_raw(mut w, ",\"target\":")
+        jw_variant_edge(mut w, it.target)
+        jw_raw(mut w, ",\"output\":")
+        jw_variant_edge(mut w, it.output)
+        jw_raw(mut w, ",\"grades\":[")
+        for gi in 0u64..it.grades.len() {
+            if gi > 0u64 { jw_byte(mut w, ',') }
+            let g = it.grades[gi]
+            jw_raw(mut w, "{\"name\":")
+            jw_str(mut w, g.name)
+            jw_raw(mut w, ",\"grader\":")
+            jw_str(mut w, g.grader)
+            jw_raw(mut w, ",\"passed\":")
+            jw_opt_bool(mut w, g.passed)
+            jw_raw(mut w, ",\"score\":")
+            jw_opt_f64(mut w, g.score)
+            jw_raw(mut w, ",\"explanation\":")
+            jw_str(mut w, g.explanation)
+            jw_byte(mut w, '}')
+        }
+        jw_raw(mut w, "]}")
+    }
+    jw_raw(mut w, "],\"steps\":[")
+    for i in 0u64..r.steps.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        write_eval_step_json(mut w, r.steps[i])
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+pub fn format_sql_query_json(r: query.SqlQueryResult) -> str {
+    let w = jw_new()
+    jw_raw(mut w, "{\"epoch\":")
+    jw_epoch_obj(mut w, r.epoch, r.commit_gen)
+    jw_raw(mut w, ",\"truncated\":")
+    jw_bool(mut w, r.truncated)
+    jw_raw(mut w, ",\"rowCount\":")
+    jw_u64(mut w, r.rows.len())
+    jw_raw(mut w, ",\"columns\":[")
+    for i in 0u64..r.columns.len() {
+        if i > 0u64 { jw_byte(mut w, ',') }
+        jw_raw(mut w, "{\"name\":")
+        jw_str(mut w, r.columns[i].name)
+        jw_raw(mut w, ",\"type\":")
+        jw_str(mut w, r.columns[i].type_name)
+        jw_byte(mut w, '}')
+    }
+    jw_raw(mut w, "],\"rows\":[")
+    for ri in 0u64..r.rows.len() {
+        if ri > 0u64 { jw_byte(mut w, ',') }
+        jw_byte(mut w, '[')
+        let row = r.rows[ri]
+        for ci in 0u64..row.len() {
+            if ci > 0u64 { jw_byte(mut w, ',') }
+            jw_query_cell(mut w, row[ci])
+        }
+        jw_byte(mut w, ']')
+    }
+    jw_raw(mut w, "]}")
+    jw_finish(move w)
+}
+
+pub fn format_sql_query_table(r: query.SqlQueryResult) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..r.columns.len() {
+        if i > 0u64 { b.push_str(" | ") }
+        b.push_str(r.columns[i].name)
+    }
+    b.push_byte('\n')
+    for ri in 0u64..r.rows.len() {
+        let row = r.rows[ri]
+        for ci in 0u64..row.len() {
+            if ci > 0u64 { b.push_str(" | ") }
+            b.push_str(query_cell_text(row[ci]))
+        }
+        b.push_byte('\n')
+    }
+    if r.truncated {
+        b.push_str("(truncated at limit)\n")
+    }
+    b.into_str_lossy()
+}

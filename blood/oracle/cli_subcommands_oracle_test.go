@@ -881,7 +881,7 @@ func runMcpStdioExchange(t *testing.T, ctx context.Context, bloodBin string, arg
 		t.Fatalf("blood mcp %v: expected 3 responses (init, tools/list, tools/call), got %d\nstderr: %s", args, len(responses), stderr.String())
 	}
 	initRes := asMap(t, "mcp init result", responses[0]["result"])
-	if asString(t, "protocolVersion", initRes["protocolVersion"]) != "2025-03-26" {
+	if asString(t, "protocolVersion", initRes["protocolVersion"]) != "2025-11-25" {
 		t.Fatalf("unexpected protocolVersion: %v", initRes["protocolVersion"])
 	}
 	toolsRes := asMap(t, "mcp tools/list result", responses[1]["result"])
@@ -1877,8 +1877,170 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		runMcpStdioExchange(t, ctx, bloodBin, "mcp", "--db", bloodLockedDB, "--ddl-dir", ddlDir)
 	})
 
-	// ---- 12. Adversarial `.viewer-endpoint` sidecar rejection & invalid DB flag errors ----
+	// ---- 12. Direct HTTP `otel_viewer/cli` RPC, `HostGuard`, and active MCP session enforcement ----
+	t.Run("otel_viewer_cli_rpc_hostguard_and_sessions", func(t *testing.T) {
+		const traceID = "0123456789abcdef0123456789abcdef"
+		rawClient := &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		defer rawClient.CloseIdleConnections()
+
+		doMCP := func(method, hostOverride, originHdr, secFetchSiteHdr, sidHdr, body string) (int, http.Header, []byte) {
+			t.Helper()
+			var rdr io.Reader
+			if body != "" {
+				rdr = strings.NewReader(body)
+			}
+			req, err := http.NewRequestWithContext(ctx, method, bloodEndpoint+"/mcp", rdr)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			if hostOverride != "" {
+				req.Host = hostOverride
+			}
+			if method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if originHdr != "" {
+				req.Header.Set("Origin", originHdr)
+			}
+			if secFetchSiteHdr != "" {
+				req.Header.Set("Sec-Fetch-Site", secFetchSiteHdr)
+			}
+			if sidHdr != "" {
+				req.Header.Set("Mcp-Session-Id", sidHdr)
+			}
+			resp, err := rawClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s /mcp failed: %v", method, err)
+			}
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read /mcp response: %v", err)
+			}
+			return resp.StatusCode, resp.Header, raw
+		}
+
+		// 12a. Establish a live MCP session and verify X-Otel-Viewer-Nonce header is returned.
+		initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"oracle-cli-rpc","version":"1.0"}}}`
+		initStatus, initHdrs, initRaw := doMCP(http.MethodPost, "", "", "", "", initBody)
+		if initStatus != http.StatusOK {
+			t.Fatalf("initialize status: want 200, got %d (%s)", initStatus, string(initRaw))
+		}
+		sid := strings.TrimSpace(initHdrs.Get("Mcp-Session-Id"))
+		if sid == "" {
+			t.Fatalf("initialize missing Mcp-Session-Id header")
+		}
+		liveNonce := strings.TrimSpace(initHdrs.Get("X-Otel-Viewer-Nonce"))
+		if liveNonce == "" {
+			t.Fatalf("initialize missing X-Otel-Viewer-Nonce header")
+		}
+
+		// 12b. Proxy detail subcommands (`trace`, `metric`, `eval`, `export`) directly over `otel_viewer/cli`.
+		callCLIRPC := func(id int, subcmd string, args []string) map[string]any {
+			t.Helper()
+			payload, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"method":  "otel_viewer/cli",
+				"params": map[string]any{
+					"subcmd": subcmd,
+					"args":   args,
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal cli rpc: %v", err)
+			}
+			st, _, raw := doMCP(http.MethodPost, "", "", "", sid, string(payload))
+			if st != http.StatusOK {
+				t.Fatalf("otel_viewer/cli %s status: want 200, got %d (%s)", subcmd, st, string(raw))
+			}
+			env := decodeJSONMap(t, "cli rpc "+subcmd, raw)
+			res := asMap(t, "cli rpc result "+subcmd, env["result"])
+			if asInt64(t, "cli rpc code "+subcmd, res["code"]) != 0 {
+				t.Fatalf("otel_viewer/cli %s non-zero code: %v", subcmd, res)
+			}
+			return decodeJSONMap(t, "cli rpc stdout "+subcmd, []byte(asString(t, "stdout", res["stdout"])))
+		}
+
+		traceOut := callCLIRPC(10, "trace", []string{traceID, "--json"})
+		if asString(t, "trace.traceId", asMap(t, "trace", traceOut["trace"])["traceId"]) != traceID {
+			t.Fatalf("otel_viewer/cli trace unexpected payload: %v", traceOut)
+		}
+		metricOut := callCLIRPC(11, "metric", []string{sumMetricRef, "--all-time", "--json"})
+		if asString(t, "metric.name", metricOut["name"]) != "http.server.requests" {
+			t.Fatalf("otel_viewer/cli metric unexpected payload: %v", metricOut)
+		}
+		evalOut := callCLIRPC(12, "eval", []string{run1ID, "--json"})
+		if asString(t, "eval.run.id", asMap(t, "run", evalOut["run"])["id"]) != run1ID {
+			t.Fatalf("otel_viewer/cli eval unexpected payload: %v", evalOut)
+		}
+		exportOut := callCLIRPC(13, "export", []string{"trace", traceID})
+		if len(asSlice(t, "export.resourceSpans", exportOut["resourceSpans"])) == 0 {
+			t.Fatalf("otel_viewer/cli export trace unexpected payload: %v", exportOut)
+		}
+
+		statsRPC := `{"jsonrpc":"2.0","id":20,"method":"otel_viewer/cli","params":{"subcmd":"stats","args":["--json"]}}`
+
+		// 12c. Missing Mcp-Session-Id -> HTTP 400.
+		if st, _, raw := doMCP(http.MethodPost, "", "", "", "", statsRPC); st != http.StatusBadRequest {
+			t.Fatalf("missing Mcp-Session-Id: want 400, got %d (%s)", st, string(raw))
+		}
+
+		// 12d. Unknown/forged Mcp-Session-Id -> HTTP 404.
+		if st, _, raw := doMCP(http.MethodPost, "", "", "", "forged-session-id-does-not-exist", statsRPC); st != http.StatusNotFound {
+			t.Fatalf("unknown Mcp-Session-Id: want 404, got %d (%s)", st, string(raw))
+		}
+
+		// 12e. HostGuard rejects disallowed Host, Origin, and Sec-Fetch-Site: cross-site with 403 even with a valid session.
+		if st, _, raw := doMCP(http.MethodPost, "evil.example:4318", "", "", sid, statsRPC); st != http.StatusForbidden {
+			t.Fatalf("disallowed Host on otel_viewer/cli: want 403, got %d (%s)", st, string(raw))
+		}
+		if st, _, raw := doMCP(http.MethodPost, "", "https://evil.example", "", sid, statsRPC); st != http.StatusForbidden {
+			t.Fatalf("disallowed Origin on otel_viewer/cli: want 403, got %d (%s)", st, string(raw))
+		}
+		if st, _, raw := doMCP(http.MethodPost, "", "", "cross-site", sid, statsRPC); st != http.StatusForbidden {
+			t.Fatalf("cross-site Sec-Fetch-Site on otel_viewer/cli: want 403, got %d (%s)", st, string(raw))
+		}
+
+		// 12f. DELETE /mcp terminates the session (204), and reusing that deleted Mcp-Session-Id -> HTTP 404.
+		if st, _, raw := doMCP(http.MethodDelete, "", "", "", sid, ""); st != http.StatusNoContent {
+			t.Fatalf("DELETE /mcp: want 204, got %d (%s)", st, string(raw))
+		}
+		if st, _, raw := doMCP(http.MethodPost, "", "", "", sid, statsRPC); st != http.StatusNotFound {
+			t.Fatalf("deleted Mcp-Session-Id on otel_viewer/cli: want 404, got %d (%s)", st, string(raw))
+		}
+	})
+
+	// ---- 13. Adversarial `.viewer-endpoint` sidecar rejection, CLI bounds, & stdio proxy resilience ----
 	t.Run("adversarial_sidecar_and_flag_validation", func(t *testing.T) {
+		// Positive control: the live Blood viewer's own sidecar at `<bloodLockedDB>.viewer-endpoint`
+		// MUST be 0600 with matching canonical target and live nonce, and auto-lock fallback MUST succeed.
+		liveSidecarPath := bloodLockedDB + ".viewer-endpoint"
+		liveInfo, err := os.Lstat(liveSidecarPath)
+		if err != nil {
+			t.Fatalf("stat live sidecar %s: %v", liveSidecarPath, err)
+		}
+		if liveInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("live sidecar permissions: want 0600, got %#o", liveInfo.Mode().Perm())
+		}
+		liveSidecarBytes, err := os.ReadFile(liveSidecarPath)
+		if err != nil {
+			t.Fatalf("read live sidecar %s: %v", liveSidecarPath, err)
+		}
+		liveSidecarObj := decodeJSONMap(t, "live sidecar", liveSidecarBytes)
+		liveSidecarNonce := asString(t, "live sidecar nonce", liveSidecarObj["nonce"])
+		liveSidecarTarget := asString(t, "live sidecar target", liveSidecarObj["target"])
+		posOut, posErr := runBloodCLI(ctx, bloodBin, "status", "--db", bloodLockedDB, "--ddl-dir", ddlDir)
+		if posErr != nil {
+			t.Fatalf("expected live viewer sidecar at %s to succeed, got: %v", liveSidecarPath, posErr)
+		}
+		_ = decodeJSONMap(t, "positive-control sidecar status", posOut)
+
 		advDir := filepath.Join(tmpDir, "adv_locked")
 		if err := os.MkdirAll(advDir, 0o700); err != nil {
 			t.Fatalf("mkdir advDir: %v", err)
@@ -1894,25 +2056,38 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		}
 		defer advSrv.stop()
 
-		// For `--db <advDB>` (without `--sessions-dir`), `sidecar_paths_for` checks `<advDB>.viewer-endpoint`.
 		sidecarPath := advDB + ".viewer-endpoint"
-		validPayload := fmt.Sprintf(`{"url":%q,"nonce":"test-nonce-1","pid":1234,"target":%q}`+"\n", bloodEndpoint, advDB)
+		advCanonicalTarget, err := filepath.EvalSymlinks(advDir)
+		if err != nil {
+			advCanonicalTarget = advDir
+		}
+		advCanonicalDB := filepath.Join(advCanonicalTarget, "locked.duckdb")
 
-		// Positive control: a valid 0600 regular sidecar at `<advDB>.viewer-endpoint` pointing to
-		// the real running Blood viewer MUST succeed over locked-DB fallback.
-		if err := os.WriteFile(sidecarPath, []byte(validPayload), 0o600); err != nil {
-			t.Fatalf("write positive-control sidecar: %v", err)
+		// 13a. Mismatched `target` sidecar (even with the real live viewer's URL and nonce!) MUST be rejected.
+		mismatchedTargetPayload := fmt.Sprintf(`{"url":%q,"nonce":%q,"pid":1234,"target":%q}`+"\n", bloodEndpoint, liveSidecarNonce, liveSidecarTarget)
+		if err := os.WriteFile(sidecarPath, []byte(mismatchedTargetPayload), 0o600); err != nil {
+			t.Fatalf("write mismatched-target sidecar: %v", err)
 		}
-		posOut, posErr := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir)
-		if posErr != nil {
-			t.Fatalf("expected valid 0600 sidecar at %s to succeed, got: %v", sidecarPath, posErr)
+		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+			t.Fatalf("expected mismatched-target %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
 		}
-		_ = decodeJSONMap(t, "positive-control sidecar status", posOut)
 		_ = os.Remove(sidecarPath)
 
-		// 12a. Symlinked `<advDB>.viewer-endpoint` pointing to a valid 0600 file MUST be rejected.
+		// 13b. Reused-port / stale-nonce sidecar (matching `target: advDB`, pointing to `bloodEndpoint` serving `bloodLockedDB`
+		// with a stale nonce from a dead viewer) MUST be rejected on live nonce handshake!
+		staleNoncePayload := fmt.Sprintf(`{"url":%q,"nonce":"stale-nonce-from-previous-viewer","pid":1234,"target":%q}`+"\n", bloodEndpoint, advCanonicalDB)
+		if err := os.WriteFile(sidecarPath, []byte(staleNoncePayload), 0o600); err != nil {
+			t.Fatalf("write stale-nonce sidecar: %v", err)
+		}
+		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+			t.Fatalf("expected stale-nonce reused-port sidecar %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
+		}
+		_ = os.Remove(sidecarPath)
+
+		// 13c. Symlinked `<advDB>.viewer-endpoint` pointing to a 0600 file MUST be rejected.
+		validLikePayload := fmt.Sprintf(`{"url":%q,"nonce":%q,"pid":1234,"target":%q}`+"\n", bloodEndpoint, liveSidecarNonce, advCanonicalDB)
 		symlinkTarget := filepath.Join(tmpDir, "real_sidecar_target")
-		if err := os.WriteFile(symlinkTarget, []byte(validPayload), 0o600); err != nil {
+		if err := os.WriteFile(symlinkTarget, []byte(validLikePayload), 0o600); err != nil {
 			t.Fatalf("write symlinkTarget: %v", err)
 		}
 		if err := os.Symlink(symlinkTarget, sidecarPath); err != nil {
@@ -1923,30 +2098,60 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		}
 		_ = os.Remove(sidecarPath)
 
-		// 12b. World-readable (0644) `<advDB>.viewer-endpoint` MUST be rejected.
-		if err := os.WriteFile(sidecarPath, []byte(validPayload), 0o644); err != nil {
-			t.Fatalf("write 0644 sidecar: %v", err)
+		// 13d. Group-readable (0640) AND world-readable (0644) `<advDB>.viewer-endpoint` MUST be rejected.
+		for _, perm := range []os.FileMode{0o640, 0o644} {
+			if err := os.WriteFile(sidecarPath, []byte(validLikePayload), perm); err != nil {
+				t.Fatalf("write %#o sidecar: %v", perm, err)
+			}
+			if err := os.Chmod(sidecarPath, perm); err != nil {
+				t.Fatalf("chmod %#o sidecar: %v", perm, err)
+			}
+			if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+				t.Fatalf("expected %#o %s to be rejected, got stdout:\n%s", perm, sidecarPath, string(out))
+			}
+			_ = os.Remove(sidecarPath)
 		}
-		if err := os.Chmod(sidecarPath, 0o644); err != nil {
-			t.Fatalf("chmod 0644 sidecar: %v", err)
+
+		// 13e. Oversized (> 4096 bytes) 0600 `<advDB>.viewer-endpoint` MUST be rejected.
+		oversizedPayload := fmt.Sprintf(`{"url":%q,"nonce":%q,"pid":1234,"target":%q,"pad":%q}`+"\n",
+			bloodEndpoint, liveSidecarNonce, advCanonicalDB, strings.Repeat("x", 4200))
+		if err := os.WriteFile(sidecarPath, []byte(oversizedPayload), 0o600); err != nil {
+			t.Fatalf("write oversized sidecar: %v", err)
 		}
 		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
-			t.Fatalf("expected 0644 %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
+			t.Fatalf("expected oversized %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
 		}
 		_ = os.Remove(sidecarPath)
 
-		// 12c. Non-loopback 0600 `<advDB>.viewer-endpoint` MUST be rejected without connecting.
-		nonLoopbackPayload := `{"url":"http://192.0.2.1:4318","nonce":"n-remote","pid":1234,"target":"x"}` + "\n"
-		if err := os.WriteFile(sidecarPath, []byte(nonLoopbackPayload), 0o600); err != nil {
-			t.Fatalf("write non-loopback sidecar: %v", err)
+		// 13f. Non-loopback AND hostname (`localhost`) 0600 sidecars MUST be rejected (numeric loopback only).
+		localhostURL := strings.Replace(bloodEndpoint, "127.0.0.1", "localhost", 1)
+		for _, badURL := range []string{"http://192.0.2.1:4318", localhostURL} {
+			badPayload := fmt.Sprintf(`{"url":%q,"nonce":%q,"pid":1234,"target":%q}`+"\n", badURL, liveSidecarNonce, advCanonicalDB)
+			if err := os.WriteFile(sidecarPath, []byte(badPayload), 0o600); err != nil {
+				t.Fatalf("write bad-url sidecar: %v", err)
+			}
+			if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
+				t.Fatalf("expected sidecar URL %q to be rejected, got stdout:\n%s", badURL, string(out))
+			}
+			_ = os.Remove(sidecarPath)
+		}
+
+		// 13g. Local HTTP 302 redirect server MUST NOT be followed by proxy discovery.
+		redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, bloodEndpoint+r.URL.Path, http.StatusFound)
+		}))
+		defer redirSrv.Close()
+		redirPayload := fmt.Sprintf(`{"url":%q,"nonce":%q,"pid":1234,"target":%q}`+"\n", redirSrv.URL, liveSidecarNonce, advCanonicalDB)
+		if err := os.WriteFile(sidecarPath, []byte(redirPayload), 0o600); err != nil {
+			t.Fatalf("write redirect sidecar: %v", err)
 		}
 		if out, err := runBloodCLI(ctx, bloodBin, "status", "--db", advDB, "--ddl-dir", ddlDir); err == nil {
-			t.Fatalf("expected non-loopback %s to be rejected, got stdout:\n%s", sidecarPath, string(out))
+			t.Fatalf("expected 302 redirect sidecar to be rejected without following redirects, got stdout:\n%s", string(out))
 		}
 		_ = os.Remove(sidecarPath)
 
 		// Impostor local HTTP server returning 200 on /healthz and wrong serverInfo.name on /mcp,
-		// with atomic hit counters proving both zero-traffic loopback rejection (12d) and real probe execution (12e).
+		// with atomic hit counters proving both zero-traffic loopback rejection (13h) and real probe execution (13i).
 		var healthzHits, mcpHits atomic.Int64
 		fakeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/healthz" {
@@ -1957,12 +2162,13 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			}
 			mcpHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Otel-Viewer-Nonce", "n-fake")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"impostor-service","version":"0.0.1"}}}`)
 		}))
 		defer fakeSrv.Close()
 
-		// 12d. Non-loopback OTEL_DESKTOP_ENDPOINT (IP, external hostname, and reachable non-loopback literal `127.1`)
+		// 13h. Non-loopback OTEL_DESKTOP_ENDPOINT (IP, external hostname, and reachable non-loopback literal `127.1`)
 		// MUST be rejected immediately without network traffic.
 		fakeNonLoopbackAlias := strings.Replace(fakeSrv.URL, "127.0.0.1", "127.1", 1)
 		for _, badEnvEP := range []string{
@@ -1980,8 +2186,8 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 			t.Fatalf("expected zero HTTP hits for non-loopback OTEL_DESKTOP_ENDPOINT, got healthz=%d mcp=%d", healthzHits.Load(), mcpHits.Load())
 		}
 
-		// 12e. Fake local HTTP server returning 200 on /healthz and wrong serverInfo.name on /mcp MUST be probed and rejected.
-		fakePayload := fmt.Sprintf(`{"url":%q,"nonce":"n-fake","pid":1234,"target":%q}`+"\n", fakeSrv.URL, advDB)
+		// 13i. Fake local HTTP server returning 200 on /healthz and wrong serverInfo.name on /mcp MUST be probed and rejected.
+		fakePayload := fmt.Sprintf(`{"url":%q,"nonce":"n-fake","pid":1234,"target":%q}`+"\n", fakeSrv.URL, advCanonicalDB)
 		if err := os.WriteFile(sidecarPath, []byte(fakePayload), 0o600); err != nil {
 			t.Fatalf("write fake-server sidecar: %v", err)
 		}
@@ -1993,7 +2199,7 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		}
 		_ = os.Remove(sidecarPath)
 
-		// 12f. Invalid DB flags (--db + --sessions-dir, or --db :memory:) MUST fail immediately
+		// 13j. Invalid DB flags (--db + --sessions-dir, or --db :memory:) MUST fail immediately
 		// even when OTEL_DESKTOP_ENDPOINT and a valid sidecar point at a live Blood viewer!
 		envWithLiveViewer := map[string]string{"OTEL_DESKTOP_ENDPOINT": bloodEndpoint}
 		for _, badArgs := range [][]string{
@@ -2004,6 +2210,80 @@ func TestOracleCLISubcommandsAndProxyParity(t *testing.T) {
 		} {
 			if out, err := runBloodCLIWithEnv(ctx, bloodBin, envWithLiveViewer, badArgs...); err == nil {
 				t.Fatalf("expected invalid DB flags %v to fail immediately without fallback, got stdout:\n%s", badArgs, string(out))
+			}
+		}
+
+		// 13k. CLI bounds validation (buckets, min-runs, limit, conflicting --all-time --anchor latest).
+		for _, badBounds := range [][]string{
+			{"metric", sumMetricRef, "--db", bloodDirectDB, "--ddl-dir", ddlDir, "--buckets", "0"},
+			{"metric", sumMetricRef, "--db", bloodDirectDB, "--ddl-dir", ddlDir, "--buckets", "1001"},
+			{"evals", "overview", "--db", bloodDirectDB, "--ddl-dir", ddlDir, "--min-runs", "9223372036854775808"},
+			{"services", "--db", bloodDirectDB, "--ddl-dir", ddlDir, "--all-time", "--anchor", "latest"},
+			{"services", "--db", bloodDirectDB, "--ddl-dir", ddlDir, "--all-time", "--limit", "10001"},
+		} {
+			if out, err := runBloodCLI(ctx, bloodBin, badBounds...); err == nil {
+				t.Fatalf("expected out-of-bounds CLI args %v to fail, got stdout:\n%s", badBounds, string(out))
+			}
+		}
+
+		// 13l. Stdio MCP proxy emits JSON-RPC error envelopes (never hanging!) on non-2xx or empty non-202 replies.
+		var errCallSeq atomic.Int64
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := errCallSeq.Add(1)
+			switch n {
+			case 1:
+				// 500 with empty body and bogus Mcp-Session-Id (must NOT store session ID on non-2xx!).
+				w.Header().Set("Mcp-Session-Id", "bogus-from-500")
+				w.WriteHeader(http.StatusInternalServerError)
+			case 2:
+				// 200 with empty body (must emit JSON-RPC error instead of hanging client!).
+				w.WriteHeader(http.StatusOK)
+			default:
+				// 403 plain text error; also verify bogus-from-500 was NOT sent back.
+				if r.Header.Get("Mcp-Session-Id") == "bogus-from-500" {
+					w.WriteHeader(http.StatusTeapot)
+					_, _ = io.WriteString(w, "leaked-non-2xx-session-id")
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "access denied")
+			}
+		}))
+		defer errSrv.Close()
+
+		proxyCmd := exec.CommandContext(ctx, bloodBin, "mcp", "--endpoint", errSrv.URL)
+		proxyInput := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`,
+			`{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{}}`,
+			`{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}`,
+			"",
+		}, "\n")
+		proxyCmd.Stdin = strings.NewReader(proxyInput)
+		var proxyOut, proxyErr bytes.Buffer
+		proxyCmd.Stdout = &proxyOut
+		proxyCmd.Stderr = &proxyErr
+		if err := proxyCmd.Run(); err != nil {
+			t.Fatalf("stdio proxy resilience run failed: %v\nstderr: %s\nstdout: %s", err, proxyErr.String(), proxyOut.String())
+		}
+		var errEnvs []map[string]any
+		sc := bufio.NewScanner(&proxyOut)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line != "" {
+				errEnvs = append(errEnvs, decodeJSONMap(t, "stdio proxy err line", []byte(line)))
+			}
+		}
+		if len(errEnvs) != 3 {
+			t.Fatalf("stdio proxy expected 3 JSON-RPC error envelopes (ids 7,8,9), got %d:\n%s", len(errEnvs), proxyOut.String())
+		}
+		for idx, wantID := range []int64{7, 8, 9} {
+			if asInt64(t, "err env id", errEnvs[idx]["id"]) != wantID {
+				t.Fatalf("errEnvs[%d] id: want %d, got %v", idx, wantID, errEnvs[idx]["id"])
+			}
+			errObj := asMap(t, "err env error", errEnvs[idx]["error"])
+			msg := asString(t, "err env message", errObj["message"])
+			if strings.Contains(msg, "leaked-non-2xx-session-id") {
+				t.Fatalf("stdio proxy leaked Mcp-Session-Id from non-2xx initialize response: %s", msg)
 			}
 		}
 	})

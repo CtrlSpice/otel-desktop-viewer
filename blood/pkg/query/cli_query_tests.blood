@@ -111,6 +111,50 @@ test "Engine.Live CLI projections and batched eval_grades run cleanly over seede
                 run_ids: [run_ref], datasets: [], query_text: .None, window: unbounded, limit: 25u64
             })?
             assert errs.total_failing_steps == 1u64
+
+            // Round 2 query-layer bounds validation: buckets > 1000, min_runs > i64::MAX,
+            // limit > MAX_CLI_LIMIT, and eval_errors > MAX_EVAL_ERRORS_RUN_IDS.
+            assert (try {
+                Engine.cli_metric(CliMetricRequest {
+                    target: "http.requests", window: unbounded, buckets: .Some(1001u64)
+                })?
+            }).is_err()
+            assert (try {
+                Engine.cli_metric(CliMetricRequest {
+                    target: "http.requests", window: unbounded, buckets: .Some(0u64)
+                })?
+            }).is_err()
+            assert (try {
+                Engine.cli_eval_overview(CliEvalOverviewRequest {
+                    datasets: [], query_text: .None, window: unbounded
+                    min_runs: std.i64.MAX.to_u64() + 1u64, sort: .None, limit: 25u64
+                })?
+            }).is_err()
+            assert (try {
+                Engine.cli_services(CliServicesRequest { window: unbounded, limit: cli_views.MAX_CLI_LIMIT + 1u64 })?
+            }).is_err()
+            let too_many_runs: Vec<cli_views.DetailRef> = Vec.filled<cli_views.DetailRef>(cli_views.MAX_EVAL_ERRORS_RUN_IDS + 1u64, run_ref)
+            assert (try {
+                Engine.cli_eval_errors(CliEvalErrorsRequest {
+                    run_ids: move too_many_runs, datasets: [], query_text: .None, window: unbounded, limit: 25u64
+                })?
+            }).is_err()
         }
     }
+}
+
+test "sat_add_u64 and non-finite f64 guards prevent overflow and NaN/Inf poisoning in eval rollups" {
+    assert sat_add_u64(std.u64.MAX - 5u64, 10u64) == std.u64.MAX
+    assert sat_add_u64(100u64, 250u64) == 350u64
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let pos_inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let neg_inf = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    assert !is_finite_f64(nan)
+    assert !is_finite_f64(pos_inf)
+    assert !is_finite_f64(neg_inf)
+    assert is_finite_f64(0.25)
+    assert finite_opt_f64(.Some(nan)).is_none()
+    assert finite_opt_f64(.Some(pos_inf)).is_none()
+    assert finite_opt_f64(.Some(neg_inf)).is_none()
+    assert finite_opt_f64(.Some(1.5)) == .Some(1.5)
 }

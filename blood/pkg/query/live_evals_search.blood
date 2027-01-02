@@ -1,0 +1,271 @@
+namespace query
+
+// Evals: run rollups (`query_eval_runs`) and `search_evals`.
+
+priv fn query_eval_runs(
+    conn: session.LeasedReadHandle
+    datasets: [str]
+    query_text: Option<str>
+    run_ids: [ids.EntityUuid]
+    start_time_ns: Option<u64>
+    end_time_ns: Option<u64>
+    lim: u64
+) -> (Vec<EvalRunSummary>, bool) needs { duckdb_sys.DuckDb } fails { Error } {
+    let qb = sb_new()
+    sb_push(
+        mut qb
+        "with ranked_records as (select er.id, er.record_id, er.received_order, row_number() over (partition by er.id order by er.received_order desc) as exp_rev, first_value(er.evaluation) over (partition by er.id order by er.received_order desc) as latest_evaluation, first_value(er.name) over (partition by er.id order by er.received_order desc) as latest_name, first_value(er.model) over (partition by er.id order by er.received_order desc) as latest_model, er.evaluation, er.name, er.source, er.source_eval_id, er.source_path, er.model, er.agent, er.prompt_variant, er.observed_timestamp, er.start_time, er.end_time, er.duration, er.input_tokens, er.output_tokens, er.total_tokens, er.cost, er.cost_currency, er.trace_id, er.span_id, er.summary_grades, er.cases, er.results, er.grades from eval_records er where 1 = 1"
+    )
+    if run_ids.len > 0u64 {
+        sb_push(mut qb, " and er.id in (")
+        for i in 0u64..run_ids.len {
+            if i > 0u64 { sb_push(mut qb, ", ") }
+            sb_bind_str(mut qb, run_ids[i].to_uuid())
+            sb_push(mut qb, "::uuid")
+        }
+        sb_push(mut qb, ")")
+    }
+    sb_push(mut qb, "), target_records as materialized (select * from ranked_records where 1 = 1")
+    if datasets.len > 0u64 {
+        sb_push(mut qb, " and latest_evaluation in (")
+        for i in 0u64..datasets.len {
+            if i > 0u64 { sb_push(mut qb, ", ") }
+            sb_bind_str(mut qb, datasets[i])
+        }
+        sb_push(mut qb, ")")
+    }
+    if query_text is .Some(q) && !q.trim().is_empty() {
+        sb_push(mut qb, " and (contains(lower(latest_name), lower(")
+        sb_bind_str(mut qb, q.trim())
+        sb_push(mut qb, ")) or contains(lower(latest_evaluation), lower(")
+        sb_bind_str(mut qb, q.trim())
+        sb_push(mut qb, ")) or contains(lower(coalesce(latest_model, '')), lower(")
+        sb_bind_str(mut qb, q.trim())
+        sb_push(mut qb, ")))")
+    }
+    sb_push(
+        mut qb
+        "), target_experiments as materialized (select id, evaluation, name, source, source_eval_id, source_path, model, agent, prompt_variant, observed_timestamp, start_time, end_time, duration, input_tokens, output_tokens, total_tokens, cost, cost_currency, trace_id, span_id, summary_grades from target_records where exp_rev = 1), "
+    )
+    sb_push(
+        mut qb
+        "exp_cases as materialized (select raw_c.experiment_id, raw_c.c.id from (select id as experiment_id, received_order, unnest(cases) as c from target_records) raw_c qualify row_number() over (partition by raw_c.experiment_id, raw_c.c.id order by raw_c.received_order desc) = 1), "
+    )
+    sb_push(
+        mut qb
+        "exp_results as materialized (select raw_r.experiment_id, raw_r.record_id, raw_r.received_order, raw_r.r.id, raw_r.r.case_id, raw_r.r.status, raw_r.r.error_message, raw_r.r.start_time, raw_r.r.end_time, raw_r.r.duration, raw_r.r.input_tokens, raw_r.r.output_tokens, raw_r.r.total_tokens, raw_r.r.cost, raw_r.r.cost_currency from (select id as experiment_id, record_id, received_order, unnest(results) as r from target_records) raw_r qualify row_number() over (partition by raw_r.r.id order by raw_r.received_order desc) = 1), "
+    )
+    sb_push(
+        mut qb
+        "ordered_result_grades as materialized (select g_rows.experiment_id, win.received_order, g_rows.ord as grade_ord, g_rows.g.result_id, coalesce(nullif(trim(g_rows.g.name), ''), nullif(trim(g_rows.g.grader), ''), 'score') as metric_name, g_rows.g.passed, g_rows.g.score from (select id as experiment_id, record_id, unnest(grades) as g, generate_subscripts(grades, 1) as ord from target_records) g_rows join exp_results win on win.record_id = g_rows.record_id and win.id = g_rows.g.result_id), "
+    )
+    sb_push(
+        mut qb
+        "exp_summary_grades as materialized (select sg.experiment_id, sg.ord as grade_ord, coalesce(nullif(trim(sg.g.name), ''), nullif(trim(sg.g.grader), ''), 'score') as metric_name, sg.g.passed, sg.g.score from (select id as experiment_id, unnest(summary_grades) as g, generate_subscripts(summary_grades, 1) as ord from target_experiments) sg), "
+    )
+    sb_push(
+        mut qb
+        "primary_result_grader as materialized (select experiment_id, arg_min(metric_name, struct_pack(r := received_order, o := grade_ord)) as metric_name, coalesce(bool_or(passed is not null), false) as any_grade_passed_rule from ordered_result_grades group by experiment_id), "
+    )
+    sb_push(
+        mut qb
+        "primary_summary_grader as (select experiment_id, arg_min(metric_name, grade_ord) as metric_name, arg_min(score, grade_ord) as first_score, arg_min(passed, grade_ord) as first_passed, coalesce(bool_or(passed is not null), false) as any_summary_passed_rule from exp_summary_grades group by experiment_id), "
+    )
+    sb_push(
+        mut qb
+        "result_primary_grades as (select g.experiment_id, g.result_id, g.passed, g.score from ordered_result_grades g join primary_result_grader prg on prg.experiment_id = g.experiment_id and prg.metric_name = g.metric_name qualify row_number() over (partition by g.experiment_id, g.result_id order by g.grade_ord asc) = 1), "
+    )
+    sb_push(
+        mut qb
+        "result_rollups as materialized (select r.experiment_id, r.id as result_id, r.case_id, ((r.error_message is not null and trim(r.error_message) <> '') or lower(coalesce(r.status, '')) in ('error', 'errored', 'crashed', 'timeout')) as is_error, case when rpg.passed is not null then rpg.passed when lower(coalesce(r.status, '')) in ('pass', 'passed') then true when lower(coalesce(r.status, '')) in ('fail', 'failed') then false else null end as effective_passed, rpg.score as primary_score, r.start_time, r.end_time, r.duration, r.input_tokens, r.output_tokens, case when r.total_tokens is not null then r.total_tokens::hugeint when r.input_tokens is not null or r.output_tokens is not null then coalesce(r.input_tokens::hugeint, 0::hugeint) + coalesce(r.output_tokens::hugeint, 0::hugeint) else null::hugeint end as effective_total_tokens, r.cost, nullif(trim(r.cost_currency), '') as cost_currency from exp_results r left join result_primary_grades rpg on rpg.experiment_id = r.experiment_id and rpg.result_id = r.id), "
+    )
+    sb_push(
+        mut qb
+        "result_totals as (select experiment_id, count(*)::ubigint as result_count, count(*) filter (where effective_passed is not null and not is_error)::ubigint as graded_result_count, count(*) filter (where effective_passed is null and not is_error)::ubigint as ungraded_result_count, count(*) filter (where is_error)::ubigint as error_result_count, coalesce(bool_or(is_error), false) as any_result_error, coalesce(bool_or(effective_passed is not null), false) as any_result_pass_rule, min(start_time) as min_start_time, max(end_time) as max_end_time, sum(duration)::ubigint as sum_duration, sum(input_tokens)::ubigint as sum_input_tokens, sum(output_tokens)::ubigint as sum_output_tokens, sum(effective_total_tokens)::ubigint as sum_total_tokens, sum(cost) as sum_cost, count(distinct cost_currency) as currency_count, case when count(distinct cost_currency) = 1 then min(cost_currency) else null end as single_currency from result_rollups group by experiment_id), "
+    )
+    sb_push(
+        mut qb
+        "case_rollups as (select c.experiment_id, c.id as case_id, count(rr.result_id)::ubigint as res_count, coalesce(bool_or(rr.is_error), false) as case_has_error, count(*) filter (where rr.effective_passed is true and not rr.is_error)::ubigint as res_passed_count, count(*) filter (where rr.effective_passed is false or rr.is_error)::ubigint as res_failed_count, count(*) filter (where rr.is_error)::ubigint as res_error_count, avg(rr.primary_score) as case_mean_score from exp_cases c left join result_rollups rr on rr.experiment_id = c.experiment_id and rr.case_id = c.id group by c.experiment_id, c.id), "
+    )
+    sb_push(
+        mut qb
+        "case_totals as (select experiment_id, count(*)::ubigint as case_count, count(*) filter (where res_count = 0)::ubigint as unrun_cases, count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) > 0)::ubigint as evaluated_case_count, count(*) filter (where res_count > 0 and (res_passed_count + res_failed_count) = 0)::ubigint as ungraded_cases, min(res_count) filter (where res_count > 0)::ubigint as min_repeats, max(res_count) filter (where res_count > 0)::ubigint as max_repeats, count(*) filter (where res_count > 0 and res_passed_count = res_count and res_error_count = 0)::ubigint as passed_cases, count(*) filter (where res_count > 0 and res_passed_count >= 1)::ubigint as passed_any_cases, count(*) filter (where res_count > 0 and res_passed_count = 0 and res_failed_count > 0)::ubigint as failed_cases, count(*) filter (where case_has_error)::ubigint as error_cases, avg(case when res_count > 0 and (res_passed_count + res_failed_count) > 0 then res_passed_count::double / res_count::double else null::double end) as pass_at_1_mean, avg(case_mean_score) as mean_primary_score from case_rollups group by experiment_id), "
+    )
+    sb_push(
+        mut qb
+        "step_totals as (select s.experiment_id, count(*) filter (where lower(coalesce(s.kind, '')) = 'tool')::ubigint as tool_call_count, coalesce(bool_or(lower(coalesce(s.kind, '')) = 'tool' and ((s.error_message is not null and trim(s.error_message) <> '') or lower(coalesce(s.status, '')) in ('error', 'errored', 'fail', 'failed'))), false) as has_tool_error from eval_step_rows s join target_experiments te on te.id = s.experiment_id group by s.experiment_id), "
+    )
+    sb_push(
+        mut qb
+        "assembled as (select te.id, te.evaluation, te.name, te.source, coalesce(te.model, '') as model, coalesce(te.agent, '') as agent, coalesce(te.prompt_variant, '') as prompt_variant, te.observed_timestamp, coalesce(te.start_time, rt.min_start_time) as start_time, coalesce(te.end_time, rt.max_end_time) as end_time, coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) as effective_time, case when te.duration is not null then te.duration else rt.sum_duration end as duration, case when te.input_tokens is not null then te.input_tokens else rt.sum_input_tokens end as input_tokens, case when te.output_tokens is not null then te.output_tokens else rt.sum_output_tokens end as output_tokens, case when te.total_tokens is not null then te.total_tokens when te.input_tokens is not null or te.output_tokens is not null then (coalesce(te.input_tokens::hugeint, 0::hugeint) + coalesce(te.output_tokens::hugeint, 0::hugeint))::ubigint else rt.sum_total_tokens end as total_tokens, case when te.cost is not null then te.cost when coalesce(rt.currency_count, 0) <= 1 then rt.sum_cost else null::double end as total_cost, coalesce(nullif(trim(te.cost_currency), ''), rt.single_currency, '') as cost_currency, coalesce(ct.case_count, 0)::ubigint as case_count, coalesce(rt.result_count, 0)::ubigint as result_count, case when coalesce(ct.case_count, 0) > 0 and coalesce(ct.unrun_cases, 0) = 0 and ct.min_repeats = ct.max_repeats and ct.min_repeats > 1 then ct.min_repeats::ubigint else null::ubigint end as repeat_count, ct.min_repeats::ubigint as min_repeats, ct.max_repeats::ubigint as max_repeats, coalesce(ct.evaluated_case_count, 0)::ubigint as graded_case_count, coalesce(ct.ungraded_cases, 0)::ubigint as ungraded_case_count, coalesce(ct.unrun_cases, 0)::ubigint as unrun_case_count, coalesce(rt.graded_result_count, 0)::ubigint as graded_result_count, coalesce(rt.ungraded_result_count, 0)::ubigint as ungraded_result_count, coalesce(rt.error_result_count, 0)::ubigint as error_result_count, case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.passed_cases, 0)::ubigint when psg.first_passed is true then 1::ubigint else 0::ubigint end as passed_count, coalesce(ct.passed_any_cases, 0)::ubigint as passed_any_cases, case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.failed_cases, 0)::ubigint when psg.first_passed is false then 1::ubigint else 0::ubigint end as failed_count, case when coalesce(ct.case_count, 0) > 0 then coalesce(ct.error_cases, 0)::ubigint else 0::ubigint end as error_count, case when coalesce(ct.case_count, 0) > 0 then coalesce(rt.any_result_pass_rule, false) or coalesce(prg.any_grade_passed_rule, false) else coalesce(psg.any_summary_passed_rule, false) end as has_pass_rule, coalesce(rt.any_result_error, false) as has_error, ct.pass_at_1_mean, coalesce(prg.metric_name, psg.metric_name) as primary_metric_name, case when prg.metric_name is not null then ct.mean_primary_score else psg.first_score end as primary_metric_mean, coalesce(st.tool_call_count, 0)::ubigint as tool_call_count, coalesce(st.has_tool_error, false) as has_tool_error, psg.first_passed as summary_first_passed, te.source_eval_id, te.source_path, te.trace_id, te.span_id from target_experiments te left join result_totals rt on rt.experiment_id = te.id left join case_totals ct on ct.experiment_id = te.id left join primary_result_grader prg on prg.experiment_id = te.id left join primary_summary_grader psg on psg.experiment_id = te.id left join step_totals st on st.experiment_id = te.id where 1 = 1"
+    )
+    if start_time_ns is .Some(t0) {
+        sb_push(mut qb, " and coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) >= ")
+        sb_bind_u64(mut qb, t0)
+    }
+    if end_time_ns is .Some(t1) {
+        sb_push(mut qb, " and coalesce(te.start_time, rt.min_start_time, te.observed_timestamp) <= ")
+        sb_bind_u64(mut qb, t1)
+    }
+    sb_push(
+        mut qb
+        ") select id, evaluation, name, source, model, agent, prompt_variant, observed_timestamp, duration, total_tokens, total_cost, cost_currency, case_count, passed_count, failed_count, primary_metric_mean, source_eval_id, source_path, start_time, end_time, input_tokens, output_tokens, result_count, error_count, tool_call_count, has_tool_error, trace_id, span_id, repeat_count, min_repeats, max_repeats, case when case_count = 0 and has_pass_rule then 'summary' when case_count = 0 or result_count = 0 then 'none' when unrun_case_count > 0 and coalesce(max_repeats, 0) > 1 then 'partial' when min_repeats = 1 and max_repeats = 1 then 'single' when min_repeats = max_repeats and min_repeats > 1 then 'uniform' when min_repeats <> max_repeats then 'partial' else 'none' end as repeat_scope, graded_case_count, ungraded_case_count, unrun_case_count, graded_result_count, ungraded_result_count, error_result_count, passed_any_cases, has_pass_rule, has_error, case when has_pass_rule and case_count > 0 then passed_count::double / case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_rate, case when has_pass_rule and graded_case_count > 0 then pass_at_1_mean when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_at_1, case when has_pass_rule and graded_case_count > 0 then passed_count::double / graded_case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_pow_k, case when has_pass_rule and graded_case_count > 0 then passed_any_cases::double / graded_case_count::double when has_pass_rule and case_count = 0 then case when summary_first_passed is true then 1.0::double else 0.0::double end else null::double end as pass_at_k, primary_metric_name from assembled order by effective_time desc, observed_timestamp desc, id asc limit "
+    )
+    sb_push_u64_lit(mut qb, lim + 1u64)
+
+    let rs = sb_query(qb, conn)?
+    defer duckdb_sys.ResultSet.destroy(move rs)
+
+    let truncated = rs.row_count() > lim
+    let take_rows = if truncated { lim } else { rs.row_count() }
+    let runs: Vec<EvalRunSummary> = Vec.with_capacity<EvalRunSummary>(take_rows)
+
+    for r in 0u64..take_rows {
+        let .Some(rid) = rs_entity_uuid(rs, 0u64, r) else { continue }
+        let src_eval_id: Option<str> = if rs.is_null(16u64, r) { .None } else { .Some(rs_str_or_empty(rs, 16u64, r)) }
+        let src_path: Option<str> = if rs.is_null(17u64, r) { .None } else { .Some(rs_str_or_empty(rs, 17u64, r)) }
+        let st_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 18u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let en_ts: Option<ids.TimestampNs> = match rs_opt_u64(rs, 19u64, r) { .Some(v) => .Some(ids.TimestampNs.from_u64(v)), .None => .None }
+        let pm_name: Option<str> = if rs.is_null(45u64, r) { .None } else { .Some(rs_str_or_empty(rs, 45u64, r)) }
+        runs.push(EvalRunSummary {
+            run_id: rid
+            evaluation: rs_str_or_empty(rs, 1u64, r)
+            name: rs_str_or_empty(rs, 2u64, r)
+            source: rs_str_or_empty(rs, 3u64, r)
+            source_eval_id: move src_eval_id
+            source_path: move src_path
+            model: rs_str_or_empty(rs, 4u64, r)
+            agent: rs_str_or_empty(rs, 5u64, r)
+            prompt_variant: rs_str_or_empty(rs, 6u64, r)
+            observed_timestamp: ids.TimestampNs.from_u64(rs.get_u64(7u64, r))
+            start_time: st_ts
+            end_time: en_ts
+            duration_ns: rs_opt_u64(rs, 8u64, r)
+            input_tokens: rs_opt_u64(rs, 20u64, r)
+            output_tokens: rs_opt_u64(rs, 21u64, r)
+            total_tokens: rs_opt_u64(rs, 9u64, r)
+            cost: rs_opt_f64(rs, 10u64, r)
+            cost_currency: rs_str_or_empty(rs, 11u64, r)
+            case_count: rs.get_u64(12u64, r)
+            result_count: rs.get_u64(22u64, r)
+            repeat_count: rs_opt_u64(rs, 28u64, r)
+            min_repeats: rs_opt_u64(rs, 29u64, r)
+            max_repeats: rs_opt_u64(rs, 30u64, r)
+            repeat_scope: rs_str_or_empty(rs, 31u64, r)
+            passed_count: rs.get_u64(13u64, r)
+            failed_count: rs.get_u64(14u64, r)
+            error_count: rs.get_u64(23u64, r)
+            graded_case_count: rs_opt_u64(rs, 32u64, r)
+            ungraded_case_count: rs_opt_u64(rs, 33u64, r)
+            unrun_case_count: rs_opt_u64(rs, 34u64, r)
+            graded_result_count: rs_opt_u64(rs, 35u64, r)
+            ungraded_result_count: rs_opt_u64(rs, 36u64, r)
+            error_result_count: rs_opt_u64(rs, 37u64, r)
+            passed_any_count: rs_opt_u64(rs, 38u64, r)
+            has_pass_rule: rs_opt_bool(rs, 39u64, r)
+            has_error: rs_opt_bool(rs, 40u64, r)
+            pass_rate: rs_opt_f64(rs, 41u64, r)
+            pass_at_1: rs_opt_f64(rs, 42u64, r)
+            pass_pow_k: rs_opt_f64(rs, 43u64, r)
+            pass_at_k: rs_opt_f64(rs, 44u64, r)
+            primary_metric_name: move pm_name
+            avg_score: rs_opt_f64(rs, 15u64, r)
+            tool_call_count: rs.get_u64(24u64, r)
+            has_tool_error: rs.get_bool(25u64, r)
+            trace_id: rs_trace_id(rs, 26u64, r)
+            span_id: rs_span_id(rs, 27u64, r)
+        })
+    }
+    (move runs, truncated)
+}
+
+priv fn live_search_evals(
+    conn: session.LeasedReadHandle
+    epoch: session.Epoch
+    commit_gen: session.CommitGen
+    req: EvalSearchRequest
+) -> EvalSearchResult needs { duckdb_sys.DuckDb } fails { Error } {
+    let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+    let runs: Vec<EvalRunSummary> = []
+    let error_facets: Vec<EvalErrorFacet> = []
+    let tags: Vec<EvalTagRecord> = []
+    let truncated = false
+
+    match req.kind {
+        .Runs | .Overview => {
+            let (r_list, tr) = query_eval_runs(
+                conn
+                req.datasets.view_of()
+                req.query_text
+                req.run_ids.view_of()
+                req.start_time_ns
+                req.end_time_ns
+                lim
+            )?
+            runs = move r_list
+            truncated = tr
+        }
+        .Errors => {
+            let qb = sb_new()
+            sb_push(mut qb, "select coalesce(error_message, ''), coalesce(kind, ''), count(*)::ubigint as cnt from eval_step_rows where error_message is not null and error_message <> ''")
+            if !req.run_ids.is_empty() {
+                sb_push(mut qb, " and experiment_id in (")
+                for i in 0u64..req.run_ids.len() {
+                    if i > 0u64 { sb_push(mut qb, ", ") }
+                    sb_bind_str(mut qb, req.run_ids[i].to_uuid())
+                    sb_push(mut qb, "::uuid")
+                }
+                sb_push(mut qb, ")")
+            }
+            sb_push(mut qb, " group by 1, 2 order by cnt desc, 1 asc limit ")
+            sb_push_u64_lit(mut qb, lim + 1u64)
+            let rs = sb_query(qb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            truncated = rs.row_count() > lim
+            let take = if truncated { lim } else { rs.row_count() }
+            for r in 0u64..take {
+                error_facets.push(EvalErrorFacet {
+                    error_message: rs_str_or_empty(rs, 0u64, r)
+                    step_kind: rs_str_or_empty(rs, 1u64, r)
+                    count: rs.get_u64(2u64, r)
+                })
+            }
+        }
+        .Tags => {
+            let qb = sb_new()
+            sb_push(mut qb, "select scope_kind, evaluation, scope_key, tag from eval_tags where 1 = 1")
+            if !req.datasets.is_empty() {
+                sb_push(mut qb, " and evaluation in (")
+                for i in 0u64..req.datasets.len() {
+                    if i > 0u64 { sb_push(mut qb, ", ") }
+                    sb_bind_str(mut qb, req.datasets[i])
+                }
+                sb_push(mut qb, ")")
+            }
+            sb_push(mut qb, " order by evaluation asc, tag asc, scope_key asc limit ")
+            sb_push_u64_lit(mut qb, lim + 1u64)
+            let rs = sb_query(qb, conn)?
+            defer duckdb_sys.ResultSet.destroy(move rs)
+            truncated = rs.row_count() > lim
+            let take = if truncated { lim } else { rs.row_count() }
+            for r in 0u64..take {
+                tags.push(EvalTagRecord {
+                    scope_kind: rs_str_or_empty(rs, 0u64, r)
+                    evaluation: rs_str_or_empty(rs, 1u64, r)
+                    scope_key: rs_str_or_empty(rs, 2u64, r)
+                    tag: rs_str_or_empty(rs, 3u64, r)
+                })
+            }
+        }
+    }
+
+    EvalSearchResult {
+        epoch: epoch.clone()
+        commit_gen: commit_gen
+        kind: req.kind
+        runs: move runs
+        error_facets: move error_facets
+        tags: move tags
+        truncated: truncated
+    }
+}

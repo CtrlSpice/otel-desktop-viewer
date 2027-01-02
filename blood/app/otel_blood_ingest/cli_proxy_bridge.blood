@@ -74,8 +74,15 @@ priv fn extract_sse_jsonrpc_events(body: str) -> Result<Vec<str>, CliError> {
     .Ok(move out)
 }
 
-priv fn run_mcp_stdio_proxy(
+priv fn is_jsonrpc_error_envelope(body: str) -> bool {
+    let .Ok(doc) = (try { std.json.Doc.parse(body)? }) else { return false }
+    let root = doc.root()
+    root.is_object() && root.get("jsonrpc").is_some() && root.get("error").is_some()
+}
+
+priv fn run_mcp_stdio_proxy_checked(
     endpoint: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
 ) -> u8 needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots, tls.Tls
@@ -103,26 +110,57 @@ priv fn run_mcp_stdio_proxy(
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
         let is_init = false
+        let has_id = false
         let req_id_raw: str = "null"
         if try { std.json.Doc.parse(trimmed)? } is .Ok(doc) {
             let root = doc.root()
             if root.get("method") is .Some(m) && m.as_str() == .Some("initialize") { is_init = true }
             if root.get("id") is .Some(idn) {
+                has_id = true
                 if try { std.bytes.to_str(idn.raw_bytes())? } is .Ok(raw_s) {
                     if try { cli_views.compact_json_single_line(raw_s)? } is .Ok(c_id) { req_id_raw = move c_id }
                 }
             }
         }
-        let (status, sid_hdr, ct_hdr, body) = sess.post_raw(trimmed, !is_init) catch {
+        let (status, sid_hdr, ct_hdr, nonce_hdr, body) = sess.post_raw(trimmed, !is_init) catch {
             e => {
                 if !write_stdio_jsonrpc_line(mut writer, format_jsonrpc_proxy_error(req_id_raw, e.message)) { return 1u8 }
                 continue
             }
         }
-        if is_init {
+        let is_2xx = status >= 200u16 && status < 300u16
+        if is_init && is_2xx {
+            if !nonce_matches(expected_nonce, nonce_hdr) {
+                if sid_hdr is .Some(sid) && !sid.is_empty() {
+                    sess.session_id = .Some(move sid)
+                    sess.close()
+                }
+                if !write_stdio_jsonrpc_line(mut writer, format_jsonrpc_proxy_error(req_id_raw, "viewer endpoint nonce mismatch")) { return 1u8 }
+                continue
+            }
             if sid_hdr is .Some(sid) && !sid.is_empty() { sess.session_id = .Some(move sid) }
         }
-        if status == 202u16 || body.trim().is_empty() { continue }
+        if status == 202u16 { continue }
+        if body.trim().is_empty() {
+            if has_id {
+                let err_line = format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned empty HTTP ${status} response")
+                if !write_stdio_jsonrpc_line(mut writer, err_line) { return 1u8 }
+            }
+            continue
+        }
+        if !is_2xx {
+            if has_id {
+                let out_line = if is_jsonrpc_error_envelope(body) {
+                    cli_views.compact_json_single_line(body) catch {
+                        e => format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned HTTP ${status}: ${e.message}")
+                    }
+                } else {
+                    format_jsonrpc_proxy_error(req_id_raw, "viewer MCP returned HTTP ${status}: ${body.trim()}")
+                }
+                if !write_stdio_jsonrpc_line(mut writer, out_line) { return 1u8 }
+            }
+            continue
+        }
         if is_sse_content_type(ct_hdr) {
             match extract_sse_jsonrpc_events(body) {
                 .Ok(events) => {
@@ -146,6 +184,15 @@ priv fn run_mcp_stdio_proxy(
         if !write_stdio_jsonrpc_line(mut writer, compact_line) { return 1u8 }
     }
     0u8
+}
+
+priv fn run_mcp_stdio_proxy(
+    endpoint: cli_views.ViewerEndpoint
+) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, tls.Tls
+} {
+    run_mcp_stdio_proxy_checked(endpoint, .None)
 }
 
 priv fn push_opt_json_field(mut b: std.bytes.Bytes, mut first: bool, key: str, val: Option<str>) {
@@ -209,12 +256,13 @@ priv fn format_proxied_sql_table(json_str: str) -> str fails { CliError } {
 
 priv fn proxy_existing_read_subcommand(
     endpoint: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
     subcmd: str
     a: CliReadArgs
 ) -> (u8, str, str) needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
-    let sess = McpProxySession.connect(endpoint) catch { e => return (1u8, "", "error: ${e.message}") }
+    let sess = McpProxySession.connect_checked(endpoint, expected_nonce) catch { e => return (1u8, "", "error: ${e.message}") }
     defer sess.close()
 
     let b = std.bytes.Bytes.new()
@@ -310,12 +358,13 @@ priv fn proxy_existing_read_subcommand(
 
 priv fn proxy_detail_cli_over_mcp(
     ep: cli_views.ViewerEndpoint
+    expected_nonce: Option<str>
     subcmd: str
     stripped_args: [str]
 ) -> (u8, str, str) needs {
     std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
-    let sess = McpProxySession.connect(ep) catch { e => return (1u8, "", "error: ${e.message}") }
+    let sess = McpProxySession.connect_checked(ep, expected_nonce) catch { e => return (1u8, "", "error: ${e.message}") }
     defer sess.close()
     sess.call_cli_rpc(subcmd, stripped_args) catch { e => (1u8, "", "error: ${e.message}") }
 }
@@ -327,7 +376,7 @@ priv fn run_detail_with_backend(
     subcmd: str
     stripped_args: [str]
 ) -> (u8, str, str) needs {
-    duckdb_sys.DuckDb, metrics_math.TimeZone, std.sys.Clock, std.sys.Dns, std.sys.Env,
+    duckdb_sys.DuckDb, metrics_math.TimeZone, safe_fs.SafeFs, std.sys.Clock, std.sys.Dns, std.sys.Env,
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls
 } {
     let target_res = validate_db_target_flags(common.db_path, common.sessions_dir) catch {
@@ -335,14 +384,14 @@ priv fn run_detail_with_backend(
     }
 
     if common.endpoint_opt is .Some(ep) {
-        return proxy_detail_cli_over_mcp(ep, subcmd, stripped_args)
+        return proxy_detail_cli_over_mcp(ep, .None, subcmd, stripped_args)
     }
 
     let target = match move target_res {
         .Target(t) => t
         .Unspecified => {
-            if discover_viewer_endpoint("", "") is .Some(ep) {
-                return proxy_detail_cli_over_mcp(ep, subcmd, stripped_args)
+            if discover_viewer_endpoint("", "") is .Some(disc) {
+                return proxy_detail_cli_over_mcp(disc.endpoint, disc.expected_nonce, subcmd, stripped_args)
             }
             return (1u8, "", "error: missing required flag --db <path> or --sessions-dir <dir>")
         }
@@ -363,16 +412,24 @@ priv fn run_detail_with_backend(
             out
         }
         .Err(open_err) => {
-            let disc_opt: Option<cli_views.ViewerEndpoint> = if cli_views.is_duckdb_lock_error(open_err.message) {
+            let disc_viewer: Option<DiscoveredViewer> = if cli_views.is_duckdb_lock_error(open_err.message) {
                 discover_viewer_endpoint(common.db_path, common.sessions_dir)
             } else {
                 .None
             }
-            let mode = cli_views.resolve_proxy_mode(.None, .Some(open_err.message), disc_opt) catch {
+            let disc_ep: Option<cli_views.ViewerEndpoint> = match disc_viewer {
+                .Some(dv) => .Some(dv.endpoint.clone())
+                .None => .None
+            }
+            let disc_nonce: Option<str> = match disc_viewer {
+                .Some(dv) => dv.expected_nonce.clone()
+                .None => .None
+            }
+            let mode = cli_views.resolve_proxy_mode(.None, .Some(open_err.message), disc_ep) catch {
                 e => return (1u8, "", "error: ${e.message}")
             }
             match move mode {
-                .ProxyEndpoint { endpoint } => proxy_detail_cli_over_mcp(endpoint, subcmd, stripped_args)
+                .ProxyEndpoint { endpoint } => proxy_detail_cli_over_mcp(endpoint, disc_nonce, subcmd, stripped_args)
                 .DirectLocal => (1u8, "", "error: ${open_err.message}")
             }
         }

@@ -42,7 +42,7 @@ priv fn live_cli_eval_case(
                 let any_dur = false
                 for ri in 0u64..rv.results.len() {
                     if rv.results[ri].case_id == c.id {
-                        if rv.results[ri].duration_ns is .Some(d) { dur_sum += d; any_dur = true }
+                        if rv.results[ri].duration_ns is .Some(d) { dur_sum = sat_add_u64(dur_sum, d); any_dur = true }
                         out_results.push(rv.results[ri].clone())
                     }
                 }
@@ -87,6 +87,9 @@ priv fn live_cli_eval_step(
     run_opt: Option<cli_views.DetailRef>
     limit: u64
 ) -> cli_views.EvalStepView needs { duckdb_sys.DuckDb } fails { Error } {
+    if limit == 0u64 || limit > cli_views.MAX_CLI_LIMIT {
+        fail Error.invalid("--limit must be between 1 and ${cli_views.MAX_CLI_LIMIT}")
+    }
     let suuid = step_ref.uuid()
     let cqb = SqlBuilder.new()
     cqb.push("select count(*)::ubigint from eval_step_rows s where s.id = ")

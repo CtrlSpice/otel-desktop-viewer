@@ -83,6 +83,60 @@ pub layer Engine.Fixture(
         }
     }
 
+    fn overview_bubble(req: OverviewBubbleQuery) -> OverviewBubbleResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let (start_t, end_t, y_max, buckets) = fixture_overview_buckets(f, req)
+            let width_ns: u64 = 60_000_000_000u64
+            OverviewBubbleResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                start_time: start_t
+                end_time: end_t
+                bucket_width_ns: if buckets.is_empty() { .None } else { .Some(width_ns) }
+                y_min_ns: if y_max.is_some() { .Some(0u64) } else { .None }
+                y_max_ns: y_max
+                buckets: move buckets
+            }
+        }
+    }
+
+    fn service_map(_req: ServiceMapQuery) -> ServiceMapResult fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut f =>
+            let services: Vec<ServiceMapNodeRecord> = []
+            for i in 0u64..f.discover.services.len() {
+                let s = f.discover.services[i]
+                services.push(ServiceMapNodeRecord {
+                    service_identity: s.name.clone()
+                    service_namespace: ""
+                    service_name: s.name.clone()
+                    trace_count: if s.span_count > 0u64 { 1u64 } else { 0u64 }
+                    span_count: s.span_count
+                    error_span_count: s.error_span_count
+                    log_count: s.log_count
+                    metric_count: s.metric_count
+                })
+            }
+            let edges: Vec<ServiceMapEdgeRecord> = []
+            for i in 0u64..f.discover.connections.len() {
+                let c = f.discover.connections[i]
+                edges.push(ServiceMapEdgeRecord {
+                    source_identity: c.source_service.clone()
+                    target_identity: c.target_service.clone()
+                    span_count: c.span_count
+                    trace_count: if c.span_count > 0u64 { 1u64 } else { 0u64 }
+                    error_span_count: c.error_count
+                })
+            }
+            let total_services = services.len()
+            ServiceMapResult {
+                epoch: f.snapshot.epoch.clone()
+                commit_gen: f.snapshot.commit_gen
+                services: move services
+                edges: move edges
+                total_services: total_services
+            }
+        }
+    }
     fn search_traces(req: TraceSearchRequest) -> TraceSearchResult fails { Error } {
         std.sync.Shared.with_mutex(state) { mut f =>
             let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
@@ -140,18 +194,20 @@ pub layer Engine.Fixture(
         std.sync.Shared.with_mutex(state) { mut f =>
             let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
             let out: Vec<LogSummary> = []
-            let truncated = false
-            if !req.count_only {
+            let truncated = if req.count_only {
+                false
+            } else {
                 for i in 0u64..f.logs.len() {
                     let l = f.logs[i]
                     if req.service_name is .Some(svc) && !svc.is_empty() && l.service_name != svc {
                         continue
                     }
                     if out.len() >= lim {
-                        truncated = true
-                        break
+                        break true
                     }
                     out.push(l.clone())
+                } else {
+                    false
                 }
             }
             LogSearchResult {
@@ -223,9 +279,21 @@ pub layer Engine.Fixture(
                 }
                 if match_name {
                     let copied = md.clone()
+                    let series_out = if !req.series_ids.is_empty() {
+                        [s.clone() for s in copied.series if req.series_ids.contains(s.series_id)]
+                    } else {
+                        move copied.series
+                    }
+                    let dps_out = if !req.series_ids.is_empty() {
+                        [dp.clone() for dp in copied.datapoints if req.series_ids.contains(dp.series_id)]
+                    } else {
+                        move copied.datapoints
+                    }
                     return Result.Ok(MetricDetail {
                         epoch: f.snapshot.epoch.clone()
                         commit_gen: f.snapshot.commit_gen
+                        series: move series_out
+                        datapoints: move dps_out
                         ..copied
                     })
                 }
@@ -240,14 +308,44 @@ pub layer Engine.Fixture(
 
     fn search_evals(req: EvalSearchRequest) -> EvalSearchResult fails { Error } {
         std.sync.Shared.with_mutex(state) { mut f =>
+            let lim = clamp_limit(req.limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT)
+            let out: Vec<EvalRunSummary> = []
+            let truncated = for i in 0u64..f.eval_runs.len() {
+                let r = f.eval_runs[i]
+                let ts = r.observed_timestamp.as_u64()
+                if req.start_time_ns is .Some(s) && ts < s { continue }
+                if req.end_time_ns is .Some(e) && ts > e { continue }
+                if !req.datasets.is_empty() {
+                    let match_ds = for j in 0u64..req.datasets.len() {
+                        if req.datasets[j] == r.evaluation { break true }
+                    } else {
+                        false
+                    }
+                    if !match_ds { continue }
+                }
+                if !req.run_ids.is_empty() {
+                    let match_id = for j in 0u64..req.run_ids.len() {
+                        if req.run_ids[j] == r.run_id { break true }
+                    } else {
+                        false
+                    }
+                    if !match_id { continue }
+                }
+                if out.len() >= lim {
+                    break true
+                }
+                out.push(r.clone())
+            } else {
+                false
+            }
             EvalSearchResult {
                 epoch: f.snapshot.epoch.clone()
                 commit_gen: f.snapshot.commit_gen
                 kind: req.kind
-                runs: f.eval_runs.clone()
+                runs: move out
                 error_facets: f.eval_error_facets.clone()
                 tags: f.eval_tags.clone()
-                truncated: false
+                truncated: truncated
             }
         }
     }
@@ -286,7 +384,6 @@ pub layer Engine.Fixture(
             }
         }
     }
-
     fn cli_latest_timestamp(_signal: CliLatestSignal) -> Option<u64> fails { Error } { .None }
     fn cli_trace_overview(_trace_id: cli_views.NormalizedTraceId) -> cli_views.TraceOverviewView fails { Error } { fail Error.not_found("not populated in fixture") }
     fn cli_span_command(_trace_id: Option<cli_views.NormalizedTraceId>, span_id: cli_views.NormalizedSpanId, _limit: u64) -> cli_views.SpanCommandView fails { Error } {

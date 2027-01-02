@@ -1,0 +1,235 @@
+namespace otel_blood_ingest
+
+// ============================================================================
+// Unified HTTP + gRPC + MCP Receiver Supervisor & Retention Loop
+// ============================================================================
+
+priv const SIGNAL_POLL_NS: u64 = 50_000_000u64
+priv const SELF_TELEMETRY_FLUSH_INTERVAL_NS: i64 = 150_000_000i64
+priv const RETENTION_COOLDOWN_NS: u64 = 1_000_000_000u64
+
+/// Runs one retention enforcement pass wrapped in canonical `desktopexporter.retention`
+/// self-telemetry spans and histograms. Never masks store errors.
+priv fn run_instrumented_retention(
+    coord: session.Coordinator
+    max_bytes: u64
+) -> Result<store.RetentionReport, session.Error> needs {
+    duckdb_sys.DuckDb
+    std.sys.Fs
+    self_telemetry.SelfTelemetry
+} {
+    let tok = self_telemetry.SelfTelemetry.begin_retention()
+    match try { coord.enforce_retention(max_bytes)? } {
+        .Ok(rep) => {
+            self_telemetry.SelfTelemetry.end_retention(
+                tok, rep.size_before_bytes.to_i64(), rep.size_after_bytes.to_i64(), .None
+            )
+            .Ok(rep)
+        }
+        .Err(e) => {
+            if tok.is_active() {
+                let msg = "${e}"
+                self_telemetry.SelfTelemetry.end_retention(tok, 0i64, 0i64, .Some(msg))
+            }
+            .Err(e)
+        }
+    }
+}
+
+priv fn coord_current_size_bytes(
+    coord: session.Coordinator
+) -> Option<u64> needs { duckdb_sys.DuckDb, std.sys.Fs } {
+    let .Ok(lease) = try { coord.acquire_read_lease()? } else { return .None }
+    let sz_res = try { lease.size_bytes()? }
+    session.ReadLease.release(move lease)
+    match sz_res {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Runs the unified non-blocking `http.Reactor` serving OTLP `/v1/traces`, `/v1/logs`,
+/// `/v1/metrics`, `/healthz`, AND Streamable HTTP `/mcp` over one shared `session.Coordinator`,
+/// optionally alongside an OTLP/gRPC listener sharing the exact same `TelemetrySink` and shutdown.
+priv fn supervise_unified_receiver(
+    listener: std.os.Fd
+    grpc_listener: Option<std.os.Fd>
+    signals: std.sys.SignalWatcher
+    policy: redaction.Policy
+    client: coalescer.Client
+    coord: session.Coordinator
+    move host_matcher: hostguard.HostMatcher
+    resource_paths: mcp_server.ResourcePaths
+    viewer_nonce: str
+    server_cfg: receiver_otlp_http.ServerConfig
+    grpc_cfg: receiver_otlp_grpc.ServerConfig
+    db_max_size: u64
+    st_mode: self_telemetry.TelemetryMode
+) -> Option<str> needs {
+    duckdb_sys.DuckDb
+    metrics_math.TimeZone
+    safe_fs.SafeFs
+    self_telemetry.SelfTelemetry
+    std.sys.Fs
+    std.sys.Net
+    std.sys.Poll
+    std.sys.Clock
+    std.sys.Signals
+    std.sys.Stdio
+    std.sys.Random
+    std.tasks.Tasks
+} {
+    let shared_client = std.sync.Shared.new_mutex<coalescer.Client>(coalescer.Client.share(client))
+    let sink_client = std.sync.Shared.share(shared_client)
+    defer std.sync.Shared.release_mutex_with(move shared_client) { move c => coalescer.Client.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move sink_client) { move c => coalescer.Client.release(move c) }
+
+    let shared_coord = std.sync.Shared.new_mutex<session.Coordinator>(session.Coordinator.share(coord))
+    let sink_coord = std.sync.Shared.share(shared_coord)
+    let probe_coord = std.sync.Shared.share(shared_coord)
+    let query_coord = std.sync.Shared.share(shared_coord)
+    let cli_coord = std.sync.Shared.share(shared_coord)
+    let bg_coord = std.sync.Shared.share(shared_coord)
+    defer std.sync.Shared.release_mutex_with(move shared_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move sink_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move probe_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move query_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move cli_coord) { move c => session.Coordinator.release(move c) }
+    defer std.sync.Shared.release_mutex_with(move bg_coord) { move c => session.Coordinator.release(move c) }
+
+    let init_mcp = mcp_server.McpState.new(mcp_server.ServerConfig {}) catch {
+        e => return .Some("failed to initialize MCP server: ${e.message}")
+    }
+    let mcp_state = std.sync.Shared.new_mutex<mcp_server.McpState>(move init_mcp)
+    let mcp_ref = std.sync.Shared.share(mcp_state)
+    defer std.sync.Shared.release_mutex(move mcp_state)
+    defer std.sync.Shared.release_mutex(move mcp_ref)
+
+    let guard_handle = receiver_otlp_http.HostGuardHandle.new(move host_matcher)
+    let guard_ref = guard_handle.share()
+    defer receiver_otlp_http.HostGuardHandle.release(move guard_handle)
+    defer receiver_otlp_http.HostGuardHandle.release(move guard_ref)
+
+    let res_cache = mcp_server.ResourceCacheHandle.new(resource_paths)
+    let res_cache_ref = res_cache.share()
+    defer mcp_server.ResourceCacheHandle.release(move res_cache)
+    defer mcp_server.ResourceCacheHandle.release(move res_cache_ref)
+
+    let cancel_src = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let stop_tok = cancel_src.token()
+
+    let http_done = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move http_done)
+    let grpc_done = std.sync.Shared.new_atomic<bool>(grpc_listener is .None)
+    defer std.sync.Shared.release_atomic(move grpc_done)
+
+    let bg_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move bg_stop)
+
+    let err_ch = std.sync.Channel.new<str>(2u64)
+    defer std.sync.Channel.release(move err_ch)
+
+    provide {
+        coalescer.TelemetrySinkCoord(policy, sink_client, sink_coord)
+        self_telemetry.InstrumentedTelemetrySink
+        coalescer.HealthProbeCoord(probe_coord)
+        query.Engine.Live(query_coord)
+        receiver_otlp_http.HostGuard.Live(guard_ref)
+        mcp_server.ResourceStore.CachedFs(res_cache_ref)
+        CliMcpEndpoint(mcp_ref, cli_coord, viewer_nonce)
+    } {
+        scope {
+            let srv_task = fork {
+                receiver_otlp_http.serve_with_mcp(listener, stop_tok, server_cfg) catch {
+                    std.sys.IoError { kind, path } => { let _ = err_ch.try_send("${kind}: ${path}") }
+                    http.RouteConflict.Duplicate { path, .. } => { let _ = err_ch.try_send("duplicate route: ${path}") }
+                    http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => { let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}") }
+                    http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => { let _ = err_ch.try_send("ambiguous route: ${first_path} vs ${second_path}") }
+                    http.RouteConflict.DuplicateRouteId { id } => { let _ = err_ch.try_send("duplicate route id: ${id}") }
+                    http.RouteConflict.InvalidPattern { path, reason, .. } => { let _ = err_ch.try_send("invalid route ${path}: ${reason}") }
+                    http.RouteConflict.BacktrackLimitExceeded { worst_visits, limit } => { let _ = err_ch.try_send("route backtrack limit exceeded (${worst_visits} > ${limit})") }
+                }
+                std.sync.Shared.with(http_done) { a => a.store(true, .Release) }
+            }
+
+            let grpc_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            if grpc_listener is .Some { .. } {
+                let gt: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if grpc_listener is .Some(gfd) {
+                        receiver_otlp_grpc.serve(gfd, stop_tok, grpc_cfg) catch {
+                            std.sys.IoError { kind, path } => { let _ = err_ch.try_send("grpc ${kind}: ${path}") }
+                        }
+                    }
+                    std.sync.Shared.with(grpc_done) { a => a.store(true, .Release) }
+                }
+                grpc_tasks.push_linear(move gt)
+            }
+
+            let bg_task = fork {
+                if st_mode.is_active() || db_max_size > 0u64 {
+                    let last_ret_ns: u64 = 0u64
+                    loop {
+                        let stopped = std.sync.Shared.with(bg_stop) { a => a.load(.Acquire) }
+                        if stopped { break }
+                        if db_max_size > 0u64 {
+                            let now_mono = std.sys.Clock.now()
+                            let cooldown_ok = last_ret_ns == 0u64
+                                || (now_mono >= last_ret_ns && now_mono - last_ret_ns >= RETENTION_COOLDOWN_NS)
+                            if cooldown_ok {
+                                let c_handle = std.sync.Shared.with_mutex(bg_coord) { mut cur => session.Coordinator.share(cur) }
+                                if coord_current_size_bytes(c_handle) is .Some(sz) && sz > db_max_size {
+                                    let _ret_res = run_instrumented_retention(c_handle, db_max_size)
+                                    last_ret_ns = std.sys.Clock.now()
+                                }
+                                session.Coordinator.release(move c_handle)
+                            }
+                        }
+                        if st_mode.is_active() { self_telemetry.SelfTelemetry.flush() }
+                        std.sys.Clock.sleep(std.time.Duration { ns: SELF_TELEMETRY_FLUSH_INTERVAL_NS })
+                    }
+                }
+            }
+
+            loop {
+                let h_done = std.sync.Shared.with(http_done) { a => a.load(.Acquire) }
+                let g_done = std.sync.Shared.with(grpc_done) { a => a.load(.Acquire) }
+                if h_done || (grpc_listener is .Some { .. } && g_done) { break }
+                match try { std.sys.Signals.wait(signals, .Some(SIGNAL_POLL_NS))? } {
+                    .Ok(.Some(_sig)) => break
+                    .Ok(.None) => continue
+                    .Err(e) if e.is_interrupted() => continue
+                    .Err(e) => {
+                        let _ = err_ch.try_send("signal wait failed: ${e}")
+                        break
+                    }
+                }
+            }
+
+            std.sync.Shared.with(bg_stop) { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move bg_task)
+
+            // In SelfExport mode, flush pending RPC/retention telemetry while our own
+            // OTLP listener is still accepting requests so final spans commit to DuckDB.
+            let srv_already_done = std.sync.Shared.with(http_done) { a => a.load(.Acquire) }
+            if st_mode == .SelfExport && !srv_already_done {
+                self_telemetry.SelfTelemetry.flush()
+            }
+
+            cancel_src.cancel()
+            std.tasks.Task.join_ok(move srv_task)
+            for gt in move grpc_tasks {
+                std.tasks.Task.join_ok<()>(move gt)
+            }
+
+            if st_mode == .Enabled {
+                self_telemetry.SelfTelemetry.flush()
+            }
+        }
+    }
+
+    match err_ch.try_recv() {
+        .Ok(msg) => .Some(msg)
+        .Err(_) => .None
+    }
+}
